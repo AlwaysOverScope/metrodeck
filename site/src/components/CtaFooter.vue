@@ -6,9 +6,20 @@ const props = defineProps({
     type: String,
     required: true,
   },
+  hideCta: {
+    type: Boolean,
+    default: false,
+  },
 });
 
+const emit = defineEmits(["navigate"]);
+
 const copied = ref(false);
+
+function handleLegalNav(event, path) {
+  event.preventDefault();
+  emit("navigate", path);
+}
 
 async function copyQuickstart() {
   try {
@@ -24,7 +35,7 @@ async function copyQuickstart() {
 </script>
 
 <template>
-  <section class="cta-section">
+  <section v-if="!hideCta" class="cta-section">
     <div class="container">
       <h2 class="display cta-title">Own your agents. Own your homelab.</h2>
       <p class="cta-sub">
@@ -66,11 +77,13 @@ async function copyQuickstart() {
       </div>
 
       <div class="footer-links">
-        <a href="#mission-control">Dashboard</a>
-        <a href="#trust-boundary">Safety</a>
-        <a href="#subway-mode">Offline</a>
-        <a href="#providers">Hosting</a>
-        <a href="#quickstart">Quickstart</a>
+        <a href="/#mission-control">Dashboard</a>
+        <a href="/#trust-boundary">Safety</a>
+        <a href="/#subway-mode">Offline</a>
+        <a href="/#providers">Hosting</a>
+        <a href="/#quickstart">Quickstart</a>
+        <a href="/privacy" @click="handleLegalNav($event, '/privacy')">Privacy Policy</a>
+        <a href="/terms" @click="handleLegalNav($event, '/terms')">Terms of Service</a>
         <a href="https://github.com/AlwaysOverScope/metrodeck" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </div>
