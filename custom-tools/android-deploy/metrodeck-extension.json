@@ -1,0 +1,140 @@
+{
+  "id": "ext.android_deploy",
+  "name": "Android Dev Deploy",
+  "version": "1.0.0",
+  "description": "Build, push, launch, and verify Android development APKs on your phone over USB, Wi-Fi Wireless Debugging (mDNS), or Tailscale/NetBird VPN.",
+  "kind": "custom",
+  "runtime": "script",
+  "extends_core": [],
+  "endpoint": "python3",
+  "args": ["custom-tools/android-deploy/android-deploy.py"],
+  "enabled": true,
+  "permission_mode": "ask_approval",
+  "scope": "all_projects",
+  "project_ids": [],
+  "config_schema": [
+    {
+      "key": "adb_path",
+      "label": "ADB Binary Path (Optional)",
+      "field_type": "text",
+      "required": false,
+      "description": "Leave blank to auto-detect adb / adb.exe from ANDROID_HOME or PATH.",
+      "default_value": "",
+      "options": []
+    },
+    {
+      "key": "default_serial",
+      "label": "Default Device Serial / mDNS ID",
+      "field_type": "text",
+      "required": false,
+      "description": "Optional preferred device serial (blank auto-picks USB → Wi-Fi mDNS → VPN).",
+      "default_value": "",
+      "options": []
+    },
+    {
+      "key": "vpn_adb_target",
+      "label": "VPN ADB Target (IP:5555)",
+      "field_type": "text",
+      "required": false,
+      "description": "Optional Tailscale or NetBird IP:port fallback (e.g. 100.x.y.z:5555).",
+      "default_value": "",
+      "options": []
+    },
+    {
+      "key": "default_package",
+      "label": "Default Android Package ID",
+      "field_type": "text",
+      "required": false,
+      "description": "Auto-launch & logcat package (e.g. dev.metrodeck.app).",
+      "default_value": "dev.metrodeck.app",
+      "options": []
+    },
+    {
+      "key": "default_activity",
+      "label": "Default Launch Activity",
+      "field_type": "text",
+      "required": false,
+      "description": "Main activity to launch after install.",
+      "default_value": ".MainActivity",
+      "options": []
+    },
+    {
+      "key": "cargo_target_dir",
+      "label": "Fast Cargo Target Dir (WSL/Linux)",
+      "field_type": "text",
+      "required": false,
+      "description": "Optional native ext4 cache dir for fast Tauri Rust Android builds.",
+      "default_value": "~/.cache/metrodeck-android-target",
+      "options": []
+    },
+    {
+      "key": "timeout_secs",
+      "label": "Build/Deploy Timeout (Seconds)",
+      "field_type": "number",
+      "required": false,
+      "description": "Max seconds for Gradle/Tauri builds & Wi-Fi installs (up to 600).",
+      "default_value": 300,
+      "options": []
+    }
+  ],
+  "config_values": {
+    "default_package": "dev.metrodeck.app",
+    "default_activity": ".MainActivity",
+    "cargo_target_dir": "~/.cache/metrodeck-android-target",
+    "timeout_secs": 300
+  },
+  "secret_fields": [],
+  "actions": [
+    {
+      "name": "android.devices",
+      "description": "List connected USB, Wi-Fi mDNS, and VPN/TCP Android devices plus discovered Wireless Debugging endpoints.",
+      "args_hint": "{}",
+      "default_effect": "allow",
+      "expose_to_lockai": true
+    },
+    {
+      "name": "android.connect",
+      "description": "Connect ADB to a Wi-Fi or Tailscale/NetBird VPN device endpoint (IP:port or auto mDNS).",
+      "args_hint": "{\"target\": \"100.x.y.z:5555\"}",
+      "default_effect": "require_approval",
+      "expose_to_lockai": true
+    },
+    {
+      "name": "android.pair_wifi",
+      "description": "Pair a new Android Wireless Debugging device using its pairing IP:port and 6-digit code.",
+      "args_hint": "{\"address\": \"192.0.2.10:42813\", \"code\": \"123456\"}",
+      "default_effect": "require_approval",
+      "expose_to_lockai": true
+    },
+    {
+      "name": "android.enable_tcpip",
+      "description": "Enable fixed ADB TCP/IP port (default 5555) on a connected device for VPN deploys.",
+      "args_hint": "{\"port\": 5555}",
+      "default_effect": "require_approval",
+      "expose_to_lockai": true
+    },
+    {
+      "name": "android.deploy_apk",
+      "description": "Install an APK onto the target Android device, launch the app, and verify clean logcat.",
+      "args_hint": "{\"apk_path\": \".../app-debug.apk\", \"package_name\": \"dev.metrodeck.app\"}",
+      "default_effect": "require_approval",
+      "expose_to_lockai": true
+    },
+    {
+      "name": "android.build_and_deploy",
+      "description": "Build an Android project (Tauri/Gradle/custom command), install on phone, launch, and check logcat.",
+      "args_hint": "{\"project_dir\": \"/path/to/repo/ui\", \"package_name\": \"dev.metrodeck.app\"}",
+      "default_effect": "require_approval",
+      "expose_to_lockai": true
+    },
+    {
+      "name": "android.logcat",
+      "description": "Read filtered recent crash/console logcat lines for a running Android app package.",
+      "args_hint": "{\"package_name\": \"dev.metrodeck.app\", \"lines\": 40}",
+      "default_effect": "allow",
+      "expose_to_lockai": true
+    }
+  ],
+  "required_domains": [],
+  "tags": ["android", "mobile", "deploy", "adb", "custom"]
+}

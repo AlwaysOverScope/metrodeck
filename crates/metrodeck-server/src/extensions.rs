@@ -111,7 +111,27 @@ pub fn delete_extension_secrets(state: &AppState, ext_id: &str) {
     }
 }
 
-/// Annotate an `ExtensionPackage` with live `is_set` flags from local Vault (never exposing values).
+/// Compare two SemVer-like strings (`"1.1.0"`, `"v1.2.3"`). Returns `true` iff `candidate > current`.
+pub fn semver_is_newer(candidate: &str, current: &str) -> bool {
+    let parse = |raw: &str| -> (u64, u64, u64) {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches('v')
+            .trim_start_matches('V')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut parts = cleaned.split('.');
+        let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        (major, minor, patch)
+    };
+    parse(candidate) > parse(current)
+}
+
+/// Annotate an `ExtensionPackage` with live `is_set` flags from local Vault (never exposing values)
+/// plus latest available catalog version status (`available_version`, `update_available`).
 pub fn hydrate_secret_flags(state: &AppState, mut ext: ExtensionPackage) -> ExtensionPackage {
     let secrets = load_extension_secrets(state, &ext.id);
     for field in &mut ext.secret_fields {
@@ -119,6 +139,19 @@ pub fn hydrate_secret_flags(state: &AppState, mut ext: ExtensionPackage) -> Exte
             .get(&field.key)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
+    }
+    if let Some(cat) = core_catalog_definitions().into_iter().find(|c| c.id == ext.id) {
+        let newer = semver_is_newer(&cat.version, &ext.version);
+        ext.available_version = Some(cat.version);
+        ext.update_available = newer;
+    } else if ext.available_version.as_deref().is_some() {
+        ext.update_available = ext
+            .available_version
+            .as_deref()
+            .map(|av| semver_is_newer(av, &ext.version))
+            .unwrap_or(false);
+    } else {
+        ext.update_available = false;
     }
     ext
 }
@@ -168,6 +201,8 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             secret_fields: vec![],
             tags: vec!["core".into(), "git".into(), "github".into()],
             installed: false,
+            installed_version: None,
+            update_available: false,
         },
         ExtensionCatalogItem {
             id: "core.gitlab".into(),
@@ -208,6 +243,8 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             secret_fields: vec![],
             tags: vec!["core".into(), "git".into(), "gitlab".into()],
             installed: false,
+            installed_version: None,
+            update_available: false,
         },
         ExtensionCatalogItem {
             id: "core.git".into(),
@@ -256,6 +293,8 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             secret_fields: vec![],
             tags: vec!["core".into(), "git".into()],
             installed: false,
+            installed_version: None,
+            update_available: false,
         },
         ExtensionCatalogItem {
             id: "core.invoicing".into(),
@@ -306,12 +345,14 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             }],
             tags: vec!["core".into(), "finance".into(), "2-phase".into()],
             installed: false,
+            installed_version: None,
+            update_available: false,
         },
         ExtensionCatalogItem {
             id: "core.stt".into(),
-            name: "Voice Speech-to-Text (STT)".into(),
-            version: "1.0.0".into(),
-            description: "Transcribe mobile & desktop voice prompts via local Whisper CLI or an OpenAI-compatible transcription server.".into(),
+            name: "Voice & Speech (Mic / STT)".into(),
+            version: "1.1.0".into(),
+            description: "Push-to-talk and toggle microphone input in Chat and Tmux, plus speech-to-text transcription (stt.transcribe). Disable to hide mic controls and voice hotkeys.".into(),
             kind: ExtensionKind::Core,
             runtime: ExtensionRuntime::Builtin,
             extends_core: vec![],
@@ -330,9 +371,9 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                     label: "STT Backend".into(),
                     field_type: "select".into(),
                     required: true,
-                    description: "Choose mock (instant test), local whisper-cli, or OpenAI-compatible server.".into(),
-                    default_value: Some(json!("mock")),
-                    options: vec!["mock".into(), "whisper_cli".into(), "openai_compat".into()],
+                    description: "whisper_cli = 100% offline local whisper-cli binary; openai_compat = OpenAI Whisper, Groq, or self-hosted faster-whisper HTTP endpoint.".into(),
+                    default_value: Some(json!("whisper_cli")),
+                    options: vec!["whisper_cli".into(), "openai_compat".into()],
                 },
                 ExtensionConfigField {
                     key: "openai_url".into(),
@@ -362,6 +403,8 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             }],
             tags: vec!["core".into(), "voice".into(), "mobile".into()],
             installed: false,
+            installed_version: None,
+            update_available: false,
         },
         ExtensionCatalogItem {
             id: "core.wol".into(),
@@ -403,26 +446,265 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             secret_fields: vec![],
             tags: vec!["core".into(), "infra".into(), "homelab".into()],
             installed: false,
+            installed_version: None,
+            update_available: false,
+        },
+        ExtensionCatalogItem {
+            id: "ext.android_deploy".into(),
+            name: "Android Dev Deploy".into(),
+            version: "1.0.0".into(),
+            description: "Build, push, launch, and inspect logcat for Android dev APKs over USB, Wi-Fi Wireless Debugging, or Tailscale/NetBird VPN.".into(),
+            kind: ExtensionKind::Custom,
+            runtime: ExtensionRuntime::Script,
+            extends_core: vec![],
+            default_permission_mode: ExtensionPermissionMode::AskApproval,
+            actions: vec![
+                ExtensionActionSpec {
+                    name: "android.devices".into(),
+                    description: "List connected USB, Wi-Fi mDNS, and VPN/TCP Android devices.".into(),
+                    args_hint: r#"{}"#.into(),
+                    default_effect: Some(PolicyEffect::Allow),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "android.connect".into(),
+                    description: "Connect ADB to a Wi-Fi or VPN IP:port endpoint (or auto-discover mDNS).".into(),
+                    args_hint: r#"{"target": "100.x.y.z:5555"}"#.into(),
+                    default_effect: Some(PolicyEffect::RequireApproval),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "android.pair_wifi".into(),
+                    description: "Pair Android Wireless Debugging using IP:port and 6-digit code.".into(),
+                    args_hint: r#"{"address": "192.0.2.10:42813", "code": "123456"}"#.into(),
+                    default_effect: Some(PolicyEffect::RequireApproval),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "android.enable_tcpip".into(),
+                    description: "Enable fixed ADB TCP/IP port (5555) for remote VPN pushes.".into(),
+                    args_hint: r#"{"port": 5555}"#.into(),
+                    default_effect: Some(PolicyEffect::RequireApproval),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "android.deploy_apk".into(),
+                    description: "Install an APK onto your phone, launch the activity, and check logcat.".into(),
+                    args_hint: r#"{"apk_path": ".../app-debug.apk", "package_name": "dev.metrodeck.app"}"#.into(),
+                    default_effect: Some(PolicyEffect::RequireApproval),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "android.build_and_deploy".into(),
+                    description: "Build an Android project (Tauri/Gradle/custom), deploy to phone, and verify logcat.".into(),
+                    args_hint: r#"{"project_dir": "/path/to/repo/ui", "package_name": "dev.metrodeck.app"}"#.into(),
+                    default_effect: Some(PolicyEffect::RequireApproval),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "android.logcat".into(),
+                    description: "Read filtered recent error/console logcat lines for a running app package.".into(),
+                    args_hint: r#"{"package_name": "dev.metrodeck.app", "lines": 40}"#.into(),
+                    default_effect: Some(PolicyEffect::Allow),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+            ],
+            config_schema: vec![
+                ExtensionConfigField {
+                    key: "adb_path".into(),
+                    label: "ADB Binary Path (Optional)".into(),
+                    field_type: "text".into(),
+                    required: false,
+                    description: "Leave blank to auto-detect adb / adb.exe from ANDROID_HOME or PATH.".into(),
+                    default_value: Some(json!("")),
+                    options: vec![],
+                },
+                ExtensionConfigField {
+                    key: "default_serial".into(),
+                    label: "Default Device Serial / mDNS ID".into(),
+                    field_type: "text".into(),
+                    required: false,
+                    description: "Optional preferred serial (blank auto-picks USB → Wi-Fi mDNS → VPN).".into(),
+                    default_value: Some(json!("")),
+                    options: vec![],
+                },
+                ExtensionConfigField {
+                    key: "vpn_adb_target".into(),
+                    label: "VPN ADB Target (IP:5555)".into(),
+                    field_type: "text".into(),
+                    required: false,
+                    description: "Optional Tailscale or NetBird IP:port fallback (e.g. 100.x.y.z:5555).".into(),
+                    default_value: Some(json!("")),
+                    options: vec![],
+                },
+                ExtensionConfigField {
+                    key: "default_package".into(),
+                    label: "Default Android Package ID".into(),
+                    field_type: "text".into(),
+                    required: false,
+                    description: "Package to auto-launch & inspect in logcat after install.".into(),
+                    default_value: Some(json!("dev.metrodeck.app")),
+                    options: vec![],
+                },
+                ExtensionConfigField {
+                    key: "default_activity".into(),
+                    label: "Default Launch Activity".into(),
+                    field_type: "text".into(),
+                    required: false,
+                    description: "Activity to launch after install.".into(),
+                    default_value: Some(json!(".MainActivity")),
+                    options: vec![],
+                },
+                ExtensionConfigField {
+                    key: "cargo_target_dir".into(),
+                    label: "Fast Cargo Target Dir (WSL/Linux)".into(),
+                    field_type: "text".into(),
+                    required: false,
+                    description: "Optional native ext4 cache directory for fast Tauri Android builds.".into(),
+                    default_value: Some(json!("~/.cache/metrodeck-android-target")),
+                    options: vec![],
+                },
+                ExtensionConfigField {
+                    key: "timeout_secs".into(),
+                    label: "Build/Deploy Timeout (Seconds)".into(),
+                    field_type: "number".into(),
+                    required: false,
+                    description: "Max seconds for Gradle/Tauri builds & Wi-Fi installs (up to 600).".into(),
+                    default_value: Some(json!(300)),
+                    options: vec![],
+                },
+            ],
+            secret_fields: vec![],
+            tags: vec!["android".into(), "mobile".into(), "deploy".into(), "adb".into()],
+            installed: false,
+            installed_version: None,
+            update_available: false,
+        },
+        ExtensionCatalogItem {
+            id: "core.browser".into(),
+            name: "Desktop Browser Preview".into(),
+            version: "1.0.0".into(),
+            description: "Built-in desktop browser rendering for live web previews. Lets agent sessions open, reload, and manage interactive browser tabs directly inside MetroDeck.".into(),
+            kind: ExtensionKind::Core,
+            runtime: ExtensionRuntime::Builtin,
+            extends_core: vec![],
+            default_permission_mode: ExtensionPermissionMode::AutoAllow,
+            actions: vec![
+                ExtensionActionSpec {
+                    name: "browser.open".into(),
+                    description: "Open or navigate an in-app desktop browser preview tab to an http(s) URL (e.g. a local dev server or web app built by the session).".into(),
+                    args_hint: r#"{"url": "http://localhost:5173", "title": "App Preview", "viewport": "desktop", "focus": true}"#.into(),
+                    default_effect: Some(PolicyEffect::Allow),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "browser.reload".into(),
+                    description: "Reload an open in-app desktop browser preview tab after rebuilding or updating files.".into(),
+                    args_hint: r#"{"tab_id": "optional-tab-id"}"#.into(),
+                    default_effect: Some(PolicyEffect::Allow),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "browser.close".into(),
+                    description: "Close an open in-app desktop browser preview tab.".into(),
+                    args_hint: r#"{"tab_id": "tab-id"}"#.into(),
+                    default_effect: Some(PolicyEffect::Allow),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+                ExtensionActionSpec {
+                    name: "browser.list".into(),
+                    description: "List currently open in-app desktop browser preview tabs for this project.".into(),
+                    args_hint: r#"{}"#.into(),
+                    default_effect: Some(PolicyEffect::Allow),
+                    expose_to_lockai: true,
+                    review_workflow: None,
+                },
+            ],
+            config_schema: vec![
+                ExtensionConfigField {
+                    key: "auto_focus".into(),
+                    label: "Auto-Focus Opened Tabs".into(),
+                    field_type: "boolean".into(),
+                    required: false,
+                    description: "Automatically focus newly opened browser preview tabs in Workspace.".into(),
+                    default_value: Some(json!(true)),
+                    options: vec![],
+                },
+            ],
+            secret_fields: vec![],
+            tags: vec!["browser".into(), "preview".into(), "mcp".into(), "desktop".into(), "web".into()],
+            installed: false,
+            installed_version: None,
+            update_available: false,
         },
     ]
 }
 
-/// Seed baseline Core Extensions (`core.git`, `core.github`, `core.gitlab`) on fresh startup
-/// so users immediately see first-party core extensions ready to compose against.
+/// Seed baseline Core Extensions (`core.git`, `core.github`, `core.gitlab`, `core.browser`, `core.stt`)
+/// on fresh startup and upgrade existing installs with new built-in core capabilities.
 pub fn ensure_default_core_extensions(state: &AppState) {
     let existing = state.store.list_extensions().unwrap_or_default();
-    if !existing.is_empty() {
-        return;
-    }
-    let defaults = ["core.git", "core.github", "core.gitlab"];
-    for item in core_catalog_definitions() {
-        if defaults.contains(&item.id.as_str()) {
-            let pkg = catalog_item_to_package(item);
-            if let Ok((saved, _)) = state.store.upsert_extension(pkg) {
-                let _ = sync_extension_to_tools_and_policy(state, &saved);
+    let catalog = core_catalog_definitions();
+    if existing.is_empty() {
+        let defaults = [
+            "core.git",
+            "core.github",
+            "core.gitlab",
+            "core.browser",
+            "core.stt",
+        ];
+        for item in catalog {
+            if defaults.contains(&item.id.as_str()) {
+                let pkg = catalog_item_to_package(item);
+                if let Ok((saved, _)) = state.store.upsert_extension(pkg) {
+                    let _ = sync_extension_to_tools_and_policy(state, &saved);
+                }
+            }
+        }
+    } else {
+        for auto_id in ["core.browser", "core.stt"] {
+            if !existing.iter().any(|e| e.id == auto_id) {
+                if let Some(item) = catalog.iter().find(|c| c.id == auto_id).cloned() {
+                    let pkg = catalog_item_to_package(item);
+                    if let Ok((saved, _)) = state.store.upsert_extension(pkg) {
+                        let _ = sync_extension_to_tools_and_policy(state, &saved);
+                    }
+                }
             }
         }
     }
+}
+
+fn resolve_bundled_script_path(rel_under_custom_tools: &str) -> String {
+    let rel = PathBuf::from("custom-tools").join(rel_under_custom_tools);
+    if rel.is_file() {
+        return rel.canonicalize().unwrap_or(rel).display().to_string();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join(&rel);
+        if p.is_file() {
+            return p.display().to_string();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let p = ancestor.join(&rel);
+            if p.is_file() {
+                return p.display().to_string();
+            }
+        }
+    }
+    rel.display().to_string()
 }
 
 fn catalog_item_to_package(item: ExtensionCatalogItem) -> ExtensionPackage {
@@ -432,18 +714,28 @@ fn catalog_item_to_package(item: ExtensionCatalogItem) -> ExtensionPackage {
             config_values.insert(f.key.clone(), dv.clone());
         }
     }
+    let (endpoint, args) = if item.id == "ext.android_deploy" {
+        (
+            "python3".to_string(),
+            vec![resolve_bundled_script_path("android-deploy/android-deploy.py")],
+        )
+    } else {
+        (String::new(), Vec::new())
+    };
     let now = Utc::now();
     ExtensionPackage {
         id: item.id,
         name: item.name,
         version: item.version,
+        available_version: None,
+        update_available: false,
         description: item.description,
         kind: item.kind,
         runtime: item.runtime,
         extends_core: item.extends_core,
         source_url: None,
-        endpoint: String::new(),
-        args: Vec::new(),
+        endpoint,
+        args,
         target_infra_id: None,
         enabled: true,
         permission_mode: item.default_permission_mode,
@@ -960,7 +1252,17 @@ pub async fn execute_extension_action(
                 let _ = stdin.shutdown().await;
             }
 
-            let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            let script_timeout_secs = ext
+                .config_values
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+                .unwrap_or(20)
+                .clamp(5, 600);
+
+            let output = tokio::time::timeout(
+                Duration::from_secs(script_timeout_secs),
+                child.wait_with_output(),
+            )
                 .await
                 .map_err(|_| "extension script timed out after 20s".to_string())?
                 .map_err(|e| e.to_string())?;
@@ -1245,23 +1547,159 @@ async fn execute_core_builtin(
             }))
         }
         "stt.transcribe" => {
+            use base64::Engine as _;
+
             let backend = ext
                 .config_values
                 .get("backend")
                 .and_then(|v| v.as_str())
-                .unwrap_or("mock");
-            let text_hint = req
+                .unwrap_or("whisper_cli");
+            let language = req
                 .args
-                .get("text_hint")
-                .or_else(|| req.args.get("text"))
+                .get("language")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Voice transcription ready.");
-            Ok(json!({
-                "backend": backend,
-                "text": text_hint,
-                "has_api_key": secrets.contains_key("STT_API_KEY"),
-                "transcribed_at": Utc::now().to_rfc3339(),
-            }))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let mime_type = req
+                .args
+                .get("mime_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("audio/webm");
+            let file_ext = if mime_type.contains("wav") {
+                "wav"
+            } else if mime_type.contains("mp4") || mime_type.contains("m4a") {
+                "m4a"
+            } else if mime_type.contains("ogg") {
+                "ogg"
+            } else if mime_type.contains("mpeg") || mime_type.contains("mp3") {
+                "mp3"
+            } else {
+                "webm"
+            };
+            let audio_bytes: Option<Vec<u8>> = req
+                .args
+                .get("audio_base64")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|b64| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| format!("invalid audio_base64: {e}"))
+                })
+                .transpose()?;
+
+            match backend {
+                "openai_compat" => {
+                    let url = ext
+                        .config_values
+                        .get("openai_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "STT openai_url is not configured (set OpenAI-Compatible Endpoint in Voice & Speech settings)".to_string()
+                        })?;
+                    let model = ext
+                        .config_values
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("whisper-1")
+                        .to_string();
+                    let bytes = audio_bytes.ok_or_else(|| {
+                        "openai_compat STT requires audio_base64 payload".to_string()
+                    })?;
+                    let part = reqwest::multipart::Part::bytes(bytes)
+                        .file_name(format!("voice.{file_ext}"));
+                    let mut form = reqwest::multipart::Form::new()
+                        .part("file", part)
+                        .text("model", model.clone());
+                    if let Some(ref lang) = language {
+                        form = form.text("language", lang.clone());
+                    }
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(45))
+                        .build()
+                        .map_err(|e| format!("http client: {e}"))?;
+                    let mut http_req = client.post(url).multipart(form);
+                    if let Some(key) = secrets.get("STT_API_KEY").filter(|k| !k.trim().is_empty()) {
+                        http_req = http_req.bearer_auth(key.trim());
+                    }
+                    let resp = http_req
+                        .send()
+                        .await
+                        .map_err(|e| format!("STT request to {url} failed: {e}"))?;
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        return Err(format!("STT endpoint returned HTTP {status}: {}", body.trim()));
+                    }
+                    let parsed: Value = serde_json::from_str(&body)
+                        .unwrap_or_else(|_| json!({ "text": body.trim() }));
+                    let text = parsed
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    Ok(json!({
+                        "backend": backend,
+                        "model": model,
+                        "text": text,
+                        "transcribed_at": Utc::now().to_rfc3339(),
+                    }))
+                }
+                "whisper_cli" => {
+                    let bytes = audio_bytes.ok_or_else(|| {
+                        "whisper_cli STT requires audio_base64 payload".to_string()
+                    })?;
+                    let temp_path = std::env::temp_dir().join(format!(
+                        "mdt-stt-{}.{file_ext}",
+                        Uuid::now_v7().simple()
+                    ));
+                    tokio::fs::write(&temp_path, &bytes)
+                        .await
+                        .map_err(|e| format!("write temp audio: {e}"))?;
+                    let mut cmd = tokio::process::Command::new("whisper-cli");
+                    if let Some(model) = ext
+                        .config_values
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "whisper-1")
+                    {
+                        cmd.arg("-m").arg(model);
+                    }
+                    if let Some(ref lang) = language {
+                        cmd.arg("-l").arg(lang);
+                    }
+                    cmd.arg("-nt").arg("-f").arg(&temp_path);
+                    let run = cmd.output().await;
+                    let _ = tokio::fs::remove_file(&temp_path).await;
+                    let output = run.map_err(|e| {
+                        format!("failed to run whisper-cli (is whisper.cpp installed on daemon host?): {e}")
+                    })?;
+                    if !output.status.success() {
+                        return Err(format!(
+                            "whisper-cli exited {}: {}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ));
+                    }
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    Ok(json!({
+                        "backend": backend,
+                        "text": text,
+                        "transcribed_at": Utc::now().to_rfc3339(),
+                    }))
+                }
+                other => Err(format!(
+                    "Unsupported STT backend '{other}'. Open Settings → Extensions & Tools → Voice & Speech and choose 'whisper_cli' or 'openai_compat'."
+                )),
+            }
         }
         "homelab.wake_nas" => {
             let mac_str = req
@@ -1300,6 +1738,19 @@ async fn execute_core_builtin(
                 "sent_at": Utc::now().to_rfc3339(),
             }))
         }
+        "browser.open" | "browser.reload" | "browser.close" | "browser.list" => {
+            execute_browser_action(
+                state,
+                req.tool_name.as_str(),
+                &req.args,
+                req.project_id.clone(),
+                req.requester_entity_id.clone(),
+                ext.config_values
+                    .get("auto_focus")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            )
+        }
         other => Ok(json!({
             "extension_id": ext.id,
             "action": other,
@@ -1308,6 +1759,316 @@ async fn execute_core_builtin(
             "timestamp": Utc::now().to_rfc3339(),
         })),
     }
+}
+
+// ============================================================================
+// Built-In Desktop Browser Preview Tab Registry & REST Handlers
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BrowserPreviewTab {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub requester_entity_id: Option<String>,
+    pub viewport: String,
+    pub reload_seq: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn browser_tabs_store() -> &'static std::sync::Mutex<Vec<BrowserPreviewTab>> {
+    static TABS: std::sync::OnceLock<std::sync::Mutex<Vec<BrowserPreviewTab>>> =
+        std::sync::OnceLock::new();
+    TABS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn validate_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("url is required".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("Only http:// and https:// URLs are allowed in Desktop Browser Preview".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn derive_browser_title(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    if stripped.len() > 36 {
+        format!("{}…", &stripped[..35])
+    } else if stripped.is_empty() {
+        "Browser Preview".into()
+    } else {
+        stripped.to_string()
+    }
+}
+
+pub fn execute_browser_action(
+    state: &AppState,
+    action: &str,
+    args: &Value,
+    project_id: Option<String>,
+    requester_entity_id: Option<String>,
+    default_auto_focus: bool,
+) -> Result<Value, String> {
+    match action {
+        "browser.open" => {
+            let raw_url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "url is required".to_string())?;
+            let url = validate_browser_url(raw_url)?;
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| derive_browser_title(&url));
+            let viewport = match args
+                .get("viewport")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("mobile") => "mobile".to_string(),
+                Some("tablet") => "tablet".to_string(),
+                _ => "desktop".to_string(),
+            };
+            let focus = args
+                .get("focus")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default_auto_focus);
+            let requested_tab_id = args
+                .get("tab_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let now = Utc::now().to_rfc3339();
+            let saved_tab = {
+                let mut tabs = browser_tabs_store()
+                    .lock()
+                    .map_err(|_| "browser tab store lock poisoned".to_string())?;
+                // Reuse existing tab if tab_id matches OR same project_id + exact url matches
+                let existing_idx = if let Some(ref tid) = requested_tab_id {
+                    tabs.iter().position(|t| t.id == *tid)
+                } else {
+                    tabs.iter()
+                        .position(|t| t.project_id == project_id && t.url == url)
+                };
+                if let Some(idx) = existing_idx {
+                    let tab = &mut tabs[idx];
+                    tab.url = url.clone();
+                    tab.title = title.clone();
+                    tab.viewport = viewport.clone();
+                    tab.reload_seq += 1;
+                    tab.updated_at = now.clone();
+                    if requester_entity_id.is_some() {
+                        tab.requester_entity_id = requester_entity_id.clone();
+                    }
+                    tab.clone()
+                } else {
+                    let id = requested_tab_id.unwrap_or_else(|| {
+                        format!("btab-{}", &Uuid::now_v7().simple().to_string()[..10])
+                    });
+                    let tab = BrowserPreviewTab {
+                        id,
+                        url,
+                        title,
+                        project_id: project_id.clone(),
+                        requester_entity_id: requester_entity_id.clone(),
+                        viewport,
+                        reload_seq: 1,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    };
+                    tabs.push(tab.clone());
+                    // Cap stored preview tabs to 32 most recent
+                    if tabs.len() > 32 {
+                        let excess = tabs.len() - 32;
+                        tabs.drain(0..excess);
+                    }
+                    tab
+                }
+            };
+
+            let _ = state.store.append_event(
+                "browser.tab_opened",
+                requester_entity_id.clone(),
+                project_id.clone(),
+                json!({
+                    "tab": saved_tab,
+                    "focus": focus,
+                }),
+            );
+
+            Ok(json!({
+                "ok": true,
+                "tab": saved_tab,
+                "focus": focus,
+                "message": format!("Opened '{}' in MetroDeck desktop browser preview", saved_tab.url),
+            }))
+        }
+        "browser.reload" => {
+            let requested_tab_id = args
+                .get("tab_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let updated_tab = {
+                let mut tabs = browser_tabs_store()
+                    .lock()
+                    .map_err(|_| "browser tab store lock poisoned".to_string())?;
+                let idx = if let Some(ref tid) = requested_tab_id {
+                    tabs.iter().position(|t| t.id == *tid)
+                } else {
+                    tabs.iter()
+                        .rposition(|t| project_id.is_none() || t.project_id == project_id)
+                };
+                let Some(idx) = idx else {
+                    return Err("No matching open browser preview tab found".into());
+                };
+                let tab = &mut tabs[idx];
+                if let Some(new_url) = args.get("url").and_then(|v| v.as_str()) {
+                    tab.url = validate_browser_url(new_url)?;
+                }
+                tab.reload_seq += 1;
+                tab.updated_at = Utc::now().to_rfc3339();
+                tab.clone()
+            };
+
+            let _ = state.store.append_event(
+                "browser.tab_reloaded",
+                requester_entity_id,
+                updated_tab.project_id.clone().or(project_id),
+                json!({
+                    "tab": updated_tab,
+                }),
+            );
+
+            Ok(json!({
+                "ok": true,
+                "tab": updated_tab,
+            }))
+        }
+        "browser.close" => {
+            let tid = args
+                .get("tab_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "tab_id is required".to_string())?
+                .to_string();
+            let removed = {
+                let mut tabs = browser_tabs_store()
+                    .lock()
+                    .map_err(|_| "browser tab store lock poisoned".to_string())?;
+                if let Some(idx) = tabs.iter().position(|t| t.id == tid) {
+                    Some(tabs.remove(idx))
+                } else {
+                    None
+                }
+            };
+            let _ = state.store.append_event(
+                "browser.tab_closed",
+                requester_entity_id,
+                removed.as_ref().and_then(|t| t.project_id.clone()).or(project_id),
+                json!({ "tab_id": tid }),
+            );
+            Ok(json!({
+                "ok": true,
+                "closed": removed.is_some(),
+                "tab_id": tid,
+            }))
+        }
+        "browser.list" => {
+            let tabs: Vec<BrowserPreviewTab> = {
+                let guard = browser_tabs_store()
+                    .lock()
+                    .map_err(|_| "browser tab store lock poisoned".to_string())?;
+                guard
+                    .iter()
+                    .filter(|t| {
+                        project_id.is_none()
+                            || t.project_id.is_none()
+                            || t.project_id == project_id
+                    })
+                    .cloned()
+                    .collect()
+            };
+            Ok(json!({
+                "ok": true,
+                "count": tabs.len(),
+                "tabs": tabs,
+            }))
+        }
+        other => Err(format!("unknown browser action '{other}'")),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ListBrowserTabsQuery {
+    pub project_id: Option<String>,
+}
+
+/// `GET /api/v1/browser/tabs`
+pub async fn api_list_browser_tabs(
+    axum::extract::Query(q): axum::extract::Query<ListBrowserTabsQuery>,
+) -> ApiResult<Value> {
+    let tabs: Vec<BrowserPreviewTab> = browser_tabs_store()
+        .lock()
+        .map(|g| {
+            g.iter()
+                .filter(|t| {
+                    q.project_id.is_none()
+                        || t.project_id.is_none()
+                        || t.project_id == q.project_id
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "tabs": tabs,
+    })))
+}
+
+/// `POST /api/v1/browser/tabs`
+pub async fn api_open_browser_tab(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Value> {
+    let pid = body
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let res = execute_browser_action(&state, "browser.open", &body, pid, None, true)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+/// `DELETE /api/v1/browser/tabs/{id}`
+pub async fn api_close_browser_tab(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let res = execute_browser_action(&state, "browser.close", &json!({ "tab_id": id }), None, None, false)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
 }
 
 fn parse_mac_bytes(mac: &str) -> Result<[u8; 6], String> {
@@ -1334,16 +2095,23 @@ pub async fn api_list_extensions(State(state): State<AppState>) -> ApiResult<Val
         .store
         .list_extensions()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let installed_ids: std::collections::HashSet<String> =
-        installed_raw.iter().map(|e| e.id.clone()).collect();
+    let installed_versions: std::collections::HashMap<String, String> = installed_raw
+        .iter()
+        .map(|e| (e.id.clone(), e.version.clone()))
+        .collect();
     let installed: Vec<ExtensionPackage> = installed_raw
         .into_iter()
         .map(|e| hydrate_secret_flags(&state, e))
         .collect();
+    let outdated_count = installed.iter().filter(|e| e.update_available).count();
     let catalog: Vec<ExtensionCatalogItem> = core_catalog_definitions()
         .into_iter()
         .map(|mut item| {
-            item.installed = installed_ids.contains(&item.id);
+            if let Some(iv) = installed_versions.get(&item.id) {
+                item.installed = true;
+                item.installed_version = Some(iv.clone());
+                item.update_available = semver_is_newer(&item.version, iv);
+            }
             item
         })
         .collect();
@@ -1351,6 +2119,7 @@ pub async fn api_list_extensions(State(state): State<AppState>) -> ApiResult<Val
         "ok": true,
         "installed": installed,
         "catalog": catalog,
+        "outdated_count": outdated_count,
     })))
 }
 
@@ -1428,6 +2197,8 @@ pub async fn api_install_extension(
             id,
             name,
             version: req.version.unwrap_or_else(|| "0.1.0".into()),
+            available_version: None,
+            update_available: false,
             description: req.description.unwrap_or_default(),
             kind: ExtensionKind::Custom,
             runtime,
@@ -1774,6 +2545,162 @@ pub async fn api_test_extension_action(
     })))
 }
 
+/// Upgrade a single installed extension from the latest Core Catalog definition or its `source_url`
+/// manifest, preserving user settings (`enabled`, `permission_mode`, `scope`, `config_values`, Vault secrets).
+async fn upgrade_extension_inner(
+    state: &AppState,
+    mut ext: ExtensionPackage,
+) -> Result<(ExtensionPackage, bool, String), (StatusCode, Json<Value>)> {
+    let previous_version = ext.version.clone();
+
+    if let Some(item) = core_catalog_definitions().into_iter().find(|c| c.id == ext.id) {
+        let newer = semver_is_newer(&item.version, &ext.version);
+        ext.name = item.name;
+        ext.version = item.version;
+        ext.description = item.description;
+        ext.extends_core = item.extends_core;
+        ext.actions = item.actions;
+        ext.config_schema = item.config_schema.clone();
+        ext.secret_fields = item.secret_fields;
+        ext.tags = item.tags;
+        // Backfill any newly added config_schema defaults without clobbering user values.
+        for field in &item.config_schema {
+            if !ext.config_values.contains_key(&field.key) {
+                if let Some(dv) = &field.default_value {
+                    ext.config_values.insert(field.key.clone(), dv.clone());
+                }
+            }
+        }
+        // Migrate legacy `core.stt` backend="mock" cleanly to `whisper_cli`.
+        if ext.id == "core.stt"
+            && ext
+                .config_values
+                .get("backend")
+                .and_then(|v| v.as_str())
+                == Some("mock")
+        {
+            ext.config_values
+                .insert("backend".into(), json!("whisper_cli"));
+        }
+        ext.updated_at = Utc::now();
+        let (saved, _) = state
+            .store
+            .upsert_extension(ext)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = sync_extension_to_tools_and_policy(state, &saved);
+        let hydrated = hydrate_secret_flags(state, saved);
+        return Ok((hydrated, newer, previous_version));
+    }
+
+    if let Some(url) = ext.source_url.clone().filter(|u| !u.trim().is_empty()) {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let resp = client
+            .get(url.trim())
+            .send()
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("fetch manifest failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("manifest returned HTTP {}", resp.status()),
+            ));
+        }
+        let remote: ExtensionPackage = resp
+            .json()
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest JSON: {e}")))?;
+        let newer = semver_is_newer(&remote.version, &ext.version);
+        ext.name = remote.name;
+        ext.version = remote.version;
+        ext.description = remote.description;
+        ext.actions = remote.actions;
+        ext.config_schema = remote.config_schema.clone();
+        ext.secret_fields = remote.secret_fields;
+        ext.required_domains = remote.required_domains;
+        ext.tags = remote.tags;
+        for field in &remote.config_schema {
+            if !ext.config_values.contains_key(&field.key) {
+                if let Some(dv) = &field.default_value {
+                    ext.config_values.insert(field.key.clone(), dv.clone());
+                }
+            }
+        }
+        ext.updated_at = Utc::now();
+        let (saved, _) = state
+            .store
+            .upsert_extension(ext)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = sync_extension_to_tools_and_policy(state, &saved);
+        let hydrated = hydrate_secret_flags(state, saved);
+        return Ok((hydrated, newer, previous_version));
+    }
+
+    Ok((hydrate_secret_flags(state, ext), false, previous_version))
+}
+
+/// `POST /api/v1/extensions/{id}/upgrade` — Upgrade one extension to its latest catalog/manifest version.
+pub async fn api_upgrade_extension(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let ext = state
+        .store
+        .get_extension(&id)
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let (upgraded, changed, previous_version) = upgrade_extension_inner(&state, ext).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "upgraded": changed,
+        "previous_version": previous_version,
+        "version": upgraded.version,
+        "extension": upgraded,
+    })))
+}
+
+/// `POST /api/v1/extensions/upgrade-all` — Upgrade all outdated installed extensions in one shot.
+pub async fn api_upgrade_all_extensions(State(state): State<AppState>) -> ApiResult<Value> {
+    let installed = state
+        .store
+        .list_extensions()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut upgraded_list: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+
+    for raw in installed {
+        let hydrated = hydrate_secret_flags(&state, raw.clone());
+        if !hydrated.update_available && hydrated.source_url.is_none() {
+            continue;
+        }
+        match upgrade_extension_inner(&state, raw).await {
+            Ok((ext, changed, prev)) if changed => {
+                upgraded_list.push(json!({
+                    "id": ext.id,
+                    "name": ext.name,
+                    "from": prev,
+                    "to": ext.version,
+                }));
+            }
+            Ok(_) => {}
+            Err((_, Json(err_body))) => {
+                errors.push(json!({
+                    "id": hydrated.id,
+                    "error": err_body.get("error").cloned().unwrap_or(Value::Null),
+                }));
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "upgraded_count": upgraded_list.len(),
+        "upgraded": upgraded_list,
+        "errors": errors,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1796,6 +2723,8 @@ mod tests {
             id: "ext-demo-echo".into(),
             name: "Demo Echo Extension".into(),
             version: "0.1.0".into(),
+            available_version: None,
+            update_available: false,
             description: "Custom script building on GitHub Core".into(),
             kind: ExtensionKind::Custom,
             runtime: ExtensionRuntime::Script,
@@ -1873,5 +2802,47 @@ mod tests {
         assert_eq!(out["extends"], "core.github");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn android_deploy_catalog_and_manifest_are_valid() {
+        let catalog = core_catalog_definitions();
+        let item = catalog
+            .iter()
+            .find(|c| c.id == "ext.android_deploy")
+            .expect("ext.android_deploy should exist in catalog");
+        let pkg = catalog_item_to_package(item.clone());
+        assert_eq!(pkg.runtime, ExtensionRuntime::Script);
+        assert_eq!(pkg.actions.len(), 7);
+        assert!(pkg.actions.iter().any(|a| a.name == "android.deploy_apk"));
+        assert!(pkg.actions.iter().any(|a| a.name == "android.build_and_deploy"));
+        assert_eq!(
+            pkg.config_values.get("timeout_secs").and_then(|v| v.as_u64()),
+            Some(300)
+        );
+
+        let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../custom-tools/android-deploy/metrodeck-extension.json");
+        let raw = std::fs::read_to_string(&manifest_path)
+            .expect("custom-tools/android-deploy/metrodeck-extension.json should exist");
+        let parsed: ExtensionPackage = serde_json::from_str(&raw)
+            .expect("android-deploy manifest should deserialize as ExtensionPackage");
+        assert_eq!(parsed.id, "ext.android_deploy");
+        assert_eq!(parsed.actions.len(), 7);
+    }
+
+    #[test]
+    fn semver_comparison_and_core_stt_upgrade_detection() {
+        assert!(semver_is_newer("1.1.0", "1.0.0"));
+        assert!(semver_is_newer("v2.0.0", "1.9.9"));
+        assert!(semver_is_newer("1.0.1", "1.0.0"));
+        assert!(!semver_is_newer("1.0.0", "1.0.0"));
+        assert!(!semver_is_newer("0.9.9", "1.0.0"));
+
+        let stt = core_catalog_definitions()
+            .into_iter()
+            .find(|c| c.id == "core.stt")
+            .expect("core.stt in catalog");
+        assert!(semver_is_newer(&stt.version, "1.0.0"));
     }
 }
