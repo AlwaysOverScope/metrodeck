@@ -14,6 +14,7 @@ interface NativeAndroidBridge {
   haptic(kind: string): void;
   consumePendingDeepLink(): string;
   setStatusBarTheme(isDark: boolean): void;
+  setStatusBarThemeColor?(isDark: boolean, bgHex: string): void;
   showNotification(title: string, body: string, channel: string, tag: string): void;
   openAuthBrowser(url: string): boolean;
   updateLiveStatus?(running: number, unread: number, goalText: string, active: boolean): void;
@@ -78,11 +79,15 @@ export function triggerHaptic(kind: HapticKind = 'click'): void {
   }
 }
 
-export function syncAndroidStatusBar(theme: 'dark' | 'light'): void {
+export function syncAndroidStatusBar(theme: 'dark' | 'light', bgHex?: string): void {
   const bridge = getNativeBridge();
   if (!bridge) return;
   try {
-    bridge.setStatusBarTheme(theme === 'dark');
+    if (bgHex && typeof bridge.setStatusBarThemeColor === 'function') {
+      bridge.setStatusBarThemeColor(theme === 'dark', bgHex);
+    } else {
+      bridge.setStatusBarTheme(theme === 'dark');
+    }
   } catch {
     // ignore
   }

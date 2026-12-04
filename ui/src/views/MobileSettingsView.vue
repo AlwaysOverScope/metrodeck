@@ -20,7 +20,7 @@ const expiredIntegrationsCount = computed(
 const configItems = computed(() => [
   {
     path: '/infra',
-    label: 'Stations',
+    label: 'Machines',
     badge: app.criticalUpsNodes.length,
   },
   {
@@ -115,7 +115,7 @@ function handleSignOut() {
               {{ app.cloudSession?.email || app.accountProfile?.primary_email || 'Connected Workspace' }}
             </span>
             <span class="row-desc">
-              {{ app.isCloudSyncMode ? 'Google Drive Auto-Sync' : 'Live Station' }} · {{ lastSyncedLabel }}
+              {{ app.isCloudSyncMode ? 'Google Drive Auto-Sync' : 'Live Machine' }} · {{ lastSyncedLabel }}
             </span>
           </div>
           <button
@@ -131,7 +131,7 @@ function handleSignOut() {
 
         <button type="button" class="settings-row" @click="go('/connect')">
           <div class="row-body">
-            <span class="row-label">Switch or Pair Station</span>
+            <span class="row-label">Switch or Pair Machine</span>
           </div>
           <span class="row-chev" aria-hidden="true">›</span>
         </button>

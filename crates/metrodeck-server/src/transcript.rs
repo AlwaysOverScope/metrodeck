@@ -227,12 +227,17 @@ pub async fn api_agent_transcript(
         }
     }
 
-    let spec = state.store.get_agent_session(&id).map_err(|e| {
+    let mut spec = state.store.get_agent_session(&id).map_err(|e| {
         (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
     })?;
+
+    // Self-heal stale `Working` status if live tmux is clearly sitting idle at its input prompt.
+    if spec.status == metrodeck_protocol::EntityStatus::Working {
+        spec.status = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
+    }
 
     let resolved_env = state
         .integrations
@@ -673,6 +678,13 @@ pub struct ClaudeJsonlTurnState {
     pub mtime_age_ms: u64,
 }
 
+fn is_terminal_claude_stop_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some("end_turn" | "max_tokens" | "stop_sequence" | "refusal" | "interrupted")
+    )
+}
+
 fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTurnState {
     let mut pending_tool_use_ids: HashSet<String> = HashSet::new();
     let mut last_assistant_msg_id: Option<String> = None;
@@ -705,8 +717,6 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
                 {
                     last_stop_reason = Some(sr.to_string());
                 }
-                last_assistant_in_flight =
-                    last_assistant_msg_id.is_some() && last_stop_reason.is_none();
                 if let Some(Value::Array(blocks)) = msg.and_then(|m| m.get("content")) {
                     for b in blocks {
                         if b.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
@@ -720,26 +730,68 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
                         }
                     }
                 }
+                if is_terminal_claude_stop_reason(last_stop_reason.as_deref()) {
+                    // Once an assistant turn finishes cleanly, any older unmatched tool_use IDs
+                    // from prior interrupted turns or truncated tails are no longer active.
+                    pending_tool_use_ids.clear();
+                    last_assistant_in_flight = false;
+                } else {
+                    last_assistant_in_flight =
+                        last_assistant_msg_id.is_some() && last_stop_reason.is_none();
+                }
             }
             "user" => {
                 let mut saw_tool_result = false;
-                if let Some(Value::Array(blocks)) = msg.and_then(|m| m.get("content")) {
-                    for b in blocks {
-                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
-                            saw_tool_result = true;
-                            if let Some(id) = b
-                                .get("tool_use_id")
-                                .and_then(|x| x.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                pending_tool_use_ids.remove(id);
+                let mut saw_interrupted = false;
+                if let Some(content) = msg.and_then(|m| m.get("content")) {
+                    match content {
+                        Value::Array(blocks) => {
+                            for b in blocks {
+                                if b.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                                    saw_tool_result = true;
+                                    if let Some(id) = b
+                                        .get("tool_use_id")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        pending_tool_use_ids.remove(id);
+                                    }
+                                } else if let Some(txt) = b.get("text").and_then(|t| t.as_str()) {
+                                    if txt.contains("[Request interrupted by user") {
+                                        saw_interrupted = true;
+                                    }
+                                }
                             }
                         }
+                        Value::String(txt) => {
+                            if txt.contains("[Request interrupted by user") {
+                                saw_interrupted = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 last_record_was_tool_result = saw_tool_result;
                 if saw_tool_result {
                     last_assistant_in_flight = false;
+                } else {
+                    // A new human prompt or user interrupt ends any previous turn's pending tool_use.
+                    pending_tool_use_ids.clear();
+                    last_assistant_in_flight = false;
+                    last_stop_reason = if saw_interrupted {
+                        Some("interrupted".into())
+                    } else {
+                        None
+                    };
+                }
+            }
+            "system" => {
+                let subtype = v.get("subtype").and_then(|x| x.as_str()).unwrap_or("");
+                if matches!(subtype, "turn_duration" | "stop_hook_summary") {
+                    pending_tool_use_ids.clear();
+                    last_record_was_tool_result = false;
+                    last_assistant_in_flight = false;
+                    last_stop_reason = Some("end_turn".into());
                 }
             }
             _ => {}
@@ -2308,6 +2360,26 @@ mod tests {
 "#;
         let st4 = parse_claude_jsonl_turn_state_str(after_tool_result, 300);
         assert!(st4.awaiting_tool_result);
+
+        // An earlier orphaned tool_use must NOT keep a subsequent completed turn stuck in Working.
+        let orphaned_then_done = r#"
+{"type":"assistant","message":{"id":"m0","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_old","name":"Bash","input":{"command":"sleep 10"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}
+{"type":"assistant","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"Stopped."}]}}
+{"type":"system","subtype":"turn_duration","durationMs":1400}
+"#;
+        let st5 = parse_claude_jsonl_turn_state_str(orphaned_then_done, 200);
+        assert!(!st5.awaiting_tool_result);
+        assert_eq!(st5.last_stop_reason.as_deref(), Some("end_turn"));
+
+        // Interrupting mid-tool directly leaves the session NOT awaiting a tool result.
+        let interrupted_directly = r#"
+{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"sleep 30"}}]}}
+{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}
+"#;
+        let st6 = parse_claude_jsonl_turn_state_str(interrupted_directly, 400);
+        assert!(!st6.awaiting_tool_result);
+        assert_eq!(st6.last_stop_reason.as_deref(), Some("interrupted"));
     }
 
     #[test]

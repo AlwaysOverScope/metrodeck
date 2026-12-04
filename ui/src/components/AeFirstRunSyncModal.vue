@@ -814,7 +814,7 @@ async function finishStartWorkingLocally() {
                 </svg>
               </button>
               <div class="inline-callout">
-                Works great locally. If you later connect a phone or second PC, you'll need to host and keep this Station online to sync.
+                Works great locally. If you later connect a phone or second PC, you'll need to host and keep this machine online to sync.
               </div>
             </div>
           </div>
@@ -1103,7 +1103,7 @@ async function finishStartWorkingLocally() {
                     <span v-if="bwConnected" class="step-badge step-badge--emerald">Connected</span>
                     <span v-else class="step-badge step-badge--cyan">Multi-Device</span>
                   </span>
-                  <span class="option-card__desc">Sync SSH keys &amp; API tokens across all Stations</span>
+                  <span class="option-card__desc">Sync SSH keys &amp; API tokens across all Machines</span>
                 </span>
               </button>
 

@@ -47,7 +47,7 @@ const LAYOUT_STORAGE_KEY = 'metrodeck.dashboard.layout.v1';
 const DEFAULT_WIDGETS: WidgetConfig[] = [
   {
     id: 'stations',
-    title: 'Homelab & Stations',
+    title: 'Homelab & Machines',
     description: 'Live CPU, RAM, Disk, GPU, temperature, UPS power & quick host controls',
     visible: true,
     span: 'half',
@@ -83,7 +83,7 @@ const DEFAULT_WIDGETS: WidgetConfig[] = [
   {
     id: 'activity',
     title: 'Live Activity',
-    description: 'Real-time agent, git, approval, and station events',
+    description: 'Real-time agent, git, approval, and machine events',
     visible: true,
     span: 'half',
   },
@@ -411,7 +411,7 @@ async function probeStation(id: string) {
   try {
     await app.probeManagedInfra(id);
   } catch (err) {
-    app.addToast('danger', 'Station probe failed', String(err));
+    app.addToast('danger', 'Machine probe failed', String(err));
   } finally {
     busyStationId.value = null;
   }
@@ -1091,7 +1091,7 @@ function classifyEvent(
   }
   if (ev.event_type.startsWith('infra.') || ev.event_type.startsWith('local_infra.')) {
     return {
-      title: `${String(payload.name ?? who ?? 'Station')}: ${ev.event_type.replace('infra.', '')}`,
+      title: `${String(payload.name ?? who ?? 'Machine')}: ${ev.event_type.replace('infra.', '')}`,
       category: 'infra',
       tone: String(payload.health ?? '') === 'offline' ? 'rose' : 'emerald',
     };
@@ -1293,7 +1293,7 @@ const criticalBannerItems = computed(() => {
       tone: 'rose',
       label: ups.name,
       detail: `UPS ${ups.ups?.status ?? 'ALERT'} · ${ups.ups?.battery_charge_pct?.toFixed(0) ?? '--'}% battery`,
-      actionLabel: 'Stations',
+      actionLabel: 'Machines',
       onAction: () => void router.push('/infra'),
     });
   }
@@ -1348,7 +1348,7 @@ const criticalBannerItems = computed(() => {
           <div class="ops-kpi-strip mono">
             <button type="button" class="kpi-chip" @click="router.push('/infra')">
               <span class="ops-dot" :class="healthyStationCount > 0 ? 'ops-dot--emerald' : 'ops-dot--muted'" />
-              <span>{{ healthyStationCount }}/{{ unifiedStations.length }} stations</span>
+              <span>{{ healthyStationCount }}/{{ unifiedStations.length }} machines</span>
             </button>
             <span class="kpi-chip" :class="{ 'kpi-chip--blue': fleetCounts.working > 0 }">
               <span class="ops-dot" :class="fleetCounts.working > 0 ? 'ops-dot--blue ops-dot--pulse' : 'ops-dot--muted'" />
@@ -1411,7 +1411,7 @@ const criticalBannerItems = computed(() => {
             type="button"
             class="ae-btn ae-btn--ghost ae-btn--sm"
             :disabled="refreshingAll"
-            title="Probe stations, git repos, quotas & agents"
+            title="Probe machines, git repos, quotas & agents"
             @click="handleFullRefresh"
           >
             <svg
@@ -1532,18 +1532,18 @@ const criticalBannerItems = computed(() => {
                   <circle cx="4.5" cy="4.75" r="0.8" fill="currentColor" />
                   <circle cx="4.5" cy="11.25" r="0.8" fill="currentColor" />
                 </svg>
-                <h2>Homelab &amp; Stations</h2>
+                <h2>Homelab &amp; Machines</h2>
                 <span class="widget-badge mono">{{ healthyStationCount }}/{{ unifiedStations.length }}</span>
               </div>
               <div class="widget-head__actions">
-                <RouterLink to="/infra" class="widget-link">Stations →</RouterLink>
+                <RouterLink to="/infra" class="widget-link">Machines →</RouterLink>
               </div>
             </div>
 
             <div v-if="unifiedStations.length === 0" class="widget-empty">
-              <span>No stations connected yet.</span>
+              <span>No machines connected yet.</span>
               <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="router.push('/infra')">
-                + Add Station
+                + Add Machine
               </button>
             </div>
 
@@ -1674,7 +1674,7 @@ const criticalBannerItems = computed(() => {
                     <template v-if="st.ups.output_watts != null"> · {{ st.ups.output_watts }}W</template>
                   </span>
                   <span v-if="st.cpuPct == null && st.memPct == null && !st.ups" class="muted">
-                    {{ st.health === 'offline' ? 'Station offline' : 'No compute telemetry yet — click Probe' }}
+                    {{ st.health === 'offline' ? 'Machine offline' : 'No compute telemetry yet — click Probe' }}
                   </span>
                   <span v-if="st.observedAt" class="muted" style="margin-left: auto">
                     {{ formatRelative(st.observedAt) }}
@@ -2235,7 +2235,7 @@ const criticalBannerItems = computed(() => {
                     :class="{ 'mini-tab--active': activityFilter === tab }"
                     @click="activityFilter = tab"
                   >
-                    {{ tab }}
+                    {{ tab === 'infra' ? 'machines' : tab }}
                   </button>
                 </div>
               </div>

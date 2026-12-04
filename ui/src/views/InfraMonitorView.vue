@@ -169,7 +169,7 @@ async function saveLocalStationPaths() {
     } as any);
     localPathsSavedAt.value = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   } catch (err) {
-    app.addToast('danger', 'Failed to save Station paths', String(err));
+    app.addToast('danger', 'Failed to save Machine paths', String(err));
   } finally {
     savingLocalPaths.value = false;
   }
@@ -232,9 +232,9 @@ async function saveStationPatch() {
       throw new Error(txt || `HTTP ${resp.status}`);
     }
     await app.refreshAll(true);
-    retryInstallMessage.value = 'Station settings saved.';
+    retryInstallMessage.value = 'Machine settings saved.';
   } catch (err) {
-    app.addToast('danger', 'Failed to update Station settings', String(err));
+    app.addToast('danger', 'Failed to update Machine settings', String(err));
   } finally {
     savingStationPatch.value = false;
   }
@@ -445,9 +445,9 @@ async function submitSimpleStation() {
       simpleForm.manual_endpoint = '';
       addInfraOutput.value = {
         ok: res.infra.health === 'healthy',
-        title: `Connected Station "${res.infra.name}"`,
+        title: `Connected Machine "${res.infra.name}"`,
         subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)}`,
-        steps: [`Registered Station at ${res.infra.endpoint}`, `Health: ${res.infra.health}`],
+        steps: [`Registered Machine at ${res.infra.endpoint}`, `Health: ${res.infra.health}`],
         infraId: res.infra.id,
       };
       return;
@@ -493,12 +493,12 @@ async function submitSimpleStation() {
     addInfraOutput.value = {
       ok: isOnline,
       title: isOnline
-        ? `Station "${res.infra.name}" installed & online`
+        ? `Machine "${res.infra.name}" installed & online`
         : res.infra.health === 'warning'
-          ? `Station "${res.infra.name}" installed — still starting`
-          : `Station "${res.infra.name}" registered — check SSH output`,
+          ? `Machine "${res.infra.name}" installed — still starting`
+          : `Machine "${res.infra.name}" registered — check SSH output`,
       subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)} · ${authLabel(res.infra.auth_mode)}`,
-      steps: rawSteps.length > 0 ? rawSteps : ['Registered Station record.'],
+      steps: rawSteps.length > 0 ? rawSteps : ['Registered Machine record.'],
       manualCommand: isOnline ? null : res.install_command || null,
       token: res.pairing_token,
       tailscaleAuthUrl: res.tailscale_auth_url ?? null,
@@ -507,7 +507,7 @@ async function submitSimpleStation() {
       infraId: res.infra.id,
     };
   } catch (err) {
-    app.addToast('danger', 'Add Station failed', String(err));
+    app.addToast('danger', 'Add Machine failed', String(err));
   } finally {
     addInfraBusy.value = false;
   }
@@ -563,7 +563,7 @@ const canAdvanceWizard = computed(() => {
 function nextWizardStep() {
   if (!canAdvanceWizard.value) {
     if (addInfraTab.value === 'ssh' && addInfraStep.value === 2) {
-      app.addToast('warning', 'Enter Station Name and SSH Target to continue');
+      app.addToast('warning', 'Enter Machine Name and SSH Target to continue');
     } else if (addInfraTab.value === 'ssh' && addInfraStep.value === 3) {
       if (creatingSshCred.value) {
         app.addToast('warning', 'Save your new SSH credential first (or click Cancel)');
@@ -573,9 +573,9 @@ function nextWizardStep() {
         app.addToast('warning', 'Select an SSH credential from your vaults or create a new one');
       }
     } else if (addInfraTab.value === 'connect' && addInfraStep.value === 2) {
-      app.addToast('warning', 'Enter Station Name and Endpoint URL to continue');
+      app.addToast('warning', 'Enter Machine Name and Endpoint URL to continue');
     } else if (addInfraTab.value === 'provider' && addInfraStep.value === 2) {
-      app.addToast('warning', 'Enter Station Name to continue');
+      app.addToast('warning', 'Enter Machine Name to continue');
     }
     return;
   }
@@ -718,7 +718,7 @@ async function pushRemoteConfigObj(nextObj: Record<string, any>) {
     remoteConfigObj.value = nextObj;
     remoteConfigJson.value = JSON.stringify(nextObj, null, 2);
   } catch (err) {
-    app.addToast('danger', 'Failed to update Infra settings', String(err));
+    app.addToast('danger', 'Failed to update Machine settings', String(err));
   } finally {
     savingRemoteConfig.value = false;
   }
@@ -786,7 +786,7 @@ async function toggleInfraUserRole(u: InfraAccessUser) {
     // Demote to sandboxed member (prevent removing last admin!)
     const totalAdmins = oidc.admin_emails.length + oidc.admin_subjects.length;
     if (totalAdmins <= 1) {
-      app.addToast('warning', 'Cannot demote the only Admin on this Infra');
+      app.addToast('warning', 'Cannot demote the only Admin on this Machine');
       return;
     }
     if (u.kind === 'email') {
@@ -840,7 +840,7 @@ async function toggleOauthProvider(preset: { id: string; label: string; issuer: 
     const currently = isOauthProviderEnabled(preset.id);
     const isPrimary = String(oidc.issuer_url || '').toLowerCase().startsWith(preset.issuer.toLowerCase());
     if (isPrimary && currently) {
-      app.addToast('info', `${preset.label} is the primary OIDC issuer on this Infra`);
+      app.addToast('info', `${preset.label} is the primary OIDC issuer on this Machine`);
       return;
     }
     oidc.trusted_providers = oidc.trusted_providers.filter((p: any) => p.provider !== preset.id);
@@ -900,7 +900,7 @@ async function runInfraUpdateNow(infraId: string, preferSshPush = false) {
     };
   } catch (err) {
     infraUpdateStatus.value = { ok: false, message: String(err) };
-    app.addToast('danger', 'Infra update failed', String(err));
+    app.addToast('danger', 'Machine update failed', String(err));
   } finally {
     infraUpdateBusy.value = false;
   }
@@ -1484,7 +1484,7 @@ async function toggleLocalHostInfra() {
       latestLocalToken.value = res.pairing_token;
     }
   } catch (err) {
-    app.addToast('danger', 'Failed to toggle Local PC Infra', String(err));
+    app.addToast('danger', 'Failed to toggle Local Machine hosting', String(err));
   } finally {
     busyLocalInfra.value = false;
   }
@@ -1508,7 +1508,7 @@ async function setLocalInfraAuthMode(mode: InfraAuthMode) {
       latestLocalToken.value = res.pairing_token;
     }
   } catch (err) {
-    app.addToast('danger', 'Failed to update Local Infra auth', String(err));
+    app.addToast('danger', 'Failed to update Local Machine auth', String(err));
   } finally {
     busyLocalInfra.value = false;
   }
@@ -1594,7 +1594,7 @@ async function saveInfraRemoteConfig() {
     await app.putInfraRemoteConfig(inspectingInfra.value.id, parsed);
     remoteConfigObj.value = parsed as Record<string, any>;
   } catch (err) {
-    app.addToast('danger', 'Failed to update remote Station config', String(err));
+    app.addToast('danger', 'Failed to update remote Machine config', String(err));
   } finally {
     savingRemoteConfig.value = false;
   }
@@ -1605,7 +1605,7 @@ async function probeInfra(id: string) {
   try {
     await app.probeManagedInfra(id);
   } catch (err) {
-    app.addToast('danger', 'Station probe failed', String(err));
+    app.addToast('danger', 'Machine probe failed', String(err));
   } finally {
     busyInfraId.value = null;
   }
@@ -1629,7 +1629,7 @@ async function removeInfra(id: string) {
     await app.deleteManagedInfra(id);
     if (inspectingInfraId.value === id) inspectingInfraId.value = null;
   } catch (err) {
-    app.addToast('danger', 'Remove Station failed', String(err));
+    app.addToast('danger', 'Remove Machine failed', String(err));
   } finally {
     busyInfraId.value = null;
   }
@@ -1789,12 +1789,12 @@ async function submitAddInfra() {
       addInfraOutput.value = {
         ok: isOnline,
         title: isOnline
-          ? `Station "${res.infra.name}" installed & online`
+          ? `Machine "${res.infra.name}" installed & online`
           : res.infra.health === 'warning'
-            ? `Station "${res.infra.name}" installed — still starting`
-            : `Station "${res.infra.name}" registered — check SSH output`,
+            ? `Machine "${res.infra.name}" installed — still starting`
+            : `Machine "${res.infra.name}" registered — check SSH output`,
         subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)} · ${authLabel(res.infra.auth_mode)}`,
-        steps: rawSteps.length > 0 ? rawSteps : ['Registered Station record.'],
+        steps: rawSteps.length > 0 ? rawSteps : ['Registered Machine record.'],
         manualCommand: isOnline ? null : res.install_command || null,
         token: res.pairing_token,
         tailscaleAuthUrl: res.tailscale_auth_url ?? null,
@@ -1835,16 +1835,16 @@ async function submitAddInfra() {
       providerInstallForm.api_token = '';
       addInfraOutput.value = {
         ok: true,
-        title: `Provisioned Station "${res.infra.name}" (${providerInstallForm.provider})`,
+        title: `Provisioned Machine "${res.infra.name}" (${providerInstallForm.provider})`,
         subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)}`,
-        steps: res.provider_status ? [res.provider_status] : ['Registered provider Station.'],
+        steps: res.provider_status ? [res.provider_status] : ['Registered provider Machine.'],
         detail: res.cloud_init || undefined,
         token: res.pairing_token,
         infraId: res.infra.id,
       };
     }
   } catch (err) {
-    app.addToast('danger', 'Add Station failed', String(err));
+    app.addToast('danger', 'Add Machine failed', String(err));
   } finally {
     addInfraBusy.value = false;
   }
@@ -2055,7 +2055,7 @@ onUnmounted(() => {
 <template>
   <div class="infra-view">
     <header class="view-head">
-      <h1 class="ae-page-title">Stations</h1>
+      <h1 class="ae-page-title">Machines</h1>
       <div class="head-controls">
         <div class="ae-segmented">
           <button
@@ -2112,7 +2112,7 @@ onUnmounted(() => {
             openAddInfraWizard();
           "
         >
-          + Add Station
+          + Add Machine
         </button>
       </div>
     </header>
@@ -2122,7 +2122,7 @@ onUnmounted(() => {
       <div class="local-infra-top">
         <div>
           <div class="local-infra-title-row">
-            <strong>Host This Station</strong>
+            <strong>Host This Machine</strong>
             <span
               class="ae-pill"
               :class="app.localInfra?.config.enabled ? 'ae-pill--emerald' : ''"
@@ -2134,7 +2134,7 @@ onUnmounted(() => {
             </span>
           </div>
           <p class="muted" style="font-size: 12px; margin: 4px 0 0">
-            Make this PC reachable as a Station so your phone, web dashboard, or remote laptops can connect securely.
+            Make this PC reachable as a Machine so your phone, web dashboard, or remote laptops can connect securely.
           </p>
         </div>
 
@@ -2150,7 +2150,7 @@ onUnmounted(() => {
               ? 'Updating…'
               : app.localInfra?.config.enabled
                 ? 'Stop Hosting'
-                : 'Host This Station'
+                : 'Host This Machine'
           }}
         </button>
       </div>
@@ -2268,7 +2268,7 @@ onUnmounted(() => {
             v-if="isLocalOnlyDataStore"
             class="station-callout station-callout--amber"
           >
-            <strong>Local-only data store active:</strong> Account OIDC sign-in isn't available without a synced account, so only paired or explicitly allowlisted stations using your pairing token can connect.
+            <strong>Local-only data store active:</strong> Account OIDC sign-in isn't available without a synced account, so only paired or explicitly allowlisted machines using your pairing token can connect.
           </div>
 
           <div class="local-infra-auth-row">
@@ -2329,7 +2329,7 @@ onUnmounted(() => {
         <!-- Inline 1-Click Local Tailscale Installer -->
         <div v-if="showLocalTsSetup" class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
-            <strong style="font-size: 12.5px">1-Click Tailscale Setup (This Station)</strong>
+            <strong style="font-size: 12.5px">1-Click Tailscale Setup (This Machine)</strong>
             <span class="muted" style="font-size: 11px">Installs Tailscale &amp; opens browser authorization — zero open ports</span>
           </div>
           <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
@@ -2399,7 +2399,7 @@ onUnmounted(() => {
         <!-- Inline 1-Click Local NetBird Installer -->
         <div v-if="showLocalNbSetup" class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px">
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
-            <strong style="font-size: 12.5px">1-Click NetBird Setup (This Station)</strong>
+            <strong style="font-size: 12.5px">1-Click NetBird Setup (This Machine)</strong>
             <span class="muted" style="font-size: 11px">Installs NetBird WireGuard mesh (Cloud or Self-Hosted) — zero open ports</span>
           </div>
           <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
@@ -2630,12 +2630,12 @@ onUnmounted(() => {
     <!-- Managed Stations Fleet -->
     <section class="infra-section">
       <div class="section-label">
-        Managed Stations ({{ app.managedInfras.length }})
+        Managed Machines ({{ app.managedInfras.length }})
       </div>
       <div v-if="app.managedInfras.length === 0" class="ae-card empty-infra-hint">
         <div class="muted" style="font-size: 12.5px">
-          No external Stations connected yet. Click
-          <strong>+ Add Station</strong> for Simple Setup, 1-click SSH install, Provider API deploy (Proxmox / Docker / Cloud), or to connect an existing Station.
+          No external Machines connected yet. Click
+          <strong>+ Add Machine</strong> for Simple Setup, 1-click SSH install, Provider API deploy (Proxmox / Docker / Cloud), or to connect an existing Machine.
         </div>
       </div>
       <div v-else class="device-grid">
@@ -2692,7 +2692,7 @@ onUnmounted(() => {
             v-if="isUnopenedPcStation(inf)"
             class="unopened-station-hint"
           >
-            Open Auto-Entity on this PC and click <strong>Host This Station</strong> to make it reachable.
+            Open Auto-Entity on this PC and click <strong>Host This Machine</strong> to make it reachable.
           </div>
           <div
             v-else-if="getStationSetupState(inf) === 'failed' && getStationSetupError(inf)"
@@ -3074,7 +3074,7 @@ onUnmounted(() => {
 
             <!-- Unopened PC Station Guidance -->
             <div v-if="isUnopenedPcStation(inspectingInfra)" class="unopened-station-hint">
-              This PC Station is synced in your workspace but isn't actively hosted. Open Auto-Entity on that machine and click <strong>Host This Station</strong> to connect.
+              This PC is synced in your workspace but isn't actively hosted. Open Auto-Entity on that machine and click <strong>Host This Machine</strong> to connect.
             </div>
 
             <!-- Persistent Setup State Log (Installing / Failed) -->
@@ -3094,8 +3094,8 @@ onUnmounted(() => {
                 <strong>
                   {{
                     getStationSetupState(inspectingInfra) === 'failed'
-                      ? 'Station Setup Failed'
-                      : 'Station Install In Progress'
+                      ? 'Machine Setup Failed'
+                      : 'Machine Install In Progress'
                   }}
                 </strong>
                 <button
@@ -3126,7 +3126,7 @@ onUnmounted(() => {
             <!-- Inline Edit Station & Fix/Retry Panel -->
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 10px">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                <strong style="font-size: 12.5px">Station Settings &amp; Recovery</strong>
+                <strong style="font-size: 12.5px">Machine Settings &amp; Recovery</strong>
                 <button
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--sm"
@@ -3138,7 +3138,7 @@ onUnmounted(() => {
 
               <div v-if="editStationOpen" style="display: flex; flex-direction: column; gap: 8px">
                 <div class="ae-field">
-                  <label class="ae-label">Station Name</label>
+                  <label class="ae-label">Machine Name</label>
                   <input v-model="editStationForm.name" type="text" class="ae-input ae-input--sm" />
                 </div>
                 <div class="ae-field">
@@ -3213,7 +3213,7 @@ onUnmounted(() => {
                   </span>
                 </div>
                 <div class="muted" style="font-size: 11px; margin-top: 2px">
-                  Requires explicit operator approval for deeper tool, secret, or station resource access.
+                  Requires explicit operator approval for deeper tool, secret, or machine resource access.
                 </div>
               </div>
               <button
@@ -3256,13 +3256,13 @@ onUnmounted(() => {
 
               <div v-if="auditLogOpen" class="audit-log-panel">
                 <div v-if="loadingAuditLog" class="muted" style="font-size: 11.5px">
-                  Loading Station audit trail…
+                  Loading Machine audit trail…
                 </div>
                 <div v-else-if="auditLogError" class="muted" style="font-size: 11.5px">
                   Audit log unavailable: {{ auditLogError }}
                 </div>
                 <div v-else-if="auditLogEntries.length === 0" class="muted" style="font-size: 11.5px">
-                  No audit events recorded for this Station yet.
+                  No audit events recorded for this Machine yet.
                 </div>
                 <div v-else class="audit-entries-list">
                   <div
@@ -3320,7 +3320,7 @@ onUnmounted(() => {
             <!-- Node Services (Unified view of Station Agent + Core Daemon running on this node) -->
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 10px">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                <strong style="font-size: 12.5px">Station Services</strong>
+                <strong style="font-size: 12.5px">Machine Services</strong>
                 <span class="muted" style="font-size: 11px">
                   {{ getDaemonEndpoints(inspectingInfra).length > 0 ? '2 active services' : '1 active service' }}
                 </span>
@@ -3330,7 +3330,7 @@ onUnmounted(() => {
               <div class="node-service-row">
                 <div class="node-service-head">
                   <div>
-                    <div class="node-service-title">Station Agent <span class="mono muted">(ae-infra)</span></div>
+                    <div class="node-service-title">Machine Agent <span class="mono muted">(ae-infra)</span></div>
                     <div class="muted" style="font-size: 11px">Host telemetry, VM/Docker provisioning &amp; Tailscale routing</div>
                   </div>
                   <AeStatusBadge :value="inspectingInfra.health" variant="health" />
@@ -3647,7 +3647,7 @@ onUnmounted(() => {
                 :disabled="busyInfraId === inspectingInfra.id"
                 @click="removeInfra(inspectingInfra.id)"
               >
-                {{ confirmRemoveInfraId === inspectingInfra.id ? 'Confirm Remove?' : 'Remove Station' }}
+                {{ confirmRemoveInfraId === inspectingInfra.id ? 'Confirm Remove?' : 'Remove Machine' }}
               </button>
             </div>
 
@@ -3762,7 +3762,7 @@ onUnmounted(() => {
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
                 <div>
-                  <strong style="font-size: 12.5px">Station Version &amp; Auto-Update</strong>
+                  <strong style="font-size: 12.5px">Machine Version &amp; Auto-Update</strong>
                   <div class="muted mono" style="font-size: 11px">
                     Running: v{{ inspectingInfra.version || 'unknown' }} · Repo:
                     {{ remoteConfigObj?.update_policy?.github_repo || 'AlwaysOverScope/metrodeck-infra' }}
@@ -3798,7 +3798,7 @@ onUnmounted(() => {
                     :disabled="savingRemoteConfig"
                     @change="(e) => saveInfraUpdatePolicy({ auto_update: (e.target as HTMLInputElement).checked })"
                   />
-                  <span>Auto-update this Station automatically when new GitHub releases publish</span>
+                  <span>Auto-update this Machine automatically when new GitHub releases publish</span>
                 </label>
                 <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
                   <input
@@ -3807,7 +3807,7 @@ onUnmounted(() => {
                     :disabled="savingRemoteConfig"
                     @change="(e) => saveInfraUpdatePolicy({ allow_client_ping_update: (e.target as HTMLInputElement).checked })"
                   />
-                  <span>Allow Desktop / Mobile to ping this Station to update on version mismatch</span>
+                  <span>Allow Desktop / Mobile to ping this Machine to update on version mismatch</span>
                 </label>
               </div>
 
@@ -3821,7 +3821,7 @@ onUnmounted(() => {
             <details class="ae-field" style="margin-top: 6px">
               <summary class="ae-label" style="cursor: pointer">Advanced Raw Config (/infra/v1/config JSON)</summary>
               <div v-if="loadingRemoteConfig" class="muted" style="font-size: 12px; margin-top: 6px">
-                Fetching remote Station configuration…
+                Fetching remote Machine configuration…
               </div>
               <template v-else-if="remoteConfigJson">
                 <textarea
@@ -3837,11 +3837,11 @@ onUnmounted(() => {
                   :disabled="savingRemoteConfig"
                   @click="saveInfraRemoteConfig"
                 >
-                  {{ savingRemoteConfig ? 'Saving…' : 'Push Config to Station' }}
+                  {{ savingRemoteConfig ? 'Saving…' : 'Push Config to Machine' }}
                 </button>
               </template>
               <div v-else class="status-note" style="margin-top: 6px">
-                Remote config unavailable while Station is offline or running embedded local mode.
+                Remote config unavailable while Machine is offline or running embedded local mode.
               </div>
             </details>
           </div>
@@ -3867,7 +3867,7 @@ onUnmounted(() => {
         >
           <div class="ae-section-header" style="margin-bottom: 10px">
             <div>
-              <h2 style="margin: 0; font-size: 16px">Add Station</h2>
+              <h2 style="margin: 0; font-size: 16px">Add Machine</h2>
               <span class="muted" style="font-size: 11.5px">
                 <template v-if="addStationMode === 'simple'">
                   3 quick questions — sensible security &amp; network defaults applied
@@ -3889,7 +3889,7 @@ onUnmounted(() => {
 
           <!-- Simple Setup vs Detailed Setup Mode Toggle -->
           <div class="station-mode-toggle-bar">
-            <div class="ae-segmented" role="tablist" aria-label="Station setup mode">
+            <div class="ae-segmented" role="tablist" aria-label="Machine setup mode">
               <button
                 type="button"
                 role="tab"
@@ -3919,7 +3919,7 @@ onUnmounted(() => {
             <div class="simple-question-card">
               <div class="simple-q-head">
                 <span class="host-step-num">1</span>
-                <strong>Station name &amp; connection</strong>
+                <strong>Machine name &amp; connection</strong>
                 <div class="ae-segmented" style="margin-left: auto">
                   <button
                     type="button"
@@ -3942,7 +3942,7 @@ onUnmounted(() => {
 
               <div class="ae-grid-2">
                 <div class="ae-field">
-                  <label class="ae-label">Station Name</label>
+                  <label class="ae-label">Machine Name</label>
                   <input
                     v-model="simpleForm.name"
                     type="text"
@@ -3962,7 +3962,7 @@ onUnmounted(() => {
                   />
                 </div>
                 <div v-else class="ae-field">
-                  <label class="ae-label">Station Endpoint URL</label>
+                  <label class="ae-label">Machine Endpoint URL</label>
                   <input
                     v-model="simpleForm.manual_endpoint"
                     type="url"
@@ -3999,7 +3999,7 @@ onUnmounted(() => {
 
               <div v-else class="manual-cmd-box">
                 <div class="muted" style="font-size: 11px">
-                  Run on your target Linux host, then click Register Station:
+                  Run on your target Linux host, then click Register Machine:
                 </div>
                 <div class="manual-cmd-row">
                   <code class="mono manual-cmd-code">{{ simpleManualInstallCmd }}</code>
@@ -4018,7 +4018,7 @@ onUnmounted(() => {
             <div class="simple-question-card">
               <div class="simple-q-head">
                 <span class="host-step-num">2</span>
-                <strong>How will agents run on this Station?</strong>
+                <strong>How will agents run on this Machine?</strong>
               </div>
               <div class="simple-choice-grid">
                 <button
@@ -4050,7 +4050,7 @@ onUnmounted(() => {
             <div class="simple-question-card">
               <div class="simple-q-head">
                 <span class="host-step-num">3</span>
-                <strong>How should your devices reach this Station?</strong>
+                <strong>How should your devices reach this Machine?</strong>
               </div>
               <div class="simple-choice-grid">
                 <button
@@ -4127,7 +4127,7 @@ onUnmounted(() => {
           <!-- STEP 1: Choose Station Connection Type -->
           <div v-if="addInfraStep === 1" class="wizard-pane">
             <p class="muted" style="margin: 0; font-size: 12.5px">
-              Choose how you want to connect or deploy this Station:
+              Choose how you want to connect or deploy this Machine:
             </p>
             <div class="conn-type-grid">
               <button
@@ -4153,7 +4153,7 @@ onUnmounted(() => {
                 @click="chooseInfraConnectionType('connect')"
               >
                 <div class="conn-type-head">
-                  <strong>Connect Existing Station</strong>
+                  <strong>Connect Existing Machine</strong>
                   <span class="ae-pill">Manual URL</span>
                 </div>
                 <p class="conn-type-desc">
@@ -4184,7 +4184,7 @@ onUnmounted(() => {
           <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 2" class="wizard-pane">
             <div class="ae-grid-2">
               <div class="ae-field">
-                <label class="ae-label">Station Name</label>
+                <label class="ae-label">Machine Name</label>
                 <input
                   v-model="sshInstallForm.name"
                   type="text"
@@ -4211,7 +4211,7 @@ onUnmounted(() => {
                 <input v-model.number="sshInstallForm.ssh_port" type="number" class="ae-input mono" />
               </div>
               <div class="ae-field">
-                <label class="ae-label">Infra Daemon Port</label>
+                <label class="ae-label">Machine Daemon Port</label>
                 <input v-model.number="sshInstallForm.infra_port" type="number" class="ae-input mono" />
               </div>
             </div>
@@ -4638,7 +4638,7 @@ onUnmounted(() => {
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
               <label style="display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer">
                 <input v-model="sshInstallForm.use_account_oidc" type="checkbox" />
-                <span>Use my signed-in Account (OIDC) as Admin on this Station</span>
+                <span>Use my signed-in Account (OIDC) as Admin on this Machine</span>
               </label>
 
               <div v-if="!sshInstallForm.use_account_oidc" class="ae-grid-2">
@@ -4714,7 +4714,7 @@ onUnmounted(() => {
           <!-- SSH Step 5: Connectivity (Multi-Select + Preferred Method) -->
           <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 5" class="wizard-pane">
             <p class="muted" style="margin: 0; font-size: 12px">
-              Select all ways Auto-Entity should reach this Station (Tailscale VPN recommended, or Open Port), then choose your preferred primary path.
+              Select all ways Auto-Entity should reach this Machine (Tailscale VPN recommended, or Open Port), then choose your preferred primary path.
             </p>
 
             <div class="conn-methods-list">
@@ -4880,7 +4880,7 @@ onUnmounted(() => {
                   v-model="sshInstallForm.lan_endpoint"
                   type="text"
                   class="ae-input ae-input--sm mono"
-                  placeholder="Optional LAN URL override (defaults to SSH host IP + Infra port)"
+                  placeholder="Optional LAN URL override (defaults to SSH host IP + Machine port)"
                 />
               </div>
 
@@ -4938,7 +4938,7 @@ onUnmounted(() => {
             <!-- Compact Pre-Run Summary -->
             <div class="wizard-summary mono">
               <div>
-                <strong>{{ sshInstallForm.name || 'Unnamed Infra' }}</strong> · {{ sshInstallForm.ssh_target }}:{{ sshInstallForm.ssh_port }}
+                <strong>{{ sshInstallForm.name || 'Unnamed Machine' }}</strong> · {{ sshInstallForm.ssh_target }}:{{ sshInstallForm.ssh_port }}
               </div>
               <div>
                 Login: {{ selectedSshCredentialLabel }}
@@ -4955,12 +4955,12 @@ onUnmounted(() => {
           <div v-else-if="addInfraTab === 'connect' && addInfraStep === 2" class="wizard-pane">
             <div class="ae-grid-2">
               <div class="ae-field">
-                <label class="ae-label">Station Name</label>
+                <label class="ae-label">Machine Name</label>
                 <input
                   v-model="connectForm.name"
                   type="text"
                   class="ae-input"
-                  placeholder="e.g. Homelab Proxmox Station"
+                  placeholder="e.g. Homelab Proxmox Machine"
                   required
                 />
               </div>
@@ -4977,7 +4977,7 @@ onUnmounted(() => {
             </div>
             <div class="ae-grid-2">
               <div class="ae-field">
-                <label class="ae-label">Station Role</label>
+                <label class="ae-label">Machine Role</label>
                 <select v-model="connectForm.mode" class="ae-select">
                   <option value="host_node">Host Node (Single VM / Server)</option>
                   <option value="control_plane">Control Plane (Hypervisor / Multi-VM)</option>
@@ -5053,7 +5053,7 @@ onUnmounted(() => {
           <div v-else-if="addInfraTab === 'provider' && addInfraStep === 2" class="wizard-pane">
             <div class="ae-grid-2">
               <div class="ae-field">
-                <label class="ae-label">Station Name</label>
+                <label class="ae-label">Machine Name</label>
                 <input
                   v-model="providerInstallForm.name"
                   type="text"
@@ -5279,10 +5279,10 @@ onUnmounted(() => {
             >
               {{
                 addInfraBusy
-                  ? 'Setting up Station…'
+                  ? 'Setting up Machine…'
                   : simpleForm.method === 'ssh'
-                    ? 'Install Station (SSH)'
-                    : 'Register Station'
+                    ? 'Install Machine (SSH)'
+                    : 'Register Machine'
               }}
             </button>
           </div>

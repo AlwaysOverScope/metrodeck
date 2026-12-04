@@ -174,7 +174,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
 
     // Custom OIDC / self-hosted server OAuth flow
     if (!targetUrl) {
-      connectError.value = 'Enter your Station URL for custom OIDC sign-in.';
+      connectError.value = 'Enter your Machine URL for custom OIDC sign-in.';
       triggerHaptic('warning');
       return;
     }
@@ -307,7 +307,7 @@ async function handleQrDetected(raw: string) {
   const parsed = parsePairingPayload(raw);
   if (!parsed) {
     connectError.value =
-      'Unrecognized QR / pairing payload. Expected a Station URL or autoentity:// link.';
+      'Unrecognized QR / pairing payload. Expected a Machine URL or autoentity:// link.';
     mode.value = 'manual';
     triggerHaptic('warning');
     return;
@@ -348,7 +348,7 @@ async function handleQrDetected(raw: string) {
 
   if (probe.requiresAuth && !tokenInput.value.trim()) {
     mode.value = 'manual';
-    connectError.value = 'This Station requires a pairing token.';
+    connectError.value = 'This Machine requires a pairing token.';
     triggerHaptic('warning');
     return;
   }
@@ -360,7 +360,7 @@ async function connectNow() {
   connectError.value = '';
   const url = normalizeEndpointUrl(endpointInput.value);
   if (!url) {
-    connectError.value = 'Please enter your Station URL first.';
+    connectError.value = 'Please enter your Machine URL first.';
     return;
   }
 
@@ -376,7 +376,7 @@ async function connectNow() {
     probeResult.value = probe;
 
     if (!probe.reachable) {
-      connectError.value = probe.error || 'Could not reach this Station. Check Wi-Fi / Tailscale.';
+      connectError.value = probe.error || 'Could not reach this Machine. Check Wi-Fi / Tailscale.';
       triggerHaptic('warning');
       return;
     }
@@ -386,7 +386,7 @@ async function connectNow() {
       if (probe.oidcClientId) oidcClientId.value = probe.oidcClientId;
       mode.value = 'signin';
       oidcSetupOpen.value = true;
-      signInNotice.value = 'This Station requires OIDC browser sign-in to authorize this device.';
+      signInNotice.value = 'This Machine requires OIDC browser sign-in to authorize this device.';
       triggerHaptic('warning');
       return;
     }
@@ -396,7 +396,7 @@ async function connectNow() {
       mode.value = 'signin';
       if (accountCheck.provider === 'oidc') oidcSetupOpen.value = true;
       signInNotice.value =
-        accountCheck.reason || 'This Station requires sign-in to authorize your mobile device.';
+        accountCheck.reason || 'This Machine requires sign-in to authorize your mobile device.';
       triggerHaptic('warning');
       return;
     }
@@ -404,7 +404,7 @@ async function connectNow() {
     await finalizeAndEnterWorkspace(nameInput.value.trim() || probe.name, probe.latencyMs);
     app.addToast(
       'success',
-      'Connected to Station',
+      'Connected to Machine',
       `${nameInput.value.trim() || probe.name} (${probe.latencyMs}ms)`
     );
   } catch (err) {
@@ -456,7 +456,7 @@ function deleteSaved(id: string) {
       <div class="connect-hero__copy">
         <h1 class="connect-title">MetroDeck</h1>
         <p class="connect-sub">
-          Sign in to sync your projects and connect to your desktop or homelab Stations over Tailscale, NetBird, or LAN.
+          Sign in to sync your projects and connect to your desktop or homelab Machines over Tailscale, NetBird, or LAN.
         </p>
       </div>
     </header>
@@ -615,7 +615,7 @@ function deleteSaved(id: string) {
       <!-- Custom OIDC Issuer Config (Browser OAuth, no passwords) -->
       <div v-if="oidcSetupOpen" class="oidc-custom-box">
         <div class="field-group">
-          <label class="field-label" for="ae-oidc-host">Station URL</label>
+          <label class="field-label" for="ae-oidc-host">Machine URL</label>
           <input
             id="ae-oidc-host"
             v-model="endpointInput"
@@ -681,14 +681,14 @@ function deleteSaved(id: string) {
     <!-- MANUAL INPUT MODE -->
     <section v-show="mode === 'manual'" class="ae-card connect-card">
       <div class="mode-header">
-        <span class="connect-section-title">Manual Station Connection</span>
+        <span class="connect-section-title">Manual Machine Connection</span>
         <button type="button" class="ae-btn ae-btn--sm" @click="backToLanding">
           ← Back
         </button>
       </div>
 
       <div class="field-group">
-        <label class="field-label" for="ae-mobile-url">Station or PC URL</label>
+        <label class="field-label" for="ae-mobile-url">Machine or PC URL</label>
         <div class="url-row">
           <input
             id="ae-mobile-url"
@@ -756,7 +756,7 @@ function deleteSaved(id: string) {
         <label class="field-label" for="ae-mobile-token">
           Pairing Token
           <span class="muted">
-            {{ detectedAuthMode === 'disabled' ? '(optional — Station is open LAN)' : '(if required by Station)' }}
+            {{ detectedAuthMode === 'disabled' ? '(optional — Machine is open LAN)' : '(if required by Machine)' }}
           </span>
         </label>
         <input
@@ -794,7 +794,7 @@ function deleteSaved(id: string) {
 
     <!-- Saved Stations Quick Switcher -->
     <section v-if="savedInfras.length > 0" class="ae-card connect-card">
-      <div class="connect-section-title">Saved Stations</div>
+      <div class="connect-section-title">Saved Machines</div>
       <div class="saved-list">
         <div
           v-for="item in savedInfras"
@@ -812,7 +812,7 @@ function deleteSaved(id: string) {
           <button
             type="button"
             class="saved-item__del"
-            aria-label="Remove saved Station"
+            aria-label="Remove saved Machine"
             @click="deleteSaved(item.id)"
           >
             ✕

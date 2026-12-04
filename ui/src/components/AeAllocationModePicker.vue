@@ -42,11 +42,11 @@ export const ALLOCATION_MODE_MAP: Record<SessionAllocationMode, AllocationModeMe
 
 export const INFRA_DEFAULT_META: AllocationModeMeta = {
   value: null,
-  label: 'Infra Default',
+  label: 'Machine Default',
   shortLabel: 'Default',
-  headline: 'Inherit Infra Default Policy',
+  headline: 'Inherit Machine Default Policy',
   description:
-    'Uses whichever allocation policy is configured on the target Infra node without overriding it per project.',
+    'Uses whichever allocation policy is configured on the target machine without overriding it per project.',
 };
 
 export function describeAllocationMode(mode?: SessionAllocationMode | null): string {

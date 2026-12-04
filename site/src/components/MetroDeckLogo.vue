@@ -1,3 +1,7 @@
+<script>
+let nextSiteLogoId = 0;
+</script>
+
 <script setup>
 defineProps({
   size: {
@@ -5,6 +9,8 @@ defineProps({
     default: 24,
   },
 });
+
+const gradId = `md-site-monolith-${++nextSiteLogoId}`;
 </script>
 
 <template>
@@ -17,17 +23,21 @@ defineProps({
     aria-hidden="true"
   >
     <defs>
-      <linearGradient id="md-ring-grad" x1="10" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
+      <linearGradient :id="gradId" x1="22" y1="14" x2="52" y2="52" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#8B7DFF" />
-        <stop offset="100%" stop-color="#B39DFF" />
+        <stop offset="100%" stop-color="#C0B0FF" />
       </linearGradient>
     </defs>
-    <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#101116" stroke="#282A36" stroke-width="3" />
-    <circle cx="32" cy="32" r="19" stroke="url(#md-ring-grad)" stroke-width="7.5" />
-    <rect x="29.75" y="4" width="4.5" height="12.5" rx="1.2" fill="#8B7DFF" />
-    <rect x="29.75" y="47.5" width="4.5" height="12.5" rx="1.2" fill="#8B7DFF" />
-    <rect x="4" y="29.75" width="12.5" height="4.5" rx="1.2" fill="#8B7DFF" />
-    <rect x="47.5" y="29.75" width="12.5" height="4.5" rx="1.2" fill="#8B7DFF" />
-    <circle cx="32" cy="32" r="8.5" fill="#34D399" />
+    <rect x="2.5" y="2.5" width="59" height="59" rx="15" fill="#101116" stroke="#282A36" stroke-width="2.5" />
+    <path
+      d="M13 17C13 15.3 14.3 14 16 14H17.5L22.5 19V47C22.5 48.7 21.2 50 19.5 50H16C14.3 50 13 48.7 13 47V17Z"
+      fill="#F3F4FA"
+    />
+    <rect x="27.25" y="24" width="9.5" height="26" rx="3.2" :fill="`url(#${gradId})`" />
+    <path
+      d="M41.5 19L46.5 14H48C49.7 14 51 15.3 51 17V47C51 48.7 49.7 50 48 50H44.5C42.8 50 41.5 48.7 41.5 47V19Z"
+      :fill="`url(#${gradId})`"
+    />
+    <circle cx="32" cy="16.5" r="4.6" fill="#34D399" />
   </svg>
 </template>

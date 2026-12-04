@@ -2428,7 +2428,7 @@ export const useAppStore = defineStore('app', () => {
     const fetchDirectly = async () => {
       const infra = managedInfras.value.find((m) => m.id === infraId);
       if (!infra) {
-        return { ok: false, infra_id: infraId, environments: [], warning: 'Infra not found' };
+        return { ok: false, infra_id: infraId, environments: [], warning: 'Machine not found' };
       }
       const live = await resolveLiveEndpointForInfra(infra);
       if (!live?.online) {
@@ -2529,10 +2529,10 @@ export const useAppStore = defineStore('app', () => {
     localInfra.value = res;
     addToast(
       'success',
-      res.config.enabled ? 'Local PC Hosting as Infra' : 'Local PC Infra Hosting Disabled',
+      res.config.enabled ? 'Local PC Hosting as Machine' : 'Local Machine Hosting Disabled',
       res.config.enabled
         ? `Auth: ${res.config.auth_mode} • ${res.pairing_url ?? res.detected_urls?.[0] ?? res.config.bind_addr}`
-        : 'Remote clients can no longer reach /infra/v1 on this PC.'
+        : 'Remote clients can no longer reach this machine.'
     );
     await refreshAll(true);
     return res;
@@ -2562,7 +2562,7 @@ export const useAppStore = defineStore('app', () => {
     if (res.active) {
       addToast(
         'success',
-        'Tailscale active on Infra',
+        'Tailscale active on Machine',
         res.dns_name ?? res.ip ?? 'Endpoints updated'
       );
     } else if (res.auth_url) {
@@ -2598,7 +2598,7 @@ export const useAppStore = defineStore('app', () => {
     if (res.active) {
       addToast(
         'success',
-        'NetBird active on Station',
+        'NetBird active on Machine',
         res.fqdn ?? res.ip ?? 'Endpoints updated'
       );
     } else if (res.auth_url) {
@@ -2612,7 +2612,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function connectInfra(req: ConnectInfraRequest) {
     const res = await api.connectInfra(req);
-    addToast('success', `Connected Infra "${res.infra.name}"`, res.infra.endpoint);
+    addToast('success', `Connected Machine "${res.infra.name}"`, res.infra.endpoint);
     await refreshAll(true);
     return res;
   }
@@ -2628,7 +2628,7 @@ export const useAppStore = defineStore('app', () => {
     const res = await api.installInfraProvider(req);
     addToast(
       'success',
-      `Provider Infra "${res.infra.name}" provisioned`,
+      `Provisioned Machine "${res.infra.name}"`,
       `${req.provider} • ${res.provider_status ?? 'ready'}`
     );
     await refreshAll(true);
@@ -2653,7 +2653,7 @@ export const useAppStore = defineStore('app', () => {
     if (cloudSession.value) {
       void pushCloudBundleToDrive(true).catch(() => {});
     }
-    addToast('info', 'Removed Infra', id);
+    addToast('info', 'Removed Machine', id);
     await refreshAll(true);
     return res;
   }
@@ -2719,7 +2719,7 @@ export const useAppStore = defineStore('app', () => {
     if (isCloudSyncMode.value || syncState.value === 'offline') {
       const infra = managedInfras.value.find((m) => m.id === id);
       if (!infra) {
-        throw new Error(`Infra '${id}' not found`);
+        throw new Error(`Machine '${id}' not found`);
       }
       const live = await resolveLiveEndpointForInfra(infra, true);
       const nextHealth = live?.online ? 'healthy' : 'offline';
@@ -2764,10 +2764,10 @@ export const useAppStore = defineStore('app', () => {
     } = {}
   ) {
     const res = await api.triggerInfraUpdate(id, payload);
-    const msg = res.result?.message ?? (res.ok ? 'Infra update request completed' : 'Infra update failed');
+    const msg = res.result?.message ?? (res.ok ? 'Machine update request completed' : 'Machine update failed');
     addToast(
       res.result?.updated ? 'success' : res.ok ? 'info' : 'warning',
-      res.result?.updated ? 'Infra Updated' : 'Infra Update Check',
+      res.result?.updated ? 'Machine Updated' : 'Machine Update Check',
       msg
     );
     if (res.result?.restart_scheduled) {
@@ -2786,7 +2786,7 @@ export const useAppStore = defineStore('app', () => {
     const res = await api.infraPowerAction(id, action, payload);
     addToast(
       res.ok ? 'success' : 'warning',
-      `Infra power action: ${action}`,
+      `Machine power action: ${action}`,
       res.error ?? 'Dispatched cleanly'
     );
     return res;
@@ -2798,7 +2798,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function putInfraRemoteConfig(id: string, config: Record<string, unknown>) {
     const res = await api.putInfraRemoteConfig(id, config);
-    addToast('success', 'Updated remote Infra configuration');
+    addToast('success', 'Updated remote Machine configuration');
     await refreshAll(true);
     return res;
   }
@@ -2811,7 +2811,7 @@ export const useAppStore = defineStore('app', () => {
     }
     addToast(
       'success',
-      'Updated project Infras',
+      'Updated project Machines',
       `${res.project.infra_bindings?.length ?? 0} bound • default ${res.project.default_infra_id ?? 'auto'}`
     );
     await refreshAll(true);
@@ -2873,7 +2873,7 @@ export const useAppStore = defineStore('app', () => {
     addToast(
       'success',
       'Restored portable state',
-      `${res.restored_projects} projects • ${res.restored_tasks} tasks • ${res.restored_infras} infras`
+      `${res.restored_projects} projects • ${res.restored_tasks} tasks • ${res.restored_infras} machines`
     );
     await refreshAll(true);
     return res;
@@ -3466,8 +3466,15 @@ export const useAppStore = defineStore('app', () => {
     try {
       const res = await api.configureBitwarden(req);
       bitwardenStatus.value = res;
-      // Also mirror BWS token into local Tauri app-private storage so offline/serverless mode works too
-      if (isTauriRuntime() && req.mode === 'secrets_manager' && req.bws_access_token) {
+      // Only mirror BWS token into local Desktop Tauri storage when configuring a local daemon
+      // (never silently copy a remote Homelab's machine token onto this laptop's local store).
+      const connectedUrl = (settings.serverUrl || '').trim().toLowerCase();
+      const isLocalDaemon =
+        !connectedUrl ||
+        connectedUrl.includes('127.0.0.1') ||
+        connectedUrl.includes('localhost') ||
+        connectedUrl.includes('[::1]');
+      if (isTauriRuntime() && isLocalDaemon && req.mode === 'secrets_manager' && req.bws_access_token) {
         void bwsNativeConfigure(req.bws_access_token, req.server_url).catch(() => {});
       }
       addToast('success', 'Bitwarden settings saved');

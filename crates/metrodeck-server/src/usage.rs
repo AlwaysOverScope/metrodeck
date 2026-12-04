@@ -74,18 +74,30 @@ fn disk_cache_path(profile_root: &Path) -> PathBuf {
     profile_root.join("live_quota_cache.json")
 }
 
+fn prune_expired_windows(mut probe: LiveQuotaProbe, now: DateTime<Utc>) -> Option<LiveQuotaProbe> {
+    // If a cached window's reset timestamp has already passed, drop it so we never display stale usage from a prior period.
+    probe
+        .windows
+        .retain(|w| w.resets_at.map(|r| r > now).unwrap_or(true));
+    if probe.windows.is_empty() {
+        return None;
+    }
+    Some(probe)
+}
+
 fn load_disk_live_probe(profile_root: &Path) -> Option<LiveQuotaProbe> {
     let raw = std::fs::read_to_string(disk_cache_path(profile_root)).ok()?;
     let probe: LiveQuotaProbe = serde_json::from_str(&raw).ok()?;
     if !probe.authoritative || probe.windows.is_empty() {
         return None;
     }
+    let now = Utc::now();
     if let Some(ts) = probe.fetched_at_utc {
-        if (Utc::now() - ts).num_seconds() > DISK_CACHE_MAX_AGE_SECS {
+        if (now - ts).num_seconds() > DISK_CACHE_MAX_AGE_SECS {
             return None;
         }
     }
-    Some(probe)
+    prune_expired_windows(probe, now)
 }
 
 fn save_disk_live_probe(profile_root: &Path, probe: &LiveQuotaProbe) {
@@ -102,10 +114,11 @@ fn save_disk_live_probe(profile_root: &Path, probe: &LiveQuotaProbe) {
 }
 
 fn get_cached_live_probe(integration_id: &str, profile_root: &Path) -> Option<LiveQuotaProbe> {
+    let now = Utc::now();
     if let Ok(mut m) = live_quota_cache().lock() {
         if let Some(entry) = m.get(integration_id) {
             if let Some(ref p) = entry.probe {
-                return Some(p.clone());
+                return prune_expired_windows(p.clone(), now);
             }
         }
         // Hydrate from disk cache on cold start so restarts or 429s never revert to fake logs.
@@ -450,6 +463,12 @@ pub fn build_usage_summary(state: &AppState) -> Result<UsageSummaryResponse, Str
         // Overlay live server-side provider quota probe (RAM or disk cache — never overwritten on 429).
         let live_probe = get_cached_live_probe(&intg.id, &profile_root);
         let live_authoritative = live_probe.as_ref().map(|p| p.authoritative).unwrap_or(false);
+        // Providers with authoritative server-side quota APIs (Claude OAuth & Gemini Antigravity)
+        // must NEVER fabricate synthetic 5h/7d token-guess percentages when auth is expired/revoked.
+        let uses_live_quota_api = matches!(
+            intg.provider,
+            AiProviderKind::Anthropic | AiProviderKind::Gemini
+        );
         let mut detected_plan_label = detect_local_plan_label(&intg.provider, &profile_root);
         let live_windows = live_probe
             .as_ref()
@@ -674,7 +693,7 @@ pub fn build_usage_summary(state: &AppState) -> Result<UsageSummaryResponse, Str
                         resets_at: probe.resets_at,
                         source: probe.source.clone(),
                     })
-                } else if live_authoritative {
+                } else if live_authoritative || uses_live_quota_api {
                     None
                 } else {
                     let used_pct = if session_limit_tokens > 0 {
@@ -731,7 +750,7 @@ pub fn build_usage_summary(state: &AppState) -> Result<UsageSummaryResponse, Str
                         resets_at: probe.resets_at,
                         source: probe.source.clone(),
                     })
-                } else if live_authoritative {
+                } else if live_authoritative || uses_live_quota_api {
                     None
                 } else {
                     let used_pct = if weekly_limit_tokens > 0 {
@@ -1218,92 +1237,10 @@ async fn probe_gemini_live_quota(
     {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
-                if let Some(groups) = v.get("groups").and_then(|g| g.as_array()) {
-                    for group in groups {
-                        let is_gemini = group
-                            .get("displayName")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_ascii_lowercase().contains("gemini"))
-                            .unwrap_or(false)
-                            || group
-                                .get("buckets")
-                                .and_then(|b| b.as_array())
-                                .map(|arr| {
-                                    arr.iter().any(|bk| {
-                                        bk.get("bucketId")
-                                            .and_then(|s| s.as_str())
-                                            .map(|id| id.to_ascii_lowercase().contains("gemini"))
-                                            .unwrap_or(false)
-                                    })
-                                })
-                                .unwrap_or(false);
-
-                        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
-                            continue;
-                        };
-                        for b in buckets {
-                            let Some(rem_frac) =
-                                b.get("remainingFraction").and_then(|n| n.as_f64())
-                            else {
-                                continue;
-                            };
-                            let used_pct = ((1.0 - rem_frac) * 100.0).clamp(0.0, 100.0);
-                            let window = b
-                                .get("window")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            let bucket_id = b
-                                .get("bucketId")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            let resets_at = parse_rfc3339_opt(b.get("resetTime"));
-
-                            if is_gemini {
-                                if window == "5h" || bucket_id.ends_with("-5h") {
-                                    gem_5h = Some(ProbedWindow {
-                                        label: "5h".into(),
-                                        window_minutes: 300,
-                                        used_pct,
-                                        resets_at,
-                                        source: "gemini_quota_api".into(),
-                                        is_primary_session: true,
-                                        is_primary_weekly: false,
-                                    });
-                                } else if window == "weekly" || bucket_id.ends_with("-weekly") {
-                                    gem_7d = Some(ProbedWindow {
-                                        label: "7d".into(),
-                                        window_minutes: 7 * 24 * 60,
-                                        used_pct,
-                                        resets_at,
-                                        source: "gemini_quota_api".into(),
-                                        is_primary_session: false,
-                                        is_primary_weekly: true,
-                                    });
-                                }
-                            } else if used_pct > 0.0 {
-                                // Third-party bucket (e.g. `3p-5h`, `3p-weekly`), shown once used (Clawtree behavior).
-                                let (lbl, mins) = if window == "5h" || bucket_id.ends_with("-5h") {
-                                    ("3p 5h".to_string(), 300)
-                                } else if window == "weekly" || bucket_id.ends_with("-weekly") {
-                                    ("3p 7d".to_string(), 7 * 24 * 60)
-                                } else {
-                                    (bucket_id.clone(), 300)
-                                };
-                                extra_windows.push(ProbedWindow {
-                                    label: lbl,
-                                    window_minutes: mins,
-                                    used_pct,
-                                    resets_at,
-                                    source: "gemini_quota_api".into(),
-                                    is_primary_session: false,
-                                    is_primary_weekly: false,
-                                });
-                            }
-                        }
-                    }
-                }
+                let (s5h, s7d, extras) = parse_gemini_quota_summary(&v);
+                gem_5h = s5h;
+                gem_7d = s7d;
+                extra_windows = extras;
             }
         }
     }
@@ -1358,14 +1295,7 @@ async fn probe_gemini_live_quota(
         }
     }
 
-    let mut windows = Vec::new();
-    if let Some(w) = gem_5h {
-        windows.push(w);
-    }
-    if let Some(w) = gem_7d {
-        windows.push(w);
-    }
-    windows.extend(extra_windows);
+    let windows = finalize_gemini_windows(gem_5h, gem_7d, extra_windows);
 
     if windows.is_empty() {
         return None;
@@ -1377,6 +1307,163 @@ async fn probe_gemini_live_quota(
         authoritative: true,
         fetched_at_utc: Some(now),
     })
+}
+
+fn parse_gemini_quota_summary(
+    v: &Value,
+) -> (Option<ProbedWindow>, Option<ProbedWindow>, Vec<ProbedWindow>) {
+    let mut gem_5h: Option<ProbedWindow> = None;
+    let mut gem_7d: Option<ProbedWindow> = None;
+    let mut extra_windows: Vec<ProbedWindow> = Vec::new();
+
+    let mut process_bucket = |b: &Value, is_gemini_group: bool| {
+        let Some(rem_frac) = b.get("remainingFraction").and_then(|n| n.as_f64()) else {
+            return;
+        };
+        let used_pct = ((1.0 - rem_frac) * 100.0).clamp(0.0, 100.0);
+        let window = b
+            .get("window")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bucket_id = b
+            .get("bucketId")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let resets_at = parse_rfc3339_opt(b.get("resetTime"));
+        let is_gemini = is_gemini_group || bucket_id.contains("gemini");
+        let is_5h = window == "5h" || bucket_id.ends_with("-5h");
+        let is_weekly = window == "weekly"
+            || window == "7d"
+            || bucket_id.ends_with("-weekly")
+            || bucket_id.ends_with("-7d");
+
+        if is_gemini {
+            if is_5h {
+                gem_5h = Some(ProbedWindow {
+                    label: "5h".into(),
+                    window_minutes: 300,
+                    used_pct,
+                    resets_at,
+                    source: "gemini_quota_api".into(),
+                    is_primary_session: true,
+                    is_primary_weekly: false,
+                });
+            } else if is_weekly {
+                gem_7d = Some(ProbedWindow {
+                    label: "7d".into(),
+                    window_minutes: 7 * 24 * 60,
+                    used_pct,
+                    resets_at,
+                    source: "gemini_quota_api".into(),
+                    is_primary_session: false,
+                    is_primary_weekly: true,
+                });
+            }
+        } else if is_weekly {
+            // Always surface weekly (7d) quota buckets even at 0% used (e.g. `3p-weekly` on AI Ultra).
+            if let Some(existing) = extra_windows.iter_mut().find(|w| w.label == "3p 7d") {
+                if used_pct > existing.used_pct {
+                    existing.used_pct = used_pct;
+                    existing.resets_at = resets_at;
+                }
+            } else {
+                extra_windows.push(ProbedWindow {
+                    label: "3p 7d".to_string(),
+                    window_minutes: 7 * 24 * 60,
+                    used_pct,
+                    resets_at,
+                    source: "gemini_quota_api".into(),
+                    is_primary_session: false,
+                    is_primary_weekly: false,
+                });
+            }
+        } else if used_pct > 0.0 {
+            let (lbl, mins) = if is_5h {
+                ("3p 5h".to_string(), 300)
+            } else {
+                (bucket_id.clone(), 300)
+            };
+            if let Some(existing) = extra_windows.iter_mut().find(|w| w.label == lbl) {
+                if used_pct > existing.used_pct {
+                    existing.used_pct = used_pct;
+                    existing.resets_at = resets_at;
+                }
+            } else {
+                extra_windows.push(ProbedWindow {
+                    label: lbl,
+                    window_minutes: mins,
+                    used_pct,
+                    resets_at,
+                    source: "gemini_quota_api".into(),
+                    is_primary_session: false,
+                    is_primary_weekly: false,
+                });
+            }
+        }
+    };
+
+    if let Some(groups) = v.get("groups").and_then(|g| g.as_array()) {
+        for group in groups {
+            let is_gemini = group
+                .get("displayName")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_ascii_lowercase().contains("gemini"))
+                .unwrap_or(false)
+                || group
+                    .get("buckets")
+                    .and_then(|b| b.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|bk| {
+                            bk.get("bucketId")
+                                .and_then(|s| s.as_str())
+                                .map(|id| id.to_ascii_lowercase().contains("gemini"))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+
+            if let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) {
+                for b in buckets {
+                    process_bucket(b, is_gemini);
+                }
+            }
+        }
+    }
+    if let Some(top_buckets) = v.get("buckets").and_then(|b| b.as_array()) {
+        for b in top_buckets {
+            process_bucket(b, false);
+        }
+    }
+
+    (gem_5h, gem_7d, extra_windows)
+}
+
+fn finalize_gemini_windows(
+    gem_5h: Option<ProbedWindow>,
+    gem_7d: Option<ProbedWindow>,
+    mut extra_windows: Vec<ProbedWindow>,
+) -> Vec<ProbedWindow> {
+    // If no separate Gemini weekly bucket was returned, promote the 3p weekly bucket as primary weekly so `7d` is populated.
+    if gem_7d.is_none() {
+        if let Some(w) = extra_windows
+            .iter_mut()
+            .find(|w| w.window_minutes >= 7 * 24 * 60)
+        {
+            w.is_primary_weekly = true;
+        }
+    }
+
+    let mut windows = Vec::new();
+    if let Some(w) = gem_5h {
+        windows.push(w);
+    }
+    if let Some(w) = gem_7d {
+        windows.push(w);
+    }
+    windows.extend(extra_windows);
+    windows
 }
 
 fn claude_window_tag_and_mins(group: &str, kind: &str) -> (String, u32) {
@@ -1515,22 +1602,107 @@ fn detect_local_plan_label(provider: &AiProviderKind, profile_root: &Path) -> Op
     }
 }
 
+const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+
+async fn refresh_claude_oauth_token_isolated(
+    http: &reqwest::Client,
+    creds_path: &Path,
+) -> Option<String> {
+    let raw = std::fs::read_to_string(creds_path).ok()?;
+    let mut doc: Value = serde_json::from_str(&raw).ok()?;
+    let refresh_token = doc
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let resp = http
+        .post(CLAUDE_OAUTH_TOKEN_URL)
+        .header("User-Agent", "claude-code/2.1.0")
+        .json(&json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": CLAUDE_OAUTH_CLIENT_ID,
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        tracing::debug!(status = %resp.status(), "claude oauth refresh_token exchange failed");
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let new_access = body
+        .get("access_token")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = body
+        .get("expires_in")
+        .and_then(|n| n.as_i64())
+        .unwrap_or(28_800);
+    let new_expires_at_ms = (Utc::now() + Duration::seconds(expires_in)).timestamp_millis();
+
+    if let Some(oauth_obj) = doc.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut()) {
+        oauth_obj.insert("accessToken".into(), Value::String(new_access.clone()));
+        oauth_obj.insert("expiresAt".into(), json!(new_expires_at_ms));
+        if let Some(rt) = new_refresh {
+            oauth_obj.insert("refreshToken".into(), Value::String(rt));
+        }
+        let tmp = creds_path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, creds_path);
+            }
+        }
+    }
+
+    Some(new_access)
+}
+
 async fn probe_claude_live_quota(
     http: &reqwest::Client,
     profile_root: &Path,
 ) -> Option<LiveQuotaProbe> {
     let creds_path = profile_root.join("claude").join(".credentials.json");
-    let raw = std::fs::read_to_string(creds_path).ok()?;
+    let raw = std::fs::read_to_string(&creds_path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let oauth = v.get("claudeAiOauth")?;
-    let access_token = oauth
+    let mut access_token = oauth
         .get("accessToken")
         .and_then(|s| s.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let expires_at_ms = oauth.get("expiresAt").and_then(|n| n.as_i64());
     let plan_label = detect_local_plan_label(&AiProviderKind::Anthropic, profile_root);
 
-    let resp = http
+    let mut refreshed = false;
+    if let Some(exp_ms) = expires_at_ms {
+        let now_ms = Utc::now().timestamp_millis();
+        if exp_ms <= now_ms + 60_000 {
+            refreshed = true;
+            if let Some(fresh) = refresh_claude_oauth_token_isolated(http, &creds_path).await {
+                access_token = fresh;
+            }
+        }
+    }
+
+    let mut resp = http
         .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
@@ -1538,6 +1710,18 @@ async fn probe_claude_live_quota(
         .send()
         .await
         .ok()?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+        if let Some(fresh) = refresh_claude_oauth_token_isolated(http, &creds_path).await {
+            resp = http
+                .get("https://api.anthropic.com/api/oauth/usage")
+                .header("Authorization", format!("Bearer {fresh}"))
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header("User-Agent", "claude-code/2.1.0")
+                .send()
+                .await
+                .ok()?;
+        }
+    }
     if !resp.status().is_success() {
         // Return None on 429/error so the caller preserves any previously cached live probe
         // and enters backoff instead of clobbering real data with fake local estimates!
@@ -1993,4 +2177,164 @@ fn round1(v: f64) -> f64 {
 fn round4(v: f64) -> f64 {
     let r = (v * 10_000.0).round() / 10_000.0;
     if r == 0.0 { 0.0 } else { r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_summary_surfaces_3p_weekly_even_at_zero_percent() {
+        let payload = json!({
+            "groups": [
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "bucketId": "3p-weekly",
+                            "window": "weekly",
+                            "remainingFraction": 1.0
+                        },
+                        {
+                            "bucketId": "3p-5h",
+                            "window": "5h",
+                            "remainingFraction": 1.0
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let (gem_5h, gem_7d, extras) = parse_gemini_quota_summary(&payload);
+        assert!(gem_5h.is_none());
+        assert!(gem_7d.is_none());
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].label, "3p 7d");
+        assert_eq!(extras[0].used_pct, 0.0);
+        assert_eq!(extras[0].window_minutes, 7 * 24 * 60);
+
+        // When combined with a per-model 5h Gemini fallback, 3p 7d is promoted to primary weekly.
+        let fallback_5h = ProbedWindow {
+            label: "5h".into(),
+            window_minutes: 300,
+            used_pct: 12.8,
+            resets_at: None,
+            source: "gemini_quota_api".into(),
+            is_primary_session: true,
+            is_primary_weekly: false,
+        };
+        let windows = finalize_gemini_windows(Some(fallback_5h), gem_7d, extras);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "5h");
+        assert!(windows[0].is_primary_session);
+        assert_eq!(windows[1].label, "3p 7d");
+        assert!(windows[1].is_primary_weekly);
+    }
+
+    #[test]
+    fn gemini_summary_preserves_gemini_7d_and_3p_7d_together() {
+        let payload = json!({
+            "groups": [
+                {
+                    "displayName": "Gemini models",
+                    "buckets": [
+                        { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8 },
+                        { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.65 }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        { "bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.9 }
+                    ]
+                }
+            ]
+        });
+
+        let (gem_5h, gem_7d, extras) = parse_gemini_quota_summary(&payload);
+        let windows = finalize_gemini_windows(gem_5h, gem_7d, extras);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].label, "5h");
+        assert!(windows[0].is_primary_session);
+        assert_eq!(windows[1].label, "7d");
+        assert!(windows[1].is_primary_weekly);
+        assert_eq!(windows[2].label, "3p 7d");
+        assert!(!windows[2].is_primary_weekly);
+    }
+
+    #[test]
+    fn claude_oauth_max_plan_without_5h_never_adds_fake_5h_window() {
+        let payload = json!({
+            "limits": [
+                {
+                    "group": "seven_day",
+                    "kind": "usage",
+                    "percent": 18.0,
+                    "is_active": true,
+                    "resets_at": "2026-12-10T00:00:00Z"
+                },
+                {
+                    "group": "seven_day",
+                    "kind": "usage",
+                    "percent": 4.0,
+                    "is_active": true,
+                    "scope": { "model": { "display_name": "Fable" } },
+                    "resets_at": "2026-12-10T00:00:00Z"
+                }
+            ]
+        });
+
+        let windows = parse_claude_oauth_windows(&payload);
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().all(|w| w.label != "5h"));
+        assert!(windows.iter().all(|w| !w.is_primary_session));
+        assert_eq!(windows[0].label, "7d");
+        assert!(windows[0].is_primary_weekly);
+        assert_eq!(windows[1].label, "Fable 7d");
+        assert!(!windows[1].is_primary_weekly);
+    }
+
+    #[test]
+    fn prune_expired_windows_drops_past_resets_and_keeps_active_or_rolling() {
+        let now = Utc::now();
+        let probe = LiveQuotaProbe {
+            windows: vec![
+                ProbedWindow {
+                    label: "5h".into(),
+                    window_minutes: 300,
+                    used_pct: 99.0,
+                    resets_at: Some(now - Duration::minutes(10)),
+                    source: "gemini_quota_api".into(),
+                    is_primary_session: true,
+                    is_primary_weekly: false,
+                },
+                ProbedWindow {
+                    label: "3p 7d".into(),
+                    window_minutes: 7 * 24 * 60,
+                    used_pct: 0.0,
+                    resets_at: None,
+                    source: "gemini_quota_api".into(),
+                    is_primary_session: false,
+                    is_primary_weekly: true,
+                },
+                ProbedWindow {
+                    label: "7d".into(),
+                    window_minutes: 7 * 24 * 60,
+                    used_pct: 24.0,
+                    resets_at: Some(now + Duration::hours(48)),
+                    source: "claude_oauth_usage".into(),
+                    is_primary_session: false,
+                    is_primary_weekly: true,
+                },
+            ],
+            plan_label: Some("AI Ultra".into()),
+            authoritative: true,
+            fetched_at_utc: Some(now),
+        };
+
+        let pruned = prune_expired_windows(probe, now).expect("active windows remain");
+        assert_eq!(pruned.windows.len(), 2);
+        assert_eq!(pruned.windows[0].label, "3p 7d");
+        assert_eq!(pruned.windows[1].label, "7d");
+    }
 }

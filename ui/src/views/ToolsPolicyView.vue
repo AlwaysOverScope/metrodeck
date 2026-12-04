@@ -273,9 +273,9 @@ function permPillClass(pm: ExtensionPermissionMode): string {
 }
 
 function infraDisplayName(infraId?: string | null): string {
-  if (!infraId) return isAndroidNativeApp() ? 'Default Infra' : 'Local Daemon';
+  if (!infraId) return isAndroidNativeApp() ? 'Default Machine' : 'Local Daemon';
   const found = app.managedInfras.find((i) => i.id === infraId);
-  return found ? `Infra: ${found.name}` : `Infra: ${infraId}`;
+  return found ? `Machine: ${found.name}` : `Machine: ${infraId}`;
 }
 
 // ============================================================================
@@ -1320,9 +1320,9 @@ const simulatedDecision = computed(() => {
           <div v-else class="ae-field">
             <label class="ae-label">Execution Host</label>
             <select v-model="builder.target_infra_id" class="ae-select">
-              <option value="">{{ isAndroid ? 'Active Infra (default)' : 'Local ae-daemon (default)' }}</option>
+              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local ae-daemon (default)' }}</option>
               <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
-                Infra: {{ inf.name }} ({{ inf.mode }})
+                Machine: {{ inf.name }} ({{ inf.mode }})
               </option>
             </select>
           </div>
@@ -1343,9 +1343,9 @@ const simulatedDecision = computed(() => {
           >
             <label class="ae-label">Execution Host</label>
             <select v-model="builder.target_infra_id" class="ae-select">
-              <option value="">{{ isAndroid ? 'Active Infra (default)' : 'Local ae-daemon (default)' }}</option>
+              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local ae-daemon (default)' }}</option>
               <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
-                Infra: {{ inf.name }} ({{ inf.mode }})
+                Machine: {{ inf.name }} ({{ inf.mode }})
               </option>
             </select>
           </div>
@@ -1741,10 +1741,10 @@ const simulatedDecision = computed(() => {
               <label class="ae-label">Execution Target</label>
               <select v-model="drawerDraft.target_infra_id" class="ae-select">
                 <option value="">
-                  {{ isAndroidNativeApp() ? 'Default Infra (auto)' : 'Local ae-daemon (default)' }}
+                  {{ isAndroidNativeApp() ? 'Default Machine (auto)' : 'Local ae-daemon (default)' }}
                 </option>
                 <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
-                  Infra: {{ inf.name }} ({{ inf.mode }})
+                  Machine: {{ inf.name }} ({{ inf.mode }})
                 </option>
               </select>
               <div

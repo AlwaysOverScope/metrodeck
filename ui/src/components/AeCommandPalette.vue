@@ -98,8 +98,8 @@ const allCommands = computed<PaletteCommand[]>(() => {
     {
       id: 'nav-infra',
       group: 'Navigate',
-      label: 'Infrastructure & UPS',
-      subtitle: `${app.infraNodes.length} homelab nodes`,
+      label: 'Machines & UPS',
+      subtitle: `${app.infraNodes.length} machines`,
       shortcut: 'G I',
       tone: app.criticalUpsNodes.length > 0 ? 'rose' : 'emerald',
       run: () => router.push('/infra'),

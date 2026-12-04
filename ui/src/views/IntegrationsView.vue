@@ -1088,7 +1088,7 @@ const unlinkedBwsCount = computed(
 async function linkOneBwsSecret(sec: { key: string; ref_by_key: string }) {
   try {
     await app.linkBitwardenSecretToVault(sec, { owner_project_id: null });
-    app.addToast('success', `Linked ${sec.key} to Auto-Entity`, 'Available in Infra SSH, Projects & Agents');
+    app.addToast('success', `Linked ${sec.key} to Auto-Entity`, 'Available in Machines SSH, Projects & Agents');
   } catch (err) {
     app.addToast('danger', 'Link failed', err instanceof Error ? err.message : String(err));
   }
@@ -1103,7 +1103,7 @@ async function linkAllBwsSecrets() {
     }
   }
   if (count > 0) {
-    app.addToast('success', `Linked ${count} Bitwarden secret${count === 1 ? '' : 's'}`, 'Now available across Infra, Projects & Agents');
+    app.addToast('success', `Linked ${count} Bitwarden secret${count === 1 ? '' : 's'}`, 'Now available across Machines, Projects & Agents');
   }
 }
 
@@ -1989,7 +1989,7 @@ async function runBitwardenRefTest() {
                             v-else
                             type="button"
                             class="ae-btn ae-btn--ghost ae-btn--sm"
-                            title="Make available in Infra SSH, Projects & Agents"
+                            title="Make available in Machines SSH, Projects & Agents"
                             @click="linkOneBwsSecret(sec)"
                           >
                             Link

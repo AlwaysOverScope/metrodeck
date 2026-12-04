@@ -1713,13 +1713,13 @@ fn line_has_busy_spinner_verb(line: &str, lower: &str) -> bool {
     let stripped = lower
         .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
         .trim_start();
-    let has_leading_symbol = line
+    let has_leading_spinner = line
         .chars()
         .next()
         .map(|c| {
             matches!(
                 c,
-                '✶' | '✳' | '✻' | '✽' | '✢' | '·' | '●' | '○' | '◐' | '◓' | '◑' | '◒' | '⏳' | '⟳'
+                '✶' | '✳' | '✻' | '✽' | '✢' | '·' | '○' | '◐' | '◓' | '◑' | '◒' | '⏳' | '⟳'
             )
         })
         .unwrap_or(false);
@@ -1736,7 +1736,7 @@ fn line_has_busy_spinner_verb(line: &str, lower: &str) -> bool {
                 || rest.starts_with('.')
                 || rest.starts_with(':');
             if boundary_ok
-                && (has_leading_symbol
+                && (has_leading_spinner
                     || stripped.ends_with('…')
                     || stripped.ends_with("...")
                     || stripped.contains("tokens")
@@ -1751,35 +1751,92 @@ fn line_has_busy_spinner_verb(line: &str, lower: &str) -> bool {
     false
 }
 
-fn pane_looks_busy(pane: &str) -> bool {
-    let tail: Vec<&str> = pane
+fn is_box_divider_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━' | '═' | '-' | '_' | '╭' | '╰' | '╮' | '╯' | '┌' | '└' | '┐' | '┘' | '│'
+                    | '┃' | ' '
+            )
+        })
+}
+
+fn is_tui_prompt_line(line: &str) -> bool {
+    line == "❯"
+        || line.starts_with("❯ ")
+        || line == "›"
+        || line.starts_with("› ")
+        || line == ">"
+        || line.starts_with("> ")
+        || line.starts_with("│ ❯")
+        || line.starts_with("│ ›")
+        || line.starts_with("│ >")
+}
+
+fn line_looks_busy_chrome(line: &str) -> bool {
+    if line.chars().any(|c| {
+        matches!(
+            c,
+            '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+        )
+    }) {
+        return true;
+    }
+    let lower = line.to_lowercase();
+    lower.contains("esc to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("ctrl+c to interrupt")
+        || lower.contains("running tool")
+        || lower.contains("ctrl+b to run in background")
+        || line_has_busy_spinner_verb(line, &lower)
+}
+
+pub(crate) fn pane_looks_busy(pane: &str) -> bool {
+    let bottom_up: Vec<&str> = pane
         .lines()
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .take(16)
         .collect();
-    tail.iter().any(|line| {
-        if line.chars().any(|c| {
-            matches!(
-                c,
-                '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
-            )
-        }) {
+    if bottom_up.is_empty() {
+        return false;
+    }
+
+    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, restrict busy-chrome
+    // detection to the footer below it and at most 2 non-divider lines immediately above it.
+    // This prevents completed assistant output higher up the pane (which may mention words like
+    // "working...", "Esc to interrupt", or "ctrl+b") from keeping the session stuck in Working.
+    if let Some(prompt_idx) = bottom_up
+        .iter()
+        .take(10)
+        .position(|l| is_tui_prompt_line(l))
+    {
+        if bottom_up[..=prompt_idx]
+            .iter()
+            .any(|l| line_looks_busy_chrome(l))
+        {
             return true;
         }
-        let lower = line.to_lowercase();
-        lower.contains("esc to interrupt")
-            || lower.contains("esc to cancel")
-            || lower.contains("running tool")
-            || lower.contains("ctrl+b")
-            || line_has_busy_spinner_verb(line, &lower)
-    })
+        let above_prompt = bottom_up[(prompt_idx + 1)..]
+            .iter()
+            .copied()
+            .filter(|l| !is_box_divider_line(l))
+            .take(2);
+        return above_prompt.into_iter().any(line_looks_busy_chrome);
+    }
+
+    bottom_up
+        .iter()
+        .take(6)
+        .any(|line| line_looks_busy_chrome(line))
 }
 
 /// Detect when an interactive agent CLI (Claude Code / AGY / Codex) is sitting cleanly
 /// at its input prompt with no busy chrome visible.
-fn pane_looks_idle_prompt(pane: &str) -> bool {
+pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
     if pane_looks_busy(pane) {
         return false;
     }
@@ -1788,19 +1845,91 @@ fn pane_looks_idle_prompt(pane: &str) -> bool {
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .take(6)
+        .take(8)
         .collect();
     tail.iter().any(|line| {
-        line == &"❯"
-            || line.starts_with("❯ ")
-            || line == &"›"
-            || line.starts_with("› ")
-            || line == &">"
-            || line.starts_with("> ")
-            || line.contains("shift+tab to cycle")
-            || line.contains("Type your message")
-            || line.contains("Ask anything")
+        let lower = line.to_ascii_lowercase();
+        is_tui_prompt_line(line)
+            || lower.contains("shift+tab to cycle")
+            || lower.contains("? for shortcuts")
+            || lower.contains("type your message")
+            || lower.contains("ask anything")
     })
+}
+
+/// Reconcile a session stuck in `EntityStatus::Working` against its live tmux pane & JSONL state.
+/// Returns the authoritative status (updating SQLite and emitting `agent.status_changed` if healed).
+pub async fn reconcile_working_status_from_tmux(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> EntityStatus {
+    if spec.status != EntityStatus::Working {
+        return spec.status;
+    }
+    // Grace window right after a prompt is submitted so tmux has time to render busy chrome.
+    if Utc::now().signed_duration_since(spec.updated_at).num_seconds() < 4 {
+        return EntityStatus::Working;
+    }
+    if !list_queued_prompts(&spec.entity_id).is_empty() {
+        return EntityStatus::Working;
+    }
+
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    let Ok(pane) = crate::tmux::capture_pane_plain_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    else {
+        return EntityStatus::Working;
+    };
+
+    if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some() {
+        cancel_watcher(&spec.entity_id);
+        let mut updated = spec.clone();
+        updated.status = EntityStatus::NeedsInput;
+        updated.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
+        );
+        return EntityStatus::NeedsInput;
+    }
+
+    if pane_looks_idle_prompt(&pane) {
+        let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
+        let jsonl_quiet = match runtime_turn {
+            None => true,
+            Some(ref ct) => (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500) || ct.mtime_age_ms >= 5000,
+        };
+        if jsonl_quiet {
+            cancel_watcher(&spec.entity_id);
+            let mut updated = spec.clone();
+            updated.status = EntityStatus::Idle;
+            updated.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_entity_status(&spec.entity_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(spec.entity_id.clone()),
+                spec.project_id.clone(),
+                json!({ "status": EntityStatus::Idle, "reconciled_from_tmux": true }),
+            );
+            return EntityStatus::Idle;
+        }
+    }
+
+    EntityStatus::Working
 }
 
 /// Normalize pane snapshots for stability comparison while preserving elapsed timers and token
@@ -1958,10 +2087,22 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             }
 
             // Check structured JSONL turn state (Claude + Gemini AGY): never conclude Idle while
-            // awaiting a tool result, streaming a response, or processing a tool output.
+            // actively awaiting a tool result, streaming a response, or processing a tool output—
+            // EXCEPT if the live tmux pane has been stably at its idle prompt for >=2s AND the JSONL
+            // has been quiet for >=3.5s (e.g. user pressed Esc in tmux or a tool aborted cleanly).
+            let idle_prompt_now = pane_looks_idle_prompt(&last_snapshot);
             let runtime_turn = crate::transcript::runtime_jsonl_turn_state(&state, &spec);
             if let Some(ref ct) = runtime_turn {
-                if ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use") {
+                let jsonl_active =
+                    ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use");
+                if jsonl_active {
+                    if idle_prompt_now && ct.mtime_age_ms >= 3500 {
+                        stable_ticks += 1;
+                        if stable_ticks >= 4 {
+                            break;
+                        }
+                        continue;
+                    }
                     saw_change = true;
                     stable_ticks = 0;
                     continue;
@@ -1977,11 +2118,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             if saw_change {
                 stable_ticks += 1;
-                let required = if pane_looks_idle_prompt(&last_snapshot) {
-                    2
-                } else {
-                    4
-                };
+                let required = if idle_prompt_now { 2 } else { 4 };
                 if stable_ticks >= required {
                     // Require a 1.2s JSONL quiet flush window for Claude/AGY before concluding Idle
                     // so the client never sees "Done" while the final result is still flushing.
@@ -3760,5 +3897,44 @@ fn merge_override_args(base: Value, override_args: Option<Value>) -> Value {
         }
         (_, Some(ov)) => ov,
         (base, None) => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_busy_ignores_completed_claude_prose_above_idle_prompt() {
+        let idle_pane_with_tricky_prose = "\
+● Running tests now...
+I fixed the Esc to interrupt issue and ctrl+b shortcut handling.
+Working... everything is verified.
+All 48 tests passed!
+Summary of changes:
+- Fixed usage probing
+- Cleaned up logs
+────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)       ? for shortcuts
+";
+        assert!(!pane_looks_busy(idle_pane_with_tricky_prose));
+        assert!(pane_looks_idle_prompt(idle_pane_with_tricky_prose));
+    }
+
+    #[test]
+    fn pane_busy_detects_active_claude_spinner_directly_above_prompt() {
+        let busy_pane = "\
+● Read(src/main.rs)
+  ⎿ Read 120 lines
+✽ Brewing… (esc to interrupt · 14s · ↓ 1.2k tokens)
+────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+";
+        assert!(pane_looks_busy(busy_pane));
+        assert!(!pane_looks_idle_prompt(busy_pane));
     }
 }

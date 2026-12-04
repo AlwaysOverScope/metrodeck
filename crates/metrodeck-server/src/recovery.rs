@@ -1129,6 +1129,12 @@ async fn run_supervisor_pass(state: &AppState) {
         // Always harvest latest conversation ID & mode while tmux is alive.
         harvest_live_session(state, &spec, &sess_name).await;
 
+        // Self-heal any session stuck in `Working` whose live tmux pane is cleanly back at its idle prompt.
+        let mut spec = spec;
+        if spec.status == EntityStatus::Working {
+            spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
+        }
+
         // Reap unattached idle tmux sessions into dormant state so tmux processes don't linger
         // forever — transcripts & recovery metadata were just harvested above so rebuild is seamless.
         if reap_secs > 0

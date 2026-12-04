@@ -403,7 +403,7 @@ async function triggerStorageRestore() {
   storageFeedback.value = null;
   try {
     const res = await app.restoreStorage();
-    storageFeedback.value = `Restored ${res.restored_projects} projects, ${res.restored_tasks} tasks, ${res.restored_infras} infras.`;
+    storageFeedback.value = `Restored ${res.restored_projects} projects, ${res.restored_tasks} tasks, ${res.restored_infras} machines.`;
   } catch (err) {
     storageFeedback.value = `Error: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
@@ -887,7 +887,7 @@ onMounted(() => {
           <div>
             <h2 class="wizard-h2">Hosting</h2>
             <p class="muted wizard-desc">
-              {{ app.managedInfras.length }} Infra node{{ app.managedInfras.length === 1 ? '' : 's' }} configured.
+              {{ app.managedInfras.length }} Machine{{ app.managedInfras.length === 1 ? '' : 's' }} configured.
             </p>
           </div>
           <button
@@ -895,7 +895,7 @@ onMounted(() => {
             class="ae-btn ae-btn--primary ae-btn--sm"
             @click="router.push('/infra')"
           >
-            Open Infra →
+            Open Machines →
           </button>
         </div>
 
@@ -913,7 +913,7 @@ onMounted(() => {
             </span>
           </div>
           <div v-if="app.managedInfras.length === 0" class="muted" style="font-size: 12.5px">
-            Local execution is ready automatically. Add remote servers in Infra anytime.
+            Local execution is ready automatically. Add remote servers in Machines anytime.
           </div>
         </div>
 
@@ -1181,7 +1181,7 @@ onMounted(() => {
 
           <!-- Tier 1: Local-Only explanation -->
           <div v-if="selectedSyncTier === 'tier1_local'" class="muted" style="font-size: 12px; line-height: 1.45">
-            Local client connecting directly to your local/remote VMs &amp; Stations. State and secrets remain strictly on this host with zero external sync.
+            Local client connecting directly to your local/remote VMs &amp; Machines. State and secrets remain strictly on this host with zero external sync.
           </div>
 
           <!-- Tier 2: Hosted / Synced Backend Picker -->

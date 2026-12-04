@@ -152,7 +152,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="qr-status-pill">
         <span v-if="status === 'starting'">Opening camera…</span>
-        <span v-else-if="status === 'scanning'">Point at your PC's "Host as Infra" QR code</span>
+        <span v-else-if="status === 'scanning'">Point at your PC's "Host This Machine" QR code</span>
         <span v-else>Manual Pairing Fallback</span>
       </div>
     </div>
