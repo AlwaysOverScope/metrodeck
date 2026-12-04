@@ -156,6 +156,20 @@ export async function desktopOAuthLoopback(
   });
 }
 
+export async function restartDesktopApp(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke<void>('restart_desktop_app');
+      return;
+    } catch {
+      // Fall back to clean WebView reload if native restart is unavailable
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.location.reload();
+  }
+}
+
 // Native Zero-Knowledge Bitwarden Secrets Manager (`bws://`) Client (works on Android & Desktop with zero CLI)
 export async function bwsNativeStatus(): Promise<
   import('@/types/protocol').BitwardenStatusResponse | null
