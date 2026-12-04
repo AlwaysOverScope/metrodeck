@@ -1,10 +1,8 @@
 # MetroDeck
 
-**MetroDeck** *(by [AlwaysOverScope](https://github.com/AlwaysOverScope), formerly Auto-Entity)* is your subway-proof flight deck for AI agents, homelabs, and sandboxed tools—combining the **Rust core control plane & CLI** (`crates/ae-*`), **extensible host-side tool SDK & built-in providers** (`crates/aet-*` + `custom-tools/`), the **cross-platform Desktop / Android / Web UI** (`ui/`), and the **landing & docs site** (`site/`).
+**MetroDeck** *(by [AlwaysOverScope](https://github.com/AlwaysOverScope))* is your subway-proof flight deck for AI agents, homelabs, and sandboxed tools—combining the **Rust core control plane & CLI** (`crates/ae-*`), **extensible host-side tool SDK & built-in providers** (`crates/aet-*` + `custom-tools/`), the **cross-platform Desktop / Android / Web UI** (`ui/`), and the **landing & docs site** (`site/`).
 
 Every major component lives in one monorepo with shared contracts and a single CI/CD pipeline, while remaining **individually buildable and deployable** (with `ui/src-tauri` excluded from the root Cargo workspace so headless Linux servers never need WebKit/GTK dependencies).
-
-> **Note on internal identifiers:** Internal crate/binary names (`ae-daemon`, `ae`, `aet`, `ae-*`, `aet-*`) remain stable during the transition to MetroDeck so existing local daemons, scripts, and Android/Desktop installations keep working seamlessly.
 
 ---
 
