@@ -43,7 +43,7 @@ const hostEl = ref<HTMLElement | null>(null);
 const connState = ref<'connecting' | 'connected' | 'disconnected' | 'exited'>('connecting');
 const copiedSelection = ref(false);
 const ctrlArmed = ref(false);
-const fontSize = ref<number>(isMobile.value ? 12 : 13);
+const fontSize = ref<number>(isMobile.value ? 12.5 : 14);
 
 let term: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
@@ -69,26 +69,26 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
 }
 
 const TERM_THEME = {
-  background: '#0A0C10',
-  foreground: '#E8EDF5',
-  cursor: '#006FFF',
-  cursorAccent: '#0A0C10',
-  selectionBackground: 'rgba(0, 111, 255, 0.30)',
-  black: '#151820',
-  red: '#F9685D',
-  green: '#1CC88A',
-  yellow: '#F5B025',
-  blue: '#3B9EFF',
-  magenta: '#9E8CFC',
-  cyan: '#38BDF8',
-  white: '#E8EDF5',
-  brightBlack: '#667085',
-  brightRed: '#FDA4AF',
+  background: '#111318',
+  foreground: '#F0F2F7',
+  cursor: '#8B7DFF',
+  cursorAccent: '#111318',
+  selectionBackground: 'rgba(139, 125, 255, 0.32)',
+  black: '#3A4152',
+  red: '#FF756B',
+  green: '#34D399',
+  yellow: '#F7C24E',
+  blue: '#5BAEFF',
+  magenta: '#B09EFF',
+  cyan: '#4CC9F0',
+  white: '#E6EAF2',
+  brightBlack: '#8A94A8',
+  brightRed: '#FFA8B0',
   brightGreen: '#6EE7B7',
   brightYellow: '#FDE047',
-  brightBlue: '#669DFF',
-  brightMagenta: '#C4B5FD',
-  brightCyan: '#7DD3FC',
+  brightBlue: '#8CC4FF',
+  brightMagenta: '#CFC3FF',
+  brightCyan: '#8CE0FF',
   brightWhite: '#FFFFFF',
 };
 
@@ -561,9 +561,12 @@ onMounted(() => {
 
   term = new Terminal({
     theme: TERM_THEME,
-    fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, monospace",
+    fontFamily: "'Cascadia Mono', 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, Consolas, monospace",
     fontSize: fontSize.value,
-    lineHeight: isMobile.value ? 1.2 : 1.24,
+    lineHeight: isMobile.value ? 1.24 : 1.28,
+    fontWeight: '400',
+    fontWeightBold: '600',
+    minimumContrastRatio: 4.5,
     cursorBlink: true,
     cursorStyle: 'block',
     scrollback: 5000,
@@ -781,7 +784,7 @@ onUnmounted(() => {
   min-height: 0;
   width: 100%;
   height: 100%;
-  background: #0a0c10;
+  background: #111318;
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
   overflow: hidden;
@@ -867,7 +870,7 @@ onUnmounted(() => {
   flex: 1 1 auto;
   min-height: 0;
   padding: 6px 8px;
-  background: #0a0c10;
+  background: #111318;
   overflow: hidden;
 }
 

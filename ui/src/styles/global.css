@@ -11,8 +11,8 @@ body {
   background-color: var(--ae-bg-canvas);
   color: var(--ae-text-primary);
   font-family: var(--ae-font-sans);
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.54;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -63,7 +63,7 @@ textarea {
 }
 
 .overline {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;

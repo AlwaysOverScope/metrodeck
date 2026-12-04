@@ -12,7 +12,7 @@
 
   /* Typography */
   --ae-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --ae-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ae-font-mono: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --ae-text-2xs: 0.6875rem;
   --ae-text-xs: 0.75rem;
@@ -52,29 +52,29 @@
   --ae-bottom-nav-height: 64px;
   --ae-content-max: 1520px;
 
-  /* Default Theme: OLED Ink Dark (Ergonomic near-black ink, zero harsh #000/#FFF halation) */
-  --ae-bg-chrome: rgba(10, 10, 13, 0.92);
-  --ae-bg-rail: #09090C;
-  --ae-bg-canvas: #060608;
-  --ae-bg-canvas-glow: radial-gradient(ellipse 65% 38% at 50% -18%, rgba(139, 125, 255, 0.09), transparent 70%);
-  --ae-bg-surface: #101116;
-  --ae-bg-surface-hover: #15161D;
-  --ae-bg-elevated: #171820;
-  --ae-bg-glass: rgba(16, 17, 22, 0.92);
-  --ae-bg-sunken: #0B0B0F;
-  --ae-bg-board-col: rgba(16, 17, 22, 0.74);
-  --ae-bg-hover: rgba(255, 255, 255, 0.052);
-  --ae-bg-active: rgba(139, 125, 255, 0.14);
-  --ae-bg-overlay: rgba(4, 4, 7, 0.72);
+  /* Default Theme: OLED Ink Dark (Ergonomic deep charcoal ink, WCAG AA+ contrast) */
+  --ae-bg-chrome: rgba(14, 15, 20, 0.94);
+  --ae-bg-rail: #0F1016;
+  --ae-bg-canvas: #0B0C10;
+  --ae-bg-canvas-glow: radial-gradient(ellipse 65% 38% at 50% -18%, rgba(139, 125, 255, 0.08), transparent 70%);
+  --ae-bg-surface: #14161D;
+  --ae-bg-surface-hover: #1A1D26;
+  --ae-bg-elevated: #1D202A;
+  --ae-bg-glass: rgba(20, 22, 29, 0.94);
+  --ae-bg-sunken: #0E1015;
+  --ae-bg-board-col: rgba(20, 22, 29, 0.78);
+  --ae-bg-hover: rgba(255, 255, 255, 0.06);
+  --ae-bg-active: rgba(139, 125, 255, 0.16);
+  --ae-bg-overlay: rgba(6, 7, 10, 0.74);
 
-  --ae-text-primary: #E7E8EE;
-  --ae-text-secondary: #A1A4B3;
-  --ae-text-muted: #727687;
+  --ae-text-primary: #F0F2F7;
+  --ae-text-secondary: #B6BAC9;
+  --ae-text-muted: #8B91A4;
   --ae-text-inverse: #FFFFFF;
 
-  --ae-border-subtle: rgba(255, 255, 255, 0.082);
-  --ae-border-default: rgba(255, 255, 255, 0.138);
-  --ae-border-strong: rgba(255, 255, 255, 0.23);
+  --ae-border-subtle: rgba(255, 255, 255, 0.095);
+  --ae-border-default: rgba(255, 255, 255, 0.16);
+  --ae-border-strong: rgba(255, 255, 255, 0.26);
   --ae-border-specular: rgba(255, 255, 255, 0.055);
   --ae-border-focus: #8B7DFF;
 
@@ -125,8 +125,8 @@
   --ae-offline-border: rgba(255, 255, 255, 0.15);
 
   /* Terminal Surface */
-  --ae-term-bg: #08080B;
-  --ae-term-fg: #E5E7EF;
+  --ae-term-bg: #111318;
+  --ae-term-fg: #F0F2F7;
   --ae-term-green: #34D399;
   --ae-term-yellow: #F5BF42;
   --ae-term-red: #FA7082;
@@ -159,9 +159,9 @@
   --ae-bg-active: rgba(91, 75, 235, 0.095);
   --ae-bg-overlay: rgba(20, 21, 28, 0.42);
 
-  --ae-text-primary: #1A1B22;
-  --ae-text-secondary: #515464;
-  --ae-text-muted: #777B8D;
+  --ae-text-primary: #161820;
+  --ae-text-secondary: #434756;
+  --ae-text-muted: #5F6477;
   --ae-text-inverse: #FFFFFF;
 
   --ae-border-subtle: rgba(24, 25, 32, 0.082);

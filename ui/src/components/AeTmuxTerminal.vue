@@ -159,26 +159,26 @@ function sendDirectInput(withEnter: boolean) {
 }
 
 const TERM_THEME = {
-  background: '#0A0C10',
-  foreground: '#E8EDF5',
-  cursor: '#006FFF',
-  cursorAccent: '#0A0C10',
-  selectionBackground: 'rgba(0, 111, 255, 0.30)',
-  black: '#151820',
-  red: '#F9685D',
-  green: '#1CC88A',
-  yellow: '#F5B025',
-  blue: '#3B9EFF',
-  magenta: '#9E8CFC',
-  cyan: '#38BDF8',
-  white: '#E8EDF5',
-  brightBlack: '#667085',
-  brightRed: '#FDA4AF',
+  background: '#111318',
+  foreground: '#F0F2F7',
+  cursor: '#8B7DFF',
+  cursorAccent: '#111318',
+  selectionBackground: 'rgba(139, 125, 255, 0.32)',
+  black: '#3A4152',
+  red: '#FF756B',
+  green: '#34D399',
+  yellow: '#F7C24E',
+  blue: '#5BAEFF',
+  magenta: '#B09EFF',
+  cyan: '#4CC9F0',
+  white: '#E6EAF2',
+  brightBlack: '#8A94A8',
+  brightRed: '#FFA8B0',
   brightGreen: '#6EE7B7',
   brightYellow: '#FDE047',
-  brightBlue: '#669DFF',
-  brightMagenta: '#C4B5FD',
-  brightCyan: '#7DD3FC',
+  brightBlue: '#8CC4FF',
+  brightMagenta: '#CFC3FF',
+  brightCyan: '#8CE0FF',
   brightWhite: '#FFFFFF',
 };
 
@@ -945,9 +945,12 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   const term = new Terminal({
     cursorBlink: true,
     cursorStyle: 'bar',
-    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-    fontSize: 13,
-    lineHeight: 1.18,
+    fontFamily: "'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    fontSize: isAndroidNativeApp() ? 13 : 14,
+    lineHeight: 1.28,
+    fontWeight: '400',
+    fontWeightBold: '600',
+    minimumContrastRatio: 4.5,
     scrollback: 5000,
     theme: TERM_THEME,
   });
@@ -1468,7 +1471,7 @@ onUnmounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #0a0c10;
+  background: #111318;
 }
 
 .tmux-strip {
