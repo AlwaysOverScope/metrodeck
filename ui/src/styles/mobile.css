@@ -1,0 +1,94 @@
+/* ============================================================================
+ * auto-entity — Android / Mobile Responsive Ergonomics & Safe-Area Layer
+ * ============================================================================ */
+
+:root {
+  --ae-safe-top: env(safe-area-inset-top, 0px);
+  --ae-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --ae-safe-left: env(safe-area-inset-left, 0px);
+  --ae-safe-right: env(safe-area-inset-right, 0px);
+}
+
+/* Native Android / Mobile Mode overrides */
+.ae-mobile-shell {
+  border: 0 !important;
+  height: 100dvh !important;
+}
+
+.ae-mobile-shell .work-shell,
+.ae-mobile-shell .config-shell,
+.ae-mobile-shell .config-shell--collapsed {
+  grid-template-columns: 1fr !important;
+}
+
+.ae-mobile-shell .work-icon-rail,
+.ae-mobile-shell .ae-sidebar {
+  display: none !important;
+}
+
+.ae-mobile-shell .ae-content:not(.ae-content--flush) {
+  padding: 12px 12px calc(84px + var(--ae-safe-bottom, 0px)) !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ae-mobile-shell .ae-content--flush {
+  padding-bottom: calc(60px + var(--ae-safe-bottom, 0px)) !important;
+}
+
+/* Reclaim full bottom-nav space immediately while the mobile keyboard is open */
+.ae-mobile-shell.ae-keyboard-open {
+  --ae-bottom-nav-height: 0px;
+}
+
+.ae-mobile-shell.ae-keyboard-open .ae-content:not(.ae-content--flush) {
+  padding: 12px 12px 12px !important;
+}
+
+.ae-mobile-shell.ae-keyboard-open .ae-content--flush {
+  padding-bottom: 0px !important;
+}
+
+/* Prevent iOS/Android tap highlight flash and ensure touch targets >= 44px */
+@media (max-width: 959px), (pointer: coarse) {
+  button,
+  a,
+  select,
+  input[type='checkbox'],
+  input[type='radio'] {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  .ae-mobile-shell .ae-btn {
+    min-height: 40px;
+  }
+
+  .ae-mobile-shell .ae-btn--sm {
+    min-height: 34px;
+  }
+
+  /* Push toasts above the bottom nav & FAB */
+  .ae-mobile-shell .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: calc(74px + var(--ae-safe-bottom, 0px));
+    max-width: none;
+  }
+
+  .ae-mobile-shell.ae-keyboard-open .toast-stack {
+    bottom: 12px;
+  }
+
+  /* Make project tabs horizontally scrollable with momentum on mobile */
+  .ae-mobile-shell .project-tabs-bar,
+  .ae-mobile-shell .tabs-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .ae-mobile-shell .project-tabs-bar::-webkit-scrollbar,
+  .ae-mobile-shell .tabs-scroll::-webkit-scrollbar {
+    display: none;
+  }
+}

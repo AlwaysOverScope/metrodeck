@@ -1,0 +1,40 @@
+//! Shared protocol, domain models, and wire contracts for the `auto-entity` ecosystem.
+//!
+//! Used by `auto-entity` core, `auto-entity-tools`, `auto-entity-dashboards`,
+//! mobile (Android) clients, `lock-ai` SPI bridges, and `clawtree` views.
+
+pub mod account_sync;
+pub mod clawtree;
+pub mod entity;
+pub mod extensions;
+pub mod git;
+pub mod ids;
+pub mod infra;
+pub mod integrations;
+pub mod lockai;
+pub mod managed_infra;
+pub mod policy;
+pub mod project;
+pub mod secrets;
+pub mod sync;
+pub mod tools;
+pub mod usage;
+pub mod vm_terminal;
+
+pub use account_sync::*;
+pub use clawtree::*;
+pub use entity::*;
+pub use extensions::*;
+pub use git::*;
+pub use ids::*;
+pub use infra::*;
+pub use integrations::*;
+pub use lockai::*;
+pub use managed_infra::*;
+pub use policy::*;
+pub use project::*;
+pub use secrets::*;
+pub use sync::*;
+pub use tools::*;
+pub use usage::*;
+pub use vm_terminal::*;

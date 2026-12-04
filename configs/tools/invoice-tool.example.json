@@ -1,0 +1,45 @@
+[
+  {
+    "name": "invoice.create_draft",
+    "provider_id": "auto-entity-tools-invoice",
+    "category": "billing",
+    "description": "Generate an invoice draft using your custom invoicing backend and ping Android phone to review & send.",
+    "args_hint": "{\"client\":\"Acme Corp\",\"amount\":2500.0,\"currency\":\"USD\",\"memo\":\"November sprint\"}",
+    "transport": "builtin",
+    "endpoint": "",
+    "timeout_ms": 15000,
+    "default_effect": "deny",
+    "expose_to_lockai": true,
+    "declared_permissions": {
+      "lockai_capabilities": ["invoice.create_draft"],
+      "required_domains": ["api.invoicing.internal"],
+      "required_secrets": ["INVOICE_API_KEY"],
+      "requires_operator_opt_in": true
+    },
+    "review_workflow": {
+      "follow_up_tool": "invoice.send",
+      "review_title": "Review & Send Invoice",
+      "notify_priority": "high"
+    },
+    "enabled": false
+  },
+  {
+    "name": "invoice.send",
+    "provider_id": "auto-entity-tools-invoice",
+    "category": "billing",
+    "description": "Finalize and send an approved invoice on the trusted host side (never exposed directly to sandboxes).",
+    "args_hint": "{\"draft_id\":\"INV-12345678\"}",
+    "transport": "builtin",
+    "endpoint": "",
+    "timeout_ms": 15000,
+    "default_effect": "deny",
+    "expose_to_lockai": false,
+    "declared_permissions": {
+      "lockai_capabilities": [],
+      "required_domains": ["api.invoicing.internal"],
+      "required_secrets": ["INVOICE_API_KEY"],
+      "requires_operator_opt_in": true
+    },
+    "enabled": true
+  }
+]

@@ -1,0 +1,1940 @@
+//! Disk-backed Spec / Scratchpad Markdown Vault (`/.auto-entity/notes/`) with
+//! per-note version history, session edit attribution, line diffs, and one-click undo/restore.
+//!
+//! Stores user notes as real `.md` files with nested folder support so both the
+//! dashboard Obsidian-style editor AND AI agents (via direct file access, daemon HTTP
+//! endpoints, or built-in `notes.*` tools) share a single source of truth.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::project_fs::resolve_project_local_root;
+use crate::state::AppState;
+
+const HISTORY_DIR_NAME: &str = ".history";
+const DISPATCH_HINTS_FILE: &str = "_dispatch_hints.json";
+const MAX_VERSIONS_PER_NOTE: usize = 80;
+const USER_COALESCE_SECS: i64 = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteTreeEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    /// `"folder"` or `"file"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotesTreeResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub root_dir: String,
+    pub entries: Vec<NoteTreeEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteFileResponse {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub root_dir: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub version_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_author_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_author_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteDiffLine {
+    /// `"same"` | `"add"` | `"del"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredVersion {
+    version_id: String,
+    rel_path: String,
+    created_at: DateTime<Utc>,
+    /// `"user"` | `"session"` | `"external"` | `"restore"` | `"checkpoint"`
+    author_kind: String,
+    author_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    summary: String,
+    added_lines: usize,
+    removed_lines: usize,
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteVersionItem {
+    pub version_id: String,
+    pub rel_path: String,
+    pub created_at: DateTime<Utc>,
+    pub author_kind: String,
+    pub author_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    pub summary: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub diff_lines: Vec<NoteDiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteHistoryResponse {
+    pub rel_path: String,
+    pub versions: Vec<NoteVersionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DispatchHint {
+    session_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    dispatched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WriteNoteRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    #[serde(default)]
+    pub author_label: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateFolderRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckNoteItemRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub path: String,
+    pub needle: String,
+    #[serde(default = "default_true")]
+    pub checked: bool,
+    #[serde(default)]
+    pub author_label: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NoteCheckpointRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub path: String,
+    pub session_name: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestoreNoteRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub path: String,
+    pub version_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UndoNoteRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoveNoteEntryRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Existing relative path of the file or folder inside the vault.
+    pub from_path: String,
+    /// Destination folder relative path (`""` or `"/"` moves to the vault root).
+    #[serde(default)]
+    pub to_folder: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Compute the canonical notes vault root path on disk without creating files.
+pub fn notes_root_path(state: &AppState, project_id: Option<&str>) -> PathBuf {
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let root = if let Some(id) = pid {
+        if let Ok(project) = state.store.get_project(id) {
+            let (is_local, root_opt) = resolve_project_local_root(&project);
+            if is_local {
+                if let Some(proj_root) = root_opt.filter(|p| p.is_dir()) {
+                    let canon_proj = fs::canonicalize(&proj_root).unwrap_or(proj_root);
+                    canon_proj.join(".auto-entity").join("notes")
+                } else {
+                    fallback_notes_dir(state, Some(id))
+                }
+            } else {
+                fallback_notes_dir(state, Some(id))
+            }
+        } else {
+            fallback_notes_dir(state, Some(id))
+        }
+    } else {
+        fallback_notes_dir(state, None)
+    };
+
+    fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// Resolve and ensure the canonical notes vault root directory on disk.
+pub fn resolve_notes_root(state: &AppState, project_id: Option<&str>) -> Result<PathBuf, String> {
+    let root = notes_root_path(state, project_id);
+
+    fs::create_dir_all(&root).map_err(|e| format!("create notes vault {}: {e}", root.display()))?;
+    let canonical = fs::canonicalize(&root).unwrap_or(root);
+
+    // Ensure at least a blank Scratchpad.md exists when vault is freshly created (ignoring .history)
+    let has_visible = fs::read_dir(&canonical)
+        .ok()
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        })
+        .unwrap_or(false);
+    if !has_visible {
+        let _ = fs::write(canonical.join("Scratchpad.md"), "");
+    }
+
+    Ok(canonical)
+}
+
+fn fallback_notes_dir(state: &AppState, project_id: Option<&str>) -> PathBuf {
+    let base = state
+        .config
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let abs_base = if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&base))
+            .unwrap_or(base)
+    };
+    let bucket = project_id
+        .map(|id| ae_protocol::slugify_name(id, "project"))
+        .unwrap_or_else(|| "global".to_string());
+    abs_base.join("notes").join(bucket)
+}
+
+fn is_board_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with(".board.json"))
+        .unwrap_or(false)
+}
+
+fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("note path must not be empty".into());
+    }
+    let mut rel = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".git" || s == HISTORY_DIR_NAME || s.contains('\0') {
+                    return Err("invalid path segment".into());
+                }
+                rel.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path traversal outside notes vault is not permitted".into());
+            }
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Err("note path must not be empty".into());
+    }
+    if require_md {
+        let has_md = rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md"))
+            .unwrap_or(false);
+        let has_board = is_board_path(&rel);
+        if !has_md && !has_board {
+            let mut s = rel.into_os_string();
+            s.push(".md");
+            rel = PathBuf::from(s);
+        }
+    }
+    Ok(rel)
+}
+
+// ---- Versioning & Line Diff Engine ----
+
+fn history_file_for(root: &Path, rel_str: &str) -> PathBuf {
+    let hist_dir = root.join(HISTORY_DIR_NAME);
+    let _ = fs::create_dir_all(&hist_dir);
+    let safe_key: String = rel_str
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    hist_dir.join(format!("{safe_key}.jsonl"))
+}
+
+fn load_versions(root: &Path, rel_str: &str) -> Vec<StoredVersion> {
+    let path = history_file_for(root, rel_str);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<StoredVersion>(l).ok())
+        .collect()
+}
+
+fn save_versions(root: &Path, rel_str: &str, mut list: Vec<StoredVersion>) {
+    if list.len() > MAX_VERSIONS_PER_NOTE {
+        let keep_from = list.len() - MAX_VERSIONS_PER_NOTE;
+        list = list.split_off(keep_from);
+    }
+    let path = history_file_for(root, rel_str);
+    let mut out = String::new();
+    for item in &list {
+        if let Ok(line) = serde_json::to_string(item) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    let _ = fs::write(path, out);
+}
+
+fn load_dispatch_hints(root: &Path) -> BTreeMap<String, DispatchHint> {
+    let path = root.join(HISTORY_DIR_NAME).join(DISPATCH_HINTS_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_dispatch_hint(root: &Path, rel_str: &str, hint: DispatchHint) {
+    let hist_dir = root.join(HISTORY_DIR_NAME);
+    let _ = fs::create_dir_all(&hist_dir);
+    let mut map = load_dispatch_hints(root);
+    map.insert(rel_str.to_string(), hint);
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = fs::write(hist_dir.join(DISPATCH_HINTS_FILE), json);
+    }
+}
+
+/// Clean LCS line-level diff between `old_text` and `new_text` (with graceful cap for giant files).
+pub fn compute_line_diff(old_text: &str, new_text: &str) -> (Vec<NoteDiffLine>, usize, usize) {
+    let old_norm = old_text.replace("\r\n", "\n");
+    let new_norm = new_text.replace("\r\n", "\n");
+    let a: Vec<&str> = if old_norm.is_empty() {
+        Vec::new()
+    } else {
+        old_norm.lines().collect()
+    };
+    let b: Vec<&str> = if new_norm.is_empty() {
+        Vec::new()
+    } else {
+        new_norm.lines().collect()
+    };
+
+    // Strip common prefix and suffix to keep DP tiny and fast
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (a.len() - prefix)
+        && suffix < (b.len() - prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mid_a = &a[prefix..a.len() - suffix];
+    let mid_b = &b[prefix..b.len() - suffix];
+
+    let mut diff: Vec<NoteDiffLine> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    // Context before change (up to 2 lines)
+    let ctx_start = prefix.saturating_sub(2);
+    for idx in ctx_start..prefix {
+        diff.push(NoteDiffLine {
+            kind: "same".into(),
+            old_line: Some(idx + 1),
+            new_line: Some(idx + 1),
+            text: a[idx].to_string(),
+        });
+    }
+
+    if mid_a.len() * mid_b.len() <= 20_000 {
+        let m = mid_a.len();
+        let n = mid_b.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if mid_a[i] == mid_b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m || j < n {
+            if i < m && j < n && mid_a[i] == mid_b[j] {
+                diff.push(NoteDiffLine {
+                    kind: "same".into(),
+                    old_line: Some(prefix + i + 1),
+                    new_line: Some(prefix + j + 1),
+                    text: mid_a[i].to_string(),
+                });
+                i += 1;
+                j += 1;
+            } else if j < n && (i == m || dp[i][j + 1] >= dp[i + 1][j]) {
+                added += 1;
+                diff.push(NoteDiffLine {
+                    kind: "add".into(),
+                    old_line: None,
+                    new_line: Some(prefix + j + 1),
+                    text: mid_b[j].to_string(),
+                });
+                j += 1;
+            } else {
+                removed += 1;
+                diff.push(NoteDiffLine {
+                    kind: "del".into(),
+                    old_line: Some(prefix + i + 1),
+                    new_line: None,
+                    text: mid_a[i].to_string(),
+                });
+                i += 1;
+            }
+        }
+    } else {
+        for (i, line) in mid_a.iter().enumerate() {
+            removed += 1;
+            diff.push(NoteDiffLine {
+                kind: "del".into(),
+                old_line: Some(prefix + i + 1),
+                new_line: None,
+                text: (*line).to_string(),
+            });
+        }
+        for (j, line) in mid_b.iter().enumerate() {
+            added += 1;
+            diff.push(NoteDiffLine {
+                kind: "add".into(),
+                old_line: None,
+                new_line: Some(prefix + j + 1),
+                text: (*line).to_string(),
+            });
+        }
+    }
+
+    // Context after change (up to 2 lines)
+    let ctx_end = suffix.min(2);
+    for k in 0..ctx_end {
+        let old_idx = a.len() - suffix + k;
+        let new_idx = b.len() - suffix + k;
+        diff.push(NoteDiffLine {
+            kind: "same".into(),
+            old_line: Some(old_idx + 1),
+            new_line: Some(new_idx + 1),
+            text: a[old_idx].to_string(),
+        });
+    }
+
+    (diff, added, removed)
+}
+
+fn summarize_change(diff: &[NoteDiffLine], added: usize, removed: usize) -> String {
+    // Spot newly checked tasks for an extra-crisp SDD summary!
+    for line in diff {
+        if line.kind == "add" && (line.text.contains("[x]") || line.text.contains("[X]")) {
+            let clean = line
+                .text
+                .replace("- [x]", "")
+                .replace("- [X]", "")
+                .trim()
+                .to_string();
+            if !clean.is_empty() {
+                return format!("Checked: {}", clean.chars().take(48).collect::<String>());
+            }
+        }
+    }
+    if added > 0 && removed > 0 {
+        format!("+{added} / -{removed} lines")
+    } else if added > 0 {
+        format!("Added {added} line{}", if added == 1 { "" } else { "s" })
+    } else if removed > 0 {
+        format!("Removed {removed} line{}", if removed == 1 { "" } else { "s" })
+    } else {
+        "Saved snapshot".into()
+    }
+}
+
+/// Detect and record any direct disk edits (e.g. made by a local Claude/AGY/Codex session).
+fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> Vec<StoredVersion> {
+    let mut versions = load_versions(root, rel_str);
+    if let Some(last) = versions.last() {
+        if last.content == disk_content {
+            return versions;
+        }
+        let (diff, added, removed) = compute_line_diff(&last.content, disk_content);
+        let summary = summarize_change(&diff, added, removed);
+
+        // Attribute to recently dispatched session if within 60 minutes
+        let hints = load_dispatch_hints(root);
+        let recent_hint = hints.get(rel_str).filter(|h| {
+            Utc::now()
+                .signed_duration_since(h.dispatched_at)
+                .num_minutes()
+                <= 60
+        });
+
+        let (author_kind, author_label, session_id, runtime) = if let Some(h) = recent_hint {
+            (
+                "session".to_string(),
+                h.session_name.clone(),
+                h.session_id.clone(),
+                h.runtime.clone(),
+            )
+        } else {
+            (
+                "external".to_string(),
+                "External / Agent edit".to_string(),
+                None,
+                None,
+            )
+        };
+
+        versions.push(StoredVersion {
+            version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
+            rel_path: rel_str.to_string(),
+            created_at: Utc::now(),
+            author_kind,
+            author_label,
+            session_id,
+            runtime,
+            summary,
+            added_lines: added,
+            removed_lines: removed,
+            content: disk_content.to_string(),
+        });
+        save_versions(root, rel_str, versions.clone());
+    } else if !disk_content.is_empty() {
+        let line_count = disk_content.lines().count();
+        versions.push(StoredVersion {
+            version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
+            rel_path: rel_str.to_string(),
+            created_at: Utc::now(),
+            author_kind: "user".into(),
+            author_label: "Initial version".into(),
+            session_id: None,
+            runtime: None,
+            summary: format!("Initial ({line_count} lines)"),
+            added_lines: line_count,
+            removed_lines: 0,
+            content: disk_content.to_string(),
+        });
+        save_versions(root, rel_str, versions.clone());
+    }
+    versions
+}
+
+fn record_version(
+    root: &Path,
+    rel_str: &str,
+    new_content: &str,
+    author_kind: &str,
+    author_label: &str,
+    session_id: Option<String>,
+    runtime: Option<String>,
+    custom_summary: Option<String>,
+    allow_coalesce: bool,
+) -> Vec<StoredVersion> {
+    let mut versions = load_versions(root, rel_str);
+    let now = Utc::now();
+
+    // Skip no-op writes unless explicitly checkpointing
+    if let Some(last) = versions.last() {
+        if last.content == new_content && author_kind != "checkpoint" {
+            return versions;
+        }
+    }
+
+    // Coalesce rapid user keystroke auto-saves (keep baseline intact if > 1 version exists)
+    if allow_coalesce && author_kind == "user" && versions.len() >= 2 {
+        let can_coalesce = versions
+            .last()
+            .map(|last| {
+                last.author_kind == "user"
+                    && now.signed_duration_since(last.created_at).num_seconds() <= USER_COALESCE_SECS
+            })
+            .unwrap_or(false);
+        if can_coalesce {
+            let prev_content = versions[versions.len() - 2].content.clone();
+            let (diff, added, removed) = compute_line_diff(&prev_content, new_content);
+            if let Some(last) = versions.last_mut() {
+                last.content = new_content.to_string();
+                last.created_at = now;
+                last.added_lines = added;
+                last.removed_lines = removed;
+                last.summary = custom_summary.unwrap_or_else(|| summarize_change(&diff, added, removed));
+            }
+            save_versions(root, rel_str, versions.clone());
+            return versions;
+        }
+    }
+
+    let prev_content = versions.last().map(|v| v.content.as_str()).unwrap_or("");
+    let (diff, added, removed) = compute_line_diff(prev_content, new_content);
+    let summary = custom_summary.unwrap_or_else(|| summarize_change(&diff, added, removed));
+
+    versions.push(StoredVersion {
+        version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
+        rel_path: rel_str.to_string(),
+        created_at: now,
+        author_kind: author_kind.to_string(),
+        author_label: author_label.to_string(),
+        session_id,
+        runtime,
+        summary,
+        added_lines: added,
+        removed_lines: removed,
+        content: new_content.to_string(),
+    });
+    save_versions(root, rel_str, versions.clone());
+    versions
+}
+
+// ---- Public Operations ----
+
+fn scan_notes_recursive(root: &Path, dir: &Path, depth: usize, out: &mut Vec<NoteTreeEntry>) {
+    if depth > 6 || out.len() >= 500 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = rd.filter_map(Result::ok).collect();
+    items.sort_by(|a, b| {
+        let a_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let b_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        b_dir.cmp(&a_dir).then_with(|| {
+            a.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.file_name().to_string_lossy().to_lowercase())
+        })
+    });
+
+    for entry in items {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let rel_path = path
+            .strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| fname.clone());
+        let updated_at = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+
+        if ft.is_dir() {
+            out.push(NoteTreeEntry {
+                name: fname,
+                rel_path,
+                abs_path: path.to_string_lossy().into_owned(),
+                kind: "folder".into(),
+                updated_at,
+            });
+            scan_notes_recursive(root, &path, depth + 1, out);
+        } else if ft.is_file() {
+            let is_supported = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))
+                .unwrap_or(false)
+                || is_board_path(&path);
+            if !is_supported {
+                continue;
+            }
+            out.push(NoteTreeEntry {
+                name: fname,
+                rel_path,
+                abs_path: path.to_string_lossy().into_owned(),
+                kind: "file".into(),
+                updated_at,
+            });
+        }
+    }
+}
+
+pub fn list_notes(
+    state: &AppState,
+    project_id: Option<&str>,
+) -> Result<NotesTreeResponse, String> {
+    let root = resolve_notes_root(state, project_id)?;
+    let mut entries = Vec::new();
+    scan_notes_recursive(&root, &root, 0, &mut entries);
+    Ok(NotesTreeResponse {
+        project_id: project_id.map(str::to_string),
+        root_dir: root.to_string_lossy().into_owned(),
+        entries,
+    })
+}
+
+pub fn read_note(
+    state: &AppState,
+    project_id: Option<&str>,
+    raw_path: &str,
+) -> Result<NoteFileResponse, String> {
+    let root = resolve_notes_root(state, project_id)?;
+    let rel = sanitize_rel_path(raw_path, true)?;
+    let full = root.join(&rel);
+    let canonical = fs::canonicalize(&full)
+        .map_err(|_| format!("note '{}' not found in vault", rel.display()))?;
+    if !canonical.starts_with(&root) {
+        return Err("note path escapes vault root".into());
+    }
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let content = fs::read_to_string(&canonical).map_err(|e| format!("read note: {e}"))?;
+    let versions = sync_external_disk_change(&root, &rel_str, &content);
+    let latest = versions.last();
+    let updated_at = fs::metadata(&canonical)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from);
+
+    Ok(NoteFileResponse {
+        rel_path: rel_str,
+        abs_path: canonical.to_string_lossy().into_owned(),
+        root_dir: root.to_string_lossy().into_owned(),
+        content,
+        updated_at,
+        version_count: versions.len(),
+        latest_author_kind: latest.map(|v| v.author_kind.clone()),
+        latest_author_label: latest.map(|v| v.author_label.clone()),
+    })
+}
+
+pub fn write_note_with_meta(
+    state: &AppState,
+    req: &WriteNoteRequest,
+) -> Result<NoteFileResponse, String> {
+    let root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let rel = sanitize_rel_path(&req.path, true)?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let full = root.join(&rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create parent folder: {e}"))?;
+    }
+
+    // Preserve any prior external disk edit before applying this write
+    if full.is_file() {
+        if let Ok(prev_disk) = fs::read_to_string(&full) {
+            sync_external_disk_change(&root, &rel_str, &prev_disk);
+        }
+    }
+
+    fs::write(&full, &req.content).map_err(|e| format!("write note: {e}"))?;
+    let canonical = fs::canonicalize(&full).unwrap_or(full);
+
+    let author_kind = req.author_kind.as_deref().unwrap_or("user");
+    let author_label = req.author_label.as_deref().unwrap_or(if author_kind == "session" {
+        "Agent Session"
+    } else {
+        "You"
+    });
+    let versions = record_version(
+        &root,
+        &rel_str,
+        &req.content,
+        author_kind,
+        author_label,
+        req.session_id.clone(),
+        req.runtime.clone(),
+        req.summary.clone(),
+        author_kind == "user",
+    );
+    let latest = versions.last();
+    let updated_at = fs::metadata(&canonical)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from);
+
+    Ok(NoteFileResponse {
+        rel_path: rel_str,
+        abs_path: canonical.to_string_lossy().into_owned(),
+        root_dir: root.to_string_lossy().into_owned(),
+        content: req.content.clone(),
+        updated_at,
+        version_count: versions.len(),
+        latest_author_kind: latest.map(|v| v.author_kind.clone()),
+        latest_author_label: latest.map(|v| v.author_label.clone()),
+    })
+}
+
+pub fn write_note(
+    state: &AppState,
+    project_id: Option<&str>,
+    raw_path: &str,
+    content: &str,
+) -> Result<NoteFileResponse, String> {
+    write_note_with_meta(
+        state,
+        &WriteNoteRequest {
+            project_id: project_id.map(str::to_string),
+            path: raw_path.to_string(),
+            content: content.to_string(),
+            author_kind: Some("user".into()),
+            author_label: Some("You".into()),
+            session_id: None,
+            runtime: None,
+            summary: None,
+        },
+    )
+}
+
+/// Freeze a clean baseline checkpoint right before dispatching to a session and record
+/// session attribution so direct disk edits by that session are tracked automatically.
+pub fn checkpoint_for_session(
+    state: &AppState,
+    req: &NoteCheckpointRequest,
+) -> Result<NoteFileResponse, String> {
+    let current = read_note(state, req.project_id.as_deref(), &req.path)?;
+    let root = resolve_notes_root(state, req.project_id.as_deref())?;
+
+    // Ensure current content is frozen as an immutable pre-dispatch checkpoint
+    let versions = load_versions(&root, &current.rel_path);
+    let need_snapshot = versions
+        .last()
+        .map(|v| v.content != current.content || v.author_kind == "user")
+        .unwrap_or(true);
+    if need_snapshot {
+        record_version(
+            &root,
+            &current.rel_path,
+            &current.content,
+            "checkpoint",
+            "Before session update",
+            req.session_id.clone(),
+            req.runtime.clone(),
+            Some(format!("Dispatched to {}", req.session_name)),
+            false,
+        );
+    }
+
+    save_dispatch_hint(
+        &root,
+        &current.rel_path,
+        DispatchHint {
+            session_name: req.session_name.clone(),
+            session_id: req.session_id.clone(),
+            runtime: req.runtime.clone(),
+            dispatched_at: Utc::now(),
+        },
+    );
+
+    read_note(state, req.project_id.as_deref(), &current.rel_path)
+}
+
+pub fn get_note_history(
+    state: &AppState,
+    project_id: Option<&str>,
+    raw_path: &str,
+) -> Result<NoteHistoryResponse, String> {
+    // Sync any pending direct disk edits first
+    let file = read_note(state, project_id, raw_path)?;
+    let root = resolve_notes_root(state, project_id)?;
+    let stored = load_versions(&root, &file.rel_path);
+
+    let mut items = Vec::with_capacity(stored.len());
+    for (idx, v) in stored.iter().enumerate() {
+        let prev = if idx == 0 { "" } else { stored[idx - 1].content.as_str() };
+        let (diff_lines, added, removed) = compute_line_diff(prev, &v.content);
+        items.push(NoteVersionItem {
+            version_id: v.version_id.clone(),
+            rel_path: v.rel_path.clone(),
+            created_at: v.created_at,
+            author_kind: v.author_kind.clone(),
+            author_label: v.author_label.clone(),
+            session_id: v.session_id.clone(),
+            runtime: v.runtime.clone(),
+            summary: v.summary.clone(),
+            added_lines: added,
+            removed_lines: removed,
+            diff_lines,
+        });
+    }
+    items.reverse(); // Newest first
+
+    Ok(NoteHistoryResponse {
+        rel_path: file.rel_path,
+        versions: items,
+    })
+}
+
+pub fn restore_note_version(
+    state: &AppState,
+    req: &RestoreNoteRequest,
+) -> Result<NoteFileResponse, String> {
+    let root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let rel = sanitize_rel_path(&req.path, true)?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let stored = load_versions(&root, &rel_str);
+    let target = stored
+        .iter()
+        .find(|v| v.version_id == req.version_id)
+        .ok_or_else(|| format!("version '{}' not found", req.version_id))?
+        .clone();
+
+    let full = root.join(&rel);
+    fs::write(&full, &target.content).map_err(|e| format!("restore note: {e}"))?;
+    let canonical = fs::canonicalize(&full).unwrap_or(full);
+
+    let versions = record_version(
+        &root,
+        &rel_str,
+        &target.content,
+        "restore",
+        "Restored",
+        None,
+        None,
+        Some(format!("Restored snapshot ({})", target.author_label)),
+        false,
+    );
+    let latest = versions.last();
+    let updated_at = fs::metadata(&canonical)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from);
+
+    Ok(NoteFileResponse {
+        rel_path: rel_str,
+        abs_path: canonical.to_string_lossy().into_owned(),
+        root_dir: root.to_string_lossy().into_owned(),
+        content: target.content,
+        updated_at,
+        version_count: versions.len(),
+        latest_author_kind: latest.map(|v| v.author_kind.clone()),
+        latest_author_label: latest.map(|v| v.author_label.clone()),
+    })
+}
+
+pub fn undo_note(state: &AppState, req: &UndoNoteRequest) -> Result<NoteFileResponse, String> {
+    let current = read_note(state, req.project_id.as_deref(), &req.path)?;
+    let root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let stored = load_versions(&root, &current.rel_path);
+    // Find the most recent prior version whose content differs from current
+    let prev = stored
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|v| v.content != current.content)
+        .ok_or_else(|| "nothing to undo for this note".to_string())?;
+
+    restore_note_version(
+        state,
+        &RestoreNoteRequest {
+            project_id: req.project_id.clone(),
+            path: current.rel_path,
+            version_id: prev.version_id.clone(),
+        },
+    )
+}
+
+pub fn create_folder(
+    state: &AppState,
+    project_id: Option<&str>,
+    raw_path: &str,
+) -> Result<NoteTreeEntry, String> {
+    let root = resolve_notes_root(state, project_id)?;
+    let rel = sanitize_rel_path(raw_path, false)?;
+    let full = root.join(&rel);
+    fs::create_dir_all(&full).map_err(|e| format!("create folder: {e}"))?;
+    let canonical = fs::canonicalize(&full).unwrap_or(full);
+    let name = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(NoteTreeEntry {
+        name,
+        rel_path: rel.to_string_lossy().replace('\\', "/"),
+        abs_path: canonical.to_string_lossy().into_owned(),
+        kind: "folder".into(),
+        updated_at: Some(Utc::now()),
+    })
+}
+
+pub fn delete_entry(
+    state: &AppState,
+    project_id: Option<&str>,
+    raw_path: &str,
+) -> Result<(), String> {
+    let root = resolve_notes_root(state, project_id)?;
+    let rel = sanitize_rel_path(raw_path, false)?;
+    let full = root.join(&rel);
+    let canonical = fs::canonicalize(&full)
+        .map_err(|_| format!("entry '{}' not found", rel.display()))?;
+    if !canonical.starts_with(&root) || canonical == root {
+        return Err("cannot delete vault root or outside vault".into());
+    }
+    if canonical.is_dir() {
+        fs::remove_dir_all(&canonical).map_err(|e| format!("remove folder: {e}"))?;
+    } else {
+        fs::remove_file(&canonical).map_err(|e| format!("remove note: {e}"))?;
+    }
+    Ok(())
+}
+
+fn move_entry_in_root(
+    root: &Path,
+    from_raw: &str,
+    to_folder_raw: &str,
+) -> Result<NoteTreeEntry, String> {
+    let from_rel = sanitize_rel_path(from_raw, false)?;
+    let from_str = from_rel.to_string_lossy().replace('\\', "/");
+    let from_full = root.join(&from_rel);
+    let from_canon = fs::canonicalize(&from_full)
+        .map_err(|_| format!("entry '{}' not found", from_rel.display()))?;
+    if !from_canon.starts_with(root) || from_canon == root {
+        return Err("cannot move vault root or outside vault".into());
+    }
+
+    let basename = from_canon
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid source file name".to_string())?;
+
+    let trimmed_folder = to_folder_raw.trim().trim_matches('/');
+    let (dest_parent, dest_rel_str) = if trimmed_folder.is_empty() {
+        (root.to_path_buf(), basename.clone())
+    } else {
+        let folder_rel = sanitize_rel_path(trimmed_folder, false)?;
+        let folder_full = root.join(&folder_rel);
+        fs::create_dir_all(&folder_full)
+            .map_err(|e| format!("create destination folder: {e}"))?;
+        let folder_canon = fs::canonicalize(&folder_full).unwrap_or(folder_full);
+        if !folder_canon.starts_with(root) {
+            return Err("destination folder escapes notes vault".into());
+        }
+        let f_str = folder_rel.to_string_lossy().replace('\\', "/");
+        (folder_canon, format!("{f_str}/{basename}"))
+    };
+
+    if from_str == dest_rel_str {
+        let kind = if from_canon.is_dir() { "folder" } else { "file" };
+        let updated_at = fs::metadata(&from_canon)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        return Ok(NoteTreeEntry {
+            name: basename,
+            rel_path: dest_rel_str,
+            abs_path: from_canon.to_string_lossy().into_owned(),
+            kind: kind.into(),
+            updated_at,
+        });
+    }
+
+    let dest_full = dest_parent.join(&basename);
+    if from_canon.is_dir() && (dest_parent == from_canon || dest_parent.starts_with(&from_canon)) {
+        return Err("cannot move a folder into itself".into());
+    }
+    if dest_full.exists() {
+        return Err(format!(
+            "an item named '{}' already exists in destination folder",
+            basename
+        ));
+    }
+
+    // Collect nested files before moving a folder so their version histories migrate too
+    let mut nested_before: Vec<NoteTreeEntry> = Vec::new();
+    let is_dir = from_canon.is_dir();
+    if is_dir {
+        scan_notes_recursive(root, &from_canon, 0, &mut nested_before);
+    }
+
+    fs::rename(&from_canon, &dest_full).map_err(|e| format!("move entry: {e}"))?;
+    let dest_canon = fs::canonicalize(&dest_full).unwrap_or(dest_full);
+
+    // Migrate .history/*.jsonl files
+    if is_dir {
+        let old_prefix = format!("{from_str}/");
+        for item in nested_before {
+            if item.kind == "file" {
+                if let Some(suffix) = item.rel_path.strip_prefix(&old_prefix) {
+                    let new_rel = format!("{dest_rel_str}/{suffix}");
+                    let old_hist = history_file_for(root, &item.rel_path);
+                    if old_hist.is_file() {
+                        let new_hist = history_file_for(root, &new_rel);
+                        let _ = fs::rename(old_hist, new_hist);
+                    }
+                }
+            }
+        }
+    } else {
+        let old_hist = history_file_for(root, &from_str);
+        if old_hist.is_file() {
+            let new_hist = history_file_for(root, &dest_rel_str);
+            let _ = fs::rename(old_hist, new_hist);
+        }
+    }
+
+    let updated_at = fs::metadata(&dest_canon)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from);
+
+    Ok(NoteTreeEntry {
+        name: basename,
+        rel_path: dest_rel_str,
+        abs_path: dest_canon.to_string_lossy().into_owned(),
+        kind: if is_dir { "folder" } else { "file" }.into(),
+        updated_at,
+    })
+}
+
+pub fn move_entry(
+    state: &AppState,
+    req: &MoveNoteEntryRequest,
+) -> Result<NoteTreeEntry, String> {
+    let root = resolve_notes_root(state, req.project_id.as_deref())?;
+    move_entry_in_root(&root, &req.from_path, &req.to_folder)
+}
+
+/// Flip a Markdown checklist line matching `needle` (`- [ ]` <-> `- [x]`) directly on disk.
+pub fn check_note_item(
+    state: &AppState,
+    req: &CheckNoteItemRequest,
+) -> Result<NoteFileResponse, String> {
+    let current = read_note(state, req.project_id.as_deref(), &req.path)?;
+    let needle_lower = req.needle.trim().to_lowercase();
+    if needle_lower.is_empty() {
+        return Err("needle must not be empty".into());
+    }
+    let mut matched = false;
+    let updated_lines: Vec<String> = current
+        .content
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| {
+            if !matched && line.to_lowercase().contains(&needle_lower) {
+                if req.checked && line.contains("[ ]") {
+                    matched = true;
+                    return line.replacen("[ ]", "[x]", 1);
+                }
+                if !req.checked && (line.contains("[x]") || line.contains("[X]")) {
+                    matched = true;
+                    return line.replacen("[x]", "[ ]", 1).replacen("[X]", "[ ]", 1);
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+
+    if !matched {
+        return Err(format!(
+            "no matching checklist item containing '{}' found in {}",
+            req.needle, current.rel_path
+        ));
+    }
+
+    let is_session = req.session_id.is_some() || req.author_label.is_some();
+    write_note_with_meta(
+        state,
+        &WriteNoteRequest {
+            project_id: req.project_id.clone(),
+            path: current.rel_path,
+            content: updated_lines.join("\n"),
+            author_kind: Some(if is_session { "session" } else { "user" }.into()),
+            author_label: Some(
+                req.author_label
+                    .clone()
+                    .unwrap_or_else(|| if is_session { "Agent Session".into() } else { "You".into() }),
+            ),
+            session_id: req.session_id.clone(),
+            runtime: req.runtime.clone(),
+            summary: Some(format!(
+                "{}: {}",
+                if req.checked { "Checked" } else { "Unchecked" },
+                req.needle.trim()
+            )),
+        },
+    )
+}
+
+// ---- Google Keep Export & Visible Google Drive Sync ----
+
+#[derive(Debug, Default, Deserialize)]
+pub struct KeepExportQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeepChecklistItem {
+    pub text: String,
+    #[serde(rename = "isChecked")]
+    pub is_checked: bool,
+}
+
+fn parse_markdown_for_keep(rel_path: &str, content: &str) -> (String, String, Vec<KeepChecklistItem>) {
+    let mut title: Option<String> = None;
+    let mut body_lines: Vec<String> = Vec::new();
+    let mut checklist: Vec<KeepChecklistItem> = Vec::new();
+
+    for raw_line in content.replace("\r\n", "\n").lines() {
+        let trimmed = raw_line.trim();
+        if title.is_none() {
+            if let Some(h) = trimmed.strip_prefix("# ") {
+                let h_clean = h.trim();
+                if !h_clean.is_empty() {
+                    title = Some(h_clean.to_string());
+                    continue;
+                }
+            }
+        }
+        let check_unchecked = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "))
+            .or_else(|| (trimmed == "- [ ]" || trimmed == "* [ ]").then_some(""));
+        let check_checked = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| trimmed.strip_prefix("* [x] "))
+            .or_else(|| trimmed.strip_prefix("* [X] "))
+            .or_else(|| {
+                (trimmed == "- [x]" || trimmed == "- [X]" || trimmed == "* [x]" || trimmed == "* [X]")
+                    .then_some("")
+            });
+
+        if let Some(item_text) = check_unchecked {
+            checklist.push(KeepChecklistItem {
+                text: item_text.trim().to_string(),
+                is_checked: false,
+            });
+        } else if let Some(item_text) = check_checked {
+            checklist.push(KeepChecklistItem {
+                text: item_text.trim().to_string(),
+                is_checked: true,
+            });
+        } else {
+            body_lines.push(raw_line.to_string());
+        }
+    }
+
+    let final_title = title.unwrap_or_else(|| {
+        Path::new(rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rel_path)
+            .to_string()
+    });
+    let body = body_lines.join("\n").trim().to_string();
+    (final_title, body, checklist)
+}
+
+/// `GET /api/v1/notes/export/keep` — Export project Spec Notepad `.md` files in Google Keep-compatible
+/// JSON + Markdown bundle (titles, body, parsed `- [ ]`/`- [x]` checklists, timestamps).
+pub async fn api_export_notes_keep(
+    State(state): State<AppState>,
+    Query(q): Query<KeepExportQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pid = q
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_name = pid
+        .and_then(|id| state.store.get_project(id).ok())
+        .map(|p| p.name)
+        .unwrap_or_else(|| "Global".to_string());
+
+    let tree = list_notes(&state, pid).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+
+    let filter_path = q
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut keep_notes: Vec<Value> = Vec::new();
+    let mut markdown_sections: Vec<String> = Vec::new();
+
+    for entry in tree.entries {
+        if entry.kind != "file" {
+            continue;
+        }
+        if !entry.rel_path.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        if let Some(fp) = filter_path {
+            if entry.rel_path != fp && entry.name != fp {
+                continue;
+            }
+        }
+        let Ok(file) = read_note(&state, pid, &entry.rel_path) else {
+            continue;
+        };
+        let (title, body, checklist) = parse_markdown_for_keep(&file.rel_path, &file.content);
+        let ts_usec = file
+            .updated_at
+            .unwrap_or_else(Utc::now)
+            .timestamp_micros();
+
+        let mut labels = vec![json!({ "name": "Auto-Entity" })];
+        if !project_name.is_empty() {
+            labels.push(json!({ "name": project_name }));
+        }
+
+        keep_notes.push(json!({
+            "title": title,
+            "textContent": body,
+            "listContent": checklist,
+            "isTrashed": false,
+            "isPinned": false,
+            "isArchived": false,
+            "color": "DEFAULT",
+            "labels": labels,
+            "userEditedTimestampUsec": ts_usec,
+            "createdTimestampUsec": ts_usec,
+            "rel_path": file.rel_path,
+            "updated_at": file.updated_at,
+            "markdown": file.content,
+        }));
+
+        markdown_sections.push(format!("<!-- {} -->\n{}", file.rel_path, file.content));
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "format": "google_keep_bundle_v1",
+        "exported_at": Utc::now(),
+        "project_id": pid,
+        "project_name": project_name,
+        "note_count": keep_notes.len(),
+        "notes": keep_notes,
+        "combined_markdown": markdown_sections.join("\n\n---\n\n"),
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SyncNotesGoogleDriveRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// `"both"` (default) | `"push"` | `"pull"`
+    #[serde(default)]
+    pub direction: Option<String>,
+    /// Optional explicit folder name override under `Auto-Entity Notes/` (defaults to project name).
+    #[serde(default)]
+    pub folder_name: Option<String>,
+}
+
+fn drive_encode_rel_path(rel_path: &str) -> String {
+    rel_path.replace('/', "__")
+}
+
+fn drive_decode_rel_path(name: &str) -> String {
+    name.replace("__", "/")
+}
+
+fn drive_query_escape(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn url_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn is_drive_scope_error(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::FORBIDDEN
+        && (body.contains("insufficientPermissions")
+            || body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+            || body.contains("Insufficient Permission")
+            || body.contains("scope"))
+}
+
+async fn drive_find_or_create_folder(
+    client: &reqwest::Client,
+    token: &str,
+    folder_name: &str,
+    parent_id: Option<&str>,
+) -> Result<String, (reqwest::StatusCode, String)> {
+    let escaped = drive_query_escape(folder_name);
+    let q = if let Some(pid) = parent_id {
+        format!(
+            "mimeType='application/vnd.google-apps.folder' and name='{escaped}' and '{pid}' in parents and trashed=false"
+        )
+    } else {
+        format!(
+            "mimeType='application/vnd.google-apps.folder' and name='{escaped}' and 'root' in parents and trashed=false"
+        )
+    };
+    let list_url = format!(
+        "https://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name)&pageSize=5",
+        url_encode_query_component(&q)
+    );
+    let resp = client
+        .get(&list_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err((status, text));
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+        if let Some(id) = val
+            .get("files")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            return Ok(id.to_string());
+        }
+    }
+
+    let mut meta = json!({
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+    });
+    if let Some(pid) = parent_id {
+        meta["parents"] = json!([pid]);
+    }
+    let create_resp = client
+        .post("https://www.googleapis.com/drive/v3/files?fields=id")
+        .bearer_auth(token)
+        .json(&meta)
+        .send()
+        .await
+        .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let c_status = create_resp.status();
+    let c_text = create_resp.text().await.unwrap_or_default();
+    if !c_status.is_success() {
+        return Err((c_status, c_text));
+    }
+    serde_json::from_str::<Value>(&c_text)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+        .ok_or_else(|| {
+            (
+                reqwest::StatusCode::BAD_GATEWAY,
+                "Google Drive did not return a folder id".to_string(),
+            )
+        })
+}
+
+/// `POST /api/v1/notes/sync/google-drive` — Sync project `.md` spec notepads to/from visible
+/// Google Drive folder `Auto-Entity Notes/<project>` (gracefully hinting re-auth if `drive.file`
+/// scope is not granted yet while preserving `appDataFolder` backup sync).
+pub async fn api_sync_notes_google_drive(
+    State(state): State<AppState>,
+    Json(req): Json<SyncNotesGoogleDriveRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pid = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_name = req
+        .folder_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            pid.and_then(|id| state.store.get_project(id).ok())
+                .map(|p| p.name)
+        })
+        .unwrap_or_else(|| "Global".to_string());
+
+    let direction = req
+        .direction
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "both".to_string());
+    let do_push = direction == "both" || direction == "push";
+    let do_pull = direction == "both" || direction == "pull";
+    if !do_push && !do_pull {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "direction must be 'both', 'push', or 'pull'" })),
+        ));
+    }
+
+    let Some(mut token) = crate::account_sync::load_fresh_google_drive_token(&state, false).await
+    else {
+        return Ok(Json(json!({
+            "ok": false,
+            "needs_reauth": true,
+            "required_scope": "https://www.googleapis.com/auth/drive.file",
+            "error": "No Google OAuth token found. Sign in with Google in Settings -> Account Sync (with drive.file permission) to sync notes to Google Drive.",
+        })));
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("http client: {e}") })),
+            )
+        })?;
+
+    // Ensure root folder "Auto-Entity Notes", retrying once with a refreshed token on 401.
+    let root_folder_res =
+        match drive_find_or_create_folder(&client, &token, "Auto-Entity Notes", None).await {
+            Err((reqwest::StatusCode::UNAUTHORIZED, _)) => {
+                if let Some(refreshed) =
+                    crate::account_sync::load_fresh_google_drive_token(&state, true).await
+                {
+                    token = refreshed;
+                    drive_find_or_create_folder(&client, &token, "Auto-Entity Notes", None).await
+                } else {
+                    Err((
+                        reqwest::StatusCode::UNAUTHORIZED,
+                        "Google OAuth token expired and could not be refreshed".to_string(),
+                    ))
+                }
+            }
+            other => other,
+        };
+
+    let root_folder_id = match root_folder_res {
+        Ok(fid) => fid,
+        Err((status, body)) if is_drive_scope_error(status, &body) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "needs_reauth": true,
+                "required_scope": "https://www.googleapis.com/auth/drive.file",
+                "error": "Your connected Google token does not include the visible Google Drive (`drive.file`) scope yet. Re-authorize Google in Settings -> Account Sync to enable visible `Auto-Entity Notes/` sync (your hidden appDataFolder backup sync remains intact).",
+                "detail": body,
+            })));
+        }
+        Err((status, body)) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "needs_reauth": status == reqwest::StatusCode::UNAUTHORIZED,
+                "error": format!("Google Drive folder lookup failed (HTTP {}): {}", status.as_u16(), body.trim()),
+            })));
+        }
+    };
+
+    let project_folder_id = match drive_find_or_create_folder(
+        &client,
+        &token,
+        &project_name,
+        Some(&root_folder_id),
+    )
+    .await
+    {
+        Ok(fid) => fid,
+        Err((status, body)) if is_drive_scope_error(status, &body) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "needs_reauth": true,
+                "required_scope": "https://www.googleapis.com/auth/drive.file",
+                "error": "Google Drive denied creating the project notes folder due to missing `drive.file` scope. Re-authorize Google in Settings -> Account Sync.",
+                "detail": body,
+            })));
+        }
+        Err((status, body)) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "error": format!("Google Drive project folder failed (HTTP {}): {}", status.as_u16(), body.trim()),
+            })));
+        }
+    };
+
+    // List remote `.md` files in `Auto-Entity Notes/<project_name>`.
+    let list_q = format!("'{project_folder_id}' in parents and trashed=false");
+    let list_url = format!(
+        "https://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name,modifiedTime,webViewLink)&pageSize=200",
+        url_encode_query_component(&list_q)
+    );
+    let list_resp = client
+        .get(&list_url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("list Google Drive notes: {e}") })),
+            )
+        })?;
+    let list_val: Value = list_resp.json().await.unwrap_or_else(|_| json!({}));
+    let mut remote_files: BTreeMap<String, (String, Option<DateTime<Utc>>, Option<String>)> =
+        BTreeMap::new();
+    if let Some(arr) = list_val.get("files").and_then(|v| v.as_array()) {
+        for f in arr {
+            if let (Some(fid), Some(name)) = (
+                f.get("id").and_then(|v| v.as_str()),
+                f.get("name").and_then(|v| v.as_str()),
+            ) {
+                if name.to_ascii_lowercase().ends_with(".md") {
+                    let mtime = f
+                        .get("modifiedTime")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc));
+                    let link = f
+                        .get("webViewLink")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    remote_files.insert(name.to_string(), (fid.to_string(), mtime, link));
+                }
+            }
+        }
+    }
+
+    let local_tree = list_notes(&state, pid).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let mut local_map: BTreeMap<String, NoteFileResponse> = BTreeMap::new();
+    for entry in local_tree.entries {
+        if entry.kind == "file" && entry.rel_path.to_ascii_lowercase().ends_with(".md") {
+            if let Ok(note) = read_note(&state, pid, &entry.rel_path) {
+                let drive_name = drive_encode_rel_path(&note.rel_path);
+                local_map.insert(drive_name, note);
+            }
+        }
+    }
+
+    let mut pushed: Vec<String> = Vec::new();
+    let mut pulled: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    if do_push {
+        for (drive_name, note) in &local_map {
+            let remote = remote_files.get(drive_name);
+            let should_push = match remote {
+                None => true,
+                Some((_, Some(r_mtime), _)) => {
+                    if direction == "push" {
+                        true
+                    } else {
+                        note.updated_at
+                            .map(|l_mtime| l_mtime > *r_mtime + chrono::Duration::seconds(2))
+                            .unwrap_or(false)
+                    }
+                }
+                Some((_, None, _)) => true,
+            };
+            if !should_push {
+                continue;
+            }
+            if let Some((fid, _, _)) = remote {
+                let url = format!(
+                    "https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media"
+                );
+                match client
+                    .patch(&url)
+                    .bearer_auth(&token)
+                    .header("Content-Type", "text/markdown; charset=UTF-8")
+                    .body(note.content.clone())
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => pushed.push(note.rel_path.clone()),
+                    Ok(r) => errors.push(format!(
+                        "push '{}' failed (HTTP {})",
+                        note.rel_path,
+                        r.status().as_u16()
+                    )),
+                    Err(e) => errors.push(format!("push '{}' failed: {e}", note.rel_path)),
+                }
+            } else {
+                let boundary = "ae_notes_drive_boundary_91c3";
+                let meta_json = json!({
+                    "name": drive_name,
+                    "parents": [project_folder_id],
+                    "mimeType": "text/markdown",
+                })
+                .to_string();
+                let multipart_body = format!(
+                    "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta_json}\r\n--{boundary}\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n{}\r\n--{boundary}--",
+                    note.content
+                );
+                match client
+                    .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink")
+                    .bearer_auth(&token)
+                    .header(
+                        "Content-Type",
+                        format!("multipart/related; boundary={boundary}"),
+                    )
+                    .body(multipart_body)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => pushed.push(note.rel_path.clone()),
+                    Ok(r) => errors.push(format!(
+                        "create '{}' failed (HTTP {})",
+                        note.rel_path,
+                        r.status().as_u16()
+                    )),
+                    Err(e) => errors.push(format!("create '{}' failed: {e}", note.rel_path)),
+                }
+            }
+        }
+    }
+
+    if do_pull {
+        for (drive_name, (fid, r_mtime, _)) in &remote_files {
+            let local = local_map.get(drive_name);
+            let should_pull = match local {
+                None => true,
+                Some(note) => {
+                    if direction == "pull" {
+                        true
+                    } else {
+                        match (r_mtime, note.updated_at) {
+                            (Some(rt), Some(lt)) => *rt > lt + chrono::Duration::seconds(2),
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                    }
+                }
+            };
+            if !should_pull {
+                if !pushed.iter().any(|p| drive_encode_rel_path(p) == *drive_name) {
+                    skipped.push(drive_decode_rel_path(drive_name));
+                }
+                continue;
+            }
+            let dl_url = format!("https://www.googleapis.com/drive/v3/files/{fid}?alt=media");
+            match client.get(&dl_url).bearer_auth(&token).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(content) = r.text().await {
+                        let rel = drive_decode_rel_path(drive_name);
+                        match write_note_with_meta(
+                            &state,
+                            &WriteNoteRequest {
+                                project_id: pid.map(String::from),
+                                path: rel.clone(),
+                                content,
+                                author_kind: Some("external".into()),
+                                author_label: Some("Google Drive".into()),
+                                session_id: None,
+                                runtime: None,
+                                summary: Some("Synced from Google Drive".into()),
+                            },
+                        ) {
+                            Ok(saved) => pulled.push(saved.rel_path),
+                            Err(e) => errors.push(format!("write pulled '{rel}': {e}")),
+                        }
+                    }
+                }
+                Ok(r) => errors.push(format!(
+                    "download '{}' failed (HTTP {})",
+                    drive_name,
+                    r.status().as_u16()
+                )),
+                Err(e) => errors.push(format!("download '{}' failed: {e}", drive_name)),
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": errors.is_empty(),
+        "project_id": pid,
+        "project_name": project_name,
+        "direction": direction,
+        "folder_path": format!("Auto-Entity Notes/{project_name}"),
+        "folder_id": project_folder_id,
+        "folder_url": format!("https://drive.google.com/drive/folders/{project_folder_id}"),
+        "pushed": pushed,
+        "pulled": pulled,
+        "skipped": skipped,
+        "errors": errors,
+        "synced_at": Utc::now(),
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_clean_line_diff_for_checkbox_flip() {
+        let old = "# Spec\n- [ ] test\n- [ ] deploy";
+        let new = "# Spec\n- [x] test\n- [ ] deploy";
+        let (diff, added, removed) = compute_line_diff(old, new);
+        assert_eq!(added, 1);
+        assert_eq!(removed, 1);
+        assert!(diff.iter().any(|l| l.kind == "del" && l.text == "- [ ] test"));
+        assert!(diff.iter().any(|l| l.kind == "add" && l.text == "- [x] test"));
+        assert_eq!(summarize_change(&diff, added, removed), "Checked: test");
+    }
+
+    #[test]
+    fn preserves_board_json_paths_without_appending_md() {
+        assert_eq!(
+            sanitize_rel_path("architecture.board.json", true).unwrap(),
+            PathBuf::from("architecture.board.json")
+        );
+        assert_eq!(
+            sanitize_rel_path("design/flow.BOARD.JSON", true).unwrap(),
+            PathBuf::from("design/flow.BOARD.JSON")
+        );
+        assert_eq!(
+            sanitize_rel_path("notes/spec", true).unwrap(),
+            PathBuf::from("notes/spec.md")
+        );
+        assert_eq!(
+            sanitize_rel_path("notes/spec.md", true).unwrap(),
+            PathBuf::from("notes/spec.md")
+        );
+    }
+
+    #[test]
+    fn scan_notes_recursive_includes_board_json_and_md_files() {
+        let tmp = std::env::temp_dir().join(format!("ae_notes_board_test_{}", Uuid::now_v7()));
+        fs::create_dir_all(tmp.join("flows")).unwrap();
+        fs::write(tmp.join("Scratchpad.md"), "# hi").unwrap();
+        fs::write(tmp.join("system.board.json"), r#"{"version":1,"nodes":[]}"#).unwrap();
+        fs::write(tmp.join("flows/auth.board.json"), r#"{"version":1,"nodes":[]}"#).unwrap();
+        fs::write(tmp.join("ignored.json"), "{}").unwrap();
+
+        let mut entries = Vec::new();
+        scan_notes_recursive(&tmp, &tmp, 0, &mut entries);
+        let rels: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(rels.contains(&"Scratchpad.md"));
+        assert!(rels.contains(&"system.board.json"));
+        assert!(rels.contains(&"flows/auth.board.json"));
+        assert!(!rels.contains(&"ignored.json"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn moves_note_and_folder_safely_within_vault() {
+        let tmp = std::env::temp_dir().join(format!("ae_notes_move_test_{}", Uuid::now_v7()));
+        fs::create_dir_all(tmp.join("specs")).unwrap();
+        fs::create_dir_all(tmp.join("archive")).unwrap();
+        fs::write(tmp.join("Scratchpad.md"), "# hello").unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let moved = move_entry_in_root(&root, "Scratchpad.md", "specs").unwrap();
+        assert_eq!(moved.rel_path, "specs/Scratchpad.md");
+        assert!(root.join("specs/Scratchpad.md").is_file());
+        assert!(!root.join("Scratchpad.md").exists());
+
+        // Prevent moving a folder into itself
+        assert!(move_entry_in_root(&root, "specs", "specs").is_err());
+
+        // Move folder into archive
+        let moved_dir = move_entry_in_root(&root, "specs", "archive").unwrap();
+        assert_eq!(moved_dir.rel_path, "archive/specs");
+        assert!(root.join("archive/specs/Scratchpad.md").is_file());
+
+        // Move note back to vault root
+        let back = move_entry_in_root(&root, "archive/specs/Scratchpad.md", "").unwrap();
+        assert_eq!(back.rel_path, "Scratchpad.md");
+        assert!(root.join("Scratchpad.md").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

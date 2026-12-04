@@ -1,0 +1,864 @@
+mod outbox;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ae_protocol::{
+    AgentRuntime, CommandAction, CreateProjectRequest, CreateTaskRequest, DecideApprovalRequest,
+    GitFetchRequest, GitPullRequest, GitPushRequest, ProjectGitMode, ProjectGitSetup,
+    PromptAgentRequest, RecordUsageRequest, SetProviderCredentialsRequest, SpawnAgentRequest,
+    StartProviderLoginRequest, SyncRequest, SyncResponse, TaskPriority, UpdateUsageConfigRequest,
+};
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+
+use crate::outbox::LocalOutbox;
+
+const CLI_LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AE_GIT_SHA"),
+    " ",
+    env!("AE_GIT_BRANCH"),
+    " ",
+    env!("AE_BUILD_PROFILE"),
+    " ",
+    env!("AE_TARGET_TRIPLE"),
+    " built ",
+    env!("AE_BUILD_TIME"),
+    ")"
+);
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ae",
+    about = "auto-entity Offline-Resilient Operator CLI",
+    version = env!("CARGO_PKG_VERSION"),
+    long_version = CLI_LONG_VERSION
+)]
+struct Cli {
+    /// Core daemon base URL.
+    #[arg(long, env = "AE_SERVER_URL", default_value = "http://127.0.0.1:8420")]
+    server: String,
+
+    /// Client identifier for durable sync outbox.
+    #[arg(long, env = "AE_CLIENT_ID", default_value = "ae-cli")]
+    client_id: String,
+
+    /// Path to local SQLite offline outbox database.
+    #[arg(long, env = "AE_OUTBOX_DB", default_value = ".ae-cli-outbox.db")]
+    outbox_db: PathBuf,
+
+    /// Queue the command in the local outbox without contacting the server yet (offline mode).
+    #[arg(long)]
+    offline: bool,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Print CLI and connected daemon version / build metadata.
+    Version,
+    /// Check for updates, change release channel, apply updates, roll back, or restart daemon.
+    Update {
+        /// Force a fresh update check (default if no action flag is given).
+        #[arg(long)]
+        check: bool,
+        /// Download/pull and install or rebuild the latest update.
+        #[arg(long)]
+        apply: bool,
+        /// Also rebuild the sibling dashboard when applying a git source update.
+        #[arg(long)]
+        rebuild_dashboard: bool,
+        /// Automatically restart ae-daemon after applying an update.
+        #[arg(long)]
+        auto_restart: bool,
+        /// Restore the previous ae-daemon backup binary.
+        #[arg(long)]
+        rollback: bool,
+        /// Gracefully restart ae-daemon.
+        #[arg(long)]
+        restart: bool,
+        /// Change update channel (`stable`, `beta`, `nightly`, or `git`).
+        #[arg(long)]
+        channel: Option<String>,
+        /// Set or clear a custom self-hosted release manifest URL.
+        #[arg(long)]
+        manifest_url: Option<String>,
+    },
+    /// Fetch dashboard overview (infra + entities + pending approvals).
+    Status,
+    /// Flush queued offline commands and pull missed events via durable `/api/v1/sync`.
+    Sync,
+    /// Create a project (e.g., "Contract A", "Side Project Game B"), optionally hooked up to Git.
+    ProjectCreate {
+        name: String,
+        #[arg(long, default_value = "")]
+        category: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        workspace_seed: Option<String>,
+        /// Optional Git bootstrap mode: `clone`, `create_remote`, or `init_local`.
+        #[arg(long)]
+        git_mode: Option<String>,
+        /// Remote Git URL (for `--git-mode clone` or `init_local`).
+        #[arg(long)]
+        git_remote: Option<String>,
+        /// Connected GitHub/GitLab integration ID (e.g. `int_github`, `int_gitlab`).
+        #[arg(long)]
+        git_integration: Option<String>,
+        /// Remote repository name for `--git-mode create_remote` (defaults to slug of project name).
+        #[arg(long)]
+        git_repo_name: Option<String>,
+        /// Make newly created remote repository public instead of private.
+        #[arg(long)]
+        git_public: bool,
+        /// Default branch name (default: `main`).
+        #[arg(long)]
+        git_branch: Option<String>,
+    },
+    /// Inspect Git status for a project workspace.
+    ProjectGitStatus { project_id: String },
+    /// Fetch remote refs for a project using isolated GitHub/GitLab credentials.
+    ProjectGitFetch {
+        project_id: String,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Pull latest commits for a project using isolated GitHub/GitLab credentials.
+    ProjectGitPull {
+        project_id: String,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        rebase: bool,
+    },
+    /// Push commits for a project using isolated GitHub/GitLab credentials.
+    ProjectGitPush {
+        project_id: String,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Add a todo/task item under a project.
+    TaskCreate {
+        project_id: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        assignee: Option<String>,
+    },
+    /// Spawn an AI agent shell (`agy`, `claude`, `codex`, or custom) inside a `lock-ai` sandbox.
+    AgentSpawn {
+        name: String,
+        #[arg(long, default_value = "agy")]
+        runtime: String,
+        #[arg(long, default_value = "worker")]
+        role: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        host_id: Option<String>,
+        #[arg(long)]
+        sandbox_id: Option<String>,
+        #[arg(long)]
+        integration_id: Option<String>,
+    },
+    /// Send a prompt to an agent entity (durable & deduplicated).
+    AgentPrompt { agent_id: String, prompt: String },
+    /// List configured AI & Git provider integrations (Anthropic, Gemini/AGY, OpenAI, GitHub, GitLab, custom).
+    Integrations,
+    /// Start an isolated interactive login flow (e.g., `claude auth login`, `gh auth login`, `glab auth login`).
+    IntegrationLogin {
+        /// Integration ID (e.g. `int_anthropic`, `int_gemini`, `int_openai`, `int_github`, `int_gitlab`).
+        integration_id: String,
+        /// Optional provider login mode (`claudeai`, `console`, `sso`, `device_auth`, `browser`, `web`, `https`, `ssh`).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Optional email hint for the login flow.
+        #[arg(long)]
+        email: Option<String>,
+        /// Optional hostname for GitHub Enterprise / self-hosted GitLab.
+        #[arg(long)]
+        hostname: Option<String>,
+    },
+    /// Store an explicit API key or Personal Access Token into an integration's isolated credential vault.
+    IntegrationSetKey {
+        integration_id: String,
+        secret: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional hostname for GitHub Enterprise / self-hosted GitLab.
+        #[arg(long)]
+        hostname: Option<String>,
+        /// Optional Git commit author name (`user.name`).
+        #[arg(long)]
+        git_name: Option<String>,
+        /// Optional Git commit author email (`user.email`).
+        #[arg(long)]
+        git_email: Option<String>,
+    },
+    /// List remote repositories accessible via a connected GitHub or GitLab integration.
+    IntegrationRepos { integration_id: String },
+    /// Show subscription session limits remaining & unified multi-provider API spend bar.
+    Usage,
+    /// Set the monthly API spend budget (in USD) for the unified API cost bar.
+    UsageBudget { budget_usd: f64 },
+    /// Record token/cost usage for an integration.
+    UsageRecord {
+        integration_id: String,
+        #[arg(long, default_value_t = 0)]
+        input_tokens: u64,
+        #[arg(long, default_value_t = 0)]
+        output_tokens: u64,
+        #[arg(long)]
+        cost_usd: Option<f64>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Verify isolated provider credentials without touching host user login state.
+    IntegrationVerify { integration_id: String },
+    /// Log out of an integration and wipe its isolated credentials.
+    IntegrationLogout { integration_id: String },
+    /// List pending approvals/reviews (invoices, lock-ai permission requests).
+    Approvals,
+    /// Approve or deny a pending review/approval item.
+    Approve {
+        approval_id: String,
+        #[arg(long)]
+        deny: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List infra & UPS telemetry snapshots.
+    Infra,
+    /// List sessions via the Clawtree alternative view.
+    ClawtreeSessions,
+    /// Send a message via the Clawtree alternative view.
+    ClawtreeSend { to: String, message: String },
+}
+
+#[derive(Debug, Clone)]
+struct ClientOpts {
+    server: String,
+    client_id: String,
+    outbox_db: PathBuf,
+    offline: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let Cli {
+        server,
+        client_id,
+        outbox_db,
+        offline,
+        cmd,
+    } = Cli::parse();
+    let opts = ClientOpts {
+        server,
+        client_id,
+        outbox_db,
+        offline,
+    };
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let outbox = LocalOutbox::open(&opts.outbox_db)?;
+
+    match cmd {
+        Cmd::Version => {
+            let cli_info = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "git_sha": env!("AE_GIT_SHA"),
+                "git_branch": env!("AE_GIT_BRANCH"),
+                "build_profile": env!("AE_BUILD_PROFILE"),
+                "target": env!("AE_TARGET_TRIPLE"),
+                "build_time": env!("AE_BUILD_TIME"),
+            });
+            let url = format!("{}/api/v1/system/version", opts.server.trim_end_matches('/'));
+            let daemon_info = match http.get(&url).send().await {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                _ => None,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "cli": cli_info,
+                    "daemon": daemon_info
+                        .as_ref()
+                        .and_then(|v| v.get("version_info"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({ "reachable": false })),
+                }))?
+            );
+        }
+        Cmd::Update {
+            check,
+            apply,
+            rebuild_dashboard,
+            auto_restart,
+            rollback,
+            restart,
+            channel,
+            manifest_url,
+        } => {
+            let base = opts.server.trim_end_matches('/');
+            if channel.is_some() || manifest_url.is_some() {
+                let mut patch = serde_json::Map::new();
+                if let Some(ch) = channel {
+                    patch.insert("channel".into(), Value::String(ch));
+                }
+                if let Some(mu) = manifest_url {
+                    patch.insert("custom_manifest_url".into(), Value::String(mu));
+                }
+                let v: Value = http
+                    .put(format!("{base}/api/v1/system/update/config"))
+                    .json(&Value::Object(patch))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                if !check && !apply && !rollback && !restart {
+                    return Ok(());
+                }
+            }
+            if rollback {
+                let v: Value = http
+                    .post(format!("{base}/api/v1/system/update/rollback"))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            if restart && !apply {
+                let v: Value = http
+                    .post(format!("{base}/api/v1/system/restart"))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            if apply {
+                let v: Value = http
+                    .post(format!("{base}/api/v1/system/update/apply"))
+                    .json(&serde_json::json!({
+                        "rebuild_dashboard": rebuild_dashboard,
+                        "auto_restart": auto_restart || restart,
+                    }))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            // Default / --check
+            let v: Value = http
+                .post(format!("{base}/api/v1/system/update/check"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Status => {
+            let url = format!("{}/api/v1/dashboard/overview", opts.server.trim_end_matches('/'));
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Sync => {
+            flush_and_sync(&http, &opts.server, &opts.client_id, &outbox).await?;
+        }
+        Cmd::ProjectCreate {
+            name,
+            category,
+            description,
+            workspace_seed,
+            git_mode,
+            git_remote,
+            git_integration,
+            git_repo_name,
+            git_public,
+            git_branch,
+        } => {
+            let git = match git_mode.as_deref() {
+                Some("clone") => Some(ProjectGitSetup {
+                    mode: ProjectGitMode::Clone,
+                    integration_id: git_integration,
+                    remote_url: git_remote,
+                    additional_remote_urls: Vec::new(),
+                    repo_name: None,
+                    namespace: None,
+                    private: !git_public,
+                    default_branch: git_branch,
+                    local_path: workspace_seed.clone(),
+                    create_readme: false,
+                    push_initial_commit: false,
+                }),
+                Some("create_remote") => Some(ProjectGitSetup {
+                    mode: ProjectGitMode::CreateRemote,
+                    integration_id: git_integration,
+                    remote_url: None,
+                    additional_remote_urls: Vec::new(),
+                    repo_name: git_repo_name,
+                    namespace: None,
+                    private: !git_public,
+                    default_branch: git_branch,
+                    local_path: workspace_seed.clone(),
+                    create_readme: true,
+                    push_initial_commit: true,
+                }),
+                Some("init_local") => Some(ProjectGitSetup {
+                    mode: ProjectGitMode::InitLocal,
+                    integration_id: git_integration,
+                    remote_url: git_remote,
+                    additional_remote_urls: Vec::new(),
+                    repo_name: None,
+                    namespace: None,
+                    private: !git_public,
+                    default_branch: git_branch,
+                    local_path: workspace_seed.clone(),
+                    create_readme: true,
+                    push_initial_commit: false,
+                }),
+                Some(other) => anyhow::bail!(
+                    "unknown --git-mode '{other}'; expected clone, create_remote, or init_local"
+                ),
+                None => None,
+            };
+            enqueue_or_sync(
+                &http,
+                &opts,
+                &outbox,
+                CommandAction::CreateProject(CreateProjectRequest {
+                    name,
+                    description,
+                    category,
+                    workspace_seed,
+                    default_host_id: None,
+                    allowed_capabilities: Vec::new(),
+                    resources: Vec::new(),
+                    metadata: Default::default(),
+                    git,
+                }),
+            )
+            .await?;
+        }
+        Cmd::ProjectGitStatus { project_id } => {
+            let url = format!(
+                "{}/api/v1/projects/{project_id}/git/status",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::ProjectGitFetch { project_id, remote } => {
+            let url = format!(
+                "{}/api/v1/projects/{project_id}/git/fetch",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http
+                .post(&url)
+                .json(&GitFetchRequest {
+                    remote,
+                    prune: true,
+                    integration_id: None,
+                    resource_id: None,
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::ProjectGitPull {
+            project_id,
+            remote,
+            branch,
+            rebase,
+        } => {
+            let url = format!(
+                "{}/api/v1/projects/{project_id}/git/pull",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http
+                .post(&url)
+                .json(&GitPullRequest {
+                    remote,
+                    branch,
+                    rebase,
+                    integration_id: None,
+                    resource_id: None,
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::ProjectGitPush {
+            project_id,
+            remote,
+            branch,
+        } => {
+            let url = format!(
+                "{}/api/v1/projects/{project_id}/git/push",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http
+                .post(&url)
+                .json(&GitPushRequest {
+                    remote,
+                    branch,
+                    set_upstream: true,
+                    force_with_lease: false,
+                    integration_id: None,
+                    resource_id: None,
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::TaskCreate {
+            project_id,
+            title,
+            description,
+            assignee,
+        } => {
+            enqueue_or_sync(
+                &http,
+                &opts,
+                &outbox,
+                CommandAction::CreateTask(CreateTaskRequest {
+                    project_id,
+                    title,
+                    description,
+                    priority: TaskPriority::Normal,
+                    assignee_entity_id: assignee,
+                    tags: Vec::new(),
+                    due_at: None,
+                }),
+            )
+            .await?;
+        }
+        Cmd::AgentSpawn {
+            name,
+            runtime,
+            role,
+            project_id,
+            host_id,
+            sandbox_id,
+            integration_id,
+        } => {
+            let rt = match runtime.to_lowercase().as_str() {
+                "agy" => AgentRuntime::Agy,
+                "claude" => AgentRuntime::Claude,
+                "codex" => AgentRuntime::Codex,
+                other => AgentRuntime::Custom(other.to_string()),
+            };
+            enqueue_or_sync(
+                &http,
+                &opts,
+                &outbox,
+                CommandAction::SpawnAgent(SpawnAgentRequest {
+                    name,
+                    runtime: rt,
+                    role,
+                    host_id,
+                    infra_id: None,
+                    sandbox_id,
+                    project_id,
+                    integration_id,
+                    workspace_seed: None,
+                    initial_prompt: None,
+                    yolo: false,
+                    permission_mode: None,
+                    execution_target: Default::default(),
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                }),
+            )
+            .await?;
+        }
+        Cmd::AgentPrompt { agent_id, prompt } => {
+            enqueue_or_sync(
+                &http,
+                &opts,
+                &outbox,
+                CommandAction::PromptAgent {
+                    agent_id,
+                    request: PromptAgentRequest {
+                        prompt,
+                        source: Some(opts.client_id.clone()),
+                        metadata: Default::default(),
+                    },
+                },
+            )
+            .await?;
+        }
+        Cmd::Integrations => {
+            let url = format!("{}/api/v1/integrations", opts.server.trim_end_matches('/'));
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::IntegrationLogin {
+            integration_id,
+            mode,
+            email,
+            hostname,
+        } => {
+            let url = format!(
+                "{}/api/v1/integrations/{integration_id}/login",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http
+                .post(&url)
+                .json(&StartProviderLoginRequest {
+                    mode,
+                    email,
+                    hostname,
+                    remote_client: false,
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::IntegrationSetKey {
+            integration_id,
+            secret,
+            label,
+            model,
+            hostname,
+            git_name,
+            git_email,
+        } => {
+            let url = format!(
+                "{}/api/v1/integrations/{integration_id}/credentials",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http
+                .post(&url)
+                .json(&SetProviderCredentialsRequest {
+                    secret,
+                    external_secret_ref: None,
+                    account_label: label,
+                    default_model: model,
+                    hostname,
+                    git_user_name: git_name,
+                    git_user_email: git_email,
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::IntegrationRepos { integration_id } => {
+            let url = format!(
+                "{}/api/v1/integrations/{integration_id}/repos",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Usage => {
+            let url = format!("{}/api/v1/usage/summary", opts.server.trim_end_matches('/'));
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::UsageBudget { budget_usd } => {
+            let url = format!("{}/api/v1/usage/config", opts.server.trim_end_matches('/'));
+            let v: Value = http
+                .put(&url)
+                .json(&UpdateUsageConfigRequest {
+                    monthly_api_budget_usd: Some(budget_usd),
+                    ..Default::default()
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::UsageRecord {
+            integration_id,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            model,
+        } => {
+            let url = format!("{}/api/v1/usage/record", opts.server.trim_end_matches('/'));
+            let v: Value = http
+                .post(&url)
+                .json(&RecordUsageRequest {
+                    integration_id,
+                    agent_id: None,
+                    project_id: None,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cost_usd,
+                    source: Some("cli".into()),
+                })
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::IntegrationVerify { integration_id } => {
+            let url = format!(
+                "{}/api/v1/integrations/{integration_id}/verify",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http.post(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::IntegrationLogout { integration_id } => {
+            let url = format!(
+                "{}/api/v1/integrations/{integration_id}/logout",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http.post(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Approvals => {
+            let url = format!(
+                "{}/api/v1/approvals?pending_only=true",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Approve {
+            approval_id,
+            deny,
+            note,
+        } => {
+            enqueue_or_sync(
+                &http,
+                &opts,
+                &outbox,
+                CommandAction::DecideApproval {
+                    approval_id,
+                    decision: DecideApprovalRequest {
+                        approve: !deny,
+                        note,
+                        decided_by: Some(opts.client_id.clone()),
+                        override_args: None,
+                    },
+                },
+            )
+            .await?;
+        }
+        Cmd::Infra => {
+            let url = format!("{}/api/v1/infra", opts.server.trim_end_matches('/'));
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::ClawtreeSessions => {
+            let url = format!(
+                "{}/api/v1/clawtree/sessions",
+                opts.server.trim_end_matches('/')
+            );
+            let v: Value = http.get(&url).send().await?.json().await?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::ClawtreeSend { to, message } => {
+            enqueue_or_sync(
+                &http,
+                &opts,
+                &outbox,
+                CommandAction::ClawtreeSend { to, message },
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn enqueue_or_sync(
+    http: &reqwest::Client,
+    opts: &ClientOpts,
+    outbox: &LocalOutbox,
+    action: CommandAction,
+) -> Result<()> {
+    let cmd = outbox.enqueue(&opts.client_id, action)?;
+    if opts.offline {
+        println!(
+            "Queued offline command {} in {} (run `ae sync` when online)",
+            cmd.command_id,
+            opts.outbox_db.display()
+        );
+        return Ok(());
+    }
+    match flush_and_sync(http, &opts.server, &opts.client_id, outbox).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "Network unavailable ({e}); command {} safely persisted in local outbox for retry via `ae sync`.",
+                cmd.command_id
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn flush_and_sync(
+    http: &reqwest::Client,
+    server: &str,
+    client_id: &str,
+    outbox: &LocalOutbox,
+) -> Result<()> {
+    let commands = outbox.pending()?;
+    let after_seq = outbox.last_seq()?;
+    let url = format!("{}/api/v1/sync", server.trim_end_matches('/'));
+    let resp: SyncResponse = http
+        .post(&url)
+        .json(&SyncRequest {
+            client_id: client_id.to_string(),
+            after_seq,
+            limit: 200,
+            commands,
+        })
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let acked_ids: Vec<String> = resp.acks.iter().map(|a| a.command_id.clone()).collect();
+    outbox.remove_acked(&acked_ids)?;
+    if let Some(last) = resp.events.last() {
+        outbox.set_last_seq(last.seq)?;
+    } else if resp.latest_seq > after_seq {
+        outbox.set_last_seq(resp.latest_seq)?;
+    }
+
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}

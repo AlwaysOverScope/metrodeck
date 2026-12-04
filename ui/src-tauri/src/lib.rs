@@ -1,0 +1,136 @@
+mod bitwarden_sm;
+mod daemon_supervisor;
+mod native_ssh;
+
+use serde::Serialize;
+#[cfg(not(mobile))]
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(not(mobile))]
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformInfo {
+    pub os: String,
+    pub arch: String,
+    pub family: String,
+    pub app_version: String,
+    pub runtime: String,
+    pub is_mobile: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonProbeResult {
+    pub reachable: bool,
+    pub address: String,
+    pub latency_ms: u128,
+    pub detail: String,
+}
+
+#[tauri::command]
+fn get_platform_info() -> PlatformInfo {
+    let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+    PlatformInfo {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        family: std::env::consts::FAMILY.to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        runtime: if is_mobile {
+            "tauri-mobile".to_string()
+        } else {
+            "tauri-desktop".to_string()
+        },
+        is_mobile,
+    }
+}
+
+#[tauri::command]
+async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonProbeResult {
+    #[cfg(mobile)]
+    {
+        let _ = (host, port);
+        return DaemonProbeResult {
+            reachable: false,
+            address: String::new(),
+            latency_ms: 0,
+            detail: "Local daemon probing is disabled on mobile".to_string(),
+        };
+    }
+
+    #[cfg(not(mobile))]
+    {
+        let host_str = host.unwrap_or_else(|| "127.0.0.1".to_string());
+        let port_num = port.unwrap_or(8420);
+        let target = format!("{host_str}:{port_num}");
+        let start = Instant::now();
+
+        let target_clone = target.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            let resolved: Option<SocketAddr> = target_clone
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut iter| iter.next());
+            let Some(addr) = resolved else {
+                return Err("Could not resolve daemon host address".to_string());
+            };
+            TcpStream::connect_timeout(&addr, Duration::from_millis(900))
+                .map(|_| ())
+                .map_err(|err| format!("Connection refused or timed out: {err}"))
+        })
+        .await;
+
+        match probe {
+            Ok(Ok(())) => DaemonProbeResult {
+                reachable: true,
+                address: target,
+                latency_ms: start.elapsed().as_millis(),
+                detail: "TCP listener reachable on auto-entity daemon port".to_string(),
+            },
+            Ok(Err(detail)) => DaemonProbeResult {
+                reachable: false,
+                address: target,
+                latency_ms: start.elapsed().as_millis(),
+                detail,
+            },
+            Err(err) => DaemonProbeResult {
+                reachable: false,
+                address: target,
+                latency_ms: start.elapsed().as_millis(),
+                detail: format!("Daemon probe task failed: {err}"),
+            },
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|_app| {
+            daemon_supervisor::spawn_startup_auto_ensure();
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_platform_info,
+            check_local_daemon,
+            daemon_supervisor::get_daemon_supervisor_status,
+            daemon_supervisor::set_daemon_backend,
+            daemon_supervisor::ensure_local_daemon,
+            daemon_supervisor::restart_local_daemon,
+            daemon_supervisor::check_daemon_update,
+            bitwarden_sm::bws_native_status,
+            bitwarden_sm::bws_native_configure,
+            bitwarden_sm::bws_native_list_secrets,
+            bitwarden_sm::bws_native_list_projects,
+            bitwarden_sm::bws_native_create_secret,
+            bitwarden_sm::bws_native_delete_secret,
+            bitwarden_sm::bws_native_test_ref,
+            bitwarden_sm::bws_native_disconnect,
+            native_ssh::ssh_native_open,
+            native_ssh::ssh_native_write,
+            native_ssh::ssh_native_resize,
+            native_ssh::ssh_native_close,
+            native_ssh::ssh_native_list,
+            native_ssh::ssh_native_scrollback,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Auto-Entity Tauri application");
+}

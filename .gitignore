@@ -1,0 +1,31 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+
+# Runtime data, local SQLite databases & secrets
+/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+# UI (Vue 3 + Tauri v2 + Android)
+ui/node_modules/
+ui/dist/
+ui/src-tauri/target/
+ui/src-tauri/gen/android/app/build/
+ui/src-tauri/gen/android/.gradle/
+ui/src-tauri/gen/android/build/
+
+# Marketing / Docs Site
+site/node_modules/
+site/dist/
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

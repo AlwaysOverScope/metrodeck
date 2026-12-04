@@ -1,0 +1,403 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Broad classification of any managed Entity in `auto-entity`.
+///
+/// Designed to go far beyond "home devices" and "persons": every infrastructure node,
+/// sandbox, AI agent shell, project, task, custom tool, or physical sensor is a first-class
+/// entity governed by least-privilege permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Host,
+    Infra,
+    Ups,
+    Sandbox,
+    Agent,
+    Project,
+    Task,
+    Tool,
+    Person,
+    Device,
+    Custom(String),
+}
+
+impl EntityKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Host => "host",
+            Self::Infra => "infra",
+            Self::Ups => "ups",
+            Self::Sandbox => "sandbox",
+            Self::Agent => "agent",
+            Self::Project => "project",
+            Self::Task => "task",
+            Self::Tool => "tool",
+            Self::Person => "person",
+            Self::Device => "device",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "host" => Self::Host,
+            "infra" => Self::Infra,
+            "ups" => Self::Ups,
+            "sandbox" => Self::Sandbox,
+            "agent" => Self::Agent,
+            "project" => Self::Project,
+            "task" => Self::Task,
+            "tool" => Self::Tool,
+            "person" => Self::Person,
+            "device" => Self::Device,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+}
+
+/// Lifecycle / operational health status of an Entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityStatus {
+    Unknown,
+    Provisioning,
+    Active,
+    Idle,
+    Working,
+    WaitingOnSubagents,
+    NeedsInput,
+    Degraded,
+    Stopped,
+    Error,
+}
+
+impl Default for EntityStatus {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+/// Core Entity record in the `auto-entity` graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entity {
+    pub id: String,
+    pub kind: EntityKind,
+    pub name: String,
+    #[serde(default)]
+    pub status: EntityStatus,
+    /// Optional parent entity ID (e.g., an Agent inside a Sandbox, or a Task inside a Project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Arbitrary tags for filtering and policy matching (e.g. `env=homelab`, `trust=untrusted`).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Kind-specific structured attributes (e.g., agent runtime type, host provider, UPS model).
+    #[serde(default)]
+    pub attributes: Value,
+    /// Explicit capabilities granted to this entity (empty by default: least-permissible).
+    #[serde(default)]
+    pub granted_capabilities: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Request payload to create or upsert a generic Entity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertEntityRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: EntityKind,
+    pub name: String,
+    #[serde(default)]
+    pub status: EntityStatus,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub attributes: Value,
+}
+
+/// Supported agent shell harnesses hosted inside `lock-ai` sandboxes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRuntime {
+    Agy,
+    Claude,
+    Codex,
+    Custom(String),
+}
+
+impl AgentRuntime {
+    pub fn default_command(&self) -> &str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Custom(cmd) => cmd.as_str(),
+        }
+    }
+}
+
+/// Cross-boundary execution target for an agent session.
+///
+/// Allows an operator running `ae-daemon` inside WSL to launch a session natively on the
+/// Windows host (`windows`), or running `ae-daemon` on Windows to launch a session inside
+/// WSL Linux (`wsl`), while preserving isolated Auto-Entity credentials & MCP tooling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionExecutionTarget {
+    /// Run natively in the daemon's own OS environment (default).
+    #[default]
+    Native,
+    /// Run natively on the Windows host (via WSL <-> Windows interop when daemon is in WSL).
+    Windows,
+    /// Run inside WSL Linux (via `wsl.exe -d <distro>` when daemon is on Windows).
+    Wsl,
+}
+
+impl SessionExecutionTarget {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Windows => "windows",
+            Self::Wsl => "wsl",
+        }
+    }
+}
+
+/// Runtime capabilities of the host machine & cross-boundary WSL <-> Windows bridge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostEnvironmentCapabilities {
+    /// `"wsl" | "windows" | "linux" | "macos"`
+    pub daemon_os: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_wsl_distro: Option<String>,
+    pub windows_interop_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_shell: Option<String>,
+    /// Detected Windows CLI binary paths (`claude`, `agy`, `codex`, `git`, `pwsh`, `powershell`).
+    #[serde(default)]
+    pub windows_clis: BTreeMap<String, Option<String>>,
+    pub wsl_available: bool,
+    #[serde(default)]
+    pub wsl_distros: Vec<String>,
+    #[serde(default)]
+    pub supported_targets: Vec<SessionExecutionTarget>,
+}
+
+/// Lifecycle state of an active `/goal` autonomous continuation loop on an agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentGoalStatus {
+    Active,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl Default for AgentGoalStatus {
+    fn default() -> Self {
+        Self::Active
+    }
+}
+
+/// Persistent `/goal` objective attached to an agent session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentGoalState {
+    pub id: String,
+    pub objective: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criteria: Option<String>,
+    #[serde(default)]
+    pub status: AgentGoalStatus,
+    #[serde(default)]
+    pub iteration: u32,
+    #[serde(default = "default_goal_max_iterations")]
+    pub max_iterations: u32,
+    #[serde(default = "default_goal_delay_secs")]
+    pub delay_secs: u64,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+}
+
+fn default_goal_max_iterations() -> u32 {
+    25
+}
+
+fn default_goal_delay_secs() -> u64 {
+    3
+}
+
+/// Live background shell process spawned under an agent's tmux session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentBackgroundShell {
+    pub id: String,
+    pub pid: u32,
+    pub command: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_preview: Option<String>,
+}
+
+/// Live or recent subagent tracked inside an agent session (Claude Agent/Task, AGY subagent, or spawned worker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSubagentInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Combined background shells & subagents snapshot for an agent session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentBackgroundActivity {
+    pub agent_id: String,
+    #[serde(default)]
+    pub shells: Vec<AgentBackgroundShell>,
+    #[serde(default)]
+    pub subagents: Vec<AgentSubagentInfo>,
+    #[serde(default)]
+    pub active_count: usize,
+}
+
+/// Detected live interactive confirmation / permission prompt inside an agent's tmux pane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InteractivePromptInfo {
+    pub kind: String,
+    pub prompt_text: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+/// Metadata describing an active or managed AI Agent shell entity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionSpec {
+    pub entity_id: String,
+    /// Human-readable display name (purely descriptive; never used as an ID).
+    #[serde(default)]
+    pub name: String,
+    pub runtime: AgentRuntime,
+    pub role: String,
+    pub host_id: String,
+    /// Optional target Managed Infra ID (when running on a specific bound Infra).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra_id: Option<String>,
+    /// Optional remote compute environment ID (e.g. per-session or per-tenant VM on a control-plane Infra).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    pub sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockai_session_id: Option<String>,
+    /// Resumable conversation ID for local agent runtimes (`agy --resume`, `claude --resume`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// ID of the isolated AI Provider Integration whose credentials power this agent session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clawtree_session: Option<String>,
+    /// Cross-boundary execution target (`native`, `windows`, or `wsl`).
+    #[serde(default)]
+    pub execution_target: SessionExecutionTarget,
+    /// Optional explicit WSL distro name (e.g. `"Ubuntu"`) when targeting WSL from Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_distro: Option<String>,
+    /// Optional explicit model/version for Claude or AGY sessions (e.g. `"claude-sonnet-4-6"`, `"gemini-4-neon-high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Whether this session was launched in YOLO / permission-bypass mode.
+    #[serde(default)]
+    pub yolo: bool,
+    /// Explicit permission mode (`"default"`, `"auto"`, `"yolo"`, `"plan"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Active `/goal` autonomous continuation loop state, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_goal: Option<AgentGoalState>,
+    pub status: EntityStatus,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Request to spawn a new agent shell inside a `lock-ai` sandbox (shared VM or dedicated VM).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnAgentRequest {
+    pub name: String,
+    pub runtime: AgentRuntime,
+    #[serde(default = "default_role")]
+    pub role: String,
+    /// Target host ID (from HostManager). If omitted, uses the default configured host.
+    #[serde(default)]
+    pub host_id: Option<String>,
+    /// Optional explicit Managed Infra ID (overrides project's `default_infra_id`).
+    #[serde(default)]
+    pub infra_id: Option<String>,
+    /// Reuse an existing sandbox ID (multi-agent shared pod) or leave None to spin up a new sandbox.
+    #[serde(default)]
+    pub sandbox_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Optional explicit AI Provider Integration ID to inject into this session.
+    /// If omitted, `auto-entity` automatically selects the default connected integration for `runtime`.
+    #[serde(default)]
+    pub integration_id: Option<String>,
+    #[serde(default)]
+    pub workspace_seed: Option<String>,
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
+    /// Launch the agent CLI in YOLO / permission-bypass mode (`--dangerously-skip-permissions`
+    /// for Claude & AGY, `--dangerously-bypass-approvals-and-sandbox` for Codex).
+    #[serde(default)]
+    pub yolo: bool,
+    /// Optional explicit permission mode (`"default"`, `"auto"`, `"yolo"`, `"plan"`).
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    /// Optional cross-boundary execution target (`native`, `windows`, or `wsl`).
+    #[serde(default)]
+    pub execution_target: SessionExecutionTarget,
+    /// Optional explicit WSL distro name (e.g. `"Ubuntu"`) when launching into WSL from Windows.
+    #[serde(default)]
+    pub execution_distro: Option<String>,
+    /// Optional explicit model/version for Claude or AGY sessions.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`).
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+fn default_role() -> String {
+    "worker".to_string()
+}
+
+/// Prompt sent to a running agent shell from mobile/dashboard/CLI/Clawtree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptAgentRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}

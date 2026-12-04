@@ -1,0 +1,335 @@
+/**
+ * Lightweight, XSS-safe Markdown renderer tailored for the SDD Spec Notepad.
+ * Supports headings, interactive task checklists (`- [ ]` / `- [x]`),
+ * bullets, numbered lists, fenced code blocks, blockquotes, horizontal rules,
+ * inline code, bold, italic, strikethrough, and links.
+ */
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderInline(raw: string): string {
+  // Extract inline code spans first so markdown syntax inside backticks isn't parsed
+  const codeSpans: string[] = [];
+  let text = escapeHtml(raw).replace(/`([^`]+)`/g, (_m, code: string) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code class="md-inline-code">${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Links [label](https://...)
+  text = text.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  );
+
+  // Bold + Italic
+  text = text.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  // Bold
+  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  // Strikethrough
+  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  // Italic
+  text = text.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+
+  // Restore code spans
+  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeSpans[Number(idx)] ?? '');
+  return text;
+}
+
+export function renderMarkdown(source: string): string {
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+
+  let inCode = false;
+  let codeLang = '';
+  let codeLines: string[] = [];
+  let listType: 'ul' | 'ol' | 'task' | null = null;
+  let inQuote = false;
+  let paraBuf: string[] = [];
+
+  function flushParagraph() {
+    if (paraBuf.length === 0) return;
+    out.push(`<p class="md-p">${renderInline(paraBuf.join(' '))}</p>`);
+    paraBuf = [];
+  }
+
+  function closeList() {
+    if (!listType) return;
+    out.push(listType === 'ol' ? '</ol>' : '</ul>');
+    listType = null;
+  }
+
+  function closeQuote() {
+    if (!inQuote) return;
+    out.push('</blockquote>');
+    inQuote = false;
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    // Fenced code blocks
+    const fenceMatch = line.match(/^```(\w*)\s*$/);
+    if (fenceMatch) {
+      if (!inCode) {
+        flushParagraph();
+        closeList();
+        closeQuote();
+        inCode = true;
+        codeLang = fenceMatch[1] || '';
+        codeLines = [];
+      } else {
+        const langBadge = codeLang
+          ? `<div class="md-code-lang mono">${escapeHtml(codeLang)}</div>`
+          : '';
+        out.push(
+          `<div class="md-code-wrap">${langBadge}<pre class="md-code-block mono"><code>${escapeHtml(
+            codeLines.join('\n')
+          )}</code></pre></div>`
+        );
+        inCode = false;
+        codeLang = '';
+        codeLines = [];
+      }
+      continue;
+    }
+
+    if (inCode) {
+      codeLines.push(line);
+      continue;
+    }
+
+    // Blank line
+    if (line.trim() === '') {
+      flushParagraph();
+      closeList();
+      closeQuote();
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
+      flushParagraph();
+      closeList();
+      closeQuote();
+      out.push('<hr class="md-hr" />');
+      continue;
+    }
+
+    // Headings
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushParagraph();
+      closeList();
+      closeQuote();
+      const level = headingMatch[1].length;
+      out.push(`<h${level} class="md-h${level}">${renderInline(headingMatch[2])}</h${level}>`);
+      continue;
+    }
+
+    // Blockquote
+    const quoteMatch = line.match(/^>\s?(.*)$/);
+    if (quoteMatch) {
+      flushParagraph();
+      closeList();
+      if (!inQuote) {
+        out.push('<blockquote class="md-quote">');
+        inQuote = true;
+      }
+      out.push(`<p class="md-p">${renderInline(quoteMatch[1])}</p>`);
+      continue;
+    } else if (inQuote) {
+      closeQuote();
+    }
+
+    // Interactive Task Checklist (- [ ] or - [x])
+    const taskMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s*(.*)$/);
+    if (taskMatch) {
+      flushParagraph();
+      if (listType !== 'task') {
+        closeList();
+        out.push('<ul class="md-task-list">');
+        listType = 'task';
+      }
+      const checked = taskMatch[1].toLowerCase() === 'x';
+      const taskBody = taskMatch[2].trim() ? renderInline(taskMatch[2]) : '&nbsp;';
+      out.push(
+        `<li class="md-task-item${checked ? ' md-task-item--done' : ''}">` +
+          `<input type="checkbox" class="md-task-checkbox" data-line="${i}" ${
+            checked ? 'checked' : ''
+          } />` +
+          `<span class="md-task-text">${taskBody}</span>` +
+          `</li>`
+      );
+      continue;
+    }
+
+    // Unordered list
+    const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
+    if (ulMatch) {
+      flushParagraph();
+      if (listType !== 'ul') {
+        closeList();
+        out.push('<ul class="md-ul">');
+        listType = 'ul';
+      }
+      out.push(`<li>${renderInline(ulMatch[1])}</li>`);
+      continue;
+    }
+
+    // Ordered list
+    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if (olMatch) {
+      flushParagraph();
+      if (listType !== 'ol') {
+        closeList();
+        out.push('<ol class="md-ol">');
+        listType = 'ol';
+      }
+      out.push(`<li>${renderInline(olMatch[1])}</li>`);
+      continue;
+    }
+
+    // Standard paragraph line
+    closeList();
+    paraBuf.push(line.trim());
+  }
+
+  if (inCode) {
+    out.push(
+      `<div class="md-code-wrap"><pre class="md-code-block mono"><code>${escapeHtml(
+        codeLines.join('\n')
+      )}</code></pre></div>`
+    );
+  }
+  flushParagraph();
+  closeList();
+  closeQuote();
+
+  return out.join('\n');
+}
+
+/**
+ * Toggle a `- [ ]` / `- [x]` checkbox on the given 0-based line index.
+ */
+export function toggleMarkdownCheckbox(source: string, lineIndex: number): string {
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  if (lineIndex < 0 || lineIndex >= lines.length) return source;
+  const line = lines[lineIndex];
+  if (/^\s*[-*]\s+\[ \]/.test(line)) {
+    lines[lineIndex] = line.replace(/\[ \]/, '[x]');
+  } else if (/^\s*[-*]\s+\[[xX]\]/.test(line)) {
+    lines[lineIndex] = line.replace(/\[[xX]\]/, '[ ]');
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Find the nearest Markdown heading above a character offset so dispatched
+ * agent prompts automatically carry spec section context.
+ */
+export function findNearestHeading(source: string, offset: number): string | null {
+  const before = source.slice(0, Math.max(0, offset));
+  const lines = before.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = lines[i].match(/^#{1,4}\s+(.+)$/);
+    if (m) return m[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Derive a clean short agent slug from selected spec text.
+ */
+export function slugifySelection(text: string): string {
+  const firstLine =
+    text
+      .split('\n')
+      .map((l) => l.replace(/^[\s#>*\-+\d.\[\]xX]+/, '').trim())
+      .find(Boolean) ?? 'spec-task';
+  const slug = firstLine
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 26);
+  return slug || 'spec-task';
+}
+
+export interface MarkdownBlock {
+  /** 0-based start line index in the source document */
+  startLine: number;
+  /** 0-based inclusive end line index in the source document */
+  endLine: number;
+  /** Block raw markdown text */
+  text: string;
+  /** Visual kind for zero-jump Obsidian inline editing */
+  kind: 'h1' | 'h2' | 'h3' | 'h4' | 'code' | 'quote' | 'task' | 'hr' | 'empty' | 'text';
+}
+
+/**
+ * Split a Markdown document into Obsidian-style live-editable blocks:
+ * fenced code blocks stay grouped; all other lines remain individual blocks
+ * so inactive lines render richly in-place while the active line edits raw MD.
+ */
+export function splitMarkdownBlocks(source: string): MarkdownBlock[] {
+  const lines = source.replace(/\r\n/g, '\n').split('\n');
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block
+    if (/^```/.test(line)) {
+      const start = i;
+      const buf = [line];
+      i++;
+      while (i < lines.length) {
+        buf.push(lines[i]);
+        if (/^```\s*$/.test(lines[i])) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      blocks.push({
+        startLine: start,
+        endLine: i - 1,
+        text: buf.join('\n'),
+        kind: 'code',
+      });
+      continue;
+    }
+
+    let kind: MarkdownBlock['kind'] = 'text';
+    if (line.trim() === '') kind = 'empty';
+    else if (/^#\s+/.test(line)) kind = 'h1';
+    else if (/^##\s+/.test(line)) kind = 'h2';
+    else if (/^###\s+/.test(line)) kind = 'h3';
+    else if (/^####\s+/.test(line)) kind = 'h4';
+    else if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) kind = 'hr';
+    else if (/^>\s?/.test(line)) kind = 'quote';
+    else if (/^\s*[-*]\s+\[[ xX]\]/.test(line)) kind = 'task';
+
+    blocks.push({
+      startLine: i,
+      endLine: i,
+      text: line,
+      kind,
+    });
+    i++;
+  }
+
+  if (blocks.length === 0) {
+    blocks.push({ startLine: 0, endLine: 0, text: '', kind: 'empty' });
+  }
+  return blocks;
+}

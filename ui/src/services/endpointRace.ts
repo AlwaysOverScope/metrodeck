@@ -1,0 +1,524 @@
+//! Multi-Endpoint Racer (LAN -> Tailscale -> Public) & Google Drive `appDataFolder` Cloud Bootstrap.
+//!
+//! Shared by both Desktop and Android (`MobileConnectView.vue`):
+//! 1. Sign in with Google -> `fetchGoogleDriveSyncBundle(accessToken)` downloads the secret-free
+//!    `auto-entity-portable-bundle.json` containing all Projects & Managed Infras with `endpoints[]`.
+//! 2. `raceInfraEndpoints(infra.endpoints, oidcIdToken)` probes LAN, Tailscale, and Public URLs
+//!    in parallel and automatically picks the fastest healthy route (LAN at home, Tailscale/Public on 5G).
+
+import type {
+  InfraEndpointCandidate,
+  InfraEndpointKind,
+  ManagedInfraSpec,
+  SetupSyncBundle,
+} from '@/types/protocol';
+
+const GOOGLE_DRIVE_BUNDLE_NAME = 'auto-entity-portable-bundle.json';
+
+export class DesktopNotSetUpError extends Error {
+  readonly code = 'DESKTOP_NOT_SET_UP';
+  constructor(
+    message = 'The desktop app has not been set up yet. Sign in on the Auto-Entity desktop app first, then try again.'
+  ) {
+    super(message);
+    this.name = 'DesktopNotSetUpError';
+  }
+}
+
+export interface EndpointRaceResult {
+  reachable: boolean;
+  url: string;
+  kind: InfraEndpointKind;
+  latencyMs: number;
+  isDaemon: boolean;
+  info?: Record<string, unknown>;
+  tried: Array<{ url: string; kind: InfraEndpointKind; ok: boolean; latencyMs: number; error?: string }>;
+}
+
+export interface RaceEndpointOptions {
+  preferTailscale?: boolean;
+}
+
+function looksLikeCoreDaemon(info?: Record<string, unknown>): boolean {
+  if (!info || typeof info !== 'object') return false;
+  if (info.service === 'auto-entity') return true;
+  if (info.ok === true && !info.infra_id && typeof info.latest_seq === 'number') return true;
+  return false;
+}
+
+async function probeSingleEndpoint(
+  cand: InfraEndpointCandidate,
+  bearerToken?: string,
+  timeoutMs = 2600,
+  externalSignal?: AbortSignal
+): Promise<{
+  cand: InfraEndpointCandidate;
+  ok: boolean;
+  isDaemon: boolean;
+  latencyMs: number;
+  info?: Record<string, unknown>;
+  error?: string;
+}> {
+  const start = performance.now();
+  const base = cand.url.trim().replace(/\/+$/, '');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onExternalAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      return { cand, ok: false, isDaemon: false, latencyMs: 0, error: 'aborted' };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (bearerToken?.trim()) {
+    headers.Authorization = `Bearer ${bearerToken.trim()}`;
+  }
+
+  try {
+    // Check /health first — fast on both ae-daemon (service:"auto-entity") and ae-infra (infra_id:...)
+    const healthResp = await fetch(`${base}/health`, {
+      method: 'GET',
+      headers,
+      signal: ctrl.signal,
+    });
+    const latencyMs = Math.round(performance.now() - start);
+    if (healthResp.ok) {
+      const info = (await healthResp.json().catch(() => ({}))) as Record<string, unknown>;
+      return {
+        cand,
+        ok: true,
+        isDaemon: looksLikeCoreDaemon(info),
+        latencyMs,
+        info,
+      };
+    }
+
+    const resp = await fetch(`${base}/infra/v1/info`, {
+      method: 'GET',
+      headers,
+      signal: ctrl.signal,
+    });
+    const infoMs = Math.round(performance.now() - start);
+    if (resp.ok) {
+      const info = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      return { cand, ok: true, isDaemon: false, latencyMs: infoMs, info };
+    }
+    return { cand, ok: false, isDaemon: false, latencyMs: infoMs, error: `HTTP ${resp.status}` };
+  } catch (err) {
+    return {
+      cand,
+      ok: false,
+      isDaemon: false,
+      latencyMs: Math.round(performance.now() - start),
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
+ * Checks whether a given base URL serves the core `ae-daemon` API (`/health` with `service: "auto-entity"`),
+ * as opposed to a standalone `ae-infra` compute node (`/infra/v1/*` only).
+ */
+export async function probeIsDaemonEndpoint(
+  baseUrl: string,
+  bearerToken?: string,
+  timeoutMs = 2000
+): Promise<boolean> {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return false;
+  const res = await probeSingleEndpoint(
+    { kind: 'lan', url: clean, priority: 10 },
+    bearerToken,
+    timeoutMs
+  );
+  return res.ok && res.isDaemon;
+}
+
+/**
+ * Races all candidate endpoints for an Infra in parallel (LAN, Tailscale, Public) with early-exit:
+ * - Resolves immediately once a top-tier preferred route answers (aborting slow/unreachable
+ *   Docker/bridge IPs instead of waiting 2.4s for them to time out!).
+ * - Desktop default: prefers LAN (priority 10) over Tailscale (20) over Public (30).
+ * - Mobile (`preferTailscale: true`): prefers Tailscale when reachable, falling back to LAN/Public.
+ */
+export async function raceInfraEndpoints(
+  endpoints: InfraEndpointCandidate[],
+  bearerToken?: string,
+  timeoutMs = 2600,
+  opts: RaceEndpointOptions = {}
+): Promise<EndpointRaceResult> {
+  const deduped: InfraEndpointCandidate[] = [];
+  const seen = new Set<string>();
+  for (const ep of endpoints) {
+    const clean = ep.url.trim().replace(/\/+$/, '');
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    deduped.push({ ...ep, url: clean });
+  }
+  if (deduped.length === 0) {
+    return {
+      reachable: false,
+      url: '',
+      kind: 'lan',
+      latencyMs: 0,
+      isDaemon: false,
+      tried: [],
+    };
+  }
+
+  const effectivePriority = (c: InfraEndpointCandidate): number => {
+    const isDaemonTier = c.priority < 10;
+    if (opts.preferTailscale) {
+      if (isDaemonTier) {
+        if (c.kind === 'tailscale') return 1;
+        if (c.kind === 'public') return 3;
+        if (c.kind === 'lan') return 5;
+        return c.priority;
+      }
+      if (c.kind === 'tailscale') return c.priority <= 20 ? 11 : 12;
+      if (c.kind === 'public') return 15;
+      if (c.kind === 'lan') return 25;
+    }
+    return c.priority;
+  };
+
+  const bestPossiblePriority = Math.min(...deduped.map(effectivePriority));
+  const raceCtrl = new AbortController();
+
+  type SingleRes = Awaited<ReturnType<typeof probeSingleEndpoint>>;
+  const completed: SingleRes[] = [];
+  const healthy: SingleRes[] = [];
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let remaining = deduped.length;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      raceCtrl.abort();
+      resolve();
+    };
+
+    for (const cand of deduped) {
+      void probeSingleEndpoint(cand, bearerToken, timeoutMs, raceCtrl.signal).then((r) => {
+        completed.push(r);
+        remaining -= 1;
+
+        if (r.ok && !settled) {
+          healthy.push(r);
+          const p = effectivePriority(r.cand);
+          // Top-priority route responded — win immediately without waiting on dead bridge IPs!
+          if (p <= bestPossiblePriority) {
+            finish();
+            return;
+          }
+          // Lower-priority route responded first — allow a 350ms window for Tailscale DERP / higher-priority route
+          if (!graceTimer) {
+            graceTimer = setTimeout(finish, 350);
+          }
+        }
+
+        if (remaining <= 0) {
+          finish();
+        }
+      });
+    }
+  });
+
+  const tried = completed.map((r) => ({
+    url: r.cand.url,
+    kind: r.cand.kind,
+    ok: r.ok,
+    latencyMs: r.latencyMs,
+    error: r.error,
+  }));
+
+  healthy.sort((a, b) => {
+    if (a.isDaemon !== b.isDaemon) {
+      return a.isDaemon ? -1 : 1;
+    }
+    const pa = effectivePriority(a.cand);
+    const pb = effectivePriority(b.cand);
+    if (pa !== pb && Math.abs(a.latencyMs - b.latencyMs) <= 350) {
+      return pa - pb;
+    }
+    return a.latencyMs - b.latencyMs;
+  });
+
+  if (healthy.length === 0) {
+    return {
+      reachable: false,
+      url: deduped[0].url,
+      kind: deduped[0].kind,
+      latencyMs: completed[0]?.latencyMs ?? 0,
+      isDaemon: false,
+      tried,
+    };
+  }
+
+  const winner = healthy[0];
+  return {
+    reachable: true,
+    url: winner.cand.url,
+    kind: winner.cand.kind,
+    latencyMs: winner.latencyMs,
+    isDaemon: winner.isDaemon,
+    info: winner.info,
+    tried,
+  };
+}
+
+/**
+ * Resolves the best SSH target (`user@host[:port]`) for THIS device without mutating the shared
+ * Infra spec (so Desktop keeps LAN and Android uses Tailscale seamlessly).
+ */
+export function resolveSshTargetForDevice(
+  infra: ManagedInfraSpec,
+  winningEndpointUrl?: string | null,
+  preferTailscale = false
+): string | null {
+  const metaSsh = infra.metadata?.ssh_target?.trim() || '';
+  let user = 'root';
+  let customPort: string | null = null;
+  let metaHost = '';
+
+  if (metaSsh) {
+    const clean = metaSsh.replace(/^ssh:\/\//i, '').trim();
+    const atIdx = clean.indexOf('@');
+    const hostPort = atIdx >= 0 ? clean.slice(atIdx + 1) : clean;
+    if (atIdx > 0) user = clean.slice(0, atIdx).trim();
+    const colonIdx = hostPort.lastIndexOf(':');
+    if (colonIdx > 0 && !hostPort.includes(']')) {
+      metaHost = hostPort.slice(0, colonIdx);
+      customPort = hostPort.slice(colonIdx + 1);
+    } else {
+      metaHost = hostPort;
+    }
+  }
+
+  const hostFromUrl = (raw?: string | null): string | null => {
+    if (!raw) return null;
+    try {
+      return new URL(raw).hostname || null;
+    } catch {
+      return null;
+    }
+  };
+
+  let chosenHost = hostFromUrl(winningEndpointUrl);
+
+  if (!chosenHost && preferTailscale) {
+    const tsCand = collectInfraCandidates(infra)
+      .filter((c) => c.kind === 'tailscale')
+      .sort((a, b) => a.priority - b.priority)[0];
+    chosenHost = hostFromUrl(tsCand?.url);
+  }
+
+  if (!chosenHost) {
+    chosenHost = metaHost || hostFromUrl(infra.endpoint);
+  }
+
+  if (!chosenHost) return null;
+  return customPort ? `${user}@${chosenHost}:${customPort}` : `${user}@${chosenHost}`;
+}
+
+export function isLocalhostUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const raw = url.trim().toLowerCase();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.includes('://') ? raw : `http://${raw}`);
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0';
+  } catch {
+    return (
+      raw.includes('127.0.0.1') ||
+      raw.includes('localhost') ||
+      raw.includes('[::1]') ||
+      raw.includes('0.0.0.0')
+    );
+  }
+}
+
+function isTailscaleCgnatIp(host: string): boolean {
+  const m = host.match(/^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 64 && second <= 127;
+}
+
+function classifyEndpointKind(url: string): InfraEndpointKind {
+  if (isLocalhostUrl(url)) return 'localhost';
+  try {
+    const parsed = new URL(url.includes('://') ? url : `http://${url}`);
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host.endsWith('.ts.net') ||
+      isTailscaleCgnatIp(host) ||
+      host.startsWith('fd7a:115c:a1e0:')
+    ) {
+      return 'tailscale';
+    }
+    if (parsed.protocol === 'https:') return 'public';
+    return 'lan';
+  } catch {
+    if (url.includes('.ts.net')) return 'tailscale';
+    if (url.startsWith('https://')) return 'public';
+    return 'lan';
+  }
+}
+
+/**
+ * Extract Core Daemon (`ae-daemon`, e.g. :8420) endpoints attached to a unified Managed Infra node
+ * via `metadata.daemon_endpoints` / `metadata.daemon_endpoint`.
+ */
+export function collectDaemonCandidates(infra: ManagedInfraSpec): InfraEndpointCandidate[] {
+  const rawUrls: string[] = [];
+  const metaList = infra.metadata?.daemon_endpoints;
+  if (metaList) {
+    for (const part of metaList.split(/[,;\n]+/)) {
+      const clean = part.trim().replace(/\/+$/, '');
+      if (clean) rawUrls.push(clean);
+    }
+  }
+  const metaSingle = infra.metadata?.daemon_endpoint?.trim().replace(/\/+$/, '');
+  if (metaSingle) rawUrls.push(metaSingle);
+
+  const seen = new Set<string>();
+  const out: InfraEndpointCandidate[] = [];
+  for (const u of rawUrls) {
+    if (seen.has(u)) continue;
+    seen.add(u);
+    const kind = classifyEndpointKind(u);
+    const priority = kind === 'lan' ? 4 : kind === 'tailscale' ? 5 : kind === 'public' ? 7 : 9;
+    out.push({ kind, url: u, priority });
+  }
+  return out;
+}
+
+/**
+ * Build candidate list from a `ManagedInfraSpec` (combining unified Core Daemon metadata endpoints,
+ * `endpoints[]`, and fallback `endpoint`). Daemon endpoints get higher priority (<10) so clients
+ * prefer the full Core Daemon when a node hosts both `ae-infra` and `ae-daemon`.
+ */
+export function collectInfraCandidates(infra: ManagedInfraSpec): InfraEndpointCandidate[] {
+  const daemonList = collectDaemonCandidates(infra);
+  const hasDaemon = daemonList.length > 0;
+  const list: InfraEndpointCandidate[] = [...daemonList];
+  const seen = new Set<string>(daemonList.map((e) => e.url.replace(/\/+$/, '')));
+
+  for (const ep of infra.endpoints ?? []) {
+    const clean = ep.url.trim().replace(/\/+$/, '');
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    list.push({
+      ...ep,
+      url: clean,
+      priority: hasDaemon ? Math.max(15, ep.priority + 10) : ep.priority,
+    });
+  }
+  if (infra.endpoint) {
+    const clean = infra.endpoint.trim().replace(/\/+$/, '');
+    if (clean && !seen.has(clean)) {
+      list.push({
+        kind: classifyEndpointKind(clean),
+        url: clean,
+        priority: hasDaemon ? 35 : 25,
+      });
+    }
+  }
+  return list;
+}
+
+/**
+ * Downloads the secret-free `SetupSyncBundle` directly from the user's hidden Google Drive
+ * `appDataFolder` using their Google OAuth access token (zero daemon IP or QR needed!).
+ */
+export async function fetchGoogleDriveSyncBundle(
+  googleAccessToken: string
+): Promise<{ bundle: SetupSyncBundle; fileId: string }> {
+  const tok = googleAccessToken.trim();
+  if (!tok) {
+    throw new Error('Google OAuth access token with drive.appdata scope is required.');
+  }
+  const listUrl = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27${GOOGLE_DRIVE_BUNDLE_NAME}%27&fields=files(id,name,modifiedTime)`;
+  const listResp = await fetch(listUrl, {
+    headers: { Authorization: `Bearer ${tok}` },
+  });
+  if (!listResp.ok) {
+    if (listResp.status === 404) {
+      throw new DesktopNotSetUpError();
+    }
+    throw new Error(`Google Drive list failed (HTTP ${listResp.status})`);
+  }
+  const listJson = (await listResp.json()) as { files?: Array<{ id: string; name: string }> };
+  const fileId = listJson.files?.[0]?.id;
+  if (!fileId) {
+    throw new DesktopNotSetUpError();
+  }
+
+  const dlResp = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {
+      headers: { Authorization: `Bearer ${tok}` },
+    }
+  );
+  if (!dlResp.ok) {
+    if (dlResp.status === 404) {
+      throw new DesktopNotSetUpError();
+    }
+    throw new Error(`Google Drive download failed (HTTP ${dlResp.status})`);
+  }
+  const bundle = (await dlResp.json()) as SetupSyncBundle;
+  return { bundle, fileId };
+}
+
+/**
+ * End-to-end zero-config phone/laptop bootstrap:
+ * 1. Pulls secret-free `SetupSyncBundle` from Google Drive `appDataFolder`.
+ * 2. Races LAN -> Tailscale -> Public endpoints on the user's synced Infras using their OIDC token.
+ * 3. Returns the winning Infra + reachable URL so the client connects immediately!
+ */
+export async function bootstrapFromGoogleDrive(
+  googleAccessToken: string,
+  oidcIdToken?: string,
+  opts?: { preferTailscale?: boolean }
+): Promise<{
+  bundle: SetupSyncBundle;
+  winningInfra: ManagedInfraSpec | null;
+  race: EndpointRaceResult | null;
+}> {
+  const { bundle } = await fetchGoogleDriveSyncBundle(googleAccessToken);
+  const infras = bundle.managed_infras ?? [];
+  // Prefer local-pc hosted Infra first, then other registered Infras
+  const ordered = [...infras].sort((a, b) => {
+    if (a.mode === 'local_hosted' && b.mode !== 'local_hosted') return -1;
+    if (b.mode === 'local_hosted' && a.mode !== 'local_hosted') return 1;
+    return 0;
+  });
+
+  const preferTailscale =
+    opts?.preferTailscale ??
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { AutoEntityAndroid?: unknown }).AutoEntityAndroid));
+
+  for (const infra of ordered) {
+    const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');
+    if (candidates.length === 0) continue;
+    const race = await raceInfraEndpoints(candidates, oidcIdToken || googleAccessToken, 2400, {
+      preferTailscale,
+    });
+    if (race.reachable) {
+      return { bundle, winningInfra: infra, race };
+    }
+  }
+  return { bundle, winningInfra: ordered[0] ?? null, race: null };
+}

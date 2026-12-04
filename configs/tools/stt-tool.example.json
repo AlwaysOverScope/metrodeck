@@ -1,0 +1,19 @@
+{
+  "name": "stt.transcribe",
+  "provider_id": "auto-entity-tools-stt",
+  "category": "voice",
+  "description": "Speech-to-text wrapper (Whisper/faster-whisper/local STT) provided by auto-entity-tools.",
+  "args_hint": "{\"audio_base64\":\"...\",\"language\":\"en\"}",
+  "transport": "http",
+  "endpoint": "http://127.0.0.1:7840",
+  "timeout_ms": 30000,
+  "default_effect": "deny",
+  "expose_to_lockai": false,
+  "declared_permissions": {
+    "lockai_capabilities": [],
+    "required_domains": [],
+    "required_secrets": [],
+    "requires_operator_opt_in": true
+  },
+  "enabled": false
+}

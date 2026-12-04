@@ -1,0 +1,1479 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { Terminal, type ILink } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { isLocalhostUrl } from '@/services/endpointRace';
+import { getFreshCloudSession } from '@/services/driveSync';
+
+const props = withDefaults(
+  defineProps<{
+    agentId: string;
+    sessionLabel?: string;
+    visible?: boolean;
+  }>(),
+  {
+    visible: true,
+  }
+);
+
+const app = useAppStore();
+const settings = useSettingsStore();
+
+const isAndroid = isAndroidNativeApp();
+const isTouchViewport = ref(false);
+const showMobileKeybar = computed(() => isAndroid || isTouchViewport.value);
+const showDirectInput = ref(false);
+const directInputText = ref('');
+const directInputEl = ref<HTMLInputElement | null>(null);
+
+const poolEl = ref<HTMLElement | null>(null);
+const connState = ref<'connecting' | 'connected' | 'disconnected'>('connecting');
+const attachCmd = ref('');
+const copied = ref(false);
+const copiedSelection = ref(false);
+const recoveryBanner = ref<string | null>(null);
+const rebuilding = ref(false);
+
+const MAX_WARM_PANES = 8;
+const ENSURE_TIMEOUT_MS = 6000;
+const WS_CONNECT_TIMEOUT_MS = 8000;
+const TOUCH_SCROLL_STEP_PX = 22;
+const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
+
+interface TerminalPane {
+  agentId: string;
+  el: HTMLDivElement;
+  term: Terminal;
+  fitAddon: FitAddon;
+  ws: WebSocket | null;
+  connState: 'connecting' | 'connected' | 'disconnected';
+  connectSeq: number;
+  connectingSince: number;
+  connectTimer: ReturnType<typeof setTimeout> | null;
+  attachCmd: string;
+  recoveryNote: string | null;
+  recoveryTimer: ReturnType<typeof setTimeout> | null;
+  lastSentCols: number;
+  lastSentRows: number;
+  lastUsedAt: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  termDataSeq: number;
+  cleanupFns: Array<() => void>;
+  disposed: boolean;
+}
+
+const panes = new Map<string, TerminalPane>();
+let resizeObs: ResizeObserver | null = null;
+let resizeRaf: number | null = null;
+let disposed = false;
+
+let keyRepeatDelayTimer: ReturnType<typeof setTimeout> | null = null;
+let keyRepeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopKeyRepeat() {
+  if (keyRepeatDelayTimer) {
+    clearTimeout(keyRepeatDelayTimer);
+    keyRepeatDelayTimer = null;
+  }
+  if (keyRepeatIntervalTimer) {
+    clearInterval(keyRepeatIntervalTimer);
+    keyRepeatIntervalTimer = null;
+  }
+}
+
+function updateTouchViewport() {
+  if (typeof window === 'undefined') return;
+  const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const hasTouch = 'ontouchstart' in window || (navigator.maxTouchPoints ?? 0) > 0;
+  isTouchViewport.value =
+    coarse || (hasTouch && window.innerWidth <= 1024) || window.innerWidth <= 820;
+}
+
+function sendPaneInput(pane: TerminalPane | undefined | null, data: string): boolean {
+  if (!pane || pane.disposed || !data) return false;
+  if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+    pane.ws.send(JSON.stringify({ type: 'input', data }));
+    return true;
+  }
+  return false;
+}
+
+function sendActiveKey(data: string, withHaptic = true) {
+  const pane = panes.get(props.agentId);
+  if (!pane) return;
+  if (withHaptic && isAndroid) {
+    triggerHaptic('tick');
+  }
+  sendPaneInput(pane, data);
+}
+
+function startKeyRepeat(data: string) {
+  stopKeyRepeat();
+  sendActiveKey(data, true);
+  keyRepeatDelayTimer = setTimeout(() => {
+    keyRepeatDelayTimer = null;
+    keyRepeatIntervalTimer = setInterval(() => {
+      sendActiveKey(data, false);
+    }, 75);
+  }, 350);
+}
+
+function toggleDirectInput() {
+  showDirectInput.value = !showDirectInput.value;
+  if (isAndroid) triggerHaptic('tick');
+  void nextTick(() => {
+    scheduleActiveResize();
+    if (showDirectInput.value) {
+      directInputEl.value?.focus();
+    } else {
+      focusActive();
+    }
+  });
+}
+
+function sendDirectInput(withEnter: boolean) {
+  const pane = panes.get(props.agentId);
+  if (!pane) return;
+  const text = directInputText.value;
+  const payload = withEnter ? `${text}\r` : text;
+  if (!payload) return;
+  if (sendPaneInput(pane, payload)) {
+    directInputText.value = '';
+    if (isAndroid) triggerHaptic('tick');
+  }
+}
+
+const TERM_THEME = {
+  background: '#0A0C10',
+  foreground: '#E8EDF5',
+  cursor: '#006FFF',
+  cursorAccent: '#0A0C10',
+  selectionBackground: 'rgba(0, 111, 255, 0.30)',
+  black: '#151820',
+  red: '#F9685D',
+  green: '#1CC88A',
+  yellow: '#F5B025',
+  blue: '#3B9EFF',
+  magenta: '#9E8CFC',
+  cyan: '#38BDF8',
+  white: '#E8EDF5',
+  brightBlack: '#667085',
+  brightRed: '#FDA4AF',
+  brightGreen: '#6EE7B7',
+  brightYellow: '#FDE047',
+  brightBlue: '#669DFF',
+  brightMagenta: '#C4B5FD',
+  brightCyan: '#7DD3FC',
+  brightWhite: '#FFFFFF',
+};
+
+const activeAgentId = computed(() => props.agentId);
+
+function buildWsUrl(
+  agentId: string,
+  cols: number,
+  rows: number,
+  baseOverride?: string,
+  tokenOverride?: string
+): string {
+  const base = (baseOverride || settings.serverUrl).replace(/\/+$/, '');
+  const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  const tok = (tokenOverride ?? settings.authToken ?? '').trim();
+  const tokenParam = tok ? `&token=${encodeURIComponent(tok)}` : '';
+  return `${wsBase}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ws?cols=${cols}&rows=${rows}${tokenParam}`;
+}
+
+function syncHeaderFromPane(pane: TerminalPane) {
+  if (props.agentId === pane.agentId) {
+    connState.value = pane.connState;
+    attachCmd.value = pane.attachCmd;
+    recoveryBanner.value = pane.recoveryNote;
+  }
+}
+
+function hasUsableLayout(): boolean {
+  const el = poolEl.value;
+  if (!el) return false;
+  return el.clientWidth > 40 && el.clientHeight > 40;
+}
+
+function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true) {
+  if (pane.disposed || !hasUsableLayout()) return;
+  try {
+    const proposed = pane.fitAddon.proposeDimensions();
+    if (
+      proposed &&
+      proposed.cols > 0 &&
+      proposed.rows > 0 &&
+      (proposed.cols !== pane.term.cols || proposed.rows !== pane.term.rows)
+    ) {
+      pane.term.resize(proposed.cols, proposed.rows);
+    }
+  } catch {
+    return;
+  }
+  const cols = pane.term.cols;
+  const rows = pane.term.rows;
+  if (cols <= 0 || rows <= 0) return;
+
+  if (
+    sendOverWs &&
+    pane.ws &&
+    pane.ws.readyState === WebSocket.OPEN &&
+    (cols !== pane.lastSentCols || rows !== pane.lastSentRows)
+  ) {
+    pane.lastSentCols = cols;
+    pane.lastSentRows = rows;
+    pane.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+  }
+}
+
+function closePaneSocket(pane: TerminalPane) {
+  if (pane.reconnectTimer) {
+    clearTimeout(pane.reconnectTimer);
+    pane.reconnectTimer = null;
+  }
+  if (pane.connectTimer) {
+    clearTimeout(pane.connectTimer);
+    pane.connectTimer = null;
+  }
+  if (pane.ws) {
+    pane.ws.onopen = null;
+    pane.ws.onclose = null;
+    pane.ws.onerror = null;
+    pane.ws.onmessage = null;
+    try {
+      pane.ws.close();
+    } catch {
+      // ignore
+    }
+    pane.ws = null;
+  }
+}
+
+function disposePane(pane: TerminalPane) {
+  pane.disposed = true;
+  pane.connectSeq += 1;
+  if (pane.recoveryTimer) {
+    clearTimeout(pane.recoveryTimer);
+    pane.recoveryTimer = null;
+  }
+  closePaneSocket(pane);
+  for (const fn of pane.cleanupFns) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+  pane.cleanupFns = [];
+  try {
+    pane.term.dispose();
+  } catch {
+    // ignore
+  }
+  pane.el.remove();
+  panes.delete(pane.agentId);
+}
+
+function evictLruIfNeeded(keepAgentId: string) {
+  if (panes.size < MAX_WARM_PANES) return;
+  let oldest: TerminalPane | null = null;
+  for (const pane of panes.values()) {
+    if (pane.agentId === keepAgentId) continue;
+    if (!oldest || pane.lastUsedAt < oldest.lastUsedAt) {
+      oldest = pane;
+    }
+  }
+  if (oldest) {
+    disposePane(oldest);
+  }
+}
+
+async function resolveWsTargetForAgent(
+  agentId: string
+): Promise<{ baseUrl?: string; authToken?: string }> {
+  // Ensure OIDC JWT is fresh before opening WS (prevents 401 after phone wakes from pocket Doze)
+  const freshSession = await getFreshCloudSession(false).catch(() => null);
+  const activeToken = freshSession?.idToken || settings.authToken || '';
+
+  const agent = app.agents.find((a) => a.entity_id === agentId);
+  if (!agent?.infra_id || agent.infra_id === 'local-pc') {
+    return activeToken ? { authToken: activeToken } : {};
+  }
+  const controller = new AbortController();
+  const ensureTimer = setTimeout(() => controller.abort(), ENSURE_TIMEOUT_MS);
+  try {
+    const base = settings.serverUrl.replace(/\/+$/, '');
+    const headers: Record<string, string> = {};
+    if (activeToken) headers.Authorization = `Bearer ${activeToken}`;
+    const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+    });
+    if (resp.ok) {
+      const data = (await resp.json().catch(() => null)) as {
+        peer_base_url?: string;
+        peer_auth_token?: string;
+      } | null;
+      if (data?.peer_base_url) {
+        return {
+          baseUrl: data.peer_base_url,
+          authToken: data.peer_auth_token || activeToken || undefined,
+        };
+      }
+    }
+  } catch {
+    // Fall back to default daemon URL (including timeout aborts)
+  } finally {
+    clearTimeout(ensureTimer);
+  }
+  return activeToken ? { authToken: activeToken } : {};
+}
+
+function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
+  const seq = ++pane.connectSeq;
+  closePaneSocket(pane);
+  if (disposed || pane.disposed) return;
+
+  if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+    pane.connState = 'disconnected';
+    pane.connectingSince = 0;
+    syncHeaderFromPane(pane);
+    return;
+  }
+
+  pane.connState = 'connecting';
+  pane.connectingSince = Date.now();
+  syncHeaderFromPane(pane);
+
+  if (resetBeforeConnect) {
+    pane.term.reset();
+  }
+
+  fitPaneIfNeeded(pane, false);
+  const cols = pane.term.cols || 120;
+  const rows = pane.term.rows || 36;
+  pane.lastSentCols = cols;
+  pane.lastSentRows = rows;
+
+  const openSocket = (target?: { baseUrl?: string; authToken?: string }) => {
+    if (seq !== pane.connectSeq || disposed || pane.disposed) return;
+    const effectiveBase = target?.baseUrl || settings.serverUrl;
+    if (isAndroidNativeApp() && isLocalhostUrl(effectiveBase)) {
+      pane.connState = 'disconnected';
+      pane.connectingSince = 0;
+      syncHeaderFromPane(pane);
+      return;
+    }
+    const socket = new WebSocket(
+      buildWsUrl(pane.agentId, cols, rows, target?.baseUrl, target?.authToken)
+    );
+    socket.binaryType = 'arraybuffer';
+    pane.ws = socket;
+
+    // Guard against half-open mobile sockets hanging forever in WebSocket.CONNECTING
+    pane.connectTimer = setTimeout(() => {
+      pane.connectTimer = null;
+      if (seq !== pane.connectSeq || disposed || pane.disposed || pane.ws !== socket) return;
+      if (socket.readyState === WebSocket.CONNECTING) {
+        closePaneSocket(pane);
+        pane.connState = 'disconnected';
+        pane.connectingSince = 0;
+        syncHeaderFromPane(pane);
+        pane.reconnectTimer = setTimeout(() => {
+          if (seq === pane.connectSeq && !disposed && !pane.disposed) {
+            connectPane(pane, false);
+          }
+        }, 1200);
+      }
+    }, WS_CONNECT_TIMEOUT_MS);
+
+    socket.onopen = () => {
+      if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
+      if (pane.connectTimer) {
+        clearTimeout(pane.connectTimer);
+        pane.connectTimer = null;
+      }
+      pane.connectingSince = 0;
+      pane.connState = 'connected';
+      syncHeaderFromPane(pane);
+      // Only send a resize if container dimensions changed while the WS handshake was in flight.
+      if (props.visible && props.agentId === pane.agentId) {
+        fitPaneIfNeeded(pane, true);
+        if (!showDirectInput.value) {
+          pane.term.focus();
+        }
+      }
+    };
+
+    socket.onmessage = (ev) => {
+      if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
+      if (ev.data instanceof ArrayBuffer) {
+        pane.term.write(new Uint8Array(ev.data));
+      } else if (typeof ev.data === 'string') {
+        // Intercept server JSON metadata frame (`attached`) without writing it to xterm.
+        if (ev.data.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(ev.data) as {
+              type?: string;
+              attach_command?: string;
+              recovered?: boolean;
+              conversation_id?: string | null;
+              mode?: string | null;
+            };
+            if (parsed.type === 'attached') {
+              if (parsed.attach_command) {
+                pane.attachCmd = parsed.attach_command;
+              }
+              if (parsed.recovered) {
+                const shortId = parsed.conversation_id
+                  ? parsed.conversation_id.slice(0, 8)
+                  : 'transcript';
+                const modeSuffix = parsed.mode ? ` · ${parsed.mode}` : '';
+                pane.recoveryNote = `recovered ${shortId}${modeSuffix}`;
+                if (pane.recoveryTimer) clearTimeout(pane.recoveryTimer);
+                pane.recoveryTimer = setTimeout(() => {
+                  pane.recoveryNote = null;
+                  pane.recoveryTimer = null;
+                  syncHeaderFromPane(pane);
+                }, 8000);
+              }
+              syncHeaderFromPane(pane);
+              return;
+            }
+          } catch {
+            // Not JSON control frame — fall through and render as terminal text
+          }
+        }
+        pane.term.write(ev.data);
+      }
+    };
+
+    socket.onerror = () => {
+      if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
+      if (pane.connectTimer) {
+        clearTimeout(pane.connectTimer);
+        pane.connectTimer = null;
+      }
+      pane.connState = 'disconnected';
+      pane.connectingSince = 0;
+      syncHeaderFromPane(pane);
+    };
+
+    socket.onclose = () => {
+      if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
+      if (pane.connectTimer) {
+        clearTimeout(pane.connectTimer);
+        pane.connectTimer = null;
+      }
+      pane.ws = null;
+      pane.connState = 'disconnected';
+      pane.connectingSince = 0;
+      syncHeaderFromPane(pane);
+      pane.reconnectTimer = setTimeout(() => {
+        if (seq === pane.connectSeq && !disposed && !pane.disposed) {
+          connectPane(pane, false);
+        }
+      }, 2200);
+    };
+  };
+
+  void resolveWsTargetForAgent(pane.agentId)
+    .then((target) => {
+      if (seq !== pane.connectSeq || disposed || pane.disposed) return;
+      openSocket(target);
+    })
+    .catch(() => {
+      if (seq !== pane.connectSeq || disposed || pane.disposed) return;
+      openSocket({});
+    });
+}
+
+function attachMobileTouchScroll(pane: TerminalPane) {
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let accumY = 0;
+  let verticalDrag = false;
+
+  const onTouchStart = (ev: TouchEvent) => {
+    if (ev.touches.length !== 1) {
+      verticalDrag = false;
+      return;
+    }
+    const touch = ev.touches[0];
+    startX = touch.clientX;
+    startY = touch.clientY;
+    lastY = touch.clientY;
+    accumY = 0;
+    verticalDrag = false;
+  };
+
+  const onTouchMove = (ev: TouchEvent) => {
+    if (ev.touches.length !== 1) return;
+    const touch = ev.touches[0];
+    const dx = touch.clientX - startX;
+    const totalDy = touch.clientY - startY;
+
+    if (!verticalDrag && (Math.abs(totalDy) > 8 || Math.abs(dx) > 8)) {
+      if (Math.abs(totalDy) >= Math.abs(dx)) {
+        verticalDrag = true;
+      } else {
+        return;
+      }
+    }
+
+    if (!verticalDrag) return;
+    ev.preventDefault();
+
+    const stepDy = touch.clientY - lastY;
+    lastY = touch.clientY;
+    accumY += stepDy;
+
+    while (Math.abs(accumY) >= TOUCH_SCROLL_STEP_PX) {
+      if (accumY > 0) {
+        // Finger drags downward -> scroll UP into older history
+        accumY -= TOUCH_SCROLL_STEP_PX;
+        if (pane.term.buffer.active.type === 'alternate') {
+          sendPaneInput(pane, '\x1b[<64;1;1M');
+        } else {
+          pane.term.scrollLines(-1);
+        }
+      } else {
+        // Finger drags upward -> scroll DOWN toward newer output
+        accumY += TOUCH_SCROLL_STEP_PX;
+        if (pane.term.buffer.active.type === 'alternate') {
+          sendPaneInput(pane, '\x1b[<65;1;1M');
+        } else {
+          pane.term.scrollLines(1);
+        }
+      }
+    }
+  };
+
+  const resetTouch = () => {
+    verticalDrag = false;
+    accumY = 0;
+  };
+
+  pane.el.addEventListener('touchstart', onTouchStart, { passive: true });
+  pane.el.addEventListener('touchmove', onTouchMove, { passive: false });
+  pane.el.addEventListener('touchend', resetTouch, { passive: true });
+  pane.el.addEventListener('touchcancel', resetTouch, { passive: true });
+
+  pane.cleanupFns.push(() => {
+    pane.el.removeEventListener('touchstart', onTouchStart);
+    pane.el.removeEventListener('touchmove', onTouchMove);
+    pane.el.removeEventListener('touchend', resetTouch);
+    pane.el.removeEventListener('touchcancel', resetTouch);
+  });
+}
+
+function attachAndroidTextareaFixes(pane: TerminalPane) {
+  const ta = pane.term.textarea;
+  if (!ta) return;
+
+  ta.setAttribute('autocomplete', 'off');
+  ta.setAttribute('autocorrect', 'off');
+  ta.setAttribute('autocapitalize', 'none');
+  ta.setAttribute('spellcheck', 'false');
+  ta.setAttribute('enterkeyhint', 'send');
+  ta.setAttribute('data-gramm', 'false');
+
+  if (!isAndroid) return;
+
+  let inComposition = false;
+  const onCompStart = () => {
+    inComposition = true;
+  };
+  const onCompEnd = () => {
+    inComposition = false;
+  };
+
+  // Gboard often swallows `.` or single punctuation chars after space inside xterm's CompositionHelper.
+  // Intercept in capture phase when not mid-composition so punctuation is delivered exactly once.
+  const onBeforeInput = (ev: InputEvent) => {
+    if (inComposition || ev.isComposing) return;
+    if (ev.inputType !== 'insertText' || typeof ev.data !== 'string') return;
+    const ch = ev.data;
+    const isSinglePunct =
+      ch.length === 1 && /^[.,;:!?/\\\-_@#$%^&*()+=[\]{}<>|~`'"]$/.test(ch);
+    if (!isSinglePunct) return;
+
+    if (ev.cancelable) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      sendPaneInput(pane, ch);
+      return;
+    }
+
+    const seqBefore = pane.termDataSeq;
+    setTimeout(() => {
+      if (!pane.disposed && pane.termDataSeq === seqBefore) {
+        sendPaneInput(pane, ch);
+      }
+    }, 24);
+  };
+
+  ta.addEventListener('compositionstart', onCompStart, true);
+  ta.addEventListener('compositionend', onCompEnd, true);
+  ta.addEventListener('beforeinput', onBeforeInput as EventListener, true);
+
+  pane.cleanupFns.push(() => {
+    ta.removeEventListener('compositionstart', onCompStart, true);
+    ta.removeEventListener('compositionend', onCompEnd, true);
+    ta.removeEventListener('beforeinput', onBeforeInput as EventListener, true);
+  });
+}
+
+function registerTmuxLinkProvider(pane: TerminalPane) {
+  const disposable = pane.term.registerLinkProvider({
+    provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void) {
+      const buf = pane.term.buffer.active;
+      const lineIdx = bufferLineNumber - 1;
+      if (lineIdx < 0 || lineIdx >= buf.length) {
+        callback(undefined);
+        return;
+      }
+
+      // Join soft-wrapped logical lines so long URLs wrapping across narrow screens remain clickable
+      let firstIdx = lineIdx;
+      while (firstIdx > 0 && buf.getLine(firstIdx)?.isWrapped) {
+        firstIdx -= 1;
+      }
+      let lastIdx = lineIdx;
+      while (lastIdx + 1 < buf.length && buf.getLine(lastIdx + 1)?.isWrapped) {
+        lastIdx += 1;
+      }
+
+      let fullText = '';
+      for (let r = firstIdx; r <= lastIdx; r++) {
+        const l = buf.getLine(r);
+        if (!l) continue;
+        fullText += l.translateToString(r === lastIdx);
+      }
+
+      const cols = Math.max(1, pane.term.cols);
+      const links: ILink[] = [];
+      TMUX_URL_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = TMUX_URL_RE.exec(fullText)) !== null) {
+        const raw = match[0];
+        const url = raw.replace(/[.,;:!?]+$/, '');
+        if (!url || !/^https?:\/\/\S/i.test(url)) continue;
+
+        const startOffset = match.index;
+        const endOffset = startOffset + url.length - 1;
+        const startY = firstIdx + 1 + Math.floor(startOffset / cols);
+        const startX = (startOffset % cols) + 1;
+        const endY = firstIdx + 1 + Math.floor(endOffset / cols);
+        const endX = (endOffset % cols) + 1;
+
+        if (bufferLineNumber < startY || bufferLineNumber > endY) continue;
+
+        links.push({
+          range: {
+            start: { x: startX, y: startY },
+            end: { x: endX, y: endY },
+          },
+          text: url,
+          decorations: {
+            pointerCursor: true,
+            underline: true,
+          },
+          activate(_ev: MouseEvent, text: string) {
+            if (isAndroidNativeApp()) {
+              openAuthBrowser(text);
+            } else {
+              window.open(text, '_blank', 'noopener,noreferrer');
+            }
+          },
+        });
+      }
+
+      callback(links.length > 0 ? links : undefined);
+    },
+  });
+
+  pane.cleanupFns.push(() => disposable.dispose());
+}
+
+function getOrCreatePane(agentId: string): TerminalPane | null {
+  const existing = panes.get(agentId);
+  if (existing && !existing.disposed) {
+    existing.lastUsedAt = Date.now();
+    return existing;
+  }
+  if (!poolEl.value || disposed) return null;
+
+  evictLruIfNeeded(agentId);
+
+  const el = document.createElement('div');
+  el.className = 'tmux-pane';
+  poolEl.value.appendChild(el);
+
+  const term = new Terminal({
+    cursorBlink: true,
+    cursorStyle: 'bar',
+    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    fontSize: 13,
+    lineHeight: 1.18,
+    scrollback: 5000,
+    theme: TERM_THEME,
+  });
+
+  const fitAddon = new FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(el);
+
+  const pane: TerminalPane = {
+    agentId,
+    el,
+    term,
+    fitAddon,
+    ws: null,
+    connState: 'connecting',
+    connectSeq: 0,
+    connectingSince: 0,
+    connectTimer: null,
+    attachCmd: '',
+    recoveryNote: null,
+    recoveryTimer: null,
+    lastSentCols: 0,
+    lastSentRows: 0,
+    lastUsedAt: Date.now(),
+    reconnectTimer: null,
+    termDataSeq: 0,
+    cleanupFns: [],
+    disposed: false,
+  };
+
+  term.onData((data) => {
+    pane.termDataSeq += 1;
+    sendPaneInput(pane, data);
+  });
+
+  attachAndroidTextareaFixes(pane);
+  attachMobileTouchScroll(pane);
+  registerTmuxLinkProvider(pane);
+
+  // Select -> instant copy to clipboard (mouse drag, Shift+drag, double/triple-click)
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCopiedText = '';
+  const triggerInstantCopy = () => {
+    if (!term.hasSelection()) return;
+    const text = term.getSelection();
+    if (!text || text === lastCopiedText) return;
+    lastCopiedText = text;
+    void navigator.clipboard?.writeText(text).then(() => {
+      copiedSelection.value = true;
+      setTimeout(() => {
+        copiedSelection.value = false;
+      }, 1400);
+    }).catch(() => {});
+  };
+  term.onSelectionChange(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    if (!term.hasSelection()) {
+      lastCopiedText = '';
+      return;
+    }
+    copyTimer = setTimeout(triggerInstantCopy, 180);
+  });
+  const onMouseUp = () => {
+    if (copyTimer) clearTimeout(copyTimer);
+    if (term.hasSelection()) {
+      triggerInstantCopy();
+    }
+  };
+  el.addEventListener('mouseup', onMouseUp);
+  pane.cleanupFns.push(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    el.removeEventListener('mouseup', onMouseUp);
+  });
+
+  panes.set(agentId, pane);
+  connectPane(pane, false);
+  return pane;
+}
+
+function activateSession(agentId: string) {
+  if (!agentId || disposed || !poolEl.value) return;
+
+  const pane = getOrCreatePane(agentId);
+  if (!pane) return;
+
+  for (const p of panes.values()) {
+    const isActive = p.agentId === agentId;
+    p.el.classList.toggle('tmux-pane--active', isActive);
+  }
+
+  syncHeaderFromPane(pane);
+
+  const stuckConnecting =
+    pane.connState === 'connecting' &&
+    pane.connectingSince > 0 &&
+    Date.now() - pane.connectingSince > WS_CONNECT_TIMEOUT_MS;
+  if (pane.connState === 'disconnected' || stuckConnecting) {
+    connectPane(pane, false);
+  }
+
+  if (props.visible) {
+    requestAnimationFrame(() => {
+      if (props.agentId === pane.agentId && props.visible) {
+        fitPaneIfNeeded(pane, true);
+        if (!showDirectInput.value) {
+          pane.term.focus();
+        }
+      }
+    });
+  }
+}
+
+function scheduleActiveResize() {
+  if (!props.visible) return;
+  if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = null;
+    const active = panes.get(props.agentId);
+    if (active && props.visible) {
+      fitPaneIfNeeded(active, true);
+    }
+  });
+}
+
+function handleWindowResize() {
+  updateTouchViewport();
+  scheduleActiveResize();
+}
+
+function kickActiveIfStuck() {
+  if (disposed || !props.agentId) return;
+  const active = panes.get(props.agentId);
+  if (!active || active.disposed) return;
+  const stuckConnecting =
+    active.connState === 'connecting' &&
+    active.connectingSince > 0 &&
+    Date.now() - active.connectingSince > 5000;
+  const deadSocket =
+    !active.ws ||
+    active.ws.readyState === WebSocket.CLOSED ||
+    active.ws.readyState === WebSocket.CLOSING;
+  if (active.connState === 'disconnected' || stuckConnecting || deadSocket) {
+    connectPane(active, false);
+  }
+}
+
+function handleVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    kickActiveIfStuck();
+  }
+}
+
+function reconnectActive() {
+  const pane = panes.get(props.agentId);
+  if (pane) {
+    connectPane(pane, true);
+  } else {
+    activateSession(props.agentId);
+  }
+}
+
+async function rebuildFromTranscript() {
+  if (!props.agentId || rebuilding.value) return;
+  if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
+  rebuilding.value = true;
+  try {
+    if (app.cloudSession) {
+      await getFreshCloudSession(false).catch(() => null);
+    }
+    const target = await resolveWsTargetForAgent(props.agentId);
+    const base = (target.baseUrl || settings.serverUrl).replace(/\/+$/, '');
+    const tok = target.authToken || settings.authToken;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    await fetch(
+      `${base}/api/v1/agents/${encodeURIComponent(props.agentId)}/tmux/recover`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ force: true }),
+      }
+    );
+    reconnectActive();
+  } catch {
+    reconnectActive();
+  } finally {
+    rebuilding.value = false;
+  }
+}
+
+function focusActive() {
+  const pane = panes.get(props.agentId);
+  pane?.term.focus();
+}
+
+async function copyAttachCommand() {
+  if (!attachCmd.value) return;
+  try {
+    await navigator.clipboard.writeText(attachCmd.value);
+    copied.value = true;
+    setTimeout(() => {
+      copied.value = false;
+    }, 1800);
+  } catch {
+    // ignore clipboard failures
+  }
+}
+
+onMounted(() => {
+  updateTouchViewport();
+  if (!poolEl.value) return;
+
+  resizeObs = new ResizeObserver(() => {
+    scheduleActiveResize();
+  });
+  resizeObs.observe(poolEl.value);
+  window.addEventListener('resize', handleWindowResize);
+  window.addEventListener('online', kickActiveIfStuck);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+
+  if (document.fonts?.ready) {
+    void document.fonts.ready.then(() => {
+      scheduleActiveResize();
+    });
+  }
+
+  if (props.agentId) {
+    activateSession(props.agentId);
+  }
+});
+
+watch(
+  () => [props.agentId, props.visible] as const,
+  ([nextId, isVisible], [prevId]) => {
+    if (nextId) {
+      activateSession(nextId);
+    }
+    if (!isVisible) {
+      if (prevId) panes.get(prevId)?.term.blur();
+      if (nextId) panes.get(nextId)?.term.blur();
+    }
+  }
+);
+
+// Reconnect warm panes cleanly if serverUrl changes
+watch(
+  () => settings.serverUrl,
+  () => {
+    for (const pane of panes.values()) {
+      connectPane(pane, true);
+    }
+  }
+);
+
+onUnmounted(() => {
+  disposed = true;
+  stopKeyRepeat();
+  if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+  window.removeEventListener('resize', handleWindowResize);
+  window.removeEventListener('online', kickActiveIfStuck);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
+  if (resizeObs) resizeObs.disconnect();
+  for (const pane of Array.from(panes.values())) {
+    disposePane(pane);
+  }
+});
+</script>
+
+<template>
+  <div class="tmux-wrap">
+    <div class="tmux-strip">
+      <div class="tmux-strip__left">
+        <span
+          class="tmux-dot"
+          :class="{
+            'tmux-dot--ok': connState === 'connected',
+            'tmux-dot--warn': connState === 'connecting',
+            'tmux-dot--off': connState === 'disconnected',
+          }"
+        />
+        <span class="mono" style="font-size: 11px; color: var(--ae-text-secondary)">
+          {{
+            connState === 'connected'
+              ? 'tmux attached'
+              : connState === 'connecting'
+                ? 'attaching tmux…'
+                : 'reconnecting tmux…'
+          }}
+        </span>
+        <span v-if="recoveryBanner" class="tmux-recovered-pill mono">
+          {{ recoveryBanner }}
+        </span>
+      </div>
+
+      <div class="tmux-strip__right">
+        <span v-if="copiedSelection" class="tmux-copied-pill mono">Copied</span>
+        <button
+          v-if="attachCmd"
+          type="button"
+          class="tmux-cmd-btn mono"
+          :title="`Copy: ${attachCmd}`"
+          @click="copyAttachCommand"
+        >
+          <span>{{ copied ? 'Copied!' : attachCmd }}</span>
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          title="Rebuild tmux session cleanly from its saved conversation transcript"
+          :disabled="rebuilding"
+          @click="rebuildFromTranscript"
+        >
+          {{ rebuilding ? 'Rebuilding…' : 'Rebuild' }}
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :class="{ 'tmux-reconnect-btn--alert': connState !== 'connected' }"
+          @click="reconnectActive"
+        >
+          Reconnect
+        </button>
+      </div>
+    </div>
+
+    <div class="tmux-canvas-frame">
+      <div
+        ref="poolEl"
+        class="tmux-pool"
+        :class="{ 'tmux-pool--touch': showMobileKeybar }"
+        :data-active-agent="activeAgentId"
+        @click="focusActive"
+      />
+    </div>
+
+    <div v-if="showMobileKeybar && showDirectInput" class="tmux-direct-bar">
+      <input
+        ref="directInputEl"
+        v-model="directInputText"
+        type="text"
+        class="tmux-direct-input mono"
+        placeholder="Type text or command..."
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        enterkeyhint="send"
+        @keydown.enter.prevent="sendDirectInput(true)"
+      />
+      <button
+        type="button"
+        class="tmux-direct-btn"
+        title="Send text without Enter"
+        @click="sendDirectInput(false)"
+      >
+        Text
+      </button>
+      <button
+        type="button"
+        class="tmux-direct-btn tmux-direct-btn--send"
+        title="Send text with Enter"
+        @click="sendDirectInput(true)"
+      >
+        Send
+      </button>
+    </div>
+
+    <div v-if="showMobileKeybar" class="tmux-keybar" role="toolbar" aria-label="Terminal keys">
+      <button
+        type="button"
+        class="tmux-key"
+        @pointerdown.prevent="sendActiveKey('\x1b')"
+      >
+        Esc
+      </button>
+      <button
+        type="button"
+        class="tmux-key"
+        @pointerdown.prevent="sendActiveKey('\t')"
+      >
+        Tab
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--ctrl"
+        @pointerdown.prevent="sendActiveKey('\x03')"
+      >
+        Ctrl+C
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--nav"
+        aria-label="Up arrow"
+        @pointerdown.prevent="startKeyRepeat('\x1b[A')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        ↑
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--nav"
+        aria-label="Down arrow"
+        @pointerdown.prevent="startKeyRepeat('\x1b[B')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        ↓
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--nav"
+        aria-label="Left arrow"
+        @pointerdown.prevent="startKeyRepeat('\x1b[D')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        ←
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--nav"
+        aria-label="Right arrow"
+        @pointerdown.prevent="startKeyRepeat('\x1b[C')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        →
+      </button>
+      <button
+        type="button"
+        class="tmux-key"
+        @pointerdown.prevent="startKeyRepeat('\x1b[5~')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        PgUp
+      </button>
+      <button
+        type="button"
+        class="tmux-key"
+        @pointerdown.prevent="startKeyRepeat('\x1b[6~')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        PgDn
+      </button>
+      <button
+        type="button"
+        class="tmux-key"
+        aria-label="Backspace"
+        @pointerdown.prevent="startKeyRepeat('\x7f')"
+        @pointerup="stopKeyRepeat"
+        @pointercancel="stopKeyRepeat"
+        @pointerleave="stopKeyRepeat"
+        @lostpointercapture="stopKeyRepeat"
+      >
+        Bksp
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--enter"
+        @pointerdown.prevent="sendActiveKey('\r')"
+      >
+        Enter
+      </button>
+      <button
+        type="button"
+        class="tmux-key tmux-key--toggle"
+        :class="{ 'tmux-key--active': showDirectInput }"
+        :aria-pressed="showDirectInput"
+        @click="toggleDirectInput"
+      >
+        Type
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.tmux-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0a0c10;
+}
+
+.tmux-strip {
+  min-height: 30px;
+  padding: 4px 12px;
+  background: #0d1016;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  flex-shrink: 0;
+}
+
+.tmux-strip__left,
+.tmux-strip__right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.tmux-reconnect-btn--alert {
+  border-color: var(--ae-accent-border) !important;
+  background: var(--ae-accent-primary-soft) !important;
+  color: var(--ae-accent-primary) !important;
+  font-weight: 600;
+}
+
+@media (max-width: 760px) {
+  .tmux-cmd-btn {
+    display: none;
+  }
+
+  .tmux-strip .ae-btn--sm {
+    min-height: 30px !important;
+    padding: 3px 8px !important;
+    font-size: 11px !important;
+  }
+}
+
+.tmux-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+}
+
+.tmux-dot--ok { background: var(--ae-emerald-fg); }
+.tmux-dot--warn { background: var(--ae-amber-fg); animation: ae-pulse 1.2s ease-in-out infinite; }
+.tmux-dot--off { background: var(--ae-rose-fg); }
+
+.tmux-recovered-pill {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(28, 200, 138, 0.14);
+  color: var(--ae-emerald-fg);
+  border: 1px solid rgba(28, 200, 138, 0.3);
+}
+
+.tmux-cmd-btn {
+  border: 1px solid var(--ae-border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--ae-text-muted);
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.tmux-cmd-btn:hover {
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border-default);
+}
+
+.tmux-copied-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--ae-emerald-bg);
+  color: var(--ae-emerald-fg);
+  border: 1px solid var(--ae-emerald-border);
+}
+
+.tmux-canvas-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 6px 10px 10px;
+  display: flex;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.tmux-pool {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+.tmux-pool--touch {
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+/* Warm stacked terminal panes: inactive panes keep exact geometry so switching is 0ms & flicker-free */
+.tmux-pool :deep(.tmux-pane) {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.tmux-pool :deep(.tmux-pane.tmux-pane--active) {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  z-index: 2;
+}
+
+.tmux-pool :deep(.xterm) {
+  height: 100%;
+  width: 100%;
+}
+
+.tmux-pool :deep(.xterm-viewport) {
+  overflow-y: auto !important;
+}
+
+.tmux-direct-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: #0d1016;
+  border-top: 1px solid var(--ae-border-subtle);
+  flex-shrink: 0;
+}
+
+.tmux-direct-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-default);
+  background: #141821;
+  color: #e8edf5;
+  font-size: 13px;
+  outline: none;
+}
+
+.tmux-direct-input:focus {
+  border-color: var(--ae-accent-primary);
+}
+
+.tmux-direct-btn {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #161b24;
+  color: #d0d7e3;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+  touch-action: manipulation;
+}
+
+.tmux-direct-btn--send {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-weight: 600;
+}
+
+.tmux-keybar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  background: #0d1016;
+  border-top: 1px solid var(--ae-border-subtle);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.tmux-keybar::-webkit-scrollbar {
+  display: none;
+}
+
+.tmux-key {
+  min-height: 34px;
+  min-width: 36px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #151922;
+  color: #d8dee9;
+  font-family: var(--ae-font-mono);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  cursor: pointer;
+}
+
+.tmux-key:active {
+  background: #232a38;
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.tmux-key--nav {
+  min-width: 34px;
+  padding: 0 7px;
+  font-size: 13px;
+}
+
+.tmux-key--ctrl {
+  color: #f3c6c2;
+  border-color: rgba(249, 104, 93, 0.22);
+}
+
+.tmux-key--enter {
+  color: #e8edf5;
+  border-color: rgba(255, 255, 255, 0.18);
+  background: #1a202c;
+}
+
+.tmux-key--active {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+</style>

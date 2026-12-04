@@ -1,0 +1,2006 @@
+//! Setup Sync Account, Linked Identities (Google / GitHub / GitLab / OIDC),
+//! and Multi-Device Project Settings Sync (Desktop <-> Android).
+//!
+//! - Stores the secret-free `SetupSyncProfile` in `system_settings` (`setup_sync_profile`)
+//!   and exports it cleanly in `portable/profile.json`.
+//! - Stores any OAuth / OIDC tokens strictly in `data/vault/account-sync/<id>.json` (`0600`).
+//! - Ready for the future Collab Stack: every profile has a stable `profile_id` and verified
+//!   `linked_accounts[]` (`provider` + `subject` + `email`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use ae_protocol::{
+    AiProviderKind, CompleteOnboardingRequest, LinkAccountRequest, LinkedIdentityAccount,
+    PushSetupSyncRequest, SaveOAuthClientConfigRequest, SetupSyncBundle, SetupSyncProfile,
+    StartOAuthLinkRequest, SyncIdentityProvider, SyncStorageMode, SyncedClientPreferences,
+    SyncedDeviceRecord,
+};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::Utc;
+use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::infra_registry::{detect_local_urls, get_local_infra_config, vault_root_dir};
+use crate::state::AppState;
+
+pub const PROFILE_SETTING_KEY: &str = "setup_sync_profile";
+pub const OAUTH_CLIENT_CONFIG_KEY: &str = "oauth_client_config";
+
+type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+
+fn api_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (code, Json(json!({ "ok": false, "error": msg.into() })))
+}
+
+/// Persisted public OAuth Client IDs (never contains client secrets — those live in `vault/oauth-clients.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthClientPublicConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_broker_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitlab_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingOAuthState {
+    provider: SyncIdentityProvider,
+    client_id: String,
+    client_secret: Option<String>,
+    broker_url: Option<String>,
+    oidc_issuer_url: Option<String>,
+    token_endpoint: String,
+    userinfo_endpoint: Option<String>,
+    code_verifier: String,
+    redirect_uri: String,
+    server_base_url: String,
+    mobile_redirect_uri: Option<String>,
+    created_at: chrono::DateTime<Utc>,
+}
+
+const PENDING_OAUTH_TTL_MINS: i64 = 15;
+
+fn prune_stale_pending_oauth(map: &mut HashMap<String, PendingOAuthState>) {
+    let cutoff = Utc::now() - chrono::Duration::minutes(PENDING_OAUTH_TTL_MINS);
+    map.retain(|_, v| v.created_at >= cutoff);
+}
+
+#[derive(Debug, Clone, Default)]
+struct OAuthTokenBundle {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    scope: Option<String>,
+    expires_in: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VerifiedOAuthIdentity {
+    subject: Option<String>,
+    email: Option<String>,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+fn pending_oauth_map() -> &'static Mutex<HashMap<String, PendingOAuthState>> {
+    static MAP: OnceLock<Mutex<HashMap<String, PendingOAuthState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// ============================================================================
+// Vault Token Helpers (strictly local, NEVER in SQLite or portable/)
+// ============================================================================
+
+fn account_vault_path(state: &AppState, account_id: &str) -> PathBuf {
+    let safe: String = account_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    vault_root_dir(state)
+        .join("account-sync")
+        .join(format!("{safe}.json"))
+}
+
+fn save_account_vault_bundle(
+    state: &AppState,
+    account_id: &str,
+    bundle: &OAuthTokenBundle,
+    issuer: Option<&str>,
+) -> Result<(), String> {
+    let path = account_vault_path(state, account_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir account vault: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&json!({
+        "access_token": bundle.access_token,
+        "refresh_token": bundle.refresh_token,
+        "id_token": bundle.id_token,
+        "scope": bundle.scope,
+        "expires_in": bundle.expires_in,
+        "oidc_issuer_url": issuer,
+        "saved_at": Utc::now().to_rfc3339(),
+    }))
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| format!("write account vault: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn oauth_client_secrets_path(state: &AppState) -> PathBuf {
+    vault_root_dir(state).join("oauth-clients.json")
+}
+
+fn load_oauth_client_secrets(state: &AppState) -> HashMap<String, String> {
+    std::fs::read_to_string(oauth_client_secrets_path(state))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_oauth_client_secret(
+    state: &AppState,
+    provider_key: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let mut map = load_oauth_client_secrets(state);
+    map.insert(provider_key.to_string(), secret.to_string());
+    let path = oauth_client_secrets_path(state);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir vault: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| format!("write oauth client secrets: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn load_oauth_client_config(state: &AppState) -> OAuthClientPublicConfig {
+    state
+        .store
+        .get_system_setting::<OAuthClientPublicConfig>(OAUTH_CLIENT_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub const DEFAULT_AUTH_BROKER_URL: &str = "https://auto-entity-auth.alwaysoverscope.com";
+
+fn resolve_auth_broker_url(state: &AppState) -> Option<String> {
+    if let Some(u) = load_oauth_client_config(state)
+        .auth_broker_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return Some(u);
+    }
+    if let Ok(env_url) = std::env::var("AE_AUTH_BROKER_URL") {
+        let trimmed = env_url.trim().trim_end_matches('/').to_string();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("disabled") {
+            return None;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed);
+        }
+    }
+    Some(DEFAULT_AUTH_BROKER_URL.to_string())
+}
+
+fn persist_oauth_client_config(
+    state: &AppState,
+    provider: SyncIdentityProvider,
+    client_id: &str,
+    client_secret: Option<&str>,
+    oidc_issuer_url: Option<&str>,
+    auth_broker_url: Option<&str>,
+) -> Result<OAuthClientPublicConfig, String> {
+    let mut cfg = load_oauth_client_config(state);
+    if let Some(broker) = auth_broker_url {
+        let trimmed = broker.trim().trim_end_matches('/').to_string();
+        cfg.auth_broker_url = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    let cid = client_id.trim().to_string();
+    if !cid.is_empty() {
+        match provider {
+            SyncIdentityProvider::Google => cfg.google_client_id = Some(cid),
+            SyncIdentityProvider::Github => cfg.github_client_id = Some(cid),
+            SyncIdentityProvider::Gitlab => cfg.gitlab_client_id = Some(cid),
+            SyncIdentityProvider::Oidc => {
+                cfg.oidc_client_id = Some(cid);
+                if let Some(iss) = oidc_issuer_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.oidc_issuer_url = Some(iss.trim_end_matches('/').to_string());
+                }
+            }
+            SyncIdentityProvider::Local => {
+                return Err("local does not use OAuth".into());
+            }
+        }
+    } else if cfg.auth_broker_url.is_none() {
+        return Err("client_id or auth_broker_url is required".into());
+    }
+    state
+        .store
+        .set_system_setting(OAUTH_CLIENT_CONFIG_KEY, &cfg)
+        .map_err(|e| e.to_string())?;
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        save_oauth_client_secret(state, provider.as_str(), sec)?;
+    }
+    Ok(cfg)
+}
+
+fn resolve_provider_client_id(
+    state: &AppState,
+    provider: SyncIdentityProvider,
+    override_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = override_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    let cfg = load_oauth_client_config(state);
+    let from_cfg = match provider {
+        SyncIdentityProvider::Google => cfg.google_client_id,
+        SyncIdentityProvider::Github => cfg.github_client_id,
+        SyncIdentityProvider::Gitlab => cfg.gitlab_client_id,
+        SyncIdentityProvider::Oidc => cfg.oidc_client_id,
+        SyncIdentityProvider::Local => None,
+    };
+    if let Some(id) = from_cfg.filter(|s| !s.trim().is_empty()) {
+        return Some(id);
+    }
+    let env_key = match provider {
+        SyncIdentityProvider::Google => "AE_GOOGLE_CLIENT_ID",
+        SyncIdentityProvider::Github => "AE_GITHUB_CLIENT_ID",
+        SyncIdentityProvider::Gitlab => "AE_GITLAB_CLIENT_ID",
+        SyncIdentityProvider::Oidc => "AE_OIDC_CLIENT_ID",
+        SyncIdentityProvider::Local => return None,
+    };
+    std::env::var(env_key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_provider_client_secret(
+    state: &AppState,
+    provider: SyncIdentityProvider,
+    override_secret: Option<&str>,
+) -> Option<String> {
+    if let Some(s) = override_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = load_oauth_client_secrets(state)
+        .get(provider.as_str())
+        .map(|v| v.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s);
+    }
+    let env_key = match provider {
+        SyncIdentityProvider::Google => "AE_GOOGLE_CLIENT_SECRET",
+        SyncIdentityProvider::Github => "AE_GITHUB_CLIENT_SECRET",
+        SyncIdentityProvider::Gitlab => "AE_GITLAB_CLIENT_SECRET",
+        SyncIdentityProvider::Oidc => "AE_OIDC_CLIENT_SECRET",
+        SyncIdentityProvider::Local => return None,
+    };
+    std::env::var(env_key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_oidc_issuer(state: &AppState, override_issuer: Option<&str>) -> Option<String> {
+    if let Some(i) = override_issuer.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(i.trim_end_matches('/').to_string());
+    }
+    if let Some(i) = load_oauth_client_config(state)
+        .oidc_issuer_url
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(i.trim_end_matches('/').to_string());
+    }
+    std::env::var("AE_OIDC_ISSUER_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn generate_pkce_pair() -> Result<(String, String), String> {
+    let rng = SystemRandom::new();
+    let mut raw = [0u8; 32];
+    rng.fill(&mut raw).map_err(|_| "PKCE RNG failure")?;
+    let verifier = URL_SAFE_NO_PAD.encode(raw);
+    let challenge_digest = digest::digest(&digest::SHA256, verifier.as_bytes());
+    let challenge = URL_SAFE_NO_PAD.encode(challenge_digest.as_ref());
+    Ok((verifier, challenge))
+}
+
+fn open_url_in_host_browser(url: &str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return false;
+    }
+    // WSL -> Windows default browser via PowerShell Start-Process
+    if std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::path::Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+            .exists()
+    {
+        let ps = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+        if std::process::Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-InputFormat",
+                "None",
+                "-Command",
+                "Start-Process -FilePath $env:AE_OPEN_URL",
+            ])
+            .env("WSLENV", "AE_OPEN_URL")
+            .env("AE_OPEN_URL", url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    // Linux desktop
+    if std::path::Path::new("/usr/bin/xdg-open").exists()
+        && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+    {
+        if std::process::Command::new("/usr/bin/xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    // macOS
+    if std::path::Path::new("/usr/bin/open").exists() {
+        if std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn save_account_vault_token(
+    state: &AppState,
+    account_id: &str,
+    token: &str,
+    issuer: Option<&str>,
+) -> Result<(), String> {
+    let path = account_vault_path(state, account_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir account vault: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&json!({
+        "access_token": token,
+        "oidc_issuer_url": issuer,
+        "saved_at": Utc::now().to_rfc3339(),
+    }))
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| format!("write account vault: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn has_account_vault_token(state: &AppState, account_id: &str) -> bool {
+    account_vault_path(state, account_id).is_file()
+}
+
+pub fn load_oidc_id_token(state: &AppState) -> Option<String> {
+    let profile = get_or_init_profile(state);
+    for acct in &profile.linked_accounts {
+        if let Ok(raw) = std::fs::read_to_string(account_vault_path(state, &acct.id)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tok) = v
+                    .get("id_token")
+                    .or_else(|| v.get("access_token"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns a fresh Google Drive `access_token`, automatically refreshing via the vaulted
+/// `refresh_token` if the token is older than 50 minutes or `force_refresh` is true!
+pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool) -> Option<String> {
+    // 1. Explicit manual google-drive.token override
+    if !force_refresh {
+        let explicit = vault_root_dir(state).join("google-drive.token");
+        if let Ok(raw) = std::fs::read_to_string(&explicit) {
+            let t = raw.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+
+    // 2. Linked Google Setup Account Vault bundle (with automatic refresh_token renewal!)
+    let profile = get_or_init_profile(state);
+    for acct in &profile.linked_accounts {
+        if acct.provider != SyncIdentityProvider::Google {
+            continue;
+        }
+        let vault_path = account_vault_path(state, &acct.id);
+        let Ok(raw) = std::fs::read_to_string(&vault_path) else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+
+        let existing_access = val
+            .get("access_token")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let refresh_token = val
+            .get("refresh_token")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let is_stale = force_refresh
+            || val
+                .get("saved_at")
+                .and_then(|s| s.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| {
+                    let expires = val.get("expires_in").and_then(|n| n.as_i64()).unwrap_or(3600);
+                    let safe_window = (expires - 600).max(300);
+                    Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_seconds() >= safe_window
+                })
+                .unwrap_or(false);
+
+        if is_stale {
+            if let Some(ref_tok) = refresh_token.as_deref() {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(12))
+                    .build()
+                {
+                    let refresh_resp = if let Some(cid) =
+                        resolve_provider_client_id(state, SyncIdentityProvider::Google, None)
+                    {
+                        let csec = resolve_provider_client_secret(
+                            state,
+                            SyncIdentityProvider::Google,
+                            None,
+                        );
+                        let mut form: Vec<(&str, String)> = vec![
+                            ("grant_type", "refresh_token".into()),
+                            ("refresh_token", ref_tok.to_string()),
+                            ("client_id", cid),
+                        ];
+                        if let Some(sec) = csec {
+                            form.push(("client_secret", sec));
+                        }
+                        client
+                            .post("https://oauth2.googleapis.com/token")
+                            .header("Accept", "application/json")
+                            .form(&form)
+                            .send()
+                            .await
+                            .ok()
+                    } else if let Some(broker) = resolve_auth_broker_url(state) {
+                        client
+                            .post(format!("{broker}/v1/oauth/google/refresh"))
+                            .json(&json!({ "refresh_token": ref_tok }))
+                            .send()
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+
+                    if let Some(resp) = refresh_resp {
+                        if resp.status().is_success() {
+                            if let Ok(tok_val) = resp.json::<Value>().await {
+                                if let Some(new_access) = tok_val
+                                    .get("access_token")
+                                    .and_then(|s| s.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert("access_token".into(), json!(new_access));
+                                        obj.insert("saved_at".into(), json!(Utc::now().to_rfc3339()));
+                                        if let Some(exp) = tok_val.get("expires_in").and_then(|n| n.as_u64()) {
+                                            obj.insert("expires_in".into(), json!(exp));
+                                        }
+                                        if let Some(id_t) = tok_val.get("id_token").and_then(|s| s.as_str()) {
+                                            obj.insert("id_token".into(), json!(id_t));
+                                        }
+                                    }
+                                    if let Ok(updated) = serde_json::to_string_pretty(&val) {
+                                        let _ = std::fs::write(&vault_path, updated);
+                                    }
+                                    return Some(new_access.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if existing_access.is_some() {
+            return existing_access;
+        }
+    }
+    None
+}
+
+pub fn load_google_drive_token(state: &AppState) -> Option<String> {
+    // 1. Check explicit google-drive vault token
+    let explicit = vault_root_dir(state).join("google-drive.token");
+    if let Ok(raw) = std::fs::read_to_string(&explicit) {
+        let t = raw.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    // 2. Fall back to the user's linked Google Setup Account Vault token (single sign-in!)
+    let profile = get_or_init_profile(state);
+    for acct in &profile.linked_accounts {
+        if acct.provider == SyncIdentityProvider::Google {
+            if let Ok(raw) = std::fs::read_to_string(account_vault_path(state, &acct.id)) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(tok) = v
+                        .get("access_token")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn build_sync_bundle_pub(state: &AppState) -> SetupSyncBundle {
+    let profile = get_or_init_profile(state);
+    build_sync_bundle(state, profile)
+}
+
+fn delete_account_vault_token(state: &AppState, account_id: &str) {
+    let _ = std::fs::remove_file(account_vault_path(state, account_id));
+}
+
+// ============================================================================
+// Profile Persistence Helpers
+// ============================================================================
+
+pub fn get_or_init_profile(state: &AppState) -> SetupSyncProfile {
+    if let Ok(Some(mut profile)) = state
+        .store
+        .get_system_setting::<SetupSyncProfile>(PROFILE_SETTING_KEY)
+    {
+        for acct in &mut profile.linked_accounts {
+            acct.has_vault_token = has_account_vault_token(state, &acct.id);
+        }
+        return profile;
+    }
+
+    let now = Utc::now();
+    let profile = SetupSyncProfile {
+        profile_id: format!("prof_{}", Uuid::now_v7().simple()),
+        onboarding_completed: false,
+        storage_mode: SyncStorageMode::LocalOnly,
+        display_name: "Personal Setup".into(),
+        primary_email: None,
+        cloud_sync_endpoint: None,
+        auto_sync_android: true,
+        linked_accounts: Vec::new(),
+        devices: Vec::new(),
+        preferences: SyncedClientPreferences::default(),
+        default_secret_vault: None,
+        default_vault_target: None,
+        collab_ready: true,
+        sync_revision: 1,
+        last_synced_at: None,
+        updated_at: now,
+    };
+    let _ = state.store.set_system_setting(PROFILE_SETTING_KEY, &profile);
+    profile
+}
+
+pub fn save_profile(state: &AppState, profile: &mut SetupSyncProfile) -> Result<(), String> {
+    profile.updated_at = Utc::now();
+    // Strip transient vault flag before writing to SQLite; recomputed on read.
+    let mut to_store = profile.clone();
+    for acct in &mut to_store.linked_accounts {
+        acct.has_vault_token = false;
+    }
+    state
+        .store
+        .set_system_setting(PROFILE_SETTING_KEY, &to_store)
+        .map_err(|e| e.to_string())?;
+    let _ = state.store.append_event(
+        "account.profile_updated",
+        Some(profile.profile_id.clone()),
+        None,
+        json!({
+            "profile_id": profile.profile_id,
+            "storage_mode": profile.storage_mode,
+            "linked_accounts": profile.linked_accounts.len(),
+            "sync_revision": profile.sync_revision,
+        }),
+    );
+    for acct in &mut profile.linked_accounts {
+        acct.has_vault_token = has_account_vault_token(state, &acct.id);
+    }
+    Ok(())
+}
+
+fn upsert_linked_account_on_profile(
+    state: &AppState,
+    profile: &mut SetupSyncProfile,
+    req: LinkAccountRequest,
+) -> Result<LinkedIdentityAccount, String> {
+    // If linking directly from an existing ProviderIntegration (e.g. connected GitHub/GitLab/Gemini)
+    let mut email = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let mut display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut subject = req
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if let Some(int_id) = req.integration_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(integ) = state.store.get_provider_integration(int_id) {
+            if display_name.is_none() {
+                display_name = integ
+                    .account_label
+                    .clone()
+                    .or_else(|| Some(integ.name.clone()));
+            }
+            if email.is_none() {
+                if let Some(lbl) = integ.account_label.as_deref() {
+                    if lbl.contains('@') {
+                        email = Some(lbl.to_string());
+                    }
+                }
+            }
+            if subject.is_none() {
+                subject = Some(format!("integration:{}", integ.id));
+            }
+        }
+    }
+
+    let final_display = display_name
+        .or_else(|| email.clone())
+        .unwrap_or_else(|| format!("{} Account", req.provider.as_str()));
+    let final_subject = subject
+        .or_else(|| email.clone())
+        .unwrap_or_else(|| format!("{}:{}", req.provider.as_str(), Uuid::now_v7().simple()));
+
+    // Deduplicate by (provider, subject) or (provider, email)
+    let existing_idx = profile.linked_accounts.iter().position(|a| {
+        a.provider == req.provider
+            && (a.subject == final_subject
+                || (email.is_some() && a.email.as_deref() == email.as_deref()))
+    });
+
+    let should_be_primary = req.make_primary || profile.linked_accounts.is_empty();
+    if should_be_primary {
+        for a in &mut profile.linked_accounts {
+            a.is_primary = false;
+        }
+    }
+
+    let acct_id = if let Some(idx) = existing_idx {
+        profile.linked_accounts[idx].id.clone()
+    } else {
+        format!("acct_{}_{}", req.provider.as_str(), &Uuid::now_v7().simple().to_string()[..10])
+    };
+
+    if let Some(tok) = req.access_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        save_account_vault_token(state, &acct_id, tok.trim(), req.oidc_issuer_url.as_deref())?;
+    }
+
+    let default_issuer = match req.provider {
+        SyncIdentityProvider::Google => Some("https://accounts.google.com".to_string()),
+        SyncIdentityProvider::Gitlab => Some("https://gitlab.com".to_string()),
+        _ => None,
+    };
+    let resolved_issuer = req
+        .oidc_issuer_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(default_issuer);
+    let resolved_client_id = match req.provider {
+        SyncIdentityProvider::Google => std::env::var("AE_GOOGLE_CLIENT_ID").ok(),
+        SyncIdentityProvider::Gitlab => std::env::var("AE_GITLAB_CLIENT_ID").ok(),
+        SyncIdentityProvider::Oidc => std::env::var("AE_OIDC_CLIENT_ID").ok(),
+        _ => None,
+    }
+    .filter(|s| !s.trim().is_empty());
+
+    let linked = LinkedIdentityAccount {
+        id: acct_id.clone(),
+        provider: req.provider,
+        email: email.clone(),
+        display_name: final_display.clone(),
+        avatar_url: req.avatar_url.clone(),
+        subject: final_subject,
+        is_primary: should_be_primary,
+        integration_id: req.integration_id.clone(),
+        oidc_issuer_url: resolved_issuer,
+        oidc_client_id: resolved_client_id,
+        has_vault_token: has_account_vault_token(state, &acct_id),
+        linked_at: Utc::now(),
+    };
+
+    if let Some(idx) = existing_idx {
+        profile.linked_accounts[idx] = linked.clone();
+    } else {
+        profile.linked_accounts.push(linked.clone());
+    }
+
+    if should_be_primary {
+        profile.display_name = final_display;
+        if email.is_some() {
+            profile.primary_email = email;
+        }
+    }
+    if profile.storage_mode == SyncStorageMode::LocalOnly {
+        profile.storage_mode = SyncStorageMode::AccountSync;
+    }
+    profile.onboarding_completed = true;
+    profile.sync_revision += 1;
+    Ok(linked)
+}
+
+fn build_android_sync_uri(state: &AppState, profile: &SetupSyncProfile) -> String {
+    let local_cfg = get_local_infra_config(state);
+    let urls = detect_local_urls(&local_cfg.bind_addr);
+    let primary_url = local_cfg
+        .public_url
+        .clone()
+        .or_else(|| urls.get(1).cloned())
+        .or_else(|| urls.first().cloned())
+        .unwrap_or_else(|| format!("http://{}", state.config.bind_addr));
+    let mut uri = format!(
+        "autoentity://pair?url={}&profile_id={}&name={}&auth_mode={}",
+        urlencoding_minimal(&primary_url),
+        urlencoding_minimal(&profile.profile_id),
+        urlencoding_minimal(&profile.display_name),
+        serde_json::to_value(local_cfg.auth_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "disabled".into()),
+    );
+    if let Some(email) = profile.primary_email.as_deref() {
+        uri.push_str("&email=");
+        uri.push_str(&urlencoding_minimal(email));
+    }
+    uri
+}
+
+fn urlencoding_minimal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn collect_project_notes_for_bundle(
+    projects: &[ae_protocol::Project],
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if name_str.to_lowercase().ends_with(".md") {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    // Enforce secret-leak guard before adding any note to a cloud sync bundle.
+                    if text.len() <= 256 * 1024
+                        && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                    {
+                        if let Ok(rel) = path.strip_prefix(base) {
+                            let rel_key = rel.to_string_lossy().replace('\\', "/");
+                            out.insert(rel_key, text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut by_project = std::collections::BTreeMap::new();
+    for proj in projects {
+        if let Some(ws) = proj.workspace_seed.as_deref() {
+            let notes_dir = std::path::Path::new(ws).join(".auto-entity").join("notes");
+            if notes_dir.is_dir() {
+                let mut proj_notes = std::collections::BTreeMap::new();
+                walk(&notes_dir, &notes_dir, &mut proj_notes);
+                if !proj_notes.is_empty() {
+                    by_project.insert(proj.id.clone(), proj_notes);
+                }
+            }
+        }
+    }
+    by_project
+}
+
+fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
+    let projects = state.store.list_projects().unwrap_or_default();
+    let tasks = state.store.list_tasks(None).unwrap_or_default();
+    let notes = collect_project_notes_for_bundle(&projects);
+    let managed_infras = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut i| {
+            i.has_credentials = false;
+            i
+        })
+        .collect();
+    let extensions = state
+        .store
+        .list_extensions()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut e| {
+            for sf in &mut e.secret_fields {
+                sf.is_set = false;
+            }
+            e
+        })
+        .collect();
+    let secrets = state
+        .store
+        .list_project_secrets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut s| {
+            s.is_set = false;
+            s
+        })
+        .collect();
+    let integrations = state
+        .store
+        .list_provider_integrations()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut it| {
+            it.status = ae_protocol::IntegrationStatus::Disconnected;
+            it.credential_hint = None;
+            it.last_error = None;
+            it
+        })
+        .collect();
+    let tombstones = state
+        .store
+        .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+            "sync_tombstones",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    SetupSyncBundle {
+        profile,
+        projects,
+        managed_infras,
+        extensions,
+        tasks,
+        notes,
+        secrets,
+        integrations,
+        tombstones,
+        exported_at: Utc::now(),
+    }
+}
+
+// ============================================================================
+// HTTP REST API Handlers (`/api/v1/account/*`)
+// ============================================================================
+
+/// `GET /api/v1/account/profile` — Returns active Setup Sync Profile, linked accounts,
+/// synced devices, OAuth availability, and linkable existing integrations.
+pub async fn api_get_profile(State(state): State<AppState>) -> ApiResult<Value> {
+    let profile = get_or_init_profile(&state);
+    let linked_int_ids: std::collections::HashSet<String> = profile
+        .linked_accounts
+        .iter()
+        .filter_map(|a| a.integration_id.clone())
+        .collect();
+
+    let linkable_integrations: Vec<Value> = state
+        .store
+        .list_provider_integrations()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !linked_int_ids.contains(&i.id))
+        .filter_map(|i| {
+            let mapped = match i.provider {
+                AiProviderKind::Gemini => Some("google"),
+                AiProviderKind::Github => Some("github"),
+                AiProviderKind::Gitlab => Some("gitlab"),
+                _ => None,
+            }?;
+            Some(json!({
+                "integration_id": i.id,
+                "provider": mapped,
+                "name": i.name,
+                "account_label": i.account_label,
+                "status": i.status,
+            }))
+        })
+        .collect();
+
+    let auth_broker_url = resolve_auth_broker_url(&state);
+    let has_broker = auth_broker_url.is_some();
+    let oauth_configured = json!({
+        "google": has_broker || resolve_provider_client_id(&state, SyncIdentityProvider::Google, None).is_some(),
+        "github": has_broker || resolve_provider_client_id(&state, SyncIdentityProvider::Github, None).is_some(),
+        "gitlab": has_broker || resolve_provider_client_id(&state, SyncIdentityProvider::Gitlab, None).is_some(),
+        "oidc": resolve_provider_client_id(&state, SyncIdentityProvider::Oidc, None).is_some()
+            && resolve_oidc_issuer(&state, None).is_some(),
+    });
+    let oauth_client_ids = json!({
+        "auth_broker_url": auth_broker_url,
+        "google": resolve_provider_client_id(&state, SyncIdentityProvider::Google, None),
+        "github": resolve_provider_client_id(&state, SyncIdentityProvider::Github, None),
+        "gitlab": resolve_provider_client_id(&state, SyncIdentityProvider::Gitlab, None),
+        "oidc": resolve_provider_client_id(&state, SyncIdentityProvider::Oidc, None),
+        "oidc_issuer_url": resolve_oidc_issuer(&state, None),
+    });
+    let oauth_redirect_uri = format!(
+        "http://{}/api/v1/account/oauth/callback",
+        state.config.bind_addr
+    );
+
+    let android_sync_uri = build_android_sync_uri(&state, &profile);
+
+    Ok(Json(json!({
+        "ok": true,
+        "profile": profile,
+        "auth_broker_url": auth_broker_url,
+        "oauth_configured": oauth_configured,
+        "oauth_client_ids": oauth_client_ids,
+        "oauth_redirect_uri": oauth_redirect_uri,
+        "linkable_integrations": linkable_integrations,
+        "android_sync_uri": android_sync_uri,
+    })))
+}
+
+/// `PUT /api/v1/account/oauth/config` — Save OAuth Client ID (and optional Client Secret in host 0600 vault)
+/// OR configure a stateless Auto-Entity OAuth Broker URL (`https://auth.autoentity.dev`).
+pub async fn api_save_oauth_client_config(
+    State(state): State<AppState>,
+    Json(req): Json<SaveOAuthClientConfigRequest>,
+) -> ApiResult<Value> {
+    let cfg = persist_oauth_client_config(
+        &state,
+        req.provider,
+        &req.client_id,
+        req.client_secret.as_deref(),
+        req.oidc_issuer_url.as_deref(),
+        req.auth_broker_url.as_deref(),
+    )
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "provider": req.provider.as_str(),
+        "oauth_client_config": cfg,
+        "oauth_redirect_uri": format!("http://{}/api/v1/account/oauth/callback", state.config.bind_addr),
+    })))
+}
+
+/// `POST /api/v1/account/onboarding` — First-launch choice: Local Only vs Account Sync (Google/GitHub/GitLab/OIDC) vs Git/NAS.
+pub async fn api_complete_onboarding(
+    State(state): State<AppState>,
+    Json(req): Json<CompleteOnboardingRequest>,
+) -> ApiResult<Value> {
+    let mut profile = get_or_init_profile(&state);
+    profile.onboarding_completed = true;
+    profile.storage_mode = req.storage_mode;
+    if let Some(name) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        profile.display_name = name.to_string();
+    }
+    if let Some(ep) = req.cloud_sync_endpoint {
+        let trimmed = ep.trim().to_string();
+        profile.cloud_sync_endpoint = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    if let Some(auto_android) = req.auto_sync_android {
+        profile.auto_sync_android = auto_android;
+    }
+
+    if let Some(initial) = req.initial_account {
+        upsert_linked_account_on_profile(&state, &mut profile, initial)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    } else {
+        profile.sync_revision += 1;
+    }
+
+    save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let android_sync_uri = build_android_sync_uri(&state, &profile);
+
+    Ok(Json(json!({
+        "ok": true,
+        "profile": profile,
+        "android_sync_uri": android_sync_uri,
+    })))
+}
+
+/// `POST /api/v1/account/link` — Link Google, GitHub, GitLab, or OIDC account to the same Setup Profile.
+pub async fn api_link_account(
+    State(state): State<AppState>,
+    Json(req): Json<LinkAccountRequest>,
+) -> ApiResult<Value> {
+    let mut profile = get_or_init_profile(&state);
+    let linked = upsert_linked_account_on_profile(&state, &mut profile, req)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "account": linked,
+        "profile": profile,
+    })))
+}
+
+/// `DELETE /api/v1/account/link/{id}` — Unlink a secondary (or primary) account from this Setup Profile.
+pub async fn api_unlink_account(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let mut profile = get_or_init_profile(&state);
+    let before = profile.linked_accounts.len();
+    profile.linked_accounts.retain(|a| a.id != id);
+    if profile.linked_accounts.len() == before {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("linked account '{id}' not found")));
+    }
+    delete_account_vault_token(&state, &id);
+
+    // Promote first remaining account if primary was removed
+    if !profile.linked_accounts.is_empty() && !profile.linked_accounts.iter().any(|a| a.is_primary)
+    {
+        profile.linked_accounts[0].is_primary = true;
+        profile.display_name = profile.linked_accounts[0].display_name.clone();
+        profile.primary_email = profile.linked_accounts[0].email.clone();
+    } else if profile.linked_accounts.is_empty() {
+        profile.primary_email = None;
+    }
+    profile.sync_revision += 1;
+    save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !profile
+        .linked_accounts
+        .iter()
+        .any(|a| a.provider == SyncIdentityProvider::Google)
+    {
+        crate::storage_sync::disable_google_drive_sync_on_sign_out(&state);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "unlinked_id": id,
+        "profile": profile,
+    })))
+}
+
+/// `POST /api/v1/account/primary/{id}` — Set a linked account as primary identity for this setup.
+pub async fn api_set_primary_account(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let mut profile = get_or_init_profile(&state);
+    if !profile.linked_accounts.iter().any(|a| a.id == id) {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("linked account '{id}' not found")));
+    }
+    for acct in &mut profile.linked_accounts {
+        acct.is_primary = acct.id == id;
+        if acct.is_primary {
+            profile.display_name = acct.display_name.clone();
+            profile.primary_email = acct.email.clone();
+        }
+    }
+    profile.sync_revision += 1;
+    save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile": profile,
+    })))
+}
+
+/// `POST /api/v1/account/sign-out` — Switch back to Local Only without deleting any local projects.
+pub async fn api_sign_out(State(state): State<AppState>) -> ApiResult<Value> {
+    let mut profile = get_or_init_profile(&state);
+    for acct in &profile.linked_accounts {
+        delete_account_vault_token(&state, &acct.id);
+    }
+    profile.linked_accounts.clear();
+    profile.primary_email = None;
+    profile.storage_mode = SyncStorageMode::LocalOnly;
+    profile.sync_revision += 1;
+    save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    crate::storage_sync::disable_google_drive_sync_on_sign_out(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "profile": profile,
+    })))
+}
+
+async fn discover_oidc_endpoints(
+    issuer: &str,
+) -> (String, String, Option<String>) {
+    let base = issuer.trim_end_matches('/');
+    let well_known = format!("{base}/.well-known/openid-configuration");
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+    {
+        if let Ok(resp) = client.get(&well_known).send().await {
+            if let Ok(doc) = resp.json::<Value>().await {
+                let auth_ep = doc
+                    .get("authorization_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{base}/authorize"));
+                let tok_ep = doc
+                    .get("token_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{base}/oauth/token"));
+                let ui_ep = doc
+                    .get("userinfo_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                return (auth_ep, tok_ep, ui_ep);
+            }
+        }
+    }
+    (
+        format!("{base}/authorize"),
+        format!("{base}/oauth/token"),
+        Some(format!("{base}/userinfo")),
+    )
+}
+
+async fn exchange_oauth_code_for_tokens(
+    pending: &PendingOAuthState,
+    code: &str,
+) -> Result<OAuthTokenBundle, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("http client init: {e}"))?;
+
+    let resp = if let Some(ref broker) = pending.broker_url {
+        client
+            .post(format!("{broker}/v1/oauth/{}/exchange", pending.provider.as_str()))
+            .header("Accept", "application/json")
+            .header("User-Agent", "auto-entity-daemon")
+            .json(&json!({
+                "code": code,
+                "code_verifier": pending.code_verifier,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("auth broker exchange failed: {e}"))?
+    } else {
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "authorization_code".into()),
+            ("code", code.to_string()),
+            ("redirect_uri", pending.redirect_uri.clone()),
+            ("client_id", pending.client_id.clone()),
+            ("code_verifier", pending.code_verifier.clone()),
+        ];
+        if let Some(ref secret) = pending.client_secret {
+            if !secret.trim().is_empty() {
+                form.push(("client_secret", secret.clone()));
+            }
+        }
+        client
+            .post(&pending.token_endpoint)
+            .header("Accept", "application/json")
+            .header("User-Agent", "auto-entity-daemon")
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| format!("token exchange request failed: {e}"))?
+    };
+
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    let val: Value = serde_json::from_str(&body_text)
+        .map_err(|_| format!("provider token endpoint returned HTTP {status}: {body_text}"))?;
+
+    if !status.is_success() || val.get("error").is_some() {
+        let err_code = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("token_exchange_failed");
+        let err_desc = val
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&body_text);
+        return Err(format!("{err_code}: {err_desc}"));
+    }
+
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| "provider token response did not include an access_token".to_string())?;
+
+    Ok(OAuthTokenBundle {
+        access_token,
+        refresh_token: val
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        id_token: val
+            .get("id_token")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        scope: val
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        expires_in: val.get("expires_in").and_then(|v| v.as_u64()),
+    })
+}
+
+fn decode_jwt_payload_claims(jwt: &str) -> Option<Value> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()
+}
+
+async fn fetch_verified_oauth_identity(
+    pending: &PendingOAuthState,
+    tokens: &OAuthTokenBundle,
+) -> VerifiedOAuthIdentity {
+    let mut id = VerifiedOAuthIdentity::default();
+
+    // Seed from verified id_token JWT payload if present (Google / GitLab / OIDC)
+    if let Some(ref id_tok) = tokens.id_token {
+        if let Some(claims) = decode_jwt_payload_claims(id_tok) {
+            id.subject = claims.get("sub").and_then(|v| v.as_str()).map(String::from);
+            id.email = claims.get("email").and_then(|v| v.as_str()).map(String::from);
+            id.display_name = claims.get("name").and_then(|v| v.as_str()).map(String::from);
+            id.avatar_url = claims
+                .get("picture")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    else {
+        return id;
+    };
+
+    if let Some(ref ui_ep) = pending.userinfo_endpoint {
+        if let Ok(resp) = client
+            .get(ui_ep)
+            .bearer_auth(&tokens.access_token)
+            .header("Accept", "application/json")
+            .header("User-Agent", "auto-entity-daemon")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(sub) = val
+                        .get("sub")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| val.get("id").and_then(|v| v.as_u64()).map(|n| n.to_string()))
+                        .or_else(|| val.get("id").and_then(|v| v.as_str()).map(String::from))
+                    {
+                        id.subject = Some(sub);
+                    }
+                    if let Some(em) = val
+                        .get("email")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        id.email = Some(em.to_string());
+                    }
+                    if let Some(name) = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| val.get("login").and_then(|v| v.as_str()))
+                        .or_else(|| val.get("username").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        id.display_name = Some(name.to_string());
+                    }
+                    if let Some(pic) = val
+                        .get("picture")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| val.get("avatar_url").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        id.avatar_url = Some(pic.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // GitHub private email fallback via `/user/emails`
+    if pending.provider == SyncIdentityProvider::Github && id.email.is_none() {
+        if let Ok(resp) = client
+            .get("https://api.github.com/user/emails")
+            .bearer_auth(&tokens.access_token)
+            .header("Accept", "application/json")
+            .header("User-Agent", "auto-entity-daemon")
+            .send()
+            .await
+        {
+            if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                if let Some(em) = arr
+                    .iter()
+                    .find(|e| e.get("primary").and_then(|b| b.as_bool()) == Some(true))
+                    .or_else(|| arr.first())
+                    .and_then(|e| e.get("email").and_then(|s| s.as_str()))
+                {
+                    id.email = Some(em.to_string());
+                }
+            }
+        }
+    }
+
+    id
+}
+
+/// `POST /api/v1/account/oauth/start` — Build a real browser OAuth2 + PKCE (S256) authorize URL for
+/// Google, GitHub, GitLab, or custom OIDC, optionally saving Client ID/Secret & launching OS browser.
+pub async fn api_start_oauth_link(
+    State(state): State<AppState>,
+    Json(req): Json<StartOAuthLinkRequest>,
+) -> ApiResult<Value> {
+    if req.provider == SyncIdentityProvider::Local {
+        return Err(api_err(StatusCode::BAD_REQUEST, "local does not use OAuth"));
+    }
+
+    let base = req
+        .redirect_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("http://{}", state.config.bind_addr));
+    let redirect_uri = format!("{base}/api/v1/account/oauth/callback");
+
+    // Optionally persist Client ID (+ optional Client Secret in host 0600 vault) in 1 step!
+    if req.save_client_config {
+        if let Some(cid) = req.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            persist_oauth_client_config(
+                &state,
+                req.provider,
+                cid,
+                req.client_secret.as_deref(),
+                req.oidc_issuer_url.as_deref(),
+                None,
+            )
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        }
+    }
+
+    let client_id_opt = resolve_provider_client_id(&state, req.provider, req.client_id.as_deref());
+    let client_secret =
+        resolve_provider_client_secret(&state, req.provider, req.client_secret.as_deref());
+    let broker_url_opt = if client_id_opt.is_none()
+        && matches!(
+            req.provider,
+            SyncIdentityProvider::Google | SyncIdentityProvider::Github | SyncIdentityProvider::Gitlab
+        ) {
+        resolve_auth_broker_url(&state)
+    } else {
+        None
+    };
+
+    if client_id_opt.is_none() && broker_url_opt.is_none() {
+        return Ok(Json(json!({
+            "ok": true,
+            "oauth_ready": false,
+            "provider": req.provider.as_str(),
+            "redirect_uri": redirect_uri,
+            "message": format!(
+                "Configure a {} OAuth Client ID (or set AE_AUTH_BROKER_URL) to launch real browser sign-in.",
+                req.provider.as_str()
+            ),
+        })));
+    }
+
+    let client_id = client_id_opt.unwrap_or_else(|| "broker".to_string());
+    let (code_verifier, code_challenge) =
+        generate_pkce_pair().map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let state_nonce = format!("st_{}", Uuid::now_v7().simple());
+
+    let (auth_url, token_endpoint, userinfo_endpoint, resolved_issuer) =
+        if let Some(ref broker) = broker_url_opt {
+            let url = format!(
+                "{broker}/v1/oauth/{}/start?redirect_to={}&code_challenge={}&state={}",
+                req.provider.as_str(),
+                urlencoding_minimal(&redirect_uri),
+                urlencoding_minimal(&code_challenge),
+                urlencoding_minimal(&state_nonce),
+            );
+            let (ui_ep, iss) = match req.provider {
+                SyncIdentityProvider::Google => (
+                    Some("https://openidconnect.googleapis.com/v1/userinfo".to_string()),
+                    Some("https://accounts.google.com".to_string()),
+                ),
+                SyncIdentityProvider::Github => {
+                    (Some("https://api.github.com/user".to_string()), None)
+                }
+                SyncIdentityProvider::Gitlab => (
+                    Some("https://gitlab.com/api/v4/user".to_string()),
+                    Some("https://gitlab.com".to_string()),
+                ),
+                _ => (None, None),
+            };
+            (
+                url,
+                format!("{broker}/v1/oauth/{}/exchange", req.provider.as_str()),
+                ui_ep,
+                iss,
+            )
+        } else {
+            match req.provider {
+                SyncIdentityProvider::Google => (
+                    format!(
+                        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.appdata&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
+                        urlencoding_minimal(&client_id),
+                        urlencoding_minimal(&redirect_uri),
+                        urlencoding_minimal(&code_challenge),
+                        urlencoding_minimal(&state_nonce)
+                    ),
+                    "https://oauth2.googleapis.com/token".to_string(),
+                    Some("https://openidconnect.googleapis.com/v1/userinfo".to_string()),
+                    Some("https://accounts.google.com".to_string()),
+                ),
+                SyncIdentityProvider::Github => (
+                    format!(
+                        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope=read:user%20user:email&code_challenge={}&code_challenge_method=S256&state={}",
+                        urlencoding_minimal(&client_id),
+                        urlencoding_minimal(&redirect_uri),
+                        urlencoding_minimal(&code_challenge),
+                        urlencoding_minimal(&state_nonce)
+                    ),
+                    "https://github.com/login/oauth/access_token".to_string(),
+                    Some("https://api.github.com/user".to_string()),
+                    None,
+                ),
+                SyncIdentityProvider::Gitlab => (
+                    format!(
+                        "https://gitlab.com/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=openid%20profile%20email&code_challenge={}&code_challenge_method=S256&state={}",
+                        urlencoding_minimal(&client_id),
+                        urlencoding_minimal(&redirect_uri),
+                        urlencoding_minimal(&code_challenge),
+                        urlencoding_minimal(&state_nonce)
+                    ),
+                    "https://gitlab.com/oauth/token".to_string(),
+                    Some("https://gitlab.com/api/v4/user".to_string()),
+                    Some("https://gitlab.com".to_string()),
+                ),
+                SyncIdentityProvider::Oidc => {
+                    let issuer = resolve_oidc_issuer(&state, req.oidc_issuer_url.as_deref())
+                        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "OIDC Issuer URL is required"))?;
+                    let (auth_ep, tok_ep, ui_ep) = discover_oidc_endpoints(&issuer).await;
+                    let sep = if auth_ep.contains('?') { '&' } else { '?' };
+                    let url = format!(
+                        "{auth_ep}{sep}client_id={}&redirect_uri={}&response_type=code&scope=openid%20profile%20email&code_challenge={}&code_challenge_method=S256&state={}",
+                        urlencoding_minimal(&client_id),
+                        urlencoding_minimal(&redirect_uri),
+                        urlencoding_minimal(&code_challenge),
+                        urlencoding_minimal(&state_nonce)
+                    );
+                    (url, tok_ep, ui_ep, Some(issuer))
+                }
+                SyncIdentityProvider::Local => unreachable!(),
+            }
+        };
+
+    let safe_mobile_redirect = req
+        .mobile_redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("autoentity://"))
+        .map(String::from);
+
+    if let Ok(mut guard) = pending_oauth_map().lock() {
+        prune_stale_pending_oauth(&mut guard);
+        guard.insert(
+            state_nonce.clone(),
+            PendingOAuthState {
+                provider: req.provider,
+                client_id,
+                client_secret,
+                broker_url: broker_url_opt.clone(),
+                oidc_issuer_url: resolved_issuer,
+                token_endpoint,
+                userinfo_endpoint,
+                code_verifier,
+                redirect_uri: redirect_uri.clone(),
+                server_base_url: base.clone(),
+                mobile_redirect_uri: safe_mobile_redirect.clone(),
+                created_at: Utc::now(),
+            },
+        );
+    }
+
+    let browser_opened = if req.open_host_browser && safe_mobile_redirect.is_none() {
+        open_url_in_host_browser(&auth_url)
+    } else {
+        false
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "oauth_ready": true,
+        "provider": req.provider.as_str(),
+        "state": state_nonce,
+        "auth_url": auth_url,
+        "redirect_uri": redirect_uri,
+        "mobile_redirect_uri": safe_mobile_redirect,
+        "browser_opened": browser_opened,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+fn oauth_html_page(title: &str, subtitle: &str, ok: bool) -> Html<String> {
+    let color = if ok { "#34d399" } else { "#f87171" };
+    let autoclose = if ok {
+        "<script>setTimeout(() => { try { window.close(); } catch (e) {} }, 1600);</script>"
+    } else {
+        ""
+    };
+    Html(format!(
+        "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head><body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#0b0d12;color:#e5e7eb'><div style='max-width:420px;padding:32px;border-radius:16px;background:#131720;border:1px solid #262c3a;text-align:center'><div style='width:12px;height:12px;border-radius:50%;background:{color};margin:0 auto 14px'></div><h2 style='margin:0 0 8px;font-size:18px'>{title}</h2><p style='margin:0;color:#9ca3af;font-size:13.5px;line-height:1.5'>{subtitle}</p></div>{autoclose}</body></html>"
+    ))
+}
+
+/// `GET /api/v1/account/oauth/callback` — Real OAuth2 + PKCE token exchange, verified UserInfo lookup,
+/// host 0600 token vaulting, live SSE event emission, and mobile `autoentity://auth/callback` redirect.
+pub async fn api_oauth_callback(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let pending = q.state.as_deref().and_then(|st| {
+        pending_oauth_map().lock().ok().and_then(|mut m| {
+            prune_stale_pending_oauth(&mut m);
+            m.remove(st)
+        })
+    });
+
+    if let Some(err) = q.error {
+        let detail = q
+            .error_description
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(err);
+        if let Some(ref p) = pending {
+            let _ = state.store.append_event(
+                "account.oauth_failed",
+                None,
+                None,
+                json!({ "provider": p.provider.as_str(), "error": detail }),
+            );
+            if let Some(ref mobile_uri) = p.mobile_redirect_uri {
+                let sep = if mobile_uri.contains('?') { '&' } else { '?' };
+                let target = format!(
+                    "{mobile_uri}{sep}status=error&provider={}&error={}",
+                    urlencoding_minimal(p.provider.as_str()),
+                    urlencoding_minimal(&detail)
+                );
+                return Redirect::to(&target).into_response();
+            }
+        }
+        return oauth_html_page(
+            "Sign-in cancelled",
+            &format!("{detail}. You can close this tab and return to Auto-Entity."),
+            false,
+        )
+        .into_response();
+    }
+
+    let Some(pending) = pending else {
+        return oauth_html_page(
+            "Expired OAuth session",
+            "This sign-in link has expired or was already used. Please try again in Auto-Entity.",
+            false,
+        )
+        .into_response();
+    };
+
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return oauth_html_page(
+            "Missing authorization code",
+            "The OAuth provider did not return a code. Please try again in Auto-Entity.",
+            false,
+        )
+        .into_response();
+    };
+
+    // 1. Exchange authorization code + PKCE verifier for real OAuth tokens
+    let tokens = match exchange_oauth_code_for_tokens(&pending, code).await {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = state.store.append_event(
+                "account.oauth_failed",
+                None,
+                None,
+                json!({ "provider": pending.provider.as_str(), "error": err }),
+            );
+            if let Some(ref mobile_uri) = pending.mobile_redirect_uri {
+                let sep = if mobile_uri.contains('?') { '&' } else { '?' };
+                let target = format!(
+                    "{mobile_uri}{sep}status=error&provider={}&error={}",
+                    urlencoding_minimal(pending.provider.as_str()),
+                    urlencoding_minimal(&err)
+                );
+                return Redirect::to(&target).into_response();
+            }
+            return oauth_html_page(
+                "Token exchange failed",
+                &format!("{err}. Check your OAuth Client ID / Secret and Redirect URI ({}) in your provider console.", pending.redirect_uri),
+                false,
+            )
+            .into_response();
+        }
+    };
+
+    // 2. Fetch real verified user identity from provider userinfo endpoint / ID token
+    let identity = fetch_verified_oauth_identity(&pending, &tokens).await;
+
+    let mut profile = get_or_init_profile(&state);
+    let is_first = profile.linked_accounts.is_empty();
+    let linked = upsert_linked_account_on_profile(
+        &state,
+        &mut profile,
+        LinkAccountRequest {
+            provider: pending.provider,
+            email: identity.email.clone(),
+            display_name: identity
+                .display_name
+                .clone()
+                .or_else(|| identity.email.clone())
+                .or_else(|| Some(format!("{} User", pending.provider.as_str()))),
+            subject: identity.subject.clone(),
+            avatar_url: identity.avatar_url.clone(),
+            integration_id: None,
+            access_token: Some(tokens.access_token.clone()),
+            oidc_issuer_url: pending.oidc_issuer_url.clone(),
+            make_primary: is_first,
+        },
+    );
+
+    if let Ok(ref acct) = linked {
+        // Persist complete OAuth token bundle (access + refresh + id_token) strictly in local 0600 Vault
+        let _ = save_account_vault_bundle(
+            &state,
+            &acct.id,
+            &tokens,
+            pending.oidc_issuer_url.as_deref(),
+        );
+    }
+
+    let _ = save_profile(&state, &mut profile);
+
+    // Automatically activate Google Drive `appDataFolder` sync on Google sign-in
+    // (unless the user explicitly selected another external backend like Private Git / NAS / External DB).
+    let google_drive_sync = if pending.provider == SyncIdentityProvider::Google {
+        let em = identity
+            .email
+            .as_deref()
+            .or(profile.primary_email.as_deref());
+        crate::storage_sync::auto_enable_google_drive_sync(&state, em).await
+    } else {
+        None
+    };
+
+    let _ = state.store.append_event(
+        "account.oauth_completed",
+        None,
+        None,
+        json!({
+            "provider": pending.provider.as_str(),
+            "profile_id": profile.profile_id,
+            "email": identity.email.as_deref().or(profile.primary_email.as_deref()),
+            "display_name": identity.display_name.as_deref().unwrap_or(&profile.display_name),
+            "google_drive_sync": google_drive_sync,
+        }),
+    );
+
+    if let Some(ref mobile_uri) = pending.mobile_redirect_uri {
+        let sep = if mobile_uri.contains('?') { '&' } else { '?' };
+        let mut target = format!(
+            "{mobile_uri}{sep}status=ok&provider={}&url={}&profile_id={}",
+            urlencoding_minimal(pending.provider.as_str()),
+            urlencoding_minimal(&pending.server_base_url),
+            urlencoding_minimal(&profile.profile_id),
+        );
+        if let Some(em) = identity
+            .email
+            .as_deref()
+            .or(profile.primary_email.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            target.push_str("&email=");
+            target.push_str(&urlencoding_minimal(em));
+        }
+        if pending.provider == SyncIdentityProvider::Google {
+            target.push_str("&google_access_token=");
+            target.push_str(&urlencoding_minimal(&tokens.access_token));
+        }
+        if let Some(ref id_tok) = tokens.id_token {
+            target.push_str("&oidc_id_token=");
+            target.push_str(&urlencoding_minimal(id_tok));
+        }
+        return Redirect::to(&target).into_response();
+    }
+
+    let who = identity
+        .email
+        .as_deref()
+        .or(identity.display_name.as_deref())
+        .unwrap_or(pending.provider.as_str());
+
+    oauth_html_page(
+        "Signed in to Auto-Entity",
+        &format!("Authenticated as {who}. You can close this tab and return to Auto-Entity."),
+        true,
+    )
+    .into_response()
+}
+
+/// `GET /api/v1/account/sync-bundle` — Fetch secret-free setup snapshot (profile, preferences,
+/// projects, secret-free infras & extensions) for Desktop & Android sync.
+pub async fn api_get_sync_bundle(State(state): State<AppState>) -> ApiResult<Value> {
+    let profile = get_or_init_profile(&state);
+    let bundle = build_sync_bundle(&state, profile);
+    Ok(Json(json!({
+        "ok": true,
+        "bundle": bundle,
+    })))
+}
+
+/// `POST /api/v1/account/sync-bundle` — Push updated project/UI preferences from Desktop or Android,
+/// register the calling device, bump `sync_revision`, and return the canonical merged bundle.
+pub async fn api_push_sync_bundle(
+    State(state): State<AppState>,
+    Json(req): Json<PushSetupSyncRequest>,
+) -> ApiResult<Value> {
+    let mut profile = get_or_init_profile(&state);
+    let now = Utc::now();
+
+    // Upsert calling device (Desktop / Android / Web)
+    let client_id = req.client_id.trim();
+    if !client_id.is_empty() {
+        let dev = SyncedDeviceRecord {
+            client_id: client_id.to_string(),
+            device_name: req
+                .device_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Auto-Entity Client")
+                .to_string(),
+            platform: req
+                .platform
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("desktop")
+                .to_string(),
+            last_sync_at: now,
+        };
+        if let Some(existing) = profile.devices.iter_mut().find(|d| d.client_id == client_id) {
+            *existing = dev;
+        } else {
+            profile.devices.push(dev);
+        }
+    }
+
+    // Apply incoming preferences if client is at or ahead of current revision (or first push)
+    let client_base = req.base_revision.unwrap_or(profile.sync_revision);
+    let was_never_synced = profile.last_synced_at.is_none();
+    let mut applied_prefs = false;
+    if let Some(prefs) = req.preferences {
+        if client_base >= profile.sync_revision || was_never_synced {
+            let prefs_changed = serde_json::to_value(&profile.preferences).ok()
+                != serde_json::to_value(&prefs).ok();
+            if prefs_changed {
+                profile.preferences = prefs;
+                profile.sync_revision += 1;
+                applied_prefs = true;
+            }
+        }
+    }
+    profile.last_synced_at = Some(now);
+
+    save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    // Queue a batched, event-driven storage sync (never blocks the HTTP request or spams Drive on bursts)
+    if applied_prefs || was_never_synced {
+        crate::storage_sync::mark_storage_dirty("account_preferences");
+    }
+
+    let bundle = build_sync_bundle(&state, profile);
+    Ok(Json(json!({
+        "ok": true,
+        "applied_preferences": applied_prefs,
+        "bundle": bundle,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ae_store::Store;
+    use crate::state::AppConfig;
+
+    #[test]
+    fn account_linking_vault_isolation_and_multi_device_sync() {
+        let tmp = std::env::temp_dir().join(format!("ae-acct-test-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let mut profile = get_or_init_profile(&state);
+        assert!(!profile.onboarding_completed);
+
+        // Link primary Google account with Vault token
+        let g = upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: Some("Alex".into()),
+                subject: Some("google-sub-123".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("ya29.secret-google-token".into()),
+                oidc_issuer_url: None,
+                make_primary: true,
+            },
+        )
+        .unwrap();
+        assert!(g.is_primary);
+        assert!(g.has_vault_token);
+
+        // Link secondary GitHub account to the SAME setup profile
+        let gh = upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Github,
+                email: Some("alex@github.com".into()),
+                display_name: Some("alex-gh".into()),
+                subject: Some("gh-999".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: None,
+                oidc_issuer_url: None,
+                make_primary: false,
+            },
+        )
+        .unwrap();
+        assert!(!gh.is_primary);
+        assert_eq!(profile.linked_accounts.len(), 2);
+
+        save_profile(&state, &mut profile).unwrap();
+
+        // Reload & verify zero token leakage in serialized profile or sync bundle
+        let reloaded = get_or_init_profile(&state);
+        assert_eq!(reloaded.storage_mode, SyncStorageMode::AccountSync);
+        assert_eq!(reloaded.linked_accounts.len(), 2);
+        assert!(reloaded.linked_accounts[0].has_vault_token);
+        let bundle = build_sync_bundle(&state, reloaded);
+        let bundle_json = serde_json::to_string(&bundle).unwrap();
+        assert!(!bundle_json.contains("ya29.secret-google-token"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
