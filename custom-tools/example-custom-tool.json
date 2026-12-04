@@ -1,0 +1,55 @@
+{
+  "tools": [
+    {
+      "name": "homelab.wol_wake",
+      "provider_id": "custom-homelab-scripts",
+      "category": "homelab",
+      "description": "Send a Wake-on-LAN magic packet to a named homelab host using a trusted local script.",
+      "args_hint": "{ target_host: string, mac_address: string }",
+      "transport": "exec",
+      "endpoint": "/usr/local/bin/homelab-wol.sh",
+      "args": ["--json"],
+      "timeout_ms": 10000,
+      "default_effect": "deny",
+      "expose_to_lockai": false,
+      "declared_permissions": {
+        "lockai_capabilities": [],
+        "required_domains": [],
+        "required_secrets": [],
+        "requires_operator_opt_in": true
+      },
+      "enabled": true,
+      "metadata": {
+        "owner": "homelab-operator",
+        "docs": "Reads JSON { tool, args, metadata } on stdin and prints JSON { ok, result } on stdout."
+      }
+    },
+    {
+      "name": "crm.draft_followup_email",
+      "provider_id": "custom-crm-bridge",
+      "category": "communications",
+      "description": "Draft a follow-up email via a local HTTP bridge and send it to the operator's phone for review before dispatch.",
+      "args_hint": "{ recipient: string, subject: string, body_markdown: string }",
+      "transport": "http",
+      "endpoint": "http://127.0.0.1:7890",
+      "timeout_ms": 15000,
+      "default_effect": "deny",
+      "expose_to_lockai": true,
+      "declared_permissions": {
+        "lockai_capabilities": ["crm.draft_followup_email"],
+        "required_domains": [],
+        "required_secrets": ["SMTP_APP_PASSWORD"],
+        "requires_operator_opt_in": true
+      },
+      "review_workflow": {
+        "follow_up_tool": "crm.send_email",
+        "review_title": "Review & Send Follow-Up Email",
+        "notify_priority": "high"
+      },
+      "enabled": true,
+      "metadata": {
+        "example": "two-phase-review-http-tool"
+      }
+    }
+  ]
+}

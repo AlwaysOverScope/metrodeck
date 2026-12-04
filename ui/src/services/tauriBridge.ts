@@ -1,0 +1,288 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { APP_VERSION } from '@/services/version';
+
+export interface PlatformInfo {
+  os: string;
+  arch: string;
+  family: string;
+  app_version: string;
+  runtime: string;
+  is_mobile: boolean;
+}
+
+export interface DaemonProbeResult {
+  reachable: boolean;
+  address: string;
+  latency_ms: number;
+  detail: string;
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__)
+  );
+}
+
+export async function getPlatformInfo(): Promise<PlatformInfo> {
+  if (!isTauriRuntime()) {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const isMobile = /Android|iPhone|iPad/i.test(ua);
+    return {
+      os: isMobile ? 'mobile-web' : 'web',
+      arch: 'browser',
+      family: 'web',
+      app_version: APP_VERSION,
+      runtime: 'web-spa',
+      is_mobile: isMobile,
+    };
+  }
+  try {
+    return await invoke<PlatformInfo>('get_platform_info');
+  } catch {
+    return {
+      os: 'unknown',
+      arch: 'unknown',
+      family: 'tauri',
+      app_version: APP_VERSION,
+      runtime: 'tauri-desktop',
+      is_mobile: false,
+    };
+  }
+}
+
+export async function checkLocalDaemonTcp(
+  host = '127.0.0.1',
+  port = 8420
+): Promise<DaemonProbeResult | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<DaemonProbeResult>('check_local_daemon', { host, port });
+  } catch {
+    return null;
+  }
+}
+
+export interface DaemonSupervisorConfig {
+  backend: 'wsl2' | 'native' | 'remote' | string;
+  wsl_distro?: string | null;
+  bind_addr: string;
+  auto_start: boolean;
+  auto_update: boolean;
+  custom_binary_path?: string | null;
+  db_path?: string | null;
+}
+
+export interface DaemonSupervisorStatus {
+  supported: boolean;
+  os: string;
+  config: DaemonSupervisorConfig;
+  running: boolean;
+  running_version?: string | null;
+  available_wsl_distros: string[];
+  detected_binary_path?: string | null;
+  update_available: boolean;
+  available_version?: string | null;
+  last_action?: string | null;
+  detail: string;
+}
+
+export interface SetDaemonBackendArgs {
+  backend?: string;
+  wsl_distro?: string;
+  bind_addr?: string;
+  auto_start?: boolean;
+  auto_update?: boolean;
+  custom_binary_path?: string;
+  db_path?: string;
+}
+
+export async function getDaemonSupervisorStatus(): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<DaemonSupervisorStatus>('get_daemon_supervisor_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function setDaemonBackend(
+  args: SetDaemonBackendArgs
+): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonSupervisorStatus>('set_daemon_backend', { args });
+}
+
+export async function ensureLocalDaemon(): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonSupervisorStatus>('ensure_local_daemon');
+}
+
+export async function restartLocalDaemon(): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonSupervisorStatus>('restart_local_daemon');
+}
+
+export async function checkDaemonUpdate(
+  apply = false
+): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonSupervisorStatus>('check_daemon_update', { apply });
+}
+
+// Native Zero-Knowledge Bitwarden Secrets Manager (`bws://`) Client (works on Android & Desktop with zero CLI)
+export async function bwsNativeStatus(): Promise<
+  import('@/types/protocol').BitwardenStatusResponse | null
+> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<import('@/types/protocol').BitwardenStatusResponse>('bws_native_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function bwsNativeConfigure(
+  accessToken?: string | null,
+  serverUrl?: string | null
+): Promise<import('@/types/protocol').BitwardenStatusResponse> {
+  return await invoke<import('@/types/protocol').BitwardenStatusResponse>('bws_native_configure', {
+    accessToken: accessToken || null,
+    serverUrl: serverUrl || null,
+  });
+}
+
+export async function bwsNativeListSecrets(): Promise<
+  Array<{
+    id: string;
+    key: string;
+    project_id?: string | null;
+    ref_by_key: string;
+    ref_by_id: string;
+  }>
+> {
+  return await invoke('bws_native_list_secrets');
+}
+
+export async function bwsNativeListProjects(): Promise<
+  Array<{ id: string; name: string; read: boolean; write: boolean }>
+> {
+  return await invoke('bws_native_list_projects');
+}
+
+export async function bwsNativeCreateSecret(req: {
+  key: string;
+  value: string;
+  projectId?: string | null;
+  note?: string | null;
+}): Promise<{
+  id: string;
+  key: string;
+  project_id?: string | null;
+  ref_by_key: string;
+  ref_by_id: string;
+}> {
+  return await invoke('bws_native_create_secret', {
+    key: req.key,
+    value: req.value,
+    projectId: req.projectId || null,
+    note: req.note || null,
+  });
+}
+
+export async function bwsNativeDeleteSecret(secretId: string): Promise<boolean> {
+  return await invoke<boolean>('bws_native_delete_secret', { secretId });
+}
+
+export async function bwsNativeTestRef(secretRef: string): Promise<{
+  ok: boolean;
+  resolved_bytes?: number | null;
+  message?: string | null;
+  error?: string | null;
+}> {
+  return await invoke('bws_native_test_ref', { secretRef });
+}
+
+export async function bwsNativeDisconnect(): Promise<
+  import('@/types/protocol').BitwardenStatusResponse
+> {
+  return await invoke<import('@/types/protocol').BitwardenStatusResponse>('bws_native_disconnect');
+}
+
+// ============================================================================
+// Native Pure-Rust SSH PTY Client (Direct Android/Desktop SSH with zero daemon)
+// ============================================================================
+export interface NativeSshOpenArgs {
+  ssh_target: string;
+  bws_secret_ref?: string | null;
+  private_key_pem?: string | null;
+  key_passphrase?: string | null;
+  password?: string | null;
+  cols?: number;
+  rows?: number;
+  label?: string | null;
+  host_id?: string | null;
+  project_id?: string | null;
+}
+
+export interface NativeSshSessionInfo {
+  id: string;
+  project_id?: string | null;
+  host_id?: string | null;
+  label: string;
+  transport: 'ssh';
+  target_summary: string;
+  status: 'running' | 'exited';
+  created_at: string;
+}
+
+export async function sshNativeOpen(args: NativeSshOpenArgs): Promise<NativeSshSessionInfo> {
+  return await invoke<NativeSshSessionInfo>('ssh_native_open', { args });
+}
+
+export async function sshNativeWrite(id: string, data: string): Promise<void> {
+  await invoke<void>('ssh_native_write', { id, data });
+}
+
+export async function sshNativeResize(id: string, cols: number, rows: number): Promise<void> {
+  await invoke<void>('ssh_native_resize', { id, cols, rows });
+}
+
+export async function sshNativeClose(id: string): Promise<void> {
+  await invoke<void>('ssh_native_close', { id });
+}
+
+export async function sshNativeList(): Promise<NativeSshSessionInfo[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<NativeSshSessionInfo[]>('ssh_native_list');
+  } catch {
+    return [];
+  }
+}
+
+export async function sshNativeScrollback(id: string): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  try {
+    return await invoke<string>('ssh_native_scrollback', { id });
+  } catch {
+    return '';
+  }
+}
+
+export async function listenNativeSshData(
+  handler: (payload: { id: string; data_b64: string }) => void
+): Promise<UnlistenFn> {
+  return await listen<{ id: string; data_b64: string }>('native-ssh-data', (ev) => {
+    handler(ev.payload);
+  });
+}
+
+export async function listenNativeSshExit(
+  handler: (payload: { id: string; reason: string }) => void
+): Promise<UnlistenFn> {
+  return await listen<{ id: string; reason: string }>('native-ssh-exit', (ev) => {
+    handler(ev.payload);
+  });
+}

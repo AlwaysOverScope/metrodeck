@@ -1,0 +1,734 @@
+//! Cross-Daemon Peer Session Federation.
+//!
+//! Allows any `ae-daemon` (e.g. your Windows PC local daemon) to seamlessly discover, list,
+//! spawn, prompt, capture tmux, stream transcripts, and shut down live agent sessions running
+//! on peer `ae-daemon` nodes registered in `managed_infras` (e.g. `Homelab Daemon` on LAN or
+//! Tailscale MagicDNS).
+//!
+//! Safety guarantees:
+//! - Self-loop prevention via per-process `daemon_instance_id()` returned in `/health`.
+//! - `?local_only=1` query parameter prevents recursive peer-to-peer fanout.
+//! - Fast 800ms health probe cache (15s TTL) + 1.5s list timeout so offline peers never block UI.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ae_protocol::{
+    AgentSessionSpec, ApprovalItem, ClawtreeSession, InfraAuthMode, ManagedInfraMode,
+    ManagedInfraSpec, SpawnAgentRequest,
+};
+use serde_json::{json, Value};
+
+use crate::state::AppState;
+
+#[derive(Debug, Clone)]
+pub struct PeerDaemon {
+    pub infra_id: String,
+    pub infra_name: String,
+    pub base_url: String,
+    pub hosts: Vec<String>,
+    pub auth_mode: InfraAuthMode,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPeerEntry {
+    checked_at: Instant,
+    peer: Option<PeerDaemon>,
+}
+
+static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+static PEER_CACHE: OnceLock<Mutex<HashMap<String, CachedPeerEntry>>> = OnceLock::new();
+static REMOTE_SESSION_ROUTES: OnceLock<Mutex<HashMap<String, PeerDaemon>>> = OnceLock::new();
+static REMOTE_APPROVAL_ROUTES: OnceLock<Mutex<HashMap<String, PeerDaemon>>> = OnceLock::new();
+
+pub fn daemon_instance_id() -> &'static str {
+    INSTANCE_ID
+        .get_or_init(|| uuid::Uuid::now_v7().to_string())
+        .as_str()
+}
+
+fn peer_cache() -> &'static Mutex<HashMap<String, CachedPeerEntry>> {
+    PEER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_routes() -> &'static Mutex<HashMap<String, PeerDaemon>> {
+    REMOTE_SESSION_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_remote_session_route(agent_id: &str, peer: &PeerDaemon) {
+    let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(agent_id.to_string(), peer.clone());
+}
+
+pub fn forget_remote_session_route(agent_id: &str) {
+    let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(agent_id);
+}
+
+pub fn cached_remote_session_route(agent_id: &str) -> Option<PeerDaemon> {
+    let guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(agent_id).cloned()
+}
+
+fn approval_routes() -> &'static Mutex<HashMap<String, PeerDaemon>> {
+    REMOTE_APPROVAL_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_remote_approval_route(approval_id: &str, peer: &PeerDaemon) {
+    let mut guard = approval_routes().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(approval_id.to_string(), peer.clone());
+}
+
+pub fn cached_remote_approval_route(approval_id: &str) -> Option<PeerDaemon> {
+    let guard = approval_routes().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(approval_id).cloned()
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let host_port = stripped.split('/').next()?;
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next()?.trim_start_matches('[')
+    } else {
+        host_port.split(':').next()?
+    };
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean == "127.0.0.1" || clean == "localhost" {
+        return None;
+    }
+    Some(clean)
+}
+
+fn collect_daemon_candidate_urls(infra: &ManagedInfraSpec) -> Vec<String> {
+    let mut cands: Vec<(u16, String)> = Vec::new();
+
+    // 1. Explicit Core Daemon endpoints stored on a unified Managed Infra node
+    //    (e.g. `homelab` runs `ae-infra` on :8430 and `ae-daemon` on :8420).
+    if let Some(raw_list) = infra.metadata.get("daemon_endpoints") {
+        for (idx, part) in raw_list.split([',', ';', '\n']).enumerate() {
+            let u = part.trim().trim_end_matches('/').to_string();
+            if u.is_empty() || u.contains("127.0.0.1") || u.contains("localhost") {
+                continue;
+            }
+            cands.push((idx as u16, u));
+        }
+    }
+    if let Some(raw_single) = infra.metadata.get("daemon_endpoint") {
+        let u = raw_single.trim().trim_end_matches('/').to_string();
+        if !u.is_empty() && !u.contains("127.0.0.1") && !u.contains("localhost") {
+            cands.push((5, u));
+        }
+    }
+
+    // 2. Fallback: standalone Core Daemon infra specs whose primary endpoints point directly at :8420.
+    for ep in &infra.endpoints {
+        let u = ep.url.trim().trim_end_matches('/').to_string();
+        if u.is_empty() || u.contains("127.0.0.1") || u.contains("localhost") {
+            continue;
+        }
+        cands.push((20 + ep.priority as u16, u));
+    }
+    let primary = infra.endpoint.trim().trim_end_matches('/').to_string();
+    if !primary.is_empty()
+        && !primary.contains("127.0.0.1")
+        && !primary.contains("localhost")
+        && !cands.iter().any(|(_, u)| u == &primary)
+    {
+        cands.push((35, primary));
+    }
+    cands.sort_by_key(|(prio, _)| *prio);
+    let mut seen = HashSet::new();
+    cands
+        .into_iter()
+        .filter(|(_, u)| seen.insert(u.clone()))
+        .map(|(_, u)| u)
+        .collect()
+}
+
+fn collect_hosts(infra: &ManagedInfraSpec) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut seen = HashSet::new();
+    for u in collect_daemon_candidate_urls(infra) {
+        if let Some(h) = extract_host(&u) {
+            if seen.insert(h.clone()) {
+                hosts.push(h);
+            }
+        }
+    }
+    hosts
+}
+
+fn parse_auth_mode_str(raw: &str) -> Option<InfraAuthMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "disabled" | "none" | "off" => Some(InfraAuthMode::Disabled),
+        "pairing_token" | "pairing" | "token" => Some(InfraAuthMode::PairingToken),
+        "oidc" | "google" | "jwt" => Some(InfraAuthMode::Oidc),
+        _ => None,
+    }
+}
+
+async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
+    let urls = collect_daemon_candidate_urls(infra);
+    if urls.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let my_id = daemon_instance_id().to_string();
+    let hosts = collect_hosts(infra);
+    let fallback_auth = infra
+        .metadata
+        .get("daemon_auth_mode")
+        .and_then(|s| parse_auth_mode_str(s))
+        .unwrap_or(infra.auth_mode);
+
+    // Probe all candidate URLs in parallel so LAN responds in <10ms at home and
+    // Tailscale MagicDNS responds quickly on the road without waiting on unreachable LAN IPs.
+    let futs = urls.into_iter().enumerate().map(|(idx, url)| {
+        let client = client.clone();
+        let my_id = my_id.clone();
+        async move {
+            let health_url = format!("{url}/health");
+            let resp = client.get(&health_url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.json::<Value>().await.ok()?;
+            let is_core_daemon =
+                body.get("service").and_then(Value::as_str) == Some("auto-entity");
+            if !is_core_daemon {
+                // Standalone ae-infra (:8430) — skip, do not fail the whole node.
+                return None;
+            }
+            if body.get("instance_id").and_then(Value::as_str) == Some(my_id.as_str()) {
+                // Self-loop guard: never federate with our own process.
+                return None;
+            }
+            let auth_mode = body
+                .get("auth_mode")
+                .and_then(Value::as_str)
+                .and_then(parse_auth_mode_str)
+                .unwrap_or(fallback_auth);
+            Some((idx, url, auth_mode))
+        }
+    });
+
+    let mut winners: Vec<(usize, String, InfraAuthMode)> = futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    winners.sort_by_key(|(idx, _, _)| *idx);
+    let (_, base_url, auth_mode) = winners.into_iter().next()?;
+    Some(PeerDaemon {
+        infra_id: infra.id.clone(),
+        infra_name: infra.name.clone(),
+        base_url,
+        hosts,
+        auth_mode,
+    })
+}
+
+/// Resolve the bearer credential required to call a peer `ae-daemon` (supports OIDC with automatic
+/// Google ID token refresh, and PairingToken fallback).
+pub async fn resolve_peer_auth_token(
+    state: &AppState,
+    peer: &PeerDaemon,
+    force_refresh: bool,
+) -> Option<String> {
+    match peer.auth_mode {
+        InfraAuthMode::Disabled => None,
+        InfraAuthMode::PairingToken => {
+            crate::infra_registry::load_infra_token(state, &peer.infra_id)
+        }
+        InfraAuthMode::Oidc => {
+            if force_refresh {
+                let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+            }
+            if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                return Some(tok);
+            }
+            // If no cached ID token yet, trigger a single refresh from the stored Google refresh token.
+            if !force_refresh {
+                let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+                if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                    return Some(tok);
+                }
+            }
+            crate::infra_registry::load_infra_token(state, &peer.infra_id)
+        }
+    }
+}
+
+/// Send an authenticated request to a peer `ae-daemon`, automatically refreshing the OIDC ID token
+/// once if the peer rejects an expired token with `401 Unauthorized`.
+async fn send_peer_request(
+    state: &AppState,
+    peer: &PeerDaemon,
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    payload: Option<&Value>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut token = resolve_peer_auth_token(state, peer, false).await;
+    for attempt in 0..2 {
+        let mut req = client.request(method.clone(), url);
+        if let Some(ref tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(body) = payload {
+            req = req.json(body);
+        }
+        let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && attempt == 0
+            && peer.auth_mode == InfraAuthMode::Oidc
+        {
+            if let Some(fresh) = resolve_peer_auth_token(state, peer, true).await {
+                if token.as_deref() != Some(fresh.as_str()) {
+                    token = Some(fresh);
+                    continue;
+                }
+            }
+        }
+        return Ok(resp);
+    }
+    unreachable!()
+}
+
+/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (15s cached).
+pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
+    let infras = state.store.list_managed_infras().unwrap_or_default();
+    let now = Instant::now();
+    let mut to_probe: Vec<ManagedInfraSpec> = Vec::new();
+    let mut active: Vec<PeerDaemon> = Vec::new();
+
+    {
+        let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for inf in infras {
+            if inf.mode == ManagedInfraMode::LocalHosted || inf.id == "local-pc" {
+                continue;
+            }
+            if let Some(entry) = cache.get(&inf.id) {
+                let ttl = if entry.peer.is_some() {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(4)
+                };
+                if now.saturating_duration_since(entry.checked_at) < ttl {
+                    if let Some(ref p) = entry.peer {
+                        active.push(p.clone());
+                    }
+                    continue;
+                }
+            }
+            to_probe.push(inf);
+        }
+    }
+
+    if !to_probe.is_empty() {
+        let futs = to_probe.into_iter().map(|inf| async move {
+            let id = inf.id.clone();
+            let peer = probe_peer_daemon(&inf).await;
+            (id, peer)
+        });
+        let probed = futures_util::future::join_all(futs).await;
+        let checked_at = Instant::now();
+        let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for (id, peer) in probed {
+            if let Some(ref p) = peer {
+                active.push(p.clone());
+            }
+            cache.insert(id, CachedPeerEntry { checked_at, peer });
+        }
+    }
+
+    active
+}
+
+/// Find a reachable peer `ae-daemon` matching a target `infra_id` — either directly by ID
+/// (e.g. `homelab-daemon-ba5f5f33`) or by sharing a host/IP with a companion `ae-infra` node
+/// (e.g. `homelab-5ee2ef81` on `192.0.2.10` / `homelab.tailnet.ts.net`).
+pub async fn find_peer_for_target_infra(state: &AppState, target_infra_id: &str) -> Option<PeerDaemon> {
+    let peers = discover_peer_daemons(state).await;
+    if let Some(exact) = peers.iter().find(|p| p.infra_id == target_infra_id) {
+        return Some(exact.clone());
+    }
+    let target_spec = state.store.get_managed_infra(target_infra_id).ok()?;
+    let target_hosts = collect_hosts(&target_spec);
+    if target_hosts.is_empty() {
+        return None;
+    }
+    peers
+        .into_iter()
+        .find(|p| p.hosts.iter().any(|h| target_hosts.contains(h)))
+}
+
+/// Fetch live agent sessions from all reachable peer daemons and register their routes.
+pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
+    let peers = discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1600))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let futs = peers.into_iter().map(|peer| {
+        let client = client.clone();
+        async move {
+            let url = format!("{}/api/v1/agents?local_only=true", peer.base_url);
+            let resp =
+                send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
+                    .await
+                    .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.json::<Value>().await.ok()?;
+            let arr = body.get("agents")?.as_array()?;
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(mut spec) = serde_json::from_value::<AgentSessionSpec>(item.clone()) {
+                    spec.infra_id = Some(peer.infra_id.clone());
+                    spec.host_id = peer.infra_id.clone();
+                    record_remote_session_route(&spec.entity_id, &peer);
+                    list.push(spec);
+                }
+            }
+            Some(list)
+        }
+    });
+
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+/// Fetch live approvals/questions from all reachable peer daemons and register their routes.
+pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> Vec<ApprovalItem> {
+    let peers = discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1600))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let futs = peers.into_iter().map(|peer| {
+        let client = client.clone();
+        async move {
+            let url = format!(
+                "{}/api/v1/approvals?local_only=true&pending_only={}",
+                peer.base_url,
+                if pending_only { "true" } else { "false" }
+            );
+            let resp =
+                send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
+                    .await
+                    .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.json::<Value>().await.ok()?;
+            let arr = body.get("approvals")?.as_array()?;
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(appr) = serde_json::from_value::<ApprovalItem>(item.clone()) {
+                    record_remote_approval_route(&appr.id, &peer);
+                    list.push(appr);
+                }
+            }
+            Some(list)
+        }
+    });
+
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+pub async fn resolve_remote_approval_peer(
+    state: &AppState,
+    approval_id: &str,
+) -> Option<PeerDaemon> {
+    if state.store.get_approval(approval_id).is_ok() {
+        return None;
+    }
+    if let Some(cached) = cached_remote_approval_route(approval_id) {
+        return Some(cached);
+    }
+    let _ = fetch_federated_approvals(state, false).await;
+    cached_remote_approval_route(approval_id)
+}
+
+/// Fetch live Clawtree sessions from all reachable peer daemons.
+pub async fn fetch_federated_clawtree_sessions(state: &AppState) -> Vec<ClawtreeSession> {
+    let peers = discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1600))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let futs = peers.into_iter().map(|peer| {
+        let client = client.clone();
+        async move {
+            let url = format!("{}/api/v1/clawtree/sessions?local_only=true", peer.base_url);
+            let resp =
+                send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
+                    .await
+                    .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = resp.json::<Value>().await.ok()?;
+            let arr = body.get("sessions")?.as_array()?;
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(sess) = serde_json::from_value::<ClawtreeSession>(item.clone()) {
+                    if let Some(ref eid) = sess.entity_id {
+                        record_remote_session_route(eid, &peer);
+                    }
+                    list.push(sess);
+                }
+            }
+            Some(list)
+        }
+    });
+
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+/// Resolve the remote peer daemon owning `agent_id` (returns `None` if `agent_id` is local).
+///
+/// Never wipes `REMOTE_SESSION_ROUTES` on transient probe timeouts so brief Tailscale/mobile
+/// hiccups preserve session routing instead of returning 404 or mixing up routes.
+pub async fn resolve_remote_agent_peer(state: &AppState, agent_id: &str) -> Option<PeerDaemon> {
+    if state.store.get_agent_session(agent_id).is_ok() {
+        return None;
+    }
+    if let Some(cached) = cached_remote_session_route(agent_id) {
+        // If our peer cache has a fresher reachable endpoint for the same infra (e.g. switched
+        // from LAN to Tailscale MagicDNS), refresh the route in-place — but NEVER remove the
+        // route if the cache entry is currently `None` (transient probe timeout).
+        let maybe_fresh = {
+            let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .get(&cached.infra_id)
+                .and_then(|entry| entry.peer.clone())
+        };
+        if let Some(fresh) = maybe_fresh {
+            if fresh.base_url != cached.base_url || fresh.auth_mode != cached.auth_mode {
+                record_remote_session_route(agent_id, &fresh);
+            }
+            return Some(fresh);
+        }
+        return Some(cached);
+    }
+    let _ = fetch_federated_agents(state).await;
+    cached_remote_session_route(agent_id)
+}
+
+/// Spawn a session directly on a peer `ae-daemon` so it runs live on that host and appears
+/// immediately on both Desktop and Mobile.
+pub async fn spawn_agent_on_peer(
+    state: &AppState,
+    peer: &PeerDaemon,
+    mut req: SpawnAgentRequest,
+) -> Result<(AgentSessionSpec, i64), String> {
+    // Strip local-daemon routing fields so the peer runs the session locally on itself.
+    req.infra_id = None;
+    req.host_id = None;
+    req.sandbox_id = None;
+    req.execution_target = ae_protocol::SessionExecutionTarget::Native;
+    req.execution_distro = None;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}/api/v1/agents", peer.base_url);
+    let payload = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+    let resp = send_peer_request(
+        state,
+        peer,
+        &client,
+        reqwest::Method::POST,
+        &url,
+        Some(&payload),
+    )
+    .await
+    .map_err(|e| format!("peer daemon '{}' ({}) unreachable: {e}", peer.infra_name, peer.base_url))?;
+    let status = resp.status();
+    let body = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("invalid response from peer daemon '{}': {e}", peer.infra_name))?;
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("peer spawn failed");
+        return Err(format!("peer daemon '{}': {msg}", peer.infra_name));
+    }
+    let agent_val = body
+        .get("agent")
+        .cloned()
+        .ok_or_else(|| "peer daemon response missing 'agent'".to_string())?;
+    let mut spec: AgentSessionSpec = serde_json::from_value(agent_val)
+        .map_err(|e| format!("failed to parse peer agent: {e}"))?;
+    spec.infra_id = Some(peer.infra_id.clone());
+    spec.host_id = peer.infra_id.clone();
+    record_remote_session_route(&spec.entity_id, peer);
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.spawned",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": spec.entity_id,
+                "name": spec.name,
+                "infra_id": peer.infra_id,
+                "federated": true,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok((spec, ev.seq))
+}
+
+pub async fn proxy_peer_get(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path_and_query: &str,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}{}", peer.base_url, path_and_query);
+    let resp = send_peer_request(state, peer, &client, reqwest::Method::GET, &url, None)
+        .await
+        .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;
+    let status = resp.status();
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(msg);
+    }
+    Ok(body)
+}
+
+pub async fn proxy_peer_post(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path: &str,
+    payload: Option<&Value>,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}{}", peer.base_url, path);
+    let resp = send_peer_request(state, peer, &client, reqwest::Method::POST, &url, payload)
+        .await
+        .map_err(|e| format!("peer '{}' POST failed: {e}", peer.infra_name))?;
+    let status = resp.status();
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(msg);
+    }
+    Ok(body)
+}
+
+pub async fn proxy_peer_patch(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path: &str,
+    payload: Option<&Value>,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}{}", peer.base_url, path);
+    let resp = send_peer_request(state, peer, &client, reqwest::Method::PATCH, &url, payload)
+        .await
+        .map_err(|e| format!("peer '{}' PATCH failed: {e}", peer.infra_name))?;
+    let status = resp.status();
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(msg);
+    }
+    Ok(body)
+}
+
+pub async fn proxy_peer_delete(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path: &str,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("{}{}", peer.base_url, path);
+    let resp = send_peer_request(state, peer, &client, reqwest::Method::DELETE, &url, None)
+        .await
+        .map_err(|e| format!("peer '{}' DELETE failed: {e}", peer.infra_name))?;
+    let status = resp.status();
+    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(msg);
+    }
+    Ok(body)
+}

@@ -1,0 +1,15 @@
+[package]
+name = "ae-clawtree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ae-protocol.workspace = true
+ae-store.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

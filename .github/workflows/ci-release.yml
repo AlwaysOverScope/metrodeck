@@ -1,0 +1,637 @@
+name: CI & Selective Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "Which deployable component(s) to test, build, and publish"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - core
+          - tools
+          - ui
+          - site
+      build_desktop_ui:
+        description: "Build native Tauri v2 desktop installers (Linux/macOS/Windows) when UI runs"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs, but never cancel in-flight main/tag deployments
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Detect changed components so PRs & main pushes only test/deploy what changed
+  #    (tags v*, initial pushes, and workflow_dispatch=all run everything)
+  # ---------------------------------------------------------------------------
+  changes:
+    name: Detect changed components
+    runs-on: ubuntu-latest
+    outputs:
+      core: ${{ steps.resolve.outputs.core }}
+      tools: ${{ steps.resolve.outputs.tools }}
+      ui: ${{ steps.resolve.outputs.ui }}
+      ui_desktop: ${{ steps.resolve.outputs.ui_desktop }}
+      site: ${{ steps.resolve.outputs.site }}
+      deploy: ${{ steps.resolve.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check modified paths
+        id: filter
+        if: |
+          github.event_name == 'pull_request' ||
+          (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && github.event.before != '0000000000000000000000000000000000000000')
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            core:
+              - 'crates/ae-*/**'
+              - 'configs/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci-release.yml'
+            tools:
+              - 'crates/aet-*/**'
+              - 'custom-tools/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci-release.yml'
+            ui:
+              - 'ui/**'
+              - '.github/workflows/ci-release.yml'
+            site:
+              - 'site/**'
+              - '.github/workflows/ci-release.yml'
+
+      - name: Resolve component flags
+        id: resolve
+        shell: bash
+        run: |
+          CORE="false"
+          TOOLS="false"
+          UI="false"
+          UI_DESKTOP="false"
+          SITE="false"
+          DEPLOY="false"
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            DEPLOY="true"
+            COMP="${{ inputs.component }}"
+            [[ "$COMP" == "all" || "$COMP" == "core" ]] && CORE="true"
+            [[ "$COMP" == "all" || "$COMP" == "tools" ]] && TOOLS="true"
+            if [[ "$COMP" == "all" || "$COMP" == "ui" ]]; then
+              UI="true"
+              [[ "${{ inputs.build_desktop_ui }}" == "true" ]] && UI_DESKTOP="true"
+            fi
+            [[ "$COMP" == "all" || "$COMP" == "site" ]] && SITE="true"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]] || [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+            CORE="true"
+            TOOLS="true"
+            UI="true"
+            UI_DESKTOP="true"
+            SITE="true"
+            DEPLOY="true"
+          else
+            CORE="${{ steps.filter.outputs.core || 'false' }}"
+            TOOLS="${{ steps.filter.outputs.tools || 'false' }}"
+            UI="${{ steps.filter.outputs.ui || 'false' }}"
+            SITE="${{ steps.filter.outputs.site || 'false' }}"
+            if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+              DEPLOY="true"
+              [[ "$UI" == "true" ]] && UI_DESKTOP="true"
+            fi
+          fi
+
+          echo "core=${CORE}" >> "$GITHUB_OUTPUT"
+          echo "tools=${TOOLS}" >> "$GITHUB_OUTPUT"
+          echo "ui=${UI}" >> "$GITHUB_OUTPUT"
+          echo "ui_desktop=${UI_DESKTOP}" >> "$GITHUB_OUTPUT"
+          echo "site=${SITE}" >> "$GITHUB_OUTPUT"
+          echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
+          echo "Resolved matrix: core=${CORE} tools=${TOOLS} ui=${UI} ui_desktop=${UI_DESKTOP} site=${SITE} deploy=${DEPLOY}"
+
+  # ---------------------------------------------------------------------------
+  # 2. Test & Verification Suite (runs on PRs, main pushes, tags, and dispatch)
+  # ---------------------------------------------------------------------------
+  test-core:
+    name: Test Core (ae-*)
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core unit & end-to-end tests
+        run: |
+          cargo test \
+            -p ae-protocol \
+            -p ae-store \
+            -p ae-policy \
+            -p ae-host \
+            -p ae-tools-bridge \
+            -p ae-clawtree \
+            -p ae-server \
+            -p ae-cli
+      - name: Verify core binaries compile
+        run: cargo build --bins -p ae-server -p ae-cli
+
+  test-tools:
+    name: Test Tools (aet-* & custom-tools)
+    needs: changes
+    if: needs.changes.outputs.tools == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tools SDK & provider tests
+        run: |
+          cargo test \
+            -p aet-sdk \
+            -p aet-invoice \
+            -p aet-stt \
+            -p aet-ups-collector \
+            -p aet-cli
+      - name: Validate example custom tool manifests
+        run: cargo run -p aet-cli -- register-dir custom-tools/ --dry-run
+
+  test-ui:
+    name: Typecheck & Build UI (ui/)
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Typecheck & build web bundle
+        working-directory: ui
+        run: npm run build
+
+  test-site:
+    name: Build Site (site/)
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+      - name: Build site bundle
+        working-directory: site
+        run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # 3. Individually Deployable Release Builds (gated on tests & deploy=true)
+  # ---------------------------------------------------------------------------
+  build-core:
+    name: Build Core (${{ matrix.suffix }})
+    needs: [changes, test-core]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.core == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64
+            ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            suffix: linux-aarch64
+            ext: ""
+          - os: macos-14
+            target: aarch64-apple-darwin
+            suffix: darwin-aarch64
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: windows-x86_64
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ae-daemon & ae release binaries
+        run: cargo build --release -p ae-server -p ae-cli
+
+      - name: Package core artifacts & SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-core
+          for bin in ae-daemon ae; do
+            SRC="target/release/${bin}${{ matrix.ext }}"
+            OUT="dist-core/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
+            cp "$SRC" "$OUT"
+            [[ -z "${{ matrix.ext }}" ]] && chmod +x "$OUT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd dist-core && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+            else
+              (cd dist-core && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.suffix }}
+          path: dist-core/*
+
+  build-tools:
+    name: Build Tools (${{ matrix.suffix }})
+    needs: [changes, test-tools]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.tools == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: linux-x86_64
+            ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            suffix: linux-aarch64
+            ext: ""
+          - os: macos-14
+            target: aarch64-apple-darwin
+            suffix: darwin-aarch64
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: windows-x86_64
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build standalone tool binaries & aet CLI
+        run: cargo build --release -p aet-cli -p aet-invoice -p aet-stt -p aet-ups-collector
+
+      - name: Package tool binaries & SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-tools
+          for bin in aet aet-invoice aet-stt aet-ups-collector; do
+            SRC="target/release/${bin}${{ matrix.ext }}"
+            OUT="dist-tools/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
+            cp "$SRC" "$OUT"
+            [[ -z "${{ matrix.ext }}" ]] && chmod +x "$OUT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd dist-tools && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+            else
+              (cd dist-tools && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools-${{ matrix.suffix }}
+          path: dist-tools/*
+
+  build-ui-web:
+    name: Build UI Web Bundle
+    needs: [changes, test-ui]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build static web UI
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Package metrodeck-ui-web.tar.gz & checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-ui-web
+          tar -czf dist-ui-web/metrodeck-ui-web.tar.gz -C ui/dist .
+          (cd dist-ui-web && sha256sum metrodeck-ui-web.tar.gz > metrodeck-ui-web.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-web
+          path: dist-ui-web/*
+
+  build-ui-desktop:
+    name: Build UI Desktop (${{ matrix.suffix }})
+    needs: [changes, test-ui]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui_desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            suffix: linux-x86_64
+          - os: macos-14
+            suffix: darwin-aarch64
+          - os: windows-latest
+            suffix: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri -> target
+
+      - name: Install Linux Tauri system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build Tauri v2 desktop bundle
+        working-directory: ui
+        env:
+          NO_STRIP: "true"
+        run: |
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            npm run tauri:build -- --bundles deb,appimage
+          else
+            npm run tauri:build
+          fi
+        shell: bash
+
+      - name: Collect desktop installers & checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-ui-desktop
+          shopt -s nullglob
+          for f in \
+            ui/src-tauri/target/release/bundle/deb/*.deb \
+            ui/src-tauri/target/release/bundle/appimage/*.AppImage \
+            ui/src-tauri/target/release/bundle/dmg/*.dmg \
+            ui/src-tauri/target/release/bundle/msi/*.msi \
+            ui/src-tauri/target/release/bundle/nsis/*.exe; do
+            BASE="$(basename "$f" | tr ' ' '-')"
+            cp "$f" "dist-ui-desktop/${BASE}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd dist-ui-desktop && sha256sum "$BASE" > "${BASE}.sha256")
+            else
+              (cd dist-ui-desktop && shasum -a 256 "$BASE" > "${BASE}.sha256")
+            fi
+          done
+          ls -la dist-ui-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-desktop-${{ matrix.suffix }}
+          path: dist-ui-desktop/*
+          if-no-files-found: warn
+
+  build-site:
+    name: Build & Deploy Site
+    needs: [changes, test-site]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Build static site
+        working-directory: site
+        run: npm ci && npm run build
+      - name: Package metrodeck-site.tar.gz & checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-site
+          tar -czf dist-site/metrodeck-site.tar.gz -C site/dist .
+          (cd dist-site && sha256sum metrodeck-site.tar.gz > metrodeck-site.tar.gz.sha256)
+      - name: Deploy to Cloudflare Pages (when credentials are configured)
+        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'metrodeck-site' }}
+        run: npx --yes wrangler pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-web
+          path: dist-site/*
+
+  # ---------------------------------------------------------------------------
+  # 4. Publish Release Assets & Unified releases.json Manifest
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish GitHub Release & Manifest
+    needs:
+      - changes
+      - test-core
+      - test-tools
+      - test-ui
+      - test-site
+      - build-core
+      - build-tools
+      - build-ui-web
+      - build-ui-desktop
+      - build-site
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.changes.outputs.deploy == 'true' &&
+      needs.changes.result == 'success' &&
+      needs.test-core.result != 'failure' &&
+      needs.test-tools.result != 'failure' &&
+      needs.test-ui.result != 'failure' &&
+      needs.test-site.result != 'failure' &&
+      needs.build-core.result != 'failure' &&
+      needs.build-tools.result != 'failure' &&
+      needs.build-ui-web.result != 'failure' &&
+      needs.build-ui-desktop.result != 'failure' &&
+      needs.build-site.result != 'failure' &&
+      (
+        needs.build-core.result == 'success' ||
+        needs.build-tools.result == 'success' ||
+        needs.build-ui-web.result == 'success' ||
+        needs.build-ui-desktop.result == 'success' ||
+        needs.build-site.result == 'success'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Determine release tag & version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version *=/{print $2; exit}' Cargo.toml)"
+            TAG="v${CARGO_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate or merge releases.json manifest (ae-daemon updater compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Preserve untouched component metadata when a main push selectively rebuilds only some components
+          EXISTING_MANIFEST=""
+          if gh release download "${TAG}" -p "releases.json" -O /tmp/prev-releases.json >/dev/null 2>&1; then
+            EXISTING_MANIFEST="/tmp/prev-releases.json"
+          fi
+
+          python3 - "$EXISTING_MANIFEST" <<'PY'
+          import datetime, json, os, pathlib, sys
+
+          prev_path = sys.argv[1]
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          git_sha = os.environ["GIT_SHA"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          manifest = {}
+          if prev_path and os.path.isfile(prev_path):
+              try:
+                  manifest = json.loads(pathlib.Path(prev_path).read_text(encoding="utf-8"))
+              except Exception:
+                  manifest = {}
+
+          assets = manifest.get("assets", {})
+          components = manifest.get("components", {})
+          for k in ("core", "tools", "ui", "site"):
+              components.setdefault(k, {})
+
+          art_dir = pathlib.Path("artifacts")
+
+          def read_sha(filename: str):
+              p = art_dir / f"{filename}.sha256"
+              if not p.is_file():
+                  return None
+              parts = p.read_text(encoding="utf-8").strip().split()
+              return parts[0] if parts else None
+
+          daemon_triples = {
+              "ae-daemon-linux-x86_64": "x86_64-unknown-linux-gnu",
+              "ae-daemon-linux-aarch64": "aarch64-unknown-linux-gnu",
+              "ae-daemon-darwin-aarch64": "aarch64-apple-darwin",
+              "ae-daemon-windows-x86_64.exe": "x86_64-pc-windows-msvc",
+          }
+
+          for p in sorted(art_dir.iterdir()):
+              if not p.is_file() or p.name.endswith(".sha256") or p.name == "releases.json":
+                  continue
+              name = p.name
+              entry = {
+                  "name": name,
+                  "url": f"{base_url}/{name}",
+                  "sha256": read_sha(name),
+              }
+              if name in daemon_triples:
+                  assets[daemon_triples[name]] = entry
+              if name.startswith("ae-daemon-") or name.startswith("ae-"):
+                  components["core"][name] = entry
+              elif name.startswith("aet-") or name.startswith("aet."):
+                  components["tools"][name] = entry
+              elif name.startswith("metrodeck-site"):
+                  components["site"][name] = entry
+              else:
+                  components["ui"][name] = entry
+
+          out = {
+              "version": version,
+              "tag_name": tag,
+              "git_sha": git_sha,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              # Keyed by Rust target triple for ae-daemon updater.rs CustomManifest compatibility
+              "assets": assets,
+              # Per-component deployable artifacts (core, tools, ui, site)
+              "components": components,
+          }
+          (art_dir / "releases.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --clobber
+          else
+            PRERELEASE_FLAG=""
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release create "${TAG}" artifacts/* \
+              --title "MetroDeck ${TAG}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi

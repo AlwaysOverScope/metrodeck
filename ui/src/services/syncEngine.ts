@@ -1,0 +1,633 @@
+import type {
+  ClientCommand,
+  CommandAck,
+  CommandAction,
+  OutboxEntry,
+  ServerEvent,
+  SyncConnectionState,
+  SyncResponse,
+} from '@/types/protocol';
+import { AeApiClient } from './api';
+import { isAndroidNativeApp } from './androidBridge';
+import { isLocalhostUrl } from './endpointRace';
+import { durableStorage } from './storage';
+import { generateUuidV7 } from './uuid7';
+
+export interface SyncEngineCallbacks {
+  getServerUrl: () => string;
+  getAuthToken: () => string;
+  onRefreshAuthToken?: () => Promise<string | null>;
+  getClientId: () => string;
+  isSimulatedOffline: () => boolean;
+  onStateChange: (state: SyncConnectionState, reconnectInSec?: number) => void;
+  onSyncSnapshot: (payload: {
+    lastSeenSeq: number;
+    lastSyncedAt: string | null;
+    serverTime?: string;
+    outbox: OutboxEntry[];
+    recentAcks: CommandAck[];
+  }) => void;
+  onEvents: (events: ServerEvent[], fromLiveSse: boolean) => void;
+  onAcks: (acks: CommandAck[]) => void;
+}
+
+const BACKOFF_SCHEDULE_SEC = [1, 2, 4, 8, 12];
+
+export function describeCommandAction(action: CommandAction): string {
+  switch (action.type) {
+    case 'upsert_entity':
+      return `Upsert entity "${action.name}"`;
+    case 'create_project':
+      return `Create project "${action.name}"`;
+    case 'link_project_resource':
+      return `Link "${action.resource.label}" to project`;
+    case 'unlink_project_resource':
+      return `Unlink resource ${action.resource_id.slice(0, 10)}`;
+    case 'create_task':
+      return `Create task "${action.title}"`;
+    case 'update_task':
+      return `Update task ${action.task_id.slice(0, 10)}${action.patch.status ? ` → ${action.patch.status}` : ''}`;
+    case 'spawn_agent':
+      return `Spawn ${typeof action.runtime === 'string' ? action.runtime : action.runtime.custom} agent "${action.name}"`;
+    case 'prompt_agent':
+      return `Prompt ${action.agent_id.slice(0, 10)}: "${action.request.prompt.slice(0, 36)}"`;
+    case 'decide_approval':
+      return `${action.decision.approve ? 'Approve' : 'Deny'} ${action.approval_id.slice(0, 12)}`;
+    case 'invoke_tool':
+      return `Invoke tool ${action.tool_name}`;
+    case 'clawtree_send':
+      return `Clawtree → ${action.to}: "${action.message.slice(0, 32)}"`;
+  }
+}
+
+export class DurableSyncEngine {
+  private api: AeApiClient;
+  private outbox: OutboxEntry[] = [];
+  private recentAcks: CommandAck[] = [];
+  private lastSeenSeq = 0;
+  private lastSyncedAt: string | null = null;
+  private serverTime: string | undefined;
+  private state: SyncConnectionState = 'offline';
+
+  private sseAbort: AbortController | null = null;
+  private sseUrl: string | null = null;
+  private sseToken: string | null = null;
+  private sseConnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseIdleTimer: ReturnType<typeof setInterval> | null = null;
+  private lastSseActivityAt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private countdownTimer: ReturnType<typeof setInterval> | null = null;
+  private backoffIndex = 0;
+  private syncing = false;
+  private syncPendingAfterCurrent = false;
+  private started = false;
+
+  constructor(private cb: SyncEngineCallbacks) {
+    this.api = new AeApiClient(() => ({
+      baseUrl: this.cb.getServerUrl(),
+      authToken: this.cb.getAuthToken(),
+      onUnauthorized: this.cb.onRefreshAuthToken,
+    }));
+  }
+
+  getState(): SyncConnectionState {
+    return this.state;
+  }
+
+  private hasAmbiguousOutbox(): boolean {
+    return this.outbox.some((e) => e.status === 'ambiguous_retry');
+  }
+
+  private setState(next: SyncConnectionState, reconnectInSec?: number) {
+    this.state = next;
+    this.cb.onStateChange(next, reconnectInSec);
+  }
+
+  private emitSnapshot() {
+    this.cb.onSyncSnapshot({
+      lastSeenSeq: this.lastSeenSeq,
+      lastSyncedAt: this.lastSyncedAt,
+      serverTime: this.serverTime,
+      outbox: [...this.outbox],
+      recentAcks: [...this.recentAcks],
+    });
+  }
+
+  private isOfflineNow(): boolean {
+    if (this.cb.isSimulatedOffline()) return true;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    if (isAndroidNativeApp() && isLocalhostUrl(this.cb.getServerUrl())) return true;
+    return false;
+  }
+
+  async hydrate(): Promise<ServerEvent[]> {
+    const [meta, outbox, events, acks] = await Promise.all([
+      durableStorage.getSyncMeta(),
+      durableStorage.listOutbox(),
+      durableStorage.listCachedEvents(150),
+      durableStorage.getRecentAcks(),
+    ]);
+    this.lastSeenSeq = meta.lastSeenSeq;
+    this.lastSyncedAt = meta.lastSyncedAt;
+    // Any command previously left in_flight across a browser reload/crash enters ambiguous_retry
+    this.outbox = outbox.map((entry) =>
+      entry.status === 'in_flight' ? { ...entry, status: 'ambiguous_retry' } : entry
+    );
+    this.recentAcks = acks;
+    this.emitSnapshot();
+    return events;
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleNetworkOnline);
+      window.addEventListener('offline', this.handleNetworkOffline);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+    void this.syncNow();
+  }
+
+  stop(): void {
+    this.started = false;
+    this.stopSse();
+    this.clearTimers();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleNetworkOnline);
+      window.removeEventListener('offline', this.handleNetworkOffline);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+  }
+
+  private handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.handleResume();
+    }
+  };
+
+  /**
+   * Immediately cancels any pending backoff timer, resets backoff to 0, aborts any
+   * stale SSE stream, and runs syncNow() immediately.
+   * Ensures waking from pocket Doze or leaving a subway tunnel reconnects in <1s.
+   */
+  async forceReconnectNow(): Promise<boolean> {
+    this.clearTimers();
+    this.backoffIndex = 0;
+    this.stopSse();
+
+    if (this.isOfflineNow()) {
+      this.setState('offline');
+      return false;
+    }
+
+    if (!this.syncing) {
+      this.setState(this.hasAmbiguousOutbox() ? 'ambiguous_retry' : 'reconnecting', 0);
+    }
+    return this.syncNow();
+  }
+
+  /**
+   * Call when returning from background / Doze or changing network/server URL.
+   * Tears down any potentially dead half-open SSE socket and immediately re-syncs.
+   */
+  handleResume(forceReconnect = false): void {
+    if (!this.started) return;
+    if (this.isOfflineNow()) {
+      this.stopSse();
+      this.clearTimers();
+      this.setState('offline');
+      return;
+    }
+    const staleMs = Date.now() - this.lastSseActivityAt;
+    const hasPendingOutbox = this.outbox.some(
+      (e) => e.status === 'queued' || e.status === 'ambiguous_retry'
+    );
+    const waitingToReconnect =
+      this.state === 'reconnecting' ||
+      this.state === 'ambiguous_retry' ||
+      this.state === 'offline' ||
+      this.reconnectTimer !== null;
+    if (
+      forceReconnect ||
+      waitingToReconnect ||
+      hasPendingOutbox ||
+      !this.sseAbort ||
+      staleMs > 25_000
+    ) {
+      void this.forceReconnectNow();
+    }
+  }
+
+  private handleNetworkOnline = () => {
+    if (!this.cb.isSimulatedOffline()) {
+      void this.forceReconnectNow();
+    }
+  };
+
+  private handleNetworkOffline = () => {
+    this.stopSse();
+    this.clearTimers();
+    this.setState('offline');
+  };
+
+  handleSimulatedOfflineChange(simulated: boolean): void {
+    if (simulated) {
+      this.stopSse();
+      this.clearTimers();
+      this.setState('offline');
+    } else {
+      void this.forceReconnectNow();
+    }
+  }
+
+  /**
+   * NYC Subway Mode guarantee: ALWAYS persist ClientCommand with UUIDv7 to IndexedDB BEFORE network I/O.
+   */
+  async enqueueCommand(action: CommandAction, customSummary?: string): Promise<OutboxEntry> {
+    const command: ClientCommand = {
+      command_id: generateUuidV7(),
+      client_id: this.cb.getClientId(),
+      queued_at: new Date().toISOString(),
+      action,
+    };
+    const entry: OutboxEntry = {
+      command,
+      status: 'queued',
+      attempts: 0,
+      summary: customSummary ?? describeCommandAction(action),
+    };
+
+    await durableStorage.upsertOutboxEntry(entry);
+    this.outbox.push(entry);
+    this.emitSnapshot();
+
+    if (!this.isOfflineNow()) {
+      void this.syncNow();
+    } else {
+      this.setState('offline');
+    }
+    return entry;
+  }
+
+  async cancelQueuedCommand(commandId: string): Promise<boolean> {
+    const entry = this.outbox.find((e) => e.command.command_id === commandId);
+    if (!entry || entry.status !== 'queued') {
+      return false;
+    }
+    await durableStorage.removeOutboxCommands([commandId]);
+    this.outbox = this.outbox.filter((e) => e.command.command_id !== commandId);
+    this.emitSnapshot();
+    return true;
+  }
+
+  async dismissFailedCommand(commandId: string): Promise<void> {
+    await durableStorage.removeOutboxCommands([commandId]);
+    this.outbox = this.outbox.filter((e) => e.command.command_id !== commandId);
+    this.emitSnapshot();
+  }
+
+  async retryFailedWithNewId(commandId: string): Promise<void> {
+    const entry = this.outbox.find((e) => e.command.command_id === commandId);
+    if (!entry) return;
+    await this.dismissFailedCommand(commandId);
+    await this.enqueueCommand(entry.command.action, entry.summary);
+  }
+
+  async syncNow(): Promise<boolean> {
+    if (this.syncing) {
+      this.syncPendingAfterCurrent = true;
+      return false;
+    }
+    if (this.isOfflineNow()) {
+      this.stopSse();
+      this.setState('offline');
+      return false;
+    }
+
+    this.syncing = true;
+    this.syncPendingAfterCurrent = false;
+    this.clearTimers();
+    this.setState('syncing');
+
+    const deliverable = this.outbox.filter(
+      (e) => e.status === 'queued' || e.status === 'ambiguous_retry'
+    );
+
+    const nowIso = new Date().toISOString();
+    for (const item of deliverable) {
+      item.status = 'in_flight';
+      item.attempts += 1;
+      item.lastAttemptAt = nowIso;
+      await durableStorage.upsertOutboxEntry(item);
+    }
+    this.emitSnapshot();
+
+    try {
+      let hasMore = true;
+      let batchCommands = deliverable.map((d) => d.command);
+      let safetyLoops = 0;
+
+      while (hasMore && safetyLoops < 10) {
+        safetyLoops += 1;
+        const resp: SyncResponse = await this.api.sync({
+          client_id: this.cb.getClientId(),
+          after_seq: this.lastSeenSeq,
+          limit: 200,
+          commands: batchCommands,
+        });
+        batchCommands = [];
+
+        this.serverTime = resp.server_time;
+        this.lastSyncedAt = new Date().toISOString();
+
+        if (resp.acks.length > 0) {
+          const toRemove: string[] = [];
+          for (const ack of resp.acks) {
+            const idx = this.outbox.findIndex((e) => e.command.command_id === ack.command_id);
+            if (ack.ok) {
+              toRemove.push(ack.command_id);
+              if (idx >= 0) this.outbox.splice(idx, 1);
+            } else if (idx >= 0) {
+              this.outbox[idx].status = 'failed';
+              this.outbox[idx].lastError = ack.error ?? 'Command rejected by server';
+              await durableStorage.upsertOutboxEntry(this.outbox[idx]);
+            }
+          }
+          if (toRemove.length > 0) {
+            await durableStorage.removeOutboxCommands(toRemove);
+          }
+
+          this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
+          await durableStorage.saveRecentAcks(this.recentAcks);
+          this.cb.onAcks(resp.acks);
+        }
+
+        if (resp.events.length > 0) {
+          await durableStorage.appendCachedEvents(resp.events);
+          const maxEvSeq = resp.events[resp.events.length - 1].seq;
+          if (maxEvSeq > this.lastSeenSeq) {
+            this.lastSeenSeq = maxEvSeq;
+          }
+          this.cb.onEvents(resp.events, false);
+        }
+
+        if (resp.latest_seq > this.lastSeenSeq && !resp.has_more) {
+          this.lastSeenSeq = resp.latest_seq;
+        }
+
+        await durableStorage.setSyncMeta({
+          lastSeenSeq: this.lastSeenSeq,
+          lastSyncedAt: this.lastSyncedAt,
+        });
+
+        hasMore = resp.has_more;
+      }
+
+      this.backoffIndex = 0;
+      this.emitSnapshot();
+      this.syncing = false;
+
+      if (this.syncPendingAfterCurrent) {
+        this.syncPendingAfterCurrent = false;
+        void this.syncNow();
+        return true;
+      }
+
+      // Open or maintain resumable SSE stream
+      this.ensureSseStream();
+      return true;
+    } catch {
+      // Mid-flight failure: mark in_flight entries as ambiguous_retry (NEVER discard!)
+      let hasAmbiguous = false;
+      for (const item of this.outbox) {
+        if (item.status === 'in_flight') {
+          item.status = 'ambiguous_retry';
+          hasAmbiguous = true;
+          await durableStorage.upsertOutboxEntry(item);
+        }
+      }
+      this.stopSse();
+      this.emitSnapshot();
+      this.syncing = false;
+
+      if (this.isOfflineNow()) {
+        this.setState('offline');
+      } else {
+        this.scheduleReconnect(hasAmbiguous || this.hasAmbiguousOutbox());
+      }
+      return false;
+    }
+  }
+
+  private clearTimers() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.countdownTimer) {
+      clearInterval(this.countdownTimer);
+      this.countdownTimer = null;
+    }
+  }
+
+  private scheduleReconnect(ambiguous = false) {
+    if (!this.started || this.isOfflineNow()) {
+      this.setState('offline');
+      return;
+    }
+    this.clearTimers();
+    const isAmbiguous = ambiguous || this.hasAmbiguousOutbox();
+    const delaySec =
+      BACKOFF_SCHEDULE_SEC[Math.min(this.backoffIndex, BACKOFF_SCHEDULE_SEC.length - 1)];
+    this.backoffIndex = Math.min(this.backoffIndex + 1, BACKOFF_SCHEDULE_SEC.length - 1);
+
+    let remaining = delaySec;
+    this.setState(isAmbiguous ? 'ambiguous_retry' : 'reconnecting', remaining);
+
+    this.countdownTimer = setInterval(() => {
+      remaining = Math.max(0, remaining - 1);
+      if (this.state === 'reconnecting' || this.state === 'ambiguous_retry') {
+        this.setState(isAmbiguous ? 'ambiguous_retry' : 'reconnecting', remaining);
+      }
+    }, 1000);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.clearTimers();
+      void this.syncNow();
+    }, delaySec * 1000);
+  }
+
+  private stopSse() {
+    if (this.sseConnectTimer) {
+      clearTimeout(this.sseConnectTimer);
+      this.sseConnectTimer = null;
+    }
+    if (this.sseIdleTimer) {
+      clearInterval(this.sseIdleTimer);
+      this.sseIdleTimer = null;
+    }
+    if (this.sseAbort) {
+      this.sseAbort.abort();
+      this.sseAbort = null;
+    }
+    this.sseUrl = null;
+    this.sseToken = null;
+  }
+
+  private ensureSseStream() {
+    if (!this.started) return;
+    if (this.isOfflineNow()) {
+      this.stopSse();
+      this.setState('offline');
+      return;
+    }
+    const baseUrl = this.cb.getServerUrl().replace(/\/+$/, '');
+    const token = this.cb.getAuthToken().trim();
+
+    // If endpoint or auth token changed (e.g., LAN -> Tailscale failover or JWT refresh),
+    // tear down the old SSE socket so we never stay pinned to a stale endpoint.
+    if (this.sseAbort) {
+      if (this.sseUrl === baseUrl && this.sseToken === token) {
+        this.setState('live_sse');
+        return;
+      }
+      this.stopSse();
+    }
+
+    const controller = new AbortController();
+    this.sseAbort = controller;
+    this.sseUrl = baseUrl;
+    this.sseToken = token;
+    this.lastSseActivityAt = Date.now();
+    const url = `${baseUrl}/api/v1/events/stream?after_seq=${this.lastSeenSeq}`;
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+      'Last-Event-ID': String(this.lastSeenSeq),
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    // Handshake guard: abort stalled SSE connect attempts (e.g. half-dead tunnel link)
+    this.sseConnectTimer = setTimeout(() => {
+      this.sseConnectTimer = null;
+      if (this.sseAbort === controller) {
+        this.stopSse();
+        if (this.started) {
+          this.scheduleReconnect(this.hasAmbiguousOutbox());
+        }
+      }
+    }, 12_000);
+
+    // Watchdog: abort half-open zombie sockets after Android Doze or silent NAT drops
+    this.sseIdleTimer = setInterval(() => {
+      if (this.sseAbort !== controller) return;
+      if (Date.now() - this.lastSseActivityAt > 65_000) {
+        this.stopSse();
+        if (this.started && !this.isOfflineNow()) {
+          void this.syncNow();
+        } else if (this.isOfflineNow()) {
+          this.setState('offline');
+        }
+      }
+    }, 15_000);
+
+    void (async () => {
+      try {
+        const resp = await fetch(url, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        if (this.sseConnectTimer && this.sseAbort === controller) {
+          clearTimeout(this.sseConnectTimer);
+          this.sseConnectTimer = null;
+        }
+        if (resp.status === 401) {
+          const fresh = this.cb.onRefreshAuthToken
+            ? await this.cb.onRefreshAuthToken().catch(() => null)
+            : null;
+          if (!fresh) {
+            // Avoid tight infinite 401 loop when refresh token is revoked/offline
+            this.backoffIndex = Math.max(this.backoffIndex, 3);
+          }
+        }
+        if (!resp.ok || !resp.body) {
+          throw new Error(`SSE HTTP ${resp.status}`);
+        }
+        this.setState('live_sse');
+        this.backoffIndex = 0;
+        this.lastSseActivityAt = Date.now();
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          this.lastSseActivityAt = Date.now();
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+
+          for (const frame of frames) {
+            const lines = frame.split(/\r?\n/);
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length === 0) continue;
+            const raw = dataLines.join('\n');
+            try {
+              const ev = JSON.parse(raw) as ServerEvent;
+              if (typeof ev.seq === 'number') {
+                if (ev.seq > this.lastSeenSeq) {
+                  this.lastSeenSeq = ev.seq;
+                  this.lastSyncedAt = new Date().toISOString();
+                  await durableStorage.setSyncMeta({
+                    lastSeenSeq: this.lastSeenSeq,
+                    lastSyncedAt: this.lastSyncedAt,
+                  });
+                }
+                await durableStorage.appendCachedEvents([ev]);
+                this.emitSnapshot();
+                this.cb.onEvents([ev], true);
+              }
+            } catch {
+              // Keepalive or non-JSON comment
+            }
+          }
+        }
+
+        if (this.sseAbort === controller) {
+          this.stopSse();
+          if (!controller.signal.aborted && this.started) {
+            if (this.isOfflineNow()) {
+              this.setState('offline');
+            } else {
+              this.scheduleReconnect(this.hasAmbiguousOutbox());
+            }
+          }
+        }
+      } catch {
+        if (this.sseAbort === controller) {
+          this.stopSse();
+          if (!controller.signal.aborted && this.started) {
+            if (this.isOfflineNow()) {
+              this.setState('offline');
+            } else {
+              this.scheduleReconnect(this.hasAmbiguousOutbox());
+            }
+          }
+        }
+      }
+    })();
+  }
+}

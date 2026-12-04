@@ -1,0 +1,4115 @@
+import { defineStore } from 'pinia';
+import { computed, ref, watch } from 'vue';
+import type {
+  AccountProfileResponse,
+  AgentBackgroundActivity,
+  AgentGoalState,
+  AgentRuntime,
+  AgentSessionSpec,
+  ApprovalItem,
+  ClawtreeSendRequest,
+  ClawtreeSendResponse,
+  ClawtreeSession,
+  CommandAck,
+  CommandAction,
+  CompleteOnboardingRequest,
+  ConnectInfraRequest,
+  CreateProjectRequest,
+  CreateRemoteRepoRequest,
+  CreateTaskRequest,
+  CreateVmTerminalRequest,
+  DashboardOverview,
+  DecideApprovalRequest,
+  DefaultSecretVaultResponse,
+  Entity,
+  ExtensionCatalogItem,
+  ExtensionPackage,
+  GitFetchRequest,
+  GitOperationResponse,
+  GitPullRequest,
+  GitPushRequest,
+  GitRepoSummary,
+  GitStatusResponse,
+  HealthResponse,
+  HostEnvironmentCapabilities,
+  HostRuntimeStatus,
+  HostSpec,
+  InfraAuthMode,
+  InfraConnectivityMode,
+  InfraEndpointCandidate,
+  InfraEndpointKind,
+  InfraSnapshot,
+  InfraTelemetryIngest,
+  InstallExtensionRequest,
+  InstallInfraProviderRequest,
+  InstallInfraSshRequest,
+  JsonValue,
+  LinkAccountRequest,
+  LinkProjectResourceRequest,
+  LocalInfraStatusResponse,
+  ManagedInfraMode,
+  ManagedInfraSpec,
+  MigrateStorageRequest,
+  MigrateVaultSecretsResponse,
+  NotificationRecord,
+  OutboxEntry,
+  PermissionRule,
+  Project,
+  ProjectGitSetup,
+  ProjectVmTarget,
+  PromptAgentRequest,
+  ProviderIntegration,
+  ProviderLoginSession,
+  RecordUsageRequest,
+  ServerEvent,
+  SessionAllocationMode,
+  SetProviderCredentialsRequest,
+  SpawnAgentRequest,
+  StartOAuthLinkRequest,
+  StartProviderLoginRequest,
+  StorageStatusResponse,
+  SubmitCodeReviewRequest,
+  SyncConnectionState,
+  SystemUpdateStatusResponse,
+  TaskItem,
+  TestExtensionActionRequest,
+  ToolAllowRule,
+  ToolDefinition,
+  UpdateConfigPatch,
+  UpdateExtensionRequest,
+  UpdateLocalInfraRequest,
+  UpdateProjectInfrasRequest,
+  UpdateProjectSecretRequest,
+  UpdateTaskRequest,
+  UpdateUsageConfigRequest,
+  UpsertProviderIntegrationRequest,
+  UsageSummaryResponse,
+  VmTerminalSession,
+  VsCodeStatusResponse,
+  ApplyUpdateRequest,
+  CreateProjectSecretRequest,
+  ExternalSecretClis,
+  ProjectSecretSpec,
+  SetupSyncBundle,
+  SetupTailscaleRequest,
+  SetupTailscaleResponse,
+} from '@/types/protocol';
+import { AeApiClient } from '@/services/api';
+import { durableStorage } from '@/services/storage';
+import { DurableSyncEngine } from '@/services/syncEngine';
+import {
+  bwsNativeConfigure,
+  bwsNativeCreateSecret,
+  bwsNativeDeleteSecret,
+  bwsNativeDisconnect,
+  bwsNativeListProjects,
+  bwsNativeListSecrets,
+  bwsNativeStatus,
+  bwsNativeTestRef,
+  getPlatformInfo,
+  isTauriRuntime,
+  type PlatformInfo,
+} from '@/services/tauriBridge';
+import { APP_VERSION } from '@/services/version';
+import {
+  clearCloudSyncSession,
+  createInitialCloudBundle,
+  getFreshCloudSession,
+  loadCachedDriveBundle,
+  loadCloudSyncSession,
+  onCloudSessionRefreshed,
+  pullDriveBundleDirect,
+  pushDriveBundleDirect,
+  saveCachedDriveBundle,
+  saveCloudSyncSession,
+  type CloudSyncSession,
+} from '@/services/driveSync';
+import {
+  collectInfraCandidates,
+  DesktopNotSetUpError,
+  isLocalhostUrl,
+  probeIsDaemonEndpoint,
+  raceInfraEndpoints,
+} from '@/services/endpointRace';
+import { generateUuidV7 } from '@/services/uuid7';
+import {
+  getAndroidDeviceInfo,
+  isAndroidNativeApp,
+  sendMobileNotification,
+  triggerHaptic,
+} from '@/services/androidBridge';
+import { useSettingsStore } from './settings';
+
+export interface ToastItem {
+  id: string;
+  tone: 'info' | 'success' | 'warning' | 'danger';
+  title: string;
+  detail?: string;
+}
+
+export interface QueuedPromptItem {
+  id: string;
+  agent_id: string;
+  prompt: string;
+  source: string;
+  waiting_for_infra?: string | null;
+  created_at: string;
+}
+
+export const useAppStore = defineStore('app', () => {
+  const settings = useSettingsStore();
+
+  let inflightOidcRefresh: Promise<string | null> | null = null;
+  async function refreshOidcAuthToken(): Promise<string | null> {
+    if (!cloudSession.value?.refreshToken) return null;
+    if (!inflightOidcRefresh) {
+      inflightOidcRefresh = getFreshCloudSession(true)
+        .then((updated) => {
+          if (updated?.idToken) {
+            syncOidcAuthTokenFromSession(updated, cloudSession.value?.idToken);
+            cloudSession.value = updated;
+            return updated.idToken;
+          }
+          return null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          inflightOidcRefresh = null;
+        });
+    }
+    return inflightOidcRefresh;
+  }
+
+  const api = new AeApiClient(() => ({
+    baseUrl: settings.serverUrl,
+    authToken: settings.authToken,
+    onUnauthorized: refreshOidcAuthToken,
+  }));
+
+  // Core domain state
+  const overview = ref<DashboardOverview | null>(null);
+  const projects = ref<Project[]>([]);
+  const tasks = ref<TaskItem[]>([]);
+  const agents = ref<AgentSessionSpec[]>([]);
+  const entities = ref<Entity[]>([]);
+  const approvals = ref<ApprovalItem[]>([]);
+  const infraNodes = ref<InfraSnapshot[]>([]);
+  const tools = ref<ToolDefinition[]>([]);
+  const permissions = ref<PermissionRule[]>([]);
+  const toolAllowRules = ref<ToolAllowRule[]>([]);
+  const transcriptVersions = ref<Record<string, number>>({});
+  const hosts = ref<HostSpec[]>([]);
+  const hostStatuses = ref<Record<string, HostRuntimeStatus>>({});
+  const hostEnvironments = ref<HostEnvironmentCapabilities | null>(null);
+  const defaultSecretVault = ref<DefaultSecretVaultResponse | null>(null);
+  const clawtreeSessions = ref<ClawtreeSession[]>([]);
+  const notifications = ref<NotificationRecord[]>([]);
+  const eventLog = ref<ServerEvent[]>([]);
+  const agentQueues = ref<Record<string, QueuedPromptItem[]>>({});
+  const integrations = ref<ProviderIntegration[]>([]);
+  const activeLogins = ref<Record<string, ProviderLoginSession>>({});
+  const usageSummary = ref<UsageSummaryResponse | null>(null);
+  const managedInfras = ref<ManagedInfraSpec[]>([]);
+  const localInfra = ref<LocalInfraStatusResponse | null>(null);
+  const storageStatus = ref<StorageStatusResponse | null>(null);
+  const extensions = ref<ExtensionPackage[]>([]);
+  const extensionCatalog = ref<ExtensionCatalogItem[]>([]);
+  const accountProfileRes = ref<AccountProfileResponse | null>(null);
+  const accountProfile = computed(() => accountProfileRes.value?.profile ?? null);
+  const lastAppliedProfileRevision = ref<number>(0);
+  let applyingRemotePrefs = false;
+  let localPrefsDirty = false;
+  let localPrefEpoch = 0;
+  let prefSyncInFlight = false;
+  let lastSyncedPrefsSig = '';
+  const projectSecrets = ref<ProjectSecretSpec[]>([]);
+  const externalSecretClis = ref<ExternalSecretClis>({
+    one_password: false,
+    bitwarden: false,
+    hashicorp_vault: false,
+    infisical: false,
+  });
+  const e2eeVaultPresent = ref<boolean>(false);
+
+  // Sync & Outbox state
+  const syncState = ref<SyncConnectionState>('offline');
+  const lastSeenSeq = ref<number>(0);
+  const lastSyncedAt = ref<string | null>(null);
+  const serverTime = ref<string | undefined>(undefined);
+  const reconnectInSec = ref<number | undefined>(undefined);
+  const outbox = ref<OutboxEntry[]>([]);
+  const recentAcks = ref<CommandAck[]>([]);
+  const outboxDrawerOpen = ref<boolean>(false);
+
+  // Runtime & UI chrome
+  const platform = ref<PlatformInfo | null>(null);
+  const loading = ref<boolean>(false);
+  const attachingInfra = ref<boolean>(false);
+  const initialSyncDone = ref<boolean>(false);
+  const bootStatus = ref<string>('Connecting to workspace…');
+  const bootProgress = ref<number>(12);
+  const lastRefreshError = ref<string | null>(null);
+  const toasts = ref<ToastItem[]>([]);
+  const prefetchedTranscripts = ref<
+    Record<
+      string,
+      {
+        source?: 'agy_jsonl' | 'claude_jsonl' | 'events';
+        messages: Array<{
+          id: string;
+          role: 'user' | 'assistant' | 'error' | 'system';
+          text: string;
+          thinking?: string;
+          tool_calls?: Array<{ name: string; summary: string; args?: unknown }>;
+          model?: string;
+          created_at?: string;
+          queued?: boolean;
+          images?: string[];
+        }>;
+        queued_prompts?: QueuedPromptItem[];
+        status?: AgentSessionSpec['status'];
+      }
+    >
+  >({});
+
+  // Serverless Cloud Sync (Direct Google Drive appDataFolder when no core daemon is attached)
+  const cloudSession = ref<CloudSyncSession | null>(loadCloudSyncSession());
+  const cloudSyncing = ref<boolean>(false);
+  const desktopSetupMissing = ref<boolean>(false);
+
+  function syncOidcAuthTokenFromSession(next: CloudSyncSession, prevIdToken?: string) {
+    if (!next.idToken) return;
+    const current = settings.authToken?.trim() ?? '';
+    const isOidcLike =
+      !current ||
+      current === prevIdToken ||
+      current === cloudSession.value?.accessToken ||
+      current.startsWith('eyJ');
+    if (isOidcLike && current !== next.idToken) {
+      settings.authToken = next.idToken;
+    }
+  }
+
+  onCloudSessionRefreshed((updated, prevIdToken) => {
+    syncOidcAuthTokenFromSession(updated, prevIdToken);
+    cloudSession.value = updated;
+  });
+  const infraLiveEndpoints = ref<
+    Record<
+      string,
+      {
+        url: string;
+        kind: InfraEndpointKind;
+        latencyMs: number;
+        online: boolean;
+        isDaemon: boolean;
+        version?: string;
+      }
+    >
+  >({});
+  const isCloudSyncMode = computed(
+    () =>
+      Boolean(cloudSession.value) &&
+      syncState.value !== 'live_sse' &&
+      syncState.value !== 'syncing'
+  );
+
+  // Derived counters & alerts
+  const pendingApprovals = computed(() =>
+    approvals.value.filter((a) => a.status === 'pending')
+  );
+
+  const pendingOutboxCount = computed(
+    () => outbox.value.filter((e) => e.status !== 'failed').length
+  );
+
+  const ambiguousOutboxCount = computed(
+    () => outbox.value.filter((e) => e.status === 'ambiguous_retry').length
+  );
+
+  const failedOutboxCount = computed(
+    () => outbox.value.filter((e) => e.status === 'failed').length
+  );
+
+  const criticalUpsNodes = computed(() =>
+    infraNodes.value.filter((n) => {
+      if (!n.ups) return false;
+      const st = n.ups.status.toUpperCase();
+      return st.includes('OB') || st.includes('LB') || n.health === 'critical';
+    })
+  );
+
+  const criticalInfraAlerts = computed(() =>
+    infraNodes.value.filter(
+      (n) =>
+        n.health === 'critical' ||
+        n.health === 'warning' ||
+        (n.ups && n.ups.status.toUpperCase().includes('OB'))
+    )
+  );
+
+  const agentsNeedingInput = computed(() =>
+    agents.value.filter((a) => a.status === 'needs_input').length +
+    clawtreeSessions.value.filter((c) => c.status === 'needs_input').length
+  );
+
+  const sttAvailable = computed(() =>
+    tools.value.some((t) => t.name === 'stt.transcribe' && t.enabled)
+  );
+
+  const connectedIntegrations = computed(() =>
+    integrations.value.filter((i) => i.status === 'connected')
+  );
+
+  const connectedGitIntegrations = computed(() =>
+    integrations.value.filter(
+      (i) => i.status === 'connected' && (i.provider === 'github' || i.provider === 'gitlab')
+    )
+  );
+
+  const activeProject = computed(() => {
+    if (!projects.value.length) return null;
+    if (settings.activeProjectId) {
+      const found = projects.value.find((p) => p.id === settings.activeProjectId);
+      if (found) return found;
+    }
+    return projects.value[0];
+  });
+
+  const lastProjectId = computed(() => settings.lastProjectId);
+
+  function setActiveProject(projectId: string | null) {
+    const currentId = activeProject.value?.id ?? settings.activeProjectId;
+    if (projectId && currentId && currentId !== projectId) {
+      settings.lastProjectId = currentId;
+    }
+    settings.activeProjectId = projectId;
+  }
+
+  function switchToLastProject(): boolean {
+    const currentId = activeProject.value?.id ?? settings.activeProjectId;
+    const prevId = settings.lastProjectId;
+    if (prevId && prevId !== currentId && projects.value.some((p) => p.id === prevId)) {
+      setActiveProject(prevId);
+      return true;
+    }
+    const fallback = projects.value.find((p) => p.id !== currentId);
+    if (fallback) {
+      setActiveProject(fallback.id);
+      return true;
+    }
+    return false;
+  }
+
+  function addToast(tone: ToastItem['tone'], title: string, detail?: string) {
+    // Only show critical in-app alerts (errors & actionable warnings) — no routine sync/status popups
+    if (tone === 'info' || tone === 'success') return;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    toasts.value.push({ id, tone, title, detail });
+    setTimeout(() => {
+      toasts.value = toasts.value.filter((t) => t.id !== id);
+    }, 4600);
+  }
+
+  function dismissToast(id: string) {
+    toasts.value = toasts.value.filter((t) => t.id !== id);
+  }
+
+  let refreshDebounce: ReturnType<typeof setTimeout> | null = null;
+  function scheduleRefresh() {
+    if (settings.simulatedOffline) return;
+    if (refreshDebounce) clearTimeout(refreshDebounce);
+    refreshDebounce = setTimeout(() => {
+      void refreshAll(true);
+    }, 220);
+  }
+
+  function mergeEvents(incoming: ServerEvent[]) {
+    if (incoming.length === 0) return;
+    const map = new Map<number, ServerEvent>();
+    for (const ev of eventLog.value) map.set(ev.seq, ev);
+    for (const ev of incoming) map.set(ev.seq, ev);
+    eventLog.value = Array.from(map.values())
+      .sort((a, b) => b.seq - a.seq)
+      .slice(0, 200);
+  }
+
+  const syncEngine = new DurableSyncEngine({
+    getServerUrl: () => settings.serverUrl,
+    getAuthToken: () => settings.authToken,
+    onRefreshAuthToken: refreshOidcAuthToken,
+    getClientId: () => settings.clientId,
+    isSimulatedOffline: () => settings.simulatedOffline,
+    onStateChange: (state, retrySec) => {
+      syncState.value = state;
+      reconnectInSec.value = retrySec;
+    },
+    onSyncSnapshot: (snap) => {
+      lastSeenSeq.value = snap.lastSeenSeq;
+      lastSyncedAt.value = snap.lastSyncedAt;
+      serverTime.value = snap.serverTime;
+      outbox.value = snap.outbox;
+      recentAcks.value = snap.recentAcks;
+    },
+    onEvents: (events, fromLive) => {
+      mergeEvents(events);
+      let needsFullRefresh = false;
+      // Immediately patch live agent/clawtree statuses with 0ms lag
+      for (const ev of events) {
+        if (
+          ev.event_type === 'agent.status_changed' &&
+          ev.entity_id &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'status' in ev.payload
+        ) {
+          const nextSt = String((ev.payload as Record<string, unknown>).status);
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+          if (ag) ag.status = nextSt as AgentSessionSpec['status'];
+          const ct = clawtreeSessions.value.find(
+            (c) => c.entity_id === ev.entity_id || c.name === ag?.clawtree_session
+          );
+          if (ct) {
+            ct.status =
+              nextSt === 'working' || nextSt === 'provisioning'
+                ? 'working'
+                : nextSt === 'waiting_on_subagents'
+                  ? 'waiting_on_subagents'
+                  : nextSt === 'needs_input' || nextSt === 'error'
+                    ? 'needs_input'
+                    : 'idle';
+          }
+          needsFullRefresh = true;
+          continue;
+        }
+        if (
+          ev.event_type === 'agent.goal_updated' &&
+          ev.entity_id &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const payload = ev.payload as { goal?: AgentGoalState | null };
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+          if (ag && 'goal' in payload) {
+            ag.active_goal = payload.goal ?? null;
+          }
+          needsFullRefresh = true;
+          continue;
+        }
+        if (ev.event_type === 'agent.transcript_updated') {
+          const payload =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as { agent_id?: string; streaming?: boolean })
+              : {};
+          const targetAgentId = ev.entity_id || payload.agent_id;
+          if (targetAgentId) {
+            transcriptVersions.value = {
+              ...transcriptVersions.value,
+              [targetAgentId]: (transcriptVersions.value[targetAgentId] ?? 0) + 1,
+            };
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('ae-agent-transcript-updated', {
+                  detail: {
+                    agentId: targetAgentId,
+                    streaming: Boolean(payload.streaming),
+                    seq: ev.seq,
+                  },
+                })
+              );
+            }
+          }
+          if (!payload.streaming) {
+            needsFullRefresh = true;
+          }
+          continue;
+        }
+        needsFullRefresh = true;
+        if (
+          ev.event_type === 'agent.queue_updated' &&
+          ev.entity_id &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'items' in ev.payload
+        ) {
+          const items = (ev.payload as { items?: QueuedPromptItem[] }).items ?? [];
+          agentQueues.value = {
+            ...agentQueues.value,
+            [ev.entity_id]: items,
+          };
+        }
+        if (
+          ev.event_type === 'infra.health_changed' &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'infra_id' in ev.payload &&
+          'health' in ev.payload
+        ) {
+          const p = ev.payload as { infra_id: string; name?: string; health: ManagedInfraSpec['health'] };
+          const inf = managedInfras.value.find((m) => m.id === p.infra_id);
+          if (inf && !isInfraReachableLocally(inf)) {
+            inf.health = p.health;
+          }
+        }
+        if (
+          ev.event_type === 'integration.auth_expired' &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'integration_id' in ev.payload
+        ) {
+          const p = ev.payload as {
+            integration_id: string;
+            name?: string;
+            provider?: string;
+            reason?: string;
+          };
+          const intg = integrations.value.find((i) => i.id === p.integration_id);
+          if (intg) {
+            intg.status = 'expired';
+            intg.metadata = { ...(intg.metadata ?? {}), auth_expired: 'true' };
+            if (p.reason) intg.last_error = p.reason;
+          }
+          const title = `${p.name || p.provider || 'Integration'} login expired`;
+          const detail = p.reason || 'Open Integrations to sign in again.';
+          addToast('warning', title, detail);
+          if (isAndroidNativeApp()) {
+            triggerHaptic('warning');
+            sendMobileNotification(title, detail, 'agents', `auth-expired-${p.integration_id}`);
+          }
+        }
+        if (ev.event_type === 'account.oauth_completed') {
+          lastOAuthError.value = null;
+          void refreshAccountProfile();
+          void refreshStorageStatus();
+          const p = (ev.payload ?? {}) as {
+            provider?: string;
+            email?: string;
+            display_name?: string;
+            google_drive_sync?: string | null;
+          };
+          addToast(
+            'success',
+            `Signed in with ${p.provider || 'OAuth'}`,
+            p.google_drive_sync || p.email || p.display_name || undefined
+          );
+        }
+        if (ev.event_type === 'storage.synced') {
+          void refreshStorageStatus();
+        }
+        if (ev.event_type === 'account.oauth_failed') {
+          const p = (ev.payload ?? {}) as { provider?: string; error?: string };
+          lastOAuthError.value = p.error || 'OAuth sign-in failed';
+          addToast('danger', `${p.provider || 'OAuth'} sign-in failed`, lastOAuthError.value);
+        }
+      }
+      if (needsFullRefresh && (fromLive || events.length > 0)) {
+        scheduleRefresh();
+      }
+    },
+    onAcks: (acks) => {
+      for (const ack of acks) {
+        if (!ack.ok) {
+          addToast(
+            'danger',
+            `Command ${ack.command_id.slice(0, 8)} failed`,
+            ack.error ?? 'See Outbox drawer for details'
+          );
+        }
+      }
+      scheduleRefresh();
+    },
+  });
+
+  watch(
+    () => settings.simulatedOffline,
+    (isSimOffline) => {
+      syncEngine.handleSimulatedOfflineChange(isSimOffline);
+    }
+  );
+
+  watch(
+    () => settings.serverUrl,
+    (nextUrl) => {
+      if (isAndroidNativeApp() && isLocalhostUrl(nextUrl)) {
+        syncEngine.stop();
+        return;
+      }
+      if (!settings.simulatedOffline) {
+        syncEngine.handleResume(true);
+        void refreshAll(true);
+      }
+    }
+  );
+
+  function handleForegroundResume() {
+    if (settings.simulatedOffline) return;
+    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+      if (managedInfras.value.length > 0 && !attachingInfra.value) {
+        const bearer =
+          cloudSession.value?.idToken ||
+          cloudSession.value?.accessToken ||
+          settings.authToken ||
+          undefined;
+        void tryAttachReachableInfraFromBundle(managedInfras.value, bearer);
+      }
+      return;
+    }
+    syncEngine.handleResume(false);
+  }
+
+  function skipBootScreen() {
+    bootProgress.value = 100;
+    bootStatus.value = 'Continuing offline';
+    initialSyncDone.value = true;
+  }
+
+  function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+    let tid: ReturnType<typeof setTimeout> | null = null;
+    const timer = new Promise<T>((resolve) => {
+      tid = setTimeout(() => resolve(fallback), ms);
+    });
+    return Promise.race([promise, timer]).finally(() => {
+      if (tid) clearTimeout(tid);
+    });
+  }
+
+  function pickPrimaryAgentIdForActiveProject(): string | null {
+    const pid = activeProject.value?.id ?? null;
+    const candidates = agents.value.filter((a) => !pid || a.project_id === pid);
+    if (candidates.length === 0) return null;
+    const statusRank = (s: string) => {
+      if (s === 'needs_input') return 0;
+      if (s === 'working' || s === 'provisioning') return 1;
+      if (s === 'waiting_on_subagents') return 2;
+      return 3;
+    };
+    const sorted = [...candidates].sort((a, b) => {
+      const aOrch = isOrchestratorRole(a.role);
+      const bOrch = isOrchestratorRole(b.role);
+      if (aOrch !== bOrch) return aOrch ? -1 : 1;
+      const aCt = clawtreeSessions.value.find((c) => c.entity_id === a.entity_id);
+      const bCt = clawtreeSessions.value.find((c) => c.entity_id === b.entity_id);
+      return statusRank(aCt?.status ?? a.status) - statusRank(bCt?.status ?? b.status);
+    });
+    return sorted[0]?.entity_id ?? null;
+  }
+
+  async function prefetchActiveSessionTranscript(timeoutMs = 2600): Promise<void> {
+    const agentId = pickPrimaryAgentIdForActiveProject();
+    if (!agentId || settings.simulatedOffline) return;
+    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const base = settings.serverUrl.replace(/\/+$/, '');
+      const headers: Record<string, string> = {};
+      if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
+      const resp = await fetch(
+        `${base}/api/v1/agents/${encodeURIComponent(agentId)}/transcript`,
+        { headers, signal: controller.signal }
+      );
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        source?: 'agy_jsonl' | 'claude_jsonl' | 'events';
+        messages?: Array<{
+          id: string;
+          role: 'user' | 'assistant' | 'error' | 'system';
+          text: string;
+          thinking?: string;
+          tool_calls?: Array<{ name: string; summary: string; args?: unknown }>;
+          model?: string;
+          created_at?: string;
+          queued?: boolean;
+          images?: string[];
+        }>;
+        queued_prompts?: QueuedPromptItem[];
+        status?: AgentSessionSpec['status'];
+      };
+      prefetchedTranscripts.value = {
+        ...prefetchedTranscripts.value,
+        [agentId]: {
+          source: data.source,
+          messages: data.messages ?? [],
+          queued_prompts: data.queued_prompts,
+          status: data.status,
+        },
+      };
+      void durableStorage.saveTranscriptSnapshot(agentId, {
+        source: data.source ?? null,
+        messages: data.messages ?? [],
+        fingerprint: `${data.source ?? 'none'}:${(data.messages ?? []).length}`,
+      });
+      if (Array.isArray(data.queued_prompts)) {
+        setAgentQueue(agentId, data.queued_prompts);
+      }
+    } catch {
+      // Best-effort boot warm-up; WorkView will retry cleanly with its session loader
+    } finally {
+      clearTimeout(tid);
+    }
+  }
+
+  let initialized = false;
+  async function init() {
+    if (initialized) {
+      initialSyncDone.value = true;
+      return;
+    }
+    initialized = true;
+    bootProgress.value = 18;
+    bootStatus.value = 'Restoring local state…';
+
+    try {
+      platform.value = await getPlatformInfo();
+      const [cached, offlineSnap, cachedTranscripts] = await Promise.all([
+        syncEngine.hydrate(),
+        durableStorage.loadWorkspaceSnapshot().catch(() => null),
+        durableStorage.loadAllTranscriptSnapshots().catch(() => ({})),
+      ]);
+      mergeEvents(cached);
+
+      // Hydrate full durable workspace snapshot (projects, sessions, approvals, tasks, infras)
+      // so cold-starting completely offline in a subway tunnel immediately shows your full workspace!
+      if (offlineSnap) {
+        if (offlineSnap.overview) overview.value = offlineSnap.overview as DashboardOverview;
+        if (Array.isArray(offlineSnap.projects) && offlineSnap.projects.length > 0) {
+          projects.value = offlineSnap.projects as typeof projects.value;
+        }
+        if (Array.isArray(offlineSnap.tasks)) tasks.value = offlineSnap.tasks as TaskItem[];
+        if (Array.isArray(offlineSnap.agents)) agents.value = offlineSnap.agents as AgentSessionSpec[];
+        if (Array.isArray(offlineSnap.entities)) entities.value = offlineSnap.entities as Entity[];
+        if (Array.isArray(offlineSnap.approvals)) approvals.value = offlineSnap.approvals as ApprovalItem[];
+        if (Array.isArray(offlineSnap.clawtreeSessions)) {
+          clawtreeSessions.value = offlineSnap.clawtreeSessions as ClawtreeSession[];
+        }
+        if (Array.isArray(offlineSnap.managedInfras) && offlineSnap.managedInfras.length > 0) {
+          managedInfras.value = offlineSnap.managedInfras as ManagedInfraSpec[];
+        }
+        if (Array.isArray(offlineSnap.integrations)) {
+          integrations.value = offlineSnap.integrations as ProviderIntegration[];
+        }
+      }
+
+      // Seed offline transcript cache so chat history renders instantly even underground
+      if (cachedTranscripts && Object.keys(cachedTranscripts).length > 0) {
+        const seeded: typeof prefetchedTranscripts.value = { ...prefetchedTranscripts.value };
+        for (const [agentId, snap] of Object.entries(cachedTranscripts)) {
+          if (!seeded[agentId] && Array.isArray(snap.messages)) {
+            seeded[agentId] = {
+              source: snap.source ?? undefined,
+              messages: snap.messages as typeof seeded[string]['messages'],
+            };
+          }
+        }
+        prefetchedTranscripts.value = seeded;
+      }
+
+      bootProgress.value = 38;
+
+      const deviceOfflineNow =
+        settings.simulatedOffline ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+      // Serverless-first: hydrate instantly from cached Google Drive bundle when signed in via cloud
+      let cloudSyncPromise: Promise<unknown> | null = null;
+      if (cloudSession.value) {
+        const cachedBundle = loadCachedDriveBundle();
+        if (cachedBundle) {
+          hydrateFromCloudBundle(cachedBundle);
+        }
+        if (!deviceOfflineNow) {
+          cloudSyncPromise = syncFromGoogleDrive(true).catch(() => {});
+        }
+      }
+
+      const skipUnconfiguredMobileLocalhost =
+        isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
+
+      if (deviceOfflineNow) {
+        if (!skipUnconfiguredMobileLocalhost) {
+          syncEngine.start();
+        }
+        bootProgress.value = 100;
+        bootStatus.value = 'Offline mode';
+      } else if (!skipUnconfiguredMobileLocalhost) {
+        syncEngine.start();
+        if (!settings.simulatedOffline) {
+          bootStatus.value = 'Syncing workspace…';
+          bootProgress.value = 62;
+          let synced = await withTimeout(refreshAll(true), 4500, false);
+
+          // If saved serverUrl failed (e.g., phone moved from LAN to Tailscale), race known Infras
+          if (!synced && managedInfras.value.length > 0 && !initialSyncDone.value) {
+            bootStatus.value = 'Finding fastest route…';
+            bootProgress.value = 72;
+            const bearer =
+              cloudSession.value?.idToken ||
+              cloudSession.value?.accessToken ||
+              settings.authToken ||
+              undefined;
+            const attached = await withTimeout(
+              tryAttachReachableInfraFromBundle(managedInfras.value, bearer, true),
+              2800,
+              false
+            );
+            if (attached && !initialSyncDone.value) {
+              bootStatus.value = 'Syncing workspace…';
+              bootProgress.value = 80;
+              synced = await withTimeout(refreshAll(true), 4000, false);
+            }
+          }
+
+          if (synced && !initialSyncDone.value) {
+            bootStatus.value = 'Loading session…';
+            bootProgress.value = 88;
+            await prefetchActiveSessionTranscript(2500);
+          }
+
+          bootProgress.value = 100;
+          bootStatus.value = synced ? 'Workspace synced' : 'Offline mode';
+          void refreshUpdateStatus(true).catch(() => {});
+          void refreshHostEnvironments().catch(() => {});
+        } else {
+          bootProgress.value = 100;
+          bootStatus.value = 'Offline mode';
+        }
+      } else if (!settings.simulatedOffline) {
+        // Android with Google Drive cloud session & no saved daemon URL yet:
+        // race cached/synced Infras BEFORE dismissing boot screen so we don't flash empty projects!
+        bootStatus.value = 'Connecting to workspace…';
+        bootProgress.value = 54;
+        const bearer =
+          cloudSession.value?.idToken ||
+          cloudSession.value?.accessToken ||
+          settings.authToken ||
+          undefined;
+        let attached = false;
+        if (managedInfras.value.length > 0) {
+          attached = await withTimeout(
+            tryAttachReachableInfraFromBundle(managedInfras.value, bearer, true),
+            2800,
+            false
+          );
+        }
+        if (!attached && cloudSyncPromise && !initialSyncDone.value) {
+          bootStatus.value = 'Syncing cloud workspace…';
+          bootProgress.value = 64;
+          await withTimeout(cloudSyncPromise, 3200, undefined);
+          if (
+            !initialSyncDone.value &&
+            settings.serverUrl.includes('127.0.0.1') &&
+            managedInfras.value.length > 0
+          ) {
+            attached = await withTimeout(
+              tryAttachReachableInfraFromBundle(
+                managedInfras.value,
+                cloudSession.value?.idToken || cloudSession.value?.accessToken || bearer,
+                true
+              ),
+              2400,
+              false
+            );
+          }
+        }
+        if ((attached || !settings.serverUrl.includes('127.0.0.1')) && !initialSyncDone.value) {
+          bootStatus.value = 'Syncing workspace…';
+          bootProgress.value = 78;
+          const synced = await withTimeout(refreshAll(true), 4200, false);
+          if (synced && !initialSyncDone.value) {
+            bootStatus.value = 'Loading session…';
+            bootProgress.value = 90;
+            await prefetchActiveSessionTranscript(2500);
+          }
+          bootProgress.value = 100;
+          bootStatus.value = synced ? 'Workspace synced' : 'Cloud workspace synced';
+          void refreshUpdateStatus(true).catch(() => {});
+          void refreshHostEnvironments().catch(() => {});
+        } else {
+          bootProgress.value = 100;
+          bootStatus.value = 'Cloud workspace synced';
+        }
+      } else {
+        bootProgress.value = 100;
+        bootStatus.value = 'Offline mode';
+      }
+
+      if (!initialSyncDone.value) {
+        await new Promise((resolve) => setTimeout(resolve, 70));
+      }
+    } finally {
+      bootProgress.value = 100;
+      initialSyncDone.value = true;
+      void refreshBitwardenStatus().catch(() => {});
+    }
+  }
+
+  async function refreshHostEnvironments(): Promise<HostEnvironmentCapabilities | null> {
+    try {
+      const env = await api.getSystemEnvironments();
+      hostEnvironments.value = env;
+      return env;
+    } catch {
+      return hostEnvironments.value;
+    }
+  }
+
+  async function refreshAll(silent = false): Promise<boolean> {
+    if (settings.simulatedOffline) return false;
+    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return false;
+    if (!silent) loading.value = true;
+    lastRefreshError.value = null;
+
+    try {
+      const [
+        ov,
+        projList,
+        taskList,
+        agentList,
+        entList,
+        apprList,
+        infraList,
+        toolList,
+        permList,
+        hostList,
+        ctList,
+        notifList,
+        intRes,
+        usageRes,
+        managedInfraList,
+        localInfraRes,
+        storageRes,
+        extRes,
+        acctRes,
+      ] = await Promise.all([
+        api.overview(),
+        api.listProjects(),
+        api.listTasks(),
+        api.listAgents(),
+        api.listEntities(),
+        api.listApprovals(false),
+        api.listInfra(),
+        api.listTools(),
+        api.listPermissions(),
+        api.listHosts(),
+        api.listClawtreeSessions(),
+        api.listNotifications(),
+        api.listIntegrations().catch(() => ({
+          integrations: [] as ProviderIntegration[],
+          active_logins: [] as ProviderLoginSession[],
+          isolated_from_host_user: true,
+        })),
+        api.getUsageSummary().catch(() => null),
+        api.listManagedInfras().catch(() => [] as ManagedInfraSpec[]),
+        api.getLocalInfra().catch(() => null),
+        api.getStorageStatus().catch(() => null),
+        api.listExtensions().catch(() => ({
+          installed: [] as ExtensionPackage[],
+          catalog: [] as ExtensionCatalogItem[],
+        })),
+        api.getAccountProfile().catch(() => null),
+      ]);
+
+      overview.value = ov;
+      projects.value = projList;
+      tasks.value = taskList;
+      agents.value = agentList;
+      entities.value = entList;
+      approvals.value = apprList;
+      infraNodes.value = infraList;
+      tools.value = toolList;
+      permissions.value = permList;
+      hosts.value = hostList;
+      clawtreeSessions.value = ctList;
+      notifications.value = notifList;
+      integrations.value = intRes.integrations ?? [];
+      const loginMap: Record<string, ProviderLoginSession> = {};
+      for (const l of intRes.active_logins ?? []) {
+        loginMap[l.integration_id] = l;
+      }
+      activeLogins.value = loginMap;
+      if (usageRes) {
+        usageSummary.value = usageRes;
+      }
+      managedInfras.value = managedInfraList.map((inf) =>
+        isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
+      );
+      if (localInfraRes) {
+        localInfra.value = localInfraRes;
+      }
+      if (storageRes) {
+        storageStatus.value = storageRes;
+      }
+      extensions.value = extRes.installed;
+      extensionCatalog.value = extRes.catalog;
+      if (acctRes) {
+        accountProfileRes.value = acctRes;
+        applySyncedPreferencesIfNewer(acctRes.profile);
+      }
+      const secRes = await api.listProjectSecrets().catch(() => null);
+      if (secRes) {
+        projectSecrets.value = secRes.secrets;
+        externalSecretClis.value = secRes.external_clis;
+        e2eeVaultPresent.value = secRes.e2ee_vault_backup_present;
+      }
+
+      if (ov.latest_seq > lastSeenSeq.value) {
+        lastSeenSeq.value = ov.latest_seq;
+      }
+      // Persist durable offline workspace snapshot so underground cold-starts are instant
+      void durableStorage.saveWorkspaceSnapshot({
+        savedAt: new Date().toISOString(),
+        overview: ov,
+        projects: projList,
+        tasks: taskList,
+        agents: agentList,
+        entities: entList,
+        approvals: apprList,
+        clawtreeSessions: ctList,
+        managedInfras: managedInfras.value,
+        integrations: integrations.value,
+      });
+      return true;
+    } catch (err) {
+      lastRefreshError.value = err instanceof Error ? err.message : String(err);
+      return false;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  async function syncNow(): Promise<boolean> {
+    const ok = await syncEngine.syncNow();
+    if (ok) {
+      await refreshAll(true);
+    }
+    return ok;
+  }
+
+  async function forceReconnect(): Promise<boolean> {
+    if (settings.simulatedOffline) return false;
+    const engineWithForce = syncEngine as DurableSyncEngine & {
+      forceReconnectNow?: () => Promise<boolean> | void;
+    };
+    let ok = false;
+    if (typeof engineWithForce.forceReconnectNow === 'function') {
+      const res = await engineWithForce.forceReconnectNow();
+      ok = res === undefined ? true : Boolean(res);
+    } else {
+      syncEngine.handleResume(true);
+      ok = await syncEngine.syncNow();
+    }
+    if (ok) {
+      await refreshAll(true);
+    }
+    return ok;
+  }
+
+  async function checkDaemonHealth(overrideUrl?: string): Promise<{
+    ok: boolean;
+    health?: HealthResponse;
+    latencyMs: number;
+    error?: string;
+  }> {
+    const targetUrl = (overrideUrl ?? settings.serverUrl).replace(/\/+$/, '');
+    const client = new AeApiClient(() => ({
+      baseUrl: targetUrl,
+      authToken: settings.authToken,
+    }));
+    const start = performance.now();
+    try {
+      const h = await client.health();
+      return { ok: h.ok, health: h, latencyMs: Math.round(performance.now() - start) };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Math.round(performance.now() - start),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Offline-safe Durable Command Actions (always go through UUIDv7 Outbox)
+  // --------------------------------------------------------------------------
+
+  async function queueCommand(action: CommandAction, summary?: string): Promise<OutboxEntry> {
+    return await syncEngine.enqueueCommand(action, summary);
+  }
+
+  async function createProject(req: CreateProjectRequest) {
+    // Serverless Cloud Sync Mode (Google Drive appDataFolder, zero core service needed)
+    if (isCloudSyncMode.value) {
+      const now = new Date().toISOString();
+      const slug = req.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 24) || 'project';
+      const id = `${slug}-${generateUuidV7().replace(/-/g, '').slice(-8)}`;
+      const proj: Project = {
+        id,
+        name: req.name,
+        description: req.description ?? '',
+        category: req.category ?? 'ops',
+        status: 'active',
+        workspace_seed: req.workspace_seed ?? null,
+        default_host_id: req.default_host_id ?? null,
+        allowed_capabilities: req.allowed_capabilities ?? [],
+        resources: req.resources ?? [],
+        metadata: { ...(req.metadata ?? {}) },
+        created_at: now,
+        updated_at: now,
+      };
+      projects.value.unshift(proj);
+      settings.activeProjectId = id;
+      void pushCloudBundleToDrive(true);
+      addToast('success', `Project "${proj.name}" saved`, 'Synced to Google Drive');
+      return { project: proj };
+    }
+
+    // When creating a project hooked up to Git while online, call the direct endpoint
+    // so git clone / remote repo creation progress and any errors surface immediately.
+    if (req.git && !settings.simulatedOffline && syncState.value !== 'offline') {
+      const res = await api.createProjectDirect(req);
+      await refreshAll(true);
+      settings.activeProjectId = res.project.id;
+      addToast(
+        'success',
+        `Project "${res.project.name}" created`,
+        res.project.workspace_seed
+          ? `Git hooked up at ${res.project.workspace_seed}`
+          : 'Hooked up to Git.'
+      );
+      return res;
+    }
+
+    const now = new Date().toISOString();
+    const entry = await queueCommand(
+      { type: 'create_project', ...req },
+      `Create project "${req.name}"`
+    );
+    if (settings.simulatedOffline || syncState.value === 'offline') {
+      const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
+      projects.value.unshift({
+        id: localId,
+        name: req.name,
+        description: req.description ?? '',
+        category: req.category ?? 'ops',
+        status: 'active',
+        workspace_seed: req.workspace_seed ?? null,
+        default_host_id: req.default_host_id ?? null,
+        allowed_capabilities: req.allowed_capabilities ?? [],
+        resources: req.resources ?? [],
+        metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
+        created_at: now,
+        updated_at: now,
+      });
+      settings.activeProjectId = localId;
+    } else {
+      await refreshAll(true);
+      const created = projects.value.find((p) => p.name === req.name);
+      if (created) settings.activeProjectId = created.id;
+    }
+    return entry;
+  }
+
+  async function updateProject(
+    projectId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      category?: string;
+      workspace_seed?: string;
+    }
+  ): Promise<Project> {
+    if (isCloudSyncMode.value) {
+      const idx = projects.value.findIndex((p) => p.id === projectId);
+      if (idx === -1) throw new Error(`Project ${projectId} not found`);
+      const next: Project = {
+        ...projects.value[idx],
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.description !== undefined ? { description: patch.description } : {}),
+        ...(patch.workspace_seed !== undefined ? { workspace_seed: patch.workspace_seed } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      projects.value[idx] = next;
+      void pushCloudBundleToDrive(true);
+      addToast('success', patch.name ? `Renamed project to "${next.name}"` : `Updated "${next.name}"`, 'Synced to Google Drive');
+      return next;
+    }
+
+    const res = await api.updateProject(projectId, patch);
+    const idx = projects.value.findIndex((p) => p.id === projectId);
+    if (idx !== -1) {
+      projects.value[idx] = res.project;
+    } else {
+      projects.value.push(res.project);
+    }
+    const label = patch.name ? `Renamed project to "${res.project.name}"` : `Updated "${res.project.name}"`;
+    addToast('success', label);
+    return res.project;
+  }
+
+  async function linkProjectResource(
+    projectId: string,
+    resource: LinkProjectResourceRequest
+  ) {
+    const target = projects.value.find((p) => p.id === projectId);
+    if (target) {
+      if (!target.resources) target.resources = [];
+      target.resources.push({
+        id: `pending_${Date.now()}`,
+        kind: resource.kind,
+        label: resource.label,
+        target: resource.target,
+        metadata: resource.metadata ?? {},
+      });
+    }
+    const entry = await queueCommand(
+      { type: 'link_project_resource', project_id: projectId, resource },
+      `Link resource "${resource.label}"`
+    );
+    return entry;
+  }
+
+  async function unlinkProjectResource(projectId: string, resourceId: string) {
+    const target = projects.value.find((p) => p.id === projectId);
+    if (target?.resources) {
+      target.resources = target.resources.filter((r) => r.id !== resourceId);
+    }
+    return queueCommand(
+      { type: 'unlink_project_resource', project_id: projectId, resource_id: resourceId },
+      `Unlink resource ${resourceId.slice(0, 10)}`
+    );
+  }
+
+  async function createTask(req: CreateTaskRequest) {
+    const now = new Date().toISOString();
+    if (isCloudSyncMode.value) {
+      const task: TaskItem = {
+        id: `task-${generateUuidV7().replace(/-/g, '').slice(-8)}`,
+        project_id: req.project_id,
+        title: req.title,
+        description: req.description ?? '',
+        status: 'todo',
+        priority: req.priority ?? 'normal',
+        assignee_entity_id: req.assignee_entity_id ?? null,
+        tags: [...(req.tags ?? [])],
+        due_at: req.due_at ?? null,
+        created_at: now,
+        updated_at: now,
+      };
+      tasks.value.unshift(task);
+      void pushCloudBundleToDrive(true);
+      addToast('success', 'Task saved', 'Synced to Google Drive');
+      return task;
+    }
+
+    const entry = await queueCommand(
+      { type: 'create_task', ...req },
+      `Create task "${req.title}"`
+    );
+    if (settings.simulatedOffline || syncState.value === 'offline') {
+      tasks.value.unshift({
+        id: `offline_${entry.command.command_id.slice(0, 8)}`,
+        project_id: req.project_id,
+        title: req.title,
+        description: req.description ?? '',
+        status: 'todo',
+        priority: req.priority ?? 'normal',
+        assignee_entity_id: req.assignee_entity_id ?? null,
+        tags: [...(req.tags ?? []), `queued:${entry.command.command_id.slice(0, 6)}`],
+        due_at: req.due_at ?? null,
+        created_at: now,
+        updated_at: now,
+      });
+    }
+    return entry;
+  }
+
+  async function updateTask(taskId: string, patch: UpdateTaskRequest) {
+    // Optimistically reflect status/priority/assignee locally
+    const target = tasks.value.find((t) => t.id === taskId);
+    if (target) {
+      if (patch.status) target.status = patch.status;
+      if (patch.priority) target.priority = patch.priority;
+      if (patch.title !== undefined) target.title = patch.title;
+      if (patch.description !== undefined) target.description = patch.description;
+      if ('assignee_entity_id' in patch) {
+        target.assignee_entity_id = patch.assignee_entity_id ?? null;
+      }
+      target.updated_at = new Date().toISOString();
+    }
+    if (isCloudSyncMode.value) {
+      void pushCloudBundleToDrive(true);
+      return target;
+    }
+    return queueCommand(
+      { type: 'update_task', task_id: taskId, patch },
+      `Update task "${target?.title ?? taskId.slice(0, 10)}"`
+    );
+  }
+
+  async function spawnAgent(req: SpawnAgentRequest) {
+    return queueCommand(
+      { type: 'spawn_agent', ...req },
+      `Spawn ${typeof req.runtime === 'string' ? req.runtime : req.runtime.custom} agent "${req.name}"`
+    );
+  }
+
+  async function promptAgent(agentId: string, request: PromptAgentRequest) {
+    return queueCommand(
+      { type: 'prompt_agent', agent_id: agentId, request },
+      `Prompt agent ${agentId.slice(0, 12)}`
+    );
+  }
+
+  async function shutdownAgent(agentId: string) {
+    await api.shutdownAgent(agentId);
+    agents.value = agents.value.filter((a) => a.entity_id !== agentId);
+    clawtreeSessions.value = clawtreeSessions.value.filter((c) => c.entity_id !== agentId);
+    entities.value = entities.value.filter((e) => e.id !== agentId);
+    addToast('success', 'Agent shut down', agentId);
+    void refreshAll(true);
+  }
+
+  async function forkAgent(agentId: string): Promise<AgentSessionSpec> {
+    const resp = await api.forkAgent(agentId);
+    if (!agents.value.some((a) => a.entity_id === resp.agent.entity_id)) {
+      agents.value = [resp.agent, ...agents.value];
+    }
+    addToast('success', 'Session forked', resp.agent.name || resp.agent.entity_id);
+    void refreshAll(true);
+    return resp.agent;
+  }
+
+  async function interruptAgent(agentId: string) {
+    // Optimistically clear working status right away for snappy UX
+    const ag = agents.value.find((a) => a.entity_id === agentId);
+    if (ag) ag.status = 'idle';
+    const ct = clawtreeSessions.value.find((c) => c.entity_id === agentId);
+    if (ct) ct.status = 'idle';
+
+    await api.interruptAgent(agentId);
+    addToast('info', 'Interrupted turn', ag?.name || agentId);
+  }
+
+  function setAgentQueue(agentId: string, items: QueuedPromptItem[]) {
+    agentQueues.value = {
+      ...agentQueues.value,
+      [agentId]: items,
+    };
+  }
+
+  async function sendQueuedPromptNow(agentId: string, queueId: string) {
+    const prev = agentQueues.value[agentId] ?? [];
+    setAgentQueue(
+      agentId,
+      prev.filter((q) => q.id !== queueId)
+    );
+    const ag = agents.value.find((a) => a.entity_id === agentId);
+    if (ag) ag.status = 'working';
+    const res = await api.sendQueuedPromptNow(agentId, queueId);
+    setAgentQueue(agentId, res.items ?? []);
+  }
+
+  async function deleteQueuedPrompt(agentId: string, queueId: string) {
+    const prev = agentQueues.value[agentId] ?? [];
+    setAgentQueue(
+      agentId,
+      prev.filter((q) => q.id !== queueId)
+    );
+    const res = await api.deleteQueuedPrompt(agentId, queueId);
+    setAgentQueue(agentId, res.items ?? []);
+  }
+
+  async function updateAgentQueuedPrompt(agentId: string, queueId: string, prompt: string) {
+    const prev = agentQueues.value[agentId] ?? [];
+    setAgentQueue(
+      agentId,
+      prev.map((q) => (q.id === queueId ? { ...q, prompt } : q))
+    );
+    const res = await api.updateAgentQueuedPrompt(agentId, queueId, prompt);
+    setAgentQueue(agentId, res.items ?? []);
+    return res;
+  }
+
+  async function getAgentGoal(agentId: string) {
+    const res = await api.getAgentGoal(agentId);
+    const ag = agents.value.find((a) => a.entity_id === agentId);
+    if (ag) ag.active_goal = res.goal ?? null;
+    return res;
+  }
+
+  async function setAgentGoal(
+    agentId: string,
+    req: {
+      objective: string;
+      criteria?: string | null;
+      max_iterations?: number;
+      delay_secs?: number;
+    }
+  ) {
+    const res = await api.setAgentGoal(agentId, req);
+    const ag = agents.value.find((a) => a.entity_id === agentId);
+    if (ag) ag.active_goal = res.goal;
+    return res;
+  }
+
+  async function stopAgentGoal(
+    agentId: string,
+    status?: 'paused' | 'cancelled' | 'completed' | string
+  ) {
+    const res = await api.stopAgentGoal(agentId, status);
+    const ag = agents.value.find((a) => a.entity_id === agentId);
+    if (ag) ag.active_goal = res.goal ?? null;
+    return res;
+  }
+
+  async function getAgentBackground(agentId: string): Promise<AgentBackgroundActivity> {
+    return api.getAgentBackground(agentId);
+  }
+
+  async function respondAgentApproval(
+    agentId: string,
+    req: {
+      choice?: string;
+      decision?: 'allow_once' | 'allow_always' | 'deny' | string;
+      always_allow?: boolean;
+      tool_pattern?: string | null;
+      scope?: string | null;
+      runtime?: string | null;
+      keys?: string | null;
+      option_index?: number | null;
+    }
+  ) {
+    const res = await api.respondAgentApproval(agentId, req);
+    if (res.saved_rule) {
+      toolAllowRules.value = [
+        res.saved_rule,
+        ...toolAllowRules.value.filter((r) => r.id !== res.saved_rule!.id),
+      ];
+    }
+    return res;
+  }
+
+  async function uploadAgentAttachment(
+    agentId: string,
+    payload: { filename?: string; mime_type: string; data_base64: string }
+  ) {
+    return api.uploadAgentAttachment(agentId, payload);
+  }
+
+  async function getAgentTranscript(agentId: string) {
+    return api.getAgentTranscript(agentId);
+  }
+
+  async function captureAgentTmux(agentId: string) {
+    return api.captureAgentTmux(agentId);
+  }
+
+  async function sendAgentTmux(agentId: string, keys: string, enter = true) {
+    return api.sendAgentTmux(agentId, keys, enter);
+  }
+
+  async function decideApproval(approvalId: string, decision: DecideApprovalRequest) {
+    const idx = approvals.value.findIndex((a) => a.id === approvalId);
+    const prevItem = idx >= 0 ? { ...approvals.value[idx] } : null;
+    const payload: DecideApprovalRequest = {
+      ...decision,
+      decided_by: decision.decided_by ?? settings.operatorName,
+    };
+
+    // Optimistic 0ms UI update so clicking a question option or approval feels instantaneous.
+    if (idx >= 0) {
+      const next = [...approvals.value];
+      next[idx] = {
+        ...next[idx],
+        status: decision.approve ? 'approved' : 'denied',
+        decision_note: decision.note ?? next[idx].decision_note ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      approvals.value = next;
+    }
+
+    // When online, submit directly to /api/v1/approvals/:id/decide (bypassing outbox flush delay).
+    if (!settings.simulatedOffline && syncState.value !== 'offline') {
+      try {
+        const res = await api.decideApprovalDirect(approvalId, payload);
+        const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
+        if (curIdx >= 0 && res.approval) {
+          const next = [...approvals.value];
+          next[curIdx] = res.approval;
+          approvals.value = next;
+        }
+        return res;
+      } catch (err) {
+        if (prevItem) {
+          const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
+          if (curIdx >= 0) {
+            const next = [...approvals.value];
+            next[curIdx] = prevItem;
+            approvals.value = next;
+          }
+        }
+        throw err;
+      }
+    }
+
+    return queueCommand(
+      {
+        type: 'decide_approval',
+        approval_id: approvalId,
+        decision: payload,
+      },
+      `${decision.approve ? 'Approve' : 'Deny'}: ${prevItem?.title ?? approvalId.slice(0, 12)}`
+    );
+  }
+
+  async function invokeToolQueued(
+    toolName: string,
+    args: JsonValue,
+    requesterEntityId?: string | null,
+    projectId?: string | null
+  ) {
+    return queueCommand(
+      {
+        type: 'invoke_tool',
+        tool_name: toolName,
+        requester_entity_id: requesterEntityId ?? null,
+        project_id: projectId ?? null,
+        args,
+      },
+      `Invoke tool ${toolName}`
+    );
+  }
+
+  async function clawtreeSend(req: ClawtreeSendRequest) {
+    return queueCommand(
+      { type: 'clawtree_send', to: req.to, message: req.message },
+      `Clawtree → ${req.to}`
+    );
+  }
+
+  async function cancelQueuedCommand(commandId: string) {
+    const ok = await syncEngine.cancelQueuedCommand(commandId);
+    if (ok) addToast('info', 'Cancelled queued command', commandId.slice(0, 8));
+  }
+
+  async function dismissFailedCommand(commandId: string) {
+    await syncEngine.dismissFailedCommand(commandId);
+  }
+
+  async function retryFailedWithNewId(commandId: string) {
+    await syncEngine.retryFailedWithNewId(commandId);
+  }
+
+  // --------------------------------------------------------------------------
+  // Direct Admin / Provisioning Actions (Hosts, Infra, Tools, Permissions)
+  // --------------------------------------------------------------------------
+
+  async function upsertHost(spec: HostSpec): Promise<HostSpec> {
+    const { host } = await api.upsertHost(spec);
+    await refreshAll(true);
+    addToast('success', `Host "${host.name}" saved`, `${host.provider} • ${host.lockai_endpoint}`);
+    return host;
+  }
+
+  async function probeHostStatus(hostId: string): Promise<HostRuntimeStatus> {
+    const status = await api.hostStatus(hostId);
+    hostStatuses.value = { ...hostStatuses.value, [hostId]: status };
+    return status;
+  }
+
+  async function spinUpHost(hostId: string): Promise<HostRuntimeStatus> {
+    const status = await api.hostSpinUp(hostId);
+    hostStatuses.value = { ...hostStatuses.value, [hostId]: status };
+    addToast('success', `Host "${hostId}" started`, status.detail ?? status.endpoint);
+    return status;
+  }
+
+  async function spinDownHost(hostId: string): Promise<HostRuntimeStatus> {
+    const status = await api.hostSpinDown(hostId);
+    hostStatuses.value = { ...hostStatuses.value, [hostId]: status };
+    addToast('info', `Host "${hostId}" stopped`, status.detail ?? status.endpoint);
+    return status;
+  }
+
+  async function ingestInfraTelemetry(payload: InfraTelemetryIngest): Promise<InfraSnapshot> {
+    const { snapshot } = await api.ingestInfra(payload);
+    await refreshAll(true);
+    return snapshot;
+  }
+
+  async function sendSampleUpsTelemetry(mode: 'ob' | 'ob_lb' | 'ol') {
+    const isOutage = mode === 'ob' || mode === 'ob_lb';
+    const isLow = mode === 'ob_lb';
+    const payload: InfraTelemetryIngest = {
+      node_id: 'rack-ups-01',
+      name: 'APC Smart-UPS 1500 (Rack 1)',
+      kind: 'ups',
+      health: isLow ? 'critical' : isOutage ? 'warning' : 'healthy',
+      ups: {
+        status: isLow ? 'OB LB' : isOutage ? 'OB' : 'OL',
+        battery_charge_pct: isLow ? 14.0 : isOutage ? 78.5 : 100.0,
+        battery_runtime_sec: isLow ? 290 : isOutage ? 2280 : 3960,
+        load_pct: isOutage ? 44.2 : 36.8,
+        input_voltage: isOutage ? 0.0 : 120.4,
+        output_watts: isOutage ? 442 : 368,
+      },
+      labels: {
+        location: 'homelab-rack-1',
+        source: 'nut-upsc',
+      },
+    };
+    const snap = await ingestInfraTelemetry(payload);
+    addToast(
+      isLow ? 'danger' : isOutage ? 'warning' : 'success',
+      isLow
+        ? 'UPS Critical Low Battery (OB LB) ingested'
+        : isOutage
+          ? 'UPS On-Battery (OB) alert ingested'
+          : 'UPS restored to AC Online (OL)',
+      `${snap.name} • ${snap.ups?.battery_charge_pct ?? 0}%`
+    );
+    return snap;
+  }
+
+  async function registerTool(tool: ToolDefinition): Promise<ToolDefinition> {
+    const { tool: saved } = await api.registerTool(tool);
+    await refreshAll(true);
+    addToast('success', `Tool "${saved.name}" registered`, saved.enabled ? 'Enabled' : 'Pending opt-in approval');
+    return saved;
+  }
+
+  async function upsertPermission(rule: PermissionRule): Promise<PermissionRule> {
+    const { rule: saved } = await api.upsertPermission(rule);
+    await refreshAll(true);
+    addToast('success', `Policy rule saved`, `${saved.subject} → ${saved.capability} (${saved.effect})`);
+    return saved;
+  }
+
+  async function listToolPermissions(): Promise<ToolAllowRule[]> {
+    const rules = await api.listToolPermissions();
+    toolAllowRules.value = rules;
+    return rules;
+  }
+
+  async function addToolPermission(req: {
+    tool_pattern: string;
+    scope?: string;
+    runtime?: string;
+  }) {
+    const res = await api.addToolPermission(req);
+    if (Array.isArray(res.rules)) {
+      toolAllowRules.value = res.rules;
+    } else if (res.rule) {
+      toolAllowRules.value = [
+        res.rule,
+        ...toolAllowRules.value.filter((r) => r.id !== res.rule.id),
+      ];
+    }
+    return res;
+  }
+
+  async function deleteToolPermission(id: string) {
+    const res = await api.deleteToolPermission(id);
+    if (Array.isArray(res.rules)) {
+      toolAllowRules.value = res.rules;
+    } else {
+      toolAllowRules.value = toolAllowRules.value.filter((r) => r.id !== id);
+    }
+    return res;
+  }
+
+  async function registerBuiltinInvoiceWorkflow() {
+    const now = new Date().toISOString();
+    const createDraftTool: ToolDefinition = {
+      name: 'invoice.create_draft',
+      provider_id: 'auto-entity-tools-invoice',
+      category: 'billing',
+      description: 'Generate a structured invoice draft for operator phone review before sending.',
+      args_hint: '{"client": "XYZ Corp", "amount": 4250, "currency": "USD", "memo": "Q4 Sprint"}',
+      transport: 'builtin',
+      endpoint: '',
+      args: [],
+      timeout_ms: 15000,
+      default_effect: 'allow',
+      expose_to_lockai: true,
+      declared_permissions: {
+        lockai_capabilities: ['invoice.create_draft'],
+        required_domains: [],
+        required_secrets: [],
+        requires_operator_opt_in: false,
+      },
+      review_workflow: {
+        follow_up_tool: 'invoice.send',
+        review_title: 'Review & Send Invoice',
+        notify_priority: 'high',
+      },
+      enabled: true,
+      metadata: { phase: '1-draft' },
+      registered_at: now,
+    };
+
+    const sendTool: ToolDefinition = {
+      name: 'invoice.send',
+      provider_id: 'auto-entity-tools-invoice',
+      category: 'billing',
+      description: 'Trusted host-only follow-up tool that dispatches an approved invoice.',
+      args_hint: '{"draft_id": "INV-...", "client": "XYZ Corp", "amount": 4250, "memo": "..."}',
+      transport: 'builtin',
+      endpoint: '',
+      args: [],
+      timeout_ms: 15000,
+      default_effect: 'require_approval',
+      expose_to_lockai: false,
+      declared_permissions: {
+        lockai_capabilities: [],
+        required_domains: ['api.stripe.com'],
+        required_secrets: ['STRIPE_API_KEY'],
+        requires_operator_opt_in: false,
+      },
+      review_workflow: null,
+      enabled: true,
+      metadata: { phase: '2-send' },
+      registered_at: now,
+    };
+
+    await api.registerTool(createDraftTool);
+    await api.registerTool(sendTool);
+    await api.upsertPermission({
+      id: 'rule_allow_invoice_draft',
+      subject: '*',
+      capability: 'invoice.create_draft',
+      effect: 'allow',
+      expires_at: null,
+      reason: 'Allow agents to draft invoices for 2-phase human review',
+    });
+    await refreshAll(true);
+    addToast(
+      'success',
+      '2-Phase Invoice Workflow enabled',
+      'invoice.create_draft → Human Review → invoice.send ready.'
+    );
+  }
+
+  async function registerBuiltinSttTool() {
+    const now = new Date().toISOString();
+    await api.registerTool({
+      name: 'stt.transcribe',
+      provider_id: 'auto-entity-tools-stt',
+      category: 'voice',
+      description: 'Speech-to-text transcription for commuter mobile voice prompts.',
+      args_hint: '{"audio_b64": "...", "language": "en"}',
+      transport: 'builtin',
+      endpoint: '',
+      args: [],
+      timeout_ms: 20000,
+      default_effect: 'allow',
+      expose_to_lockai: false,
+      declared_permissions: {
+        lockai_capabilities: [],
+        required_domains: [],
+        required_secrets: [],
+        requires_operator_opt_in: false,
+      },
+      review_workflow: null,
+      enabled: true,
+      metadata: { engine: 'whisper-local' },
+      registered_at: now,
+    });
+    await api.upsertPermission({
+      id: 'rule_allow_stt',
+      subject: '*',
+      capability: 'stt.*',
+      effect: 'allow',
+      expires_at: null,
+      reason: 'Allow voice-to-text transcription for operator prompts',
+    });
+    await refreshAll(true);
+    addToast('success', 'STT Voice Tool enabled', 'stt.transcribe is now active.');
+  }
+
+  async function triggerDemoInvoiceDraft() {
+    const hasInvoice = tools.value.some((t) => t.name === 'invoice.create_draft' && t.enabled);
+    if (!hasInvoice) {
+      await registerBuiltinInvoiceWorkflow();
+    }
+    const resp = await api.invokeTool('invoice.create_draft', {
+      tool_name: 'invoice.create_draft',
+      requester_entity_id: agents.value[0]?.entity_id ?? null,
+      project_id: projects.value[0]?.id ?? null,
+      args: {
+        client: 'XYZ Corp',
+        recipient: 'billing@xyzcorp.example',
+        amount: 4250.0,
+        currency: 'USD',
+        memo: 'November sprint — API architecture & sync hardening',
+        line_items: [
+          { description: 'Backend API Architecture (20h @ $175)', amount: 3500 },
+          { description: 'Offline Sync Hardening (5h @ $150)', amount: 750 },
+        ],
+      },
+    });
+    await refreshAll(true);
+    addToast(
+      'info',
+      'Demo Invoice Draft created',
+      resp.approval_id
+        ? `Approval ${resp.approval_id.slice(0, 12)} queued for review.`
+        : 'Check Pending Approvals.'
+    );
+    return resp;
+  }
+
+  // --------------------------------------------------------------------------
+  // AI Provider Integrations (Isolated Credentials & Interactive Login)
+  // --------------------------------------------------------------------------
+
+  async function refreshIntegrations() {
+    const res = await api.listIntegrations();
+    integrations.value = res.integrations ?? [];
+    const loginMap: Record<string, ProviderLoginSession> = {};
+    for (const l of res.active_logins ?? []) {
+      loginMap[l.integration_id] = l;
+    }
+    activeLogins.value = loginMap;
+    return res.integrations;
+  }
+
+  async function upsertIntegration(req: UpsertProviderIntegrationRequest) {
+    const res = await api.upsertIntegration(req);
+    await refreshIntegrations();
+    addToast('success', 'Integration saved', `${res.integration.name} ready for login.`);
+    return res.integration;
+  }
+
+  async function deleteIntegration(id: string) {
+    await api.deleteIntegration(id);
+    delete activeLogins.value[id];
+    await refreshIntegrations();
+    addToast('info', 'Integration removed', 'Isolated credential profile wiped.');
+  }
+
+  async function startIntegrationLogin(id: string, req: StartProviderLoginRequest = {}) {
+    const res = await api.startIntegrationLogin(id, req);
+    activeLogins.value = { ...activeLogins.value, [id]: res.login };
+    await refreshIntegrations();
+    return res.login;
+  }
+
+  async function pollIntegrationLogin(id: string) {
+    const res = await api.getIntegrationLogin(id);
+    if (res.login) {
+      activeLogins.value = { ...activeLogins.value, [id]: res.login };
+    }
+    const idx = integrations.value.findIndex((i) => i.id === id);
+    if (idx >= 0) {
+      const next = [...integrations.value];
+      next[idx] = res.integration;
+      integrations.value = next;
+    }
+    return res;
+  }
+
+  async function sendIntegrationLoginInput(id: string, input: string) {
+    await api.sendIntegrationLoginInput(id, input);
+  }
+
+  async function cancelIntegrationLogin(id: string) {
+    await api.cancelIntegrationLogin(id);
+    await refreshIntegrations();
+  }
+
+  async function openIntegrationLoginBrowser(id: string) {
+    return api.openIntegrationLoginBrowser(id);
+  }
+
+  async function setIntegrationCredentials(id: string, req: SetProviderCredentialsRequest) {
+    const res = await api.setIntegrationCredentials(id, req);
+    await refreshIntegrations();
+    addToast('success', 'Credentials saved', `${res.integration.name} is connected (isolated vault).`);
+    return res.integration;
+  }
+
+  async function verifyIntegration(id: string) {
+    const res = await api.verifyIntegration(id);
+    await refreshIntegrations();
+    addToast(
+      res.integration.status === 'connected' ? 'success' : 'warning',
+      `${res.integration.name}: ${res.integration.status}`,
+      res.integration.account_label ?? res.integration.last_error ?? undefined
+    );
+    return res.integration;
+  }
+
+  async function logoutIntegration(id: string) {
+    const res = await api.logoutIntegration(id);
+    delete activeLogins.value[id];
+    await refreshIntegrations();
+    addToast('info', 'Logged out', `${res.integration.name} isolated credentials cleared.`);
+    return res.integration;
+  }
+
+  async function setAgentIntegration(agentId: string, integrationId: string | null) {
+    const res = await api.setAgentIntegration(agentId, integrationId, true);
+    const idx = agents.value.findIndex((a) => a.entity_id === agentId);
+    if (idx >= 0) {
+      const next = [...agents.value];
+      next[idx] = res.agent;
+      agents.value = next;
+    }
+    const target = integrations.value.find((i) => i.id === integrationId);
+    const targetHint =
+      target?.credential_hint && !/^oauth(\s*\(.*\))?$/i.test(target.credential_hint.trim())
+        ? target.credential_hint
+        : null;
+    const accName = target?.account_label || targetHint || target?.name || 'Default';
+    addToast('success', 'Session account updated', `Switched to ${accName}.`);
+    return res.agent;
+  }
+
+  async function syncIntegrationSessions(integrationId: string) {
+    const res = await api.syncIntegrationSessions(integrationId, true, true);
+    await refreshAll(true);
+    const resHint =
+      res.integration.credential_hint &&
+      !/^oauth(\s*\(.*\))?$/i.test(res.integration.credential_hint.trim())
+        ? res.integration.credential_hint
+        : null;
+    const accName = res.integration.account_label || resHint || res.integration.name;
+    addToast(
+      'success',
+      `Synced ${res.updated_count} session${res.updated_count === 1 ? '' : 's'}`,
+      `All matching sessions and default now use ${accName}.`
+    );
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // GitHub / GitLab Repositories & Project Git Operations
+  // --------------------------------------------------------------------------
+
+  async function listIntegrationRepos(integrationId: string): Promise<GitRepoSummary[]> {
+    return api.listIntegrationRepos(integrationId);
+  }
+
+  async function createIntegrationRepo(
+    integrationId: string,
+    req: CreateRemoteRepoRequest
+  ): Promise<GitRepoSummary> {
+    const res = await api.createIntegrationRepo(integrationId, req);
+    addToast('success', 'Repository created', res.repo.full_name);
+    return res.repo;
+  }
+
+  async function projectWorkspaceInfo(projectId: string, subpath?: string) {
+    return api.projectWorkspaceInfo(projectId, subpath);
+  }
+
+  async function projectReadFile(projectId: string, subpath: string) {
+    return api.projectReadFile(projectId, subpath);
+  }
+
+  async function notesList(projectId?: string | null) {
+    return api.notesList(projectId);
+  }
+
+  async function notesReadFile(path: string, projectId?: string | null) {
+    return api.notesReadFile(path, projectId);
+  }
+
+  async function notesWriteFile(path: string, content: string, projectId?: string | null) {
+    return api.notesWriteFile(path, content, projectId);
+  }
+
+  async function notesCreateFolder(path: string, projectId?: string | null) {
+    return api.notesCreateFolder(path, projectId);
+  }
+
+  async function notesDeleteEntry(path: string, projectId?: string | null) {
+    return api.notesDeleteEntry(path, projectId);
+  }
+
+  async function notesHistory(path: string, projectId?: string | null) {
+    return api.notesHistory(path, projectId);
+  }
+
+  async function notesCheckpoint(payload: {
+    project_id?: string | null;
+    path: string;
+    session_name: string;
+    session_id?: string | null;
+    runtime?: string | null;
+  }) {
+    return api.notesCheckpoint(payload);
+  }
+
+  async function notesUndo(path: string, projectId?: string | null) {
+    return api.notesUndo(path, projectId);
+  }
+
+  async function notesRestore(path: string, versionId: string, projectId?: string | null) {
+    return api.notesRestore(path, versionId, projectId);
+  }
+
+  async function notesMoveEntry(fromPath: string, toFolder: string, projectId?: string | null) {
+    return api.notesMoveEntry(fromPath, toFolder, projectId);
+  }
+
+  async function exportNotesKeep(projectId?: string | null, path?: string | null) {
+    return api.exportNotesKeep(projectId, path);
+  }
+
+  async function syncNotesGoogleDrive(
+    req: {
+      project_id?: string | null;
+      direction?: 'push' | 'pull' | 'both' | string;
+      folder_name?: string | null;
+      access_token?: string | null;
+    } = {}
+  ) {
+    return api.syncNotesGoogleDrive(req);
+  }
+
+  async function projectGitStatus(projectId: string): Promise<GitStatusResponse> {
+    return api.projectGitStatus(projectId);
+  }
+
+  async function projectGitInit(
+    projectId: string,
+    setup: ProjectGitSetup
+  ): Promise<{ project: Project; operation: GitOperationResponse }> {
+    const res = await api.projectGitInit(projectId, setup);
+    await refreshAll(true);
+    addToast('success', 'Git hooked up', res.project.workspace_seed ?? res.operation.local_path);
+    return res;
+  }
+
+  async function projectGitFetch(
+    projectId: string,
+    req: GitFetchRequest = {}
+  ): Promise<GitOperationResponse> {
+    const res = await api.projectGitFetch(projectId, req);
+    addToast('success', 'Git fetch complete', res.operation.branch ?? res.operation.remote ?? undefined);
+    return res.operation;
+  }
+
+  async function projectGitPull(
+    projectId: string,
+    req: GitPullRequest = {}
+  ): Promise<GitOperationResponse> {
+    const res = await api.projectGitPull(projectId, req);
+    addToast('success', 'Git pull complete', res.operation.stdout || res.operation.branch || undefined);
+    return res.operation;
+  }
+
+  async function projectGitPush(
+    projectId: string,
+    req: GitPushRequest = {}
+  ): Promise<GitOperationResponse> {
+    const res = await api.projectGitPush(projectId, req);
+    addToast('success', 'Git push complete', res.operation.branch ?? res.operation.remote ?? undefined);
+    return res.operation;
+  }
+
+  async function switchProjectGitAccount(
+    projectId: string,
+    req: {
+      integration_id: string;
+      scope?: 'project' | 'repo' | 'global' | string | null;
+      resource_id?: string | null;
+      remote_url?: string | null;
+      configure_credential_helper?: boolean;
+    }
+  ) {
+    const res = await api.switchProjectGitAccount(projectId, req);
+    if (res.project) {
+      projects.value = projects.value.map((p) => (p.id === res.project!.id ? res.project! : p));
+    }
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // Session Limits & Unified API Spend Bar
+  // --------------------------------------------------------------------------
+
+  async function loadUsage(): Promise<UsageSummaryResponse | null> {
+    const summary = await api.getUsageSummary();
+    usageSummary.value = summary;
+    return summary;
+  }
+
+  async function refreshUsage(): Promise<UsageSummaryResponse | null> {
+    const summary = await api.refreshUsageSummary();
+    usageSummary.value = summary;
+    return summary;
+  }
+
+  async function recordUsage(req: RecordUsageRequest): Promise<UsageSummaryResponse> {
+    const res = await api.recordUsage(req);
+    usageSummary.value = res.summary;
+    return res.summary;
+  }
+
+  async function updateUsageConfig(req: UpdateUsageConfigRequest): Promise<UsageSummaryResponse> {
+    const summary = await api.updateUsageConfig(req);
+    usageSummary.value = summary;
+    addToast('success', 'Limits & budget updated');
+    return summary;
+  }
+
+  // --------------------------------------------------------------------------
+  // Project Orchestrator & Per-Project Default Quick-Send Session
+  // --------------------------------------------------------------------------
+
+  const DEFAULT_SESSION_STORAGE_KEY = 'ae_default_session_by_project_v1';
+
+  function loadDefaultSessionMap(): Record<string, string> {
+    try {
+      const raw = localStorage.getItem(DEFAULT_SESSION_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, string>;
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return {};
+  }
+
+  const defaultSessionByProject = ref<Record<string, string>>(loadDefaultSessionMap());
+
+  function isOrchestratorRole(role?: string | null): boolean {
+    const r = (role ?? '').trim().toLowerCase();
+    return r === 'orchestrator' || r === 'project-orchestrator' || r === 'coordinator';
+  }
+
+  function getProjectOrchestrator(projectId?: string | null): AgentSessionSpec | null {
+    const pid = projectId ?? activeProject.value?.id ?? null;
+    const pool = pid ? agents.value.filter((a) => a.project_id === pid) : agents.value;
+    return pool.find((a) => isOrchestratorRole(a.role) && a.status !== 'stopped') ?? null;
+  }
+
+  function getDefaultSessionForProject(projectId?: string | null): AgentSessionSpec | null {
+    const pid = projectId ?? activeProject.value?.id ?? null;
+    const key = pid ?? '__global__';
+    const pool = pid ? agents.value.filter((a) => a.project_id === pid) : agents.value;
+    const preferredId = defaultSessionByProject.value[key];
+    if (preferredId) {
+      const exact = pool.find((a) => a.entity_id === preferredId);
+      if (exact) return exact;
+    }
+    const orch = pool.find((a) => isOrchestratorRole(a.role) && a.status !== 'stopped');
+    if (orch) return orch;
+    return pool[0] ?? agents.value[0] ?? null;
+  }
+
+  function setDefaultSessionForProject(projectId: string | null, entityId: string | null) {
+    const key = projectId ?? '__global__';
+    const next = { ...defaultSessionByProject.value };
+    if (entityId) {
+      next[key] = entityId;
+    } else {
+      delete next[key];
+    }
+    defaultSessionByProject.value = next;
+    try {
+      localStorage.setItem(DEFAULT_SESSION_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+
+  async function spawnProjectOrchestrator(
+    projectId: string,
+    opts: {
+      runtime?: AgentRuntime;
+      name?: string;
+      integration_id?: string | null;
+      force_new?: boolean;
+      extra_instructions?: string;
+    } = {}
+  ): Promise<{ agent: AgentSessionSpec; already_existed: boolean }> {
+    const res = await api.spawnProjectOrchestrator(projectId, opts);
+    await refreshAll(true);
+    setDefaultSessionForProject(projectId, res.agent.entity_id);
+    addToast(
+      res.already_existed ? 'info' : 'success',
+      res.already_existed
+        ? `Orchestrator "${res.agent.name}" is already active`
+        : `Spawned Project Orchestrator "${res.agent.name}"`,
+      'Set as default quick-send target · routes prompts directly to project sessions'
+    );
+    return { agent: res.agent, already_existed: res.already_existed };
+  }
+
+  async function orchestratorSend(
+    projectId: string,
+    payload: {
+      target: string;
+      prompt: string;
+      from_orchestrator_id?: string | null;
+      note_path?: string | null;
+      allow_orchestrator_target?: boolean;
+    }
+  ) {
+    return api.orchestratorSend(projectId, payload);
+  }
+
+  // --------------------------------------------------------------------------
+  // Integrated VS Code Workspace & Branch-Approval Code Review Pipeline
+  // --------------------------------------------------------------------------
+
+  const pendingCodeReviews = computed(() =>
+    approvals.value.filter((a) => a.status === 'pending' && a.kind === 'code_review')
+  );
+
+  function projectPipelineMode(projectId?: string | null): 'direct' | 'branch_approval' {
+    const pid = projectId ?? activeProject.value?.id;
+    const proj = projects.value.find((p) => p.id === pid);
+    const raw = (proj?.metadata?.git_pipeline_mode ?? '').toLowerCase();
+    return raw === 'branch_approval' || raw === 'pr_approval' || raw === 'protected'
+      ? 'branch_approval'
+      : 'direct';
+  }
+
+  async function getVsCodeStatus(
+    projectId?: string | null,
+    path?: string | null
+  ): Promise<VsCodeStatusResponse> {
+    return api.getVsCodeStatus(projectId ?? activeProject.value?.id, path, settings.theme);
+  }
+
+  async function startVsCodeWeb(
+    projectId?: string | null,
+    path?: string | null
+  ): Promise<VsCodeStatusResponse> {
+    return api.startVsCodeWeb(projectId ?? activeProject.value?.id, path, settings.theme);
+  }
+
+  async function openInVsCode(payload: {
+    project_id?: string | null;
+    path?: string | null;
+    file?: string | null;
+    line?: number | null;
+    mode?: 'desktop' | 'web';
+  }) {
+    const res = await api.openInVsCode({
+      ...payload,
+      project_id: payload.project_id ?? activeProject.value?.id,
+    });
+    if (res.launched) {
+      addToast('success', 'Opened in VS Code', res.file ? `${res.file}` : res.target_path);
+    } else if (res.vscode_uri) {
+      window.open(res.vscode_uri, '_blank');
+      addToast('info', 'Opening VS Code URI', res.vscode_uri);
+    } else if (res.error) {
+      addToast('warning', 'Could not launch VS Code', res.error);
+    }
+    return res;
+  }
+
+  async function submitCodeReview(req: SubmitCodeReviewRequest) {
+    const res = await api.submitCodeReview({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id,
+    });
+    if (res.approval) {
+      approvals.value = [
+        res.approval,
+        ...approvals.value.filter((a) => a.id !== res.approval.id),
+      ];
+      addToast(
+        'success',
+        'Code review submitted',
+        `${res.approval.title} is now queued in Inbox & Code Reviews.`
+      );
+    }
+    return res;
+  }
+
+  async function getApprovalDiff(approvalId: string, file?: string | null) {
+    return api.getApprovalDiff(approvalId, file);
+  }
+
+  async function setProjectPipelineMode(
+    projectId: string,
+    mode: 'direct' | 'branch_approval'
+  ) {
+    const res = await api.setProjectPipelineMode(projectId, mode);
+    if (res.project) {
+      projects.value = projects.value.map((p) => (p.id === res.project.id ? res.project : p));
+    }
+    const label =
+      mode === 'branch_approval' ? 'Branch → Approval Pipeline' : 'Direct Git Push';
+    addToast(
+      mode === 'branch_approval' ? 'info' : 'warning',
+      `Pipeline mode: ${label}`,
+      res.updated_sessions > 0
+        ? `Live-updated ${res.updated_sessions} active session(s).`
+        : 'Applied to this project and all sessions.'
+    );
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // Project VMs & Persistent Interactive VM Terminals
+  // --------------------------------------------------------------------------
+
+  async function listProjectVms(projectId: string): Promise<ProjectVmTarget[]> {
+    return api.listProjectVms(projectId);
+  }
+
+  async function resolveLiveEndpointForInfra(
+    infra: ManagedInfraSpec,
+    forceProbe = false
+  ): Promise<{
+    url: string;
+    kind: InfraEndpointKind;
+    latencyMs: number;
+    online: boolean;
+    isDaemon: boolean;
+    version?: string;
+  } | null> {
+    if (!forceProbe && infraLiveEndpoints.value[infra.id]?.online) {
+      return infraLiveEndpoints.value[infra.id];
+    }
+    const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');
+    if (candidates.length === 0) {
+      infraLiveEndpoints.value = {
+        ...infraLiveEndpoints.value,
+        [infra.id]: {
+          url: infra.endpoint,
+          kind: 'lan',
+          latencyMs: 0,
+          online: false,
+          isDaemon: false,
+        },
+      };
+      return infraLiveEndpoints.value[infra.id];
+    }
+    const bearer =
+      cloudSession.value?.idToken || settings.authToken || cloudSession.value?.accessToken || undefined;
+    const race = await raceInfraEndpoints(candidates, bearer, 2400, {
+      preferTailscale: isAndroidNativeApp(),
+    });
+    const entry = {
+      url: race.reachable ? race.url : infra.endpoint,
+      kind: race.kind,
+      latencyMs: race.latencyMs,
+      online: race.reachable,
+      isDaemon: race.isDaemon,
+      version: typeof race.info?.version === 'string' ? race.info.version : undefined,
+    };
+    infraLiveEndpoints.value = {
+      ...infraLiveEndpoints.value,
+      [infra.id]: entry,
+    };
+    return entry;
+  }
+
+  async function listInfraEnvironments(infraId: string) {
+    const fetchDirectly = async () => {
+      const infra = managedInfras.value.find((m) => m.id === infraId);
+      if (!infra) {
+        return { ok: false, infra_id: infraId, environments: [], warning: 'Infra not found' };
+      }
+      const live = await resolveLiveEndpointForInfra(infra);
+      if (!live?.online) {
+        return {
+          ok: false,
+          infra_id: infraId,
+          environments: [],
+          warning: `${infra.name} is not reachable over Tailscale or LAN right now.`,
+        };
+      }
+      const bearer = cloudSession.value?.idToken || settings.authToken || '';
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (bearer.trim()) headers.Authorization = `Bearer ${bearer.trim()}`;
+      try {
+        const resp = await fetch(`${live.url.replace(/\/+$/, '')}/infra/v1/environments`, {
+          method: 'GET',
+          headers,
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            infra_id: infraId,
+            environments: [],
+            warning:
+              resp.status === 401 || resp.status === 403
+                ? `Connected to ${infra.name} via ${live.kind.toUpperCase()} (${live.latencyMs}ms) — sign in again to refresh OIDC token for environment list.`
+                : `${infra.name} returned HTTP ${resp.status}`,
+          };
+        }
+        const json = (await resp.json().catch(() => ({}))) as {
+          environments?: Array<{
+            id: string;
+            name: string;
+            driver?: string;
+            status?: string;
+            project_id?: string | null;
+          }>;
+        };
+        return {
+          ok: true,
+          infra_id: infraId,
+          environments: Array.isArray(json.environments) ? json.environments : [],
+          warning: null,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          infra_id: infraId,
+          environments: [],
+          warning: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    if (isCloudSyncMode.value || syncState.value === 'offline') {
+      return fetchDirectly();
+    }
+    try {
+      return await api.listInfraEnvironments(infraId);
+    } catch (err) {
+      if (String(err).includes('404')) {
+        return fetchDirectly();
+      }
+      throw err;
+    }
+  }
+
+  async function listVmTerminals(projectId?: string | null): Promise<VmTerminalSession[]> {
+    return api.listVmTerminals(projectId);
+  }
+
+  async function createVmTerminal(req: CreateVmTerminalRequest): Promise<VmTerminalSession> {
+    return api.createVmTerminal(req);
+  }
+
+  async function closeVmTerminal(id: string): Promise<{ ok: boolean; closed: boolean }> {
+    return api.closeVmTerminal(id);
+  }
+
+  // --------------------------------------------------------------------------
+  // Managed Infras, Local Host Infra Mode, Multi-Infra & Portable Storage Sync
+  // --------------------------------------------------------------------------
+
+  async function refreshLocalInfra(): Promise<LocalInfraStatusResponse | null> {
+    try {
+      const res = await api.getLocalInfra();
+      localInfra.value = res;
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function updateLocalInfra(
+    req: UpdateLocalInfraRequest
+  ): Promise<LocalInfraStatusResponse> {
+    const res = await api.updateLocalInfra(req);
+    localInfra.value = res;
+    addToast(
+      'success',
+      res.config.enabled ? 'Local PC Hosting as Infra' : 'Local PC Infra Hosting Disabled',
+      res.config.enabled
+        ? `Auth: ${res.config.auth_mode} • ${res.pairing_url ?? res.detected_urls?.[0] ?? res.config.bind_addr}`
+        : 'Remote clients can no longer reach /infra/v1 on this PC.'
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  async function setupLocalTailscale(
+    req: SetupTailscaleRequest = {}
+  ): Promise<SetupTailscaleResponse> {
+    const res = await api.setupLocalTailscale(req);
+    if (res.active) {
+      addToast('success', 'Tailscale active on this PC', res.dns_name ?? res.ip ?? undefined);
+    } else if (res.auth_url) {
+      addToast('info', 'Tailscale installed — authorize in browser', res.auth_url);
+    } else if (res.needs_sudo_password) {
+      addToast('warning', 'Sudo password required', 'Enter your host sudo password to install Tailscale.');
+    }
+    await refreshLocalInfra();
+    await refreshAll(true);
+    return res;
+  }
+
+  async function setupInfraTailscale(
+    id: string,
+    req: SetupTailscaleRequest = {}
+  ): Promise<SetupTailscaleResponse> {
+    const res = await api.setupInfraTailscale(id, req);
+    if (res.active) {
+      addToast(
+        'success',
+        'Tailscale active on Infra',
+        res.dns_name ?? res.ip ?? 'Endpoints updated'
+      );
+    } else if (res.auth_url) {
+      addToast('info', 'Tailscale installed — authorize link ready', res.auth_url);
+    } else if (res.needs_sudo_password) {
+      addToast('warning', 'Sudo password required on remote host', 'Enter sudo password to continue.');
+    }
+    await refreshAll(true);
+    return res;
+  }
+
+  async function connectInfra(req: ConnectInfraRequest) {
+    const res = await api.connectInfra(req);
+    addToast('success', `Connected Infra "${res.infra.name}"`, res.infra.endpoint);
+    await refreshAll(true);
+    return res;
+  }
+
+  async function installInfraSsh(req: InstallInfraSshRequest) {
+    const res = await api.installInfraSsh(req);
+    addToast('success', `SSH Install dispatched for "${res.infra.name}"`, req.ssh_target);
+    await refreshAll(true);
+    return res;
+  }
+
+  async function installInfraProvider(req: InstallInfraProviderRequest) {
+    const res = await api.installInfraProvider(req);
+    addToast(
+      'success',
+      `Provider Infra "${res.infra.name}" provisioned`,
+      `${req.provider} • ${res.provider_status ?? 'ready'}`
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  async function deleteManagedInfra(id: string) {
+    const res = await api.deleteManagedInfra(id);
+    // Immediately remove locally so UI doesn't flash stale data
+    managedInfras.value = managedInfras.value.filter((i) => i.id !== id);
+    infraNodes.value = infraNodes.value.filter((n) => n.node_id !== id);
+    // Record deletion tombstone in cached Google Drive bundle and push if cloud sync is active
+    const cached = loadCachedDriveBundle();
+    if (cached) {
+      const nextTombstones = { ...(cached.tombstones ?? {}), [id]: new Date().toISOString() };
+      saveCachedDriveBundle({
+        ...cached,
+        managed_infras: (cached.managed_infras ?? []).filter((i) => i.id !== id),
+        tombstones: nextTombstones,
+      });
+    }
+    if (cloudSession.value) {
+      void pushCloudBundleToDrive(true).catch(() => {});
+    }
+    addToast('info', 'Removed Infra', id);
+    await refreshAll(true);
+    return res;
+  }
+
+  async function patchManagedInfra(
+    id: string,
+    patch: {
+      name?: string;
+      endpoint?: string;
+      endpoints?: InfraEndpointCandidate[];
+      connectivity?: InfraConnectivityMode;
+      mode?: ManagedInfraMode;
+      auth_mode?: InfraAuthMode;
+      allocation_mode?: SessionAllocationMode;
+      strict_mode?: boolean;
+      ssh_target?: string | null;
+      ssh_port?: number | null;
+      ssh_secret_id?: string | null;
+      tags?: string[];
+      metadata?: Record<string, string>;
+      [key: string]: unknown;
+    }
+  ) {
+    const res = await api.patchManagedInfra(id, patch);
+    if (res.infra) {
+      managedInfras.value = managedInfras.value.map((m) => (m.id === id ? res.infra : m));
+    }
+    await refreshAll(true);
+    return res;
+  }
+
+  async function retryManagedInfraInstall(
+    id: string,
+    req: {
+      ssh_target?: string | null;
+      ssh_port?: number | null;
+      ssh_secret_id?: string | null;
+      ssh_password?: string | null;
+      sudo_password?: string | null;
+      ssh_private_key?: string | null;
+      enable_tailscale?: boolean;
+      tailscale_auth_key?: string | null;
+      [key: string]: unknown;
+    } = {}
+  ) {
+    const res = await api.retryManagedInfraInstall(id, req);
+    if (res.infra) {
+      managedInfras.value = managedInfras.value.map((m) => (m.id === id ? res.infra : m));
+    }
+    await refreshAll(true);
+    return res;
+  }
+
+  async function getManagedInfraAudit(id: string) {
+    return api.getManagedInfraAudit(id);
+  }
+
+  async function getStackTopology(includeLiveEnvs = true, projectId?: string | null) {
+    return api.getStackTopology(includeLiveEnvs, projectId);
+  }
+
+  async function probeManagedInfra(id: string) {
+    if (isCloudSyncMode.value || syncState.value === 'offline') {
+      const infra = managedInfras.value.find((m) => m.id === id);
+      if (!infra) {
+        throw new Error(`Infra '${id}' not found`);
+      }
+      const live = await resolveLiveEndpointForInfra(infra, true);
+      const nextHealth = live?.online ? 'healthy' : 'offline';
+      managedInfras.value = managedInfras.value.map((m) =>
+        m.id === id
+          ? {
+              ...m,
+              health: nextHealth,
+              version: live?.version ?? m.version,
+              last_seen_at: live?.online ? new Date().toISOString() : m.last_seen_at,
+            }
+          : m
+      );
+      const updated = managedInfras.value.find((m) => m.id === id) ?? infra;
+      addToast(
+        live?.online ? 'success' : 'warning',
+        `Probed ${updated.name}`,
+        live?.online
+          ? `Online via ${live.kind.toUpperCase()} (${live.latencyMs}ms)${live.version ? ` • v${live.version}` : ''}`
+          : 'Unreachable over Tailscale and LAN'
+      );
+      return { ok: Boolean(live?.online), infra: updated };
+    }
+    const res = await api.probeManagedInfra(id);
+    addToast(
+      res.ok ? 'success' : 'warning',
+      `Probed ${res.infra.name}`,
+      `Health: ${res.infra.health}${res.infra.version ? ` • v${res.infra.version}` : ''}${res.update_recommended ? ' • Update available' : ''}`
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  async function triggerInfraUpdate(
+    id: string,
+    payload: {
+      target_version?: string | null;
+      release_url?: string | null;
+      auto_restart?: boolean;
+      dry_run?: boolean;
+      prefer_ssh_push?: boolean;
+    } = {}
+  ) {
+    const res = await api.triggerInfraUpdate(id, payload);
+    const msg = res.result?.message ?? (res.ok ? 'Infra update request completed' : 'Infra update failed');
+    addToast(
+      res.result?.updated ? 'success' : res.ok ? 'info' : 'warning',
+      res.result?.updated ? 'Infra Updated' : 'Infra Update Check',
+      msg
+    );
+    if (res.result?.restart_scheduled) {
+      setTimeout(() => {
+        void probeManagedInfra(id).catch(() => null);
+      }, 2800);
+    }
+    return res;
+  }
+
+  async function infraPowerAction(
+    id: string,
+    action: string,
+    payload: Record<string, unknown> = {}
+  ) {
+    const res = await api.infraPowerAction(id, action, payload);
+    addToast(
+      res.ok ? 'success' : 'warning',
+      `Infra power action: ${action}`,
+      res.error ?? 'Dispatched cleanly'
+    );
+    return res;
+  }
+
+  async function getInfraRemoteConfig(id: string) {
+    return api.getInfraRemoteConfig(id);
+  }
+
+  async function putInfraRemoteConfig(id: string, config: Record<string, unknown>) {
+    const res = await api.putInfraRemoteConfig(id, config);
+    addToast('success', 'Updated remote Infra configuration');
+    await refreshAll(true);
+    return res;
+  }
+
+  async function updateProjectInfras(projectId: string, req: UpdateProjectInfrasRequest) {
+    const res = await api.updateProjectInfras(projectId, req);
+    const idx = projects.value.findIndex((p) => p.id === projectId);
+    if (idx >= 0) {
+      projects.value[idx] = res.project;
+    }
+    addToast(
+      'success',
+      'Updated project Infras',
+      `${res.project.infra_bindings?.length ?? 0} bound • default ${res.project.default_infra_id ?? 'auto'}`
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  async function refreshStorageStatus(): Promise<StorageStatusResponse | null> {
+    try {
+      const res = await api.getStorageStatus();
+      storageStatus.value = res;
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function migrateStorage(req: MigrateStorageRequest) {
+    const res = await api.migrateStorage(req);
+    if (storageStatus.value) {
+      storageStatus.value = { ...storageStatus.value, config: res.config };
+    } else {
+      await refreshStorageStatus();
+    }
+    addToast(
+      'success',
+      `Storage migrated to ${req.backend}`,
+      res.message ?? `Exported ${res.config.last_exported_files} secret-free files`
+    );
+    return res;
+  }
+
+  async function syncStorageNow() {
+    const res = await api.syncStorageNow();
+    if (storageStatus.value) {
+      storageStatus.value = { ...storageStatus.value, config: res.config };
+    } else {
+      await refreshStorageStatus();
+    }
+    addToast(
+      'success',
+      'Portable state synced',
+      res.message ?? `Exported ${res.config.last_exported_files} secret-free files`
+    );
+    return res;
+  }
+
+  async function restoreStorage() {
+    const res = await api.restoreStorage();
+    await refreshStorageStatus();
+    addToast(
+      'success',
+      'Restored portable state',
+      `${res.restored_projects} projects • ${res.restored_tasks} tasks • ${res.restored_infras} infras`
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // Extensions v2 (Core & Custom Extensions, Vault Secrets, MCP, Test Runner)
+  // --------------------------------------------------------------------------
+
+  async function installExtension(req: InstallExtensionRequest) {
+    const res = await api.installExtension(req);
+    addToast(
+      'success',
+      `Installed "${res.extension.name}"`,
+      `${res.extension.actions.length} action(s) • ${res.extension.runtime}`
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  async function updateExtension(id: string, req: UpdateExtensionRequest) {
+    const res = await api.updateExtension(id, req);
+    const idx = extensions.value.findIndex((e) => e.id === id);
+    if (idx >= 0) {
+      extensions.value[idx] = res.extension;
+    }
+    await refreshAll(true);
+    return res;
+  }
+
+  async function deleteExtension(id: string) {
+    const res = await api.deleteExtension(id);
+    addToast('info', 'Uninstalled extension', id);
+    await refreshAll(true);
+    return res;
+  }
+
+  async function discoverExtension(id: string) {
+    const res = await api.discoverExtension(id);
+    addToast(
+      res.ok ? 'success' : 'warning',
+      `Checked "${res.extension.name}"`,
+      res.extension.health_detail ?? res.extension.health
+    );
+    await refreshAll(true);
+    return res;
+  }
+
+  async function testExtensionAction(id: string, req: TestExtensionActionRequest) {
+    return api.testExtensionAction(id, req);
+  }
+
+  async function deleteTool(name: string) {
+    const res = await api.deleteTool(name);
+    addToast('info', 'Removed tool', name);
+    await refreshAll(true);
+    return res;
+  }
+
+  async function deletePermission(id: string) {
+    const res = await api.deletePermission(id);
+    addToast('info', 'Removed policy rule', id);
+    await refreshAll(true);
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // Setup Sync Profile, Linked Accounts & Desktop <-> Android Settings Sync
+  // --------------------------------------------------------------------------
+
+  function currentPrefsSignature(): string {
+    return JSON.stringify({
+      order: settings.projectTabOrder,
+      favs: settings.favoriteProjectIds,
+      theme: settings.theme,
+      yolo: settings.spawnYoloMode,
+      pinned: settings.pinnedProjectTabs,
+    });
+  }
+
+  lastSyncedPrefsSig = currentPrefsSignature();
+
+  function applySyncedPreferencesIfNewer(prof: AccountProfileResponse['profile']) {
+    if (!prof.auto_sync_android || !prof.last_synced_at) return;
+    if (prof.sync_revision <= lastAppliedProfileRevision.value) return;
+    // Never clobber unpushed local preference edits (e.g., project star/tab toggles) with
+    // an older server snapshot arriving from an overlapping SSE refresh.
+    if (localPrefsDirty || prefSyncInFlight) return;
+    applyingRemotePrefs = true;
+    try {
+      const p = prof.preferences;
+      if (Array.isArray(p.project_tab_order) && p.project_tab_order.length > 0) {
+        settings.setProjectTabOrder(p.project_tab_order);
+      }
+      if (p.theme === 'dark' || p.theme === 'light') {
+        settings.theme = p.theme;
+      }
+      if (typeof p.spawn_yolo_mode === 'boolean') {
+        settings.spawnYoloMode = p.spawn_yolo_mode;
+      }
+      if (typeof p.pinned_project_tabs === 'boolean') {
+        settings.pinnedProjectTabs = p.pinned_project_tabs;
+      }
+      const remoteFavs = (p.extra as Record<string, unknown> | undefined)?.favorite_project_ids;
+      if (Array.isArray(remoteFavs)) {
+        settings.setFavoriteProjectIds(
+          remoteFavs.filter((id): id is string => typeof id === 'string')
+        );
+      }
+      lastAppliedProfileRevision.value = prof.sync_revision;
+      lastSyncedPrefsSig = currentPrefsSignature();
+    } finally {
+      applyingRemotePrefs = false;
+    }
+  }
+
+  function currentDeviceDescriptor(): { device_name: string; platform: string } {
+    const androidInfo = getAndroidDeviceInfo();
+    const isMob = isAndroidNativeApp() || Boolean(platform.value?.is_mobile);
+    const os = platform.value?.os ?? 'desktop';
+    const androidLabel = androidInfo
+      ? androidInfo.model.toLowerCase().startsWith(androidInfo.manufacturer.toLowerCase())
+        ? androidInfo.model
+        : `${androidInfo.manufacturer} ${androidInfo.model}`
+      : 'Android Device';
+    return {
+      device_name: isMob ? androidLabel : `${os.toUpperCase()} Desktop`,
+      platform: isMob ? 'android' : platform.value?.runtime === 'web-spa' ? 'web' : 'desktop',
+    };
+  }
+
+  async function refreshAccountProfile(): Promise<AccountProfileResponse | null> {
+    try {
+      const res = await api.getAccountProfile();
+      accountProfileRes.value = res;
+      applySyncedPreferencesIfNewer(res.profile);
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function completeOnboarding(req: CompleteOnboardingRequest) {
+    const res = await api.completeOnboarding(req);
+    await refreshAccountProfile();
+    addToast(
+      'success',
+      req.storage_mode === 'account_sync'
+        ? 'Setup Sync Account Connected'
+        : req.storage_mode === 'local_only'
+          ? 'Local-Only Setup Ready'
+          : `Setup Sync set to ${req.storage_mode}`,
+      res.profile.primary_email ?? res.profile.display_name
+    );
+    return res;
+  }
+
+  async function linkAccount(req: LinkAccountRequest) {
+    const res = await api.linkAccount(req);
+    await refreshAccountProfile();
+    addToast(
+      'success',
+      `Linked ${req.provider} account`,
+      res.account.email ?? res.account.display_name
+    );
+    return res;
+  }
+
+  async function unlinkAccount(id: string) {
+    const res = await api.unlinkAccount(id);
+    await refreshAccountProfile();
+    addToast('info', 'Unlinked account', id);
+    return res;
+  }
+
+  async function setPrimaryAccount(id: string) {
+    const res = await api.setPrimaryAccount(id);
+    await refreshAccountProfile();
+    addToast('success', 'Updated primary setup account', res.profile.display_name);
+    return res;
+  }
+
+  async function signOutAccount() {
+    const res = await api.signOutAccount();
+    await refreshAccountProfile();
+    addToast('info', 'Signed out to Local Only', 'All local projects & data remain safe.');
+    return res;
+  }
+
+  const lastOAuthError = ref<string | null>(null);
+
+  async function saveOAuthClientConfig(req: {
+    provider: string;
+    client_id: string;
+    client_secret?: string | null;
+    oidc_issuer_url?: string | null;
+  }) {
+    const res = await api.saveOAuthClientConfig(req);
+    await refreshAccountProfile();
+    return res;
+  }
+
+  async function startOAuthLink(req: StartOAuthLinkRequest) {
+    lastOAuthError.value = null;
+    return api.startOAuthLink(req);
+  }
+
+  async function syncSetupBundleNow(silent = false, allowStaleRetry = true): Promise<Awaited<ReturnType<typeof api.pushSetupSyncBundle>>> {
+    prefSyncInFlight = true;
+    const pushEpoch = localPrefEpoch;
+    const pushedSig = currentPrefsSignature();
+    let shouldRetryWithFreshRev = false;
+    try {
+      const dev = currentDeviceDescriptor();
+      const baseRevision = Math.max(
+        accountProfile.value?.sync_revision ?? 1,
+        lastAppliedProfileRevision.value
+      );
+      const res = await api.pushSetupSyncBundle({
+        client_id: settings.clientId,
+        device_name: dev.device_name,
+        platform: dev.platform,
+        base_revision: baseRevision,
+        preferences: {
+          project_tab_order: [...settings.projectTabOrder],
+          active_project_id: settings.activeProjectId,
+          theme: settings.theme,
+          spawn_yolo_mode: settings.spawnYoloMode,
+          pinned_project_tabs: settings.pinnedProjectTabs,
+          extra: {
+            ...(accountProfile.value?.preferences?.extra ?? {}),
+            favorite_project_ids: [...settings.favoriteProjectIds],
+          },
+        },
+      });
+      lastAppliedProfileRevision.value = Math.max(
+        lastAppliedProfileRevision.value,
+        res.bundle.profile.sync_revision
+      );
+      if (accountProfileRes.value) {
+        accountProfileRes.value = {
+          ...accountProfileRes.value,
+          profile: res.bundle.profile,
+        };
+      } else {
+        await refreshAccountProfile();
+      }
+      if (!res.applied_preferences && res.bundle.profile.sync_revision > baseRevision && allowStaleRetry) {
+        shouldRetryWithFreshRev = true;
+      } else if (localPrefEpoch === pushEpoch) {
+        localPrefsDirty = false;
+        lastSyncedPrefsSig = pushedSig;
+      }
+      if (!silent) {
+        addToast(
+          'success',
+          'Synced project settings',
+          `Rev #${res.bundle.profile.sync_revision} • ${res.bundle.projects.length} projects ready for Android`
+        );
+      }
+      return res;
+    } finally {
+      prefSyncInFlight = false;
+      if (shouldRetryWithFreshRev) {
+        void syncSetupBundleNow(true, false).catch(() => {});
+      } else if (
+        localPrefsDirty &&
+        localPrefEpoch !== pushEpoch &&
+        !settings.simulatedOffline &&
+        accountProfile.value?.auto_sync_android &&
+        accountProfile.value.storage_mode !== 'local_only'
+      ) {
+        if (prefSyncTimer) clearTimeout(prefSyncTimer);
+        prefSyncTimer = setTimeout(() => {
+          void syncSetupBundleNow(true).catch(() => {});
+        }, 250);
+      }
+    }
+  }
+
+  // Automatically sync project tab order / favorites / theme / YOLO settings across Desktop & Android
+  let prefSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  watch(
+    currentPrefsSignature,
+    (nextSig, prevSig) => {
+      if (applyingRemotePrefs || nextSig === prevSig || nextSig === lastSyncedPrefsSig) {
+        return;
+      }
+      localPrefsDirty = true;
+      localPrefEpoch += 1;
+      if (settings.simulatedOffline) return;
+      if (!accountProfile.value?.auto_sync_android) return;
+      if (accountProfile.value.storage_mode === 'local_only') return;
+      if (prefSyncInFlight) return;
+      if (prefSyncTimer) clearTimeout(prefSyncTimer);
+      prefSyncTimer = setTimeout(() => {
+        void syncSetupBundleNow(true).catch(() => {});
+      }, 450);
+    },
+    { flush: 'sync' }
+  );
+
+  // --------------------------------------------------------------------------
+  // System Versioning, Update Checks, Self-Update & Restart
+  // --------------------------------------------------------------------------
+
+  const systemUpdateStatus = ref<SystemUpdateStatusResponse | null>(null);
+  const checkingUpdates = ref(false);
+
+  const daemonVersion = computed(
+    () => systemUpdateStatus.value?.version_info.version ?? null
+  );
+
+  const daemonRestartRequired = computed(() =>
+    Boolean(
+      systemUpdateStatus.value?.version_info.binary_drift_detected ||
+        systemUpdateStatus.value?.job.restart_required ||
+        systemUpdateStatus.value?.last_check?.restart_required
+    )
+  );
+
+  const updateAvailable = computed(() =>
+    Boolean(systemUpdateStatus.value?.last_check?.update_available)
+  );
+
+  const versionMismatch = computed(() => {
+    const dv = daemonVersion.value;
+    return Boolean(dv && dv !== APP_VERSION);
+  });
+
+  async function refreshUpdateStatus(silent = true) {
+    if (settings.simulatedOffline) return null;
+    try {
+      const res = await api.getUpdateStatus();
+      systemUpdateStatus.value = res;
+      return res;
+    } catch (err) {
+      if (!silent) {
+        addToast('warning', 'Could not load version status', String(err));
+      }
+      return null;
+    }
+  }
+
+  async function checkForUpdates(silent = false) {
+    if (settings.simulatedOffline) return null;
+    checkingUpdates.value = true;
+    try {
+      const res = await api.checkForUpdates();
+      const merged: SystemUpdateStatusResponse = {
+        ...res,
+        last_check: res.check ?? res.last_check ?? null,
+      };
+      systemUpdateStatus.value = merged;
+      if (!silent) {
+        const chk = merged.last_check;
+        addToast(
+          chk?.update_available || chk?.restart_required ? 'info' : 'success',
+          chk?.update_available
+            ? `Update available: v${chk.available_version ?? 'latest'}`
+            : chk?.restart_required
+              ? 'Restart required to activate new build'
+              : 'Up to date',
+          chk?.status_message
+        );
+      }
+      return merged;
+    } catch (err) {
+      if (!silent) {
+        addToast('danger', 'Update check failed', String(err));
+      }
+      return null;
+    } finally {
+      checkingUpdates.value = false;
+    }
+  }
+
+  async function saveUpdateConfig(patch: UpdateConfigPatch) {
+    const res = await api.saveUpdateConfig(patch);
+    if (systemUpdateStatus.value) {
+      systemUpdateStatus.value = {
+        ...systemUpdateStatus.value,
+        config: res.config,
+      };
+    }
+    addToast('success', 'Saved update settings', `Channel: ${res.config.channel}`);
+    return res;
+  }
+
+  async function applySystemUpdate(req: ApplyUpdateRequest = {}) {
+    const res = await api.applySystemUpdate(req);
+    if (systemUpdateStatus.value && res.job) {
+      systemUpdateStatus.value = {
+        ...systemUpdateStatus.value,
+        job: res.job,
+      };
+    }
+    addToast('info', 'Update started', 'Streaming build / install progress in Updates.');
+    return res;
+  }
+
+  async function rollbackSystemUpdate() {
+    const res = await api.rollbackSystemUpdate();
+    addToast('warning', 'Rollback staged', res.message);
+    await refreshUpdateStatus(true);
+    return res;
+  }
+
+  async function restartSystemDaemon() {
+    const res = await api.restartSystemDaemon();
+    addToast('info', 'Restarting ae-daemon…', 'Dashboard will reconnect automatically.');
+    setTimeout(() => {
+      void refreshAll(true);
+      void refreshUpdateStatus(true);
+    }, 2200);
+    return res;
+  }
+
+  // --------------------------------------------------------------------------
+  // Project & Cross-Project Secrets, External Managers & Optional E2EE Vault
+  // --------------------------------------------------------------------------
+
+  async function refreshProjectSecrets() {
+    const res = await api.listProjectSecrets();
+    projectSecrets.value = res.secrets;
+    externalSecretClis.value = res.external_clis;
+    e2eeVaultPresent.value = res.e2ee_vault_backup_present;
+    return res;
+  }
+
+  async function createProjectSecret(req: CreateProjectSecretRequest) {
+    const res = await api.createProjectSecret(req);
+    addToast('success', `Saved secret "${res.secret.name}"`, `Source: ${res.secret.source}`);
+    await refreshProjectSecrets();
+    return res;
+  }
+
+  async function pushExternalSecret(
+    req: import('@/types/protocol').PushExternalSecretRequest
+  ) {
+    // If saving to Bitwarden while using native Tauri BWS SDK, create via native SDK first
+    // and then link the secret-free `bws://` reference in Auto-Entity.
+    if (
+      req.source === 'bitwarden' &&
+      (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk)
+    ) {
+      let projectId = req.external_target?.trim() || null;
+      if (!projectId) {
+        const projects = await bwsNativeListProjects().catch(() => []);
+        projectId = projects[0]?.id ?? null;
+      }
+      const created = await bwsNativeCreateSecret({
+        key: req.name,
+        value: req.value,
+        projectId,
+        note: req.description ?? null,
+      });
+      const linked = await api.createProjectSecret({
+        name: req.name,
+        description: req.description,
+        kind: req.kind ?? 'ssh_key',
+        source: 'bitwarden',
+        external_ref: created.ref_by_id || created.ref_by_key,
+        injection_mode: req.injection_mode ?? 'host_broker_only',
+        env_var_name: req.env_var_name ?? null,
+        owner_project_id: req.owner_project_id ?? null,
+        target_infra_id: req.target_infra_id ?? null,
+        ssh_host_hint: req.ssh_host_hint ?? null,
+      });
+      addToast(
+        'success',
+        `Saved "${req.name}" to Bitwarden`,
+        created.ref_by_key || created.ref_by_id
+      );
+      await refreshProjectSecrets();
+      return linked;
+    }
+
+    const res = await api.pushExternalSecret(req);
+    const destLabel =
+      res.secret.source === 'bitwarden'
+        ? 'Bitwarden'
+        : res.secret.source === 'one_password'
+          ? '1Password'
+          : res.secret.source === 'hashicorp_vault'
+            ? 'HashiCorp Vault'
+            : res.secret.source === 'infisical'
+              ? 'Infisical'
+              : 'Local Vault';
+    addToast(
+      'success',
+      `Saved "${res.secret.name}" to ${destLabel}`,
+      res.secret.external_ref ?? 'Stored in isolated 0600 Vault'
+    );
+    await refreshProjectSecrets();
+    return res;
+  }
+
+  async function updateProjectSecret(id: string, req: UpdateProjectSecretRequest) {
+    const res = await api.updateProjectSecret(id, req);
+    addToast('success', `Updated secret "${res.secret.name}"`);
+    await refreshProjectSecrets();
+    return res;
+  }
+
+  async function deleteProjectSecret(id: string) {
+    const res = await api.deleteProjectSecret(id);
+    addToast('info', 'Deleted secret', id);
+    await refreshProjectSecrets();
+    return res;
+  }
+
+  async function verifyProjectSecret(id: string) {
+    const res = await api.verifyProjectSecret(id);
+    addToast(
+      res.ok ? 'success' : 'warning',
+      res.ok ? 'Secret resolved cleanly on host' : 'Secret resolution failed',
+      res.message || res.error
+    );
+    return res;
+  }
+
+  async function exportE2eeVault(passphrase: string, copyToPortable = true) {
+    const res = await api.exportE2eeVault(passphrase, copyToPortable);
+    addToast('success', 'Encrypted Vault backup created', res.message);
+    await refreshProjectSecrets();
+    return res;
+  }
+
+  const bitwardenStatus = ref<import('@/types/protocol').BitwardenStatusResponse | null>(null);
+  const bitwardenSmSecrets = ref<
+    Array<{
+      id: string;
+      key: string;
+      project_id?: string | null;
+      ref_by_key: string;
+      ref_by_id: string;
+    }>
+  >([]);
+
+  function inferSecretKindFromKey(key: string): import('@/types/protocol').SecretKind {
+    const up = key.toUpperCase();
+    if (up.includes('SSH') || up.includes('PRIVATE_KEY') || up.includes('PEM') || up.includes('ID_ED25519') || up.includes('ID_RSA')) {
+      return 'ssh_key';
+    }
+    if (up.includes('CERT') || up.includes('TLS') || up.includes('SSL')) {
+      return 'certificate';
+    }
+    if (up.includes('TOKEN') || up.includes('API_KEY') || up.includes('PAT') || up.includes('SECRET')) {
+      return 'api_token';
+    }
+    return 'env_var';
+  }
+
+  function shouldUseNativeBws(): boolean {
+    if (!isTauriRuntime()) return false;
+    return isAndroidNativeApp() || isCloudSyncMode.value || syncState.value === 'offline';
+  }
+
+  async function refreshBitwardenStatus() {
+    let resolved: import('@/types/protocol').BitwardenStatusResponse | null = null;
+    if (shouldUseNativeBws()) {
+      resolved = await bwsNativeStatus();
+    }
+    if (!resolved) {
+      try {
+        resolved = await api.getBitwardenStatus();
+      } catch {
+        resolved = await bwsNativeStatus();
+      }
+    }
+    if (resolved) {
+      bitwardenStatus.value = resolved;
+      if (resolved.connected && resolved.mode === 'secrets_manager') {
+        void listBitwardenSmSecrets().catch(() => {});
+      } else {
+        bitwardenSmSecrets.value = [];
+      }
+    }
+    return resolved;
+  }
+
+  async function configureBitwarden(req: import('@/types/protocol').ConfigureBitwardenRequest) {
+    if (shouldUseNativeBws() && req.mode !== 'vault') {
+      const res = await bwsNativeConfigure(req.bws_access_token, req.server_url);
+      bitwardenStatus.value = res;
+      addToast('success', 'Bitwarden Secrets Manager connected on device');
+      return res;
+    }
+    try {
+      const res = await api.configureBitwarden(req);
+      bitwardenStatus.value = res;
+      // Also mirror BWS token into local Tauri app-private storage so offline/serverless mode works too
+      if (isTauriRuntime() && req.mode === 'secrets_manager' && req.bws_access_token) {
+        void bwsNativeConfigure(req.bws_access_token, req.server_url).catch(() => {});
+      }
+      addToast('success', 'Bitwarden settings saved');
+      return res;
+    } catch (err) {
+      if (isTauriRuntime() && req.mode === 'secrets_manager') {
+        const res = await bwsNativeConfigure(req.bws_access_token, req.server_url);
+        bitwardenStatus.value = res;
+        addToast('success', 'Bitwarden Secrets Manager connected on device');
+        return res;
+      }
+      throw err;
+    }
+  }
+
+  async function unlockBitwarden(req: import('@/types/protocol').UnlockBitwardenRequest) {
+    const res = await api.unlockBitwarden(req);
+    bitwardenStatus.value = res;
+    addToast('success', res.unlocked ? 'Bitwarden vault unlocked' : 'Bitwarden session updated');
+    return res;
+  }
+
+  async function disconnectBitwarden() {
+    if (isTauriRuntime()) {
+      const nativeRes = await bwsNativeDisconnect().catch(() => null);
+      if (shouldUseNativeBws() && nativeRes) {
+        bitwardenStatus.value = nativeRes;
+        addToast('info', 'Bitwarden disconnected from device');
+        return nativeRes;
+      }
+    }
+    const res = await api.disconnectBitwarden();
+    bitwardenStatus.value = res;
+    addToast('info', 'Bitwarden locked & disconnected');
+    return res;
+  }
+
+  async function testBitwardenRef(secretRef: string) {
+    if (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk) {
+      const res = await bwsNativeTestRef(secretRef);
+      return {
+        ok: res.ok,
+        resolved_bytes: res.resolved_bytes ?? undefined,
+        message: res.message ?? undefined,
+        error: res.error ?? undefined,
+      };
+    }
+    return api.testBitwardenRef(secretRef);
+  }
+
+  async function installBitwardenCli() {
+    const res = await api.installBitwardenCli();
+    bitwardenStatus.value = res;
+    addToast('success', 'Bitwarden CLI installed');
+    await refreshProjectSecrets();
+    return res;
+  }
+
+  async function listBitwardenSmSecrets() {
+    if (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk) {
+      const secrets = await bwsNativeListSecrets();
+      bitwardenSmSecrets.value = secrets;
+      return { ok: true, secrets };
+    }
+    const res = await api.listBitwardenSmSecrets();
+    bitwardenSmSecrets.value = res.secrets ?? [];
+    return res;
+  }
+
+  async function linkBitwardenSecretToVault(
+    sec: { key: string; ref_by_key: string },
+    opts?: {
+      kind?: import('@/types/protocol').SecretKind;
+      owner_project_id?: string | null;
+      description?: string;
+    }
+  ) {
+    const existing = projectSecrets.value.find(
+      (s) =>
+        s.source === 'bitwarden' &&
+        (s.external_ref === sec.ref_by_key || s.name.toLowerCase() === sec.key.toLowerCase())
+    );
+    if (existing) return existing;
+    const kind = opts?.kind ?? inferSecretKindFromKey(sec.key);
+    const isSsh = kind === 'ssh_key';
+    const res = await createProjectSecret({
+      name: sec.key,
+      kind,
+      source: 'bitwarden',
+      external_ref: sec.ref_by_key,
+      injection_mode: isSsh ? 'host_broker_only' : 'scoped_agent_env',
+      env_var_name: isSsh ? null : sec.key,
+      owner_project_id: opts?.owner_project_id ?? null,
+      description: opts?.description,
+    });
+    return res.secret;
+  }
+
+  async function listBitwardenSmProjects() {
+    if (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk) {
+      const projects = await bwsNativeListProjects();
+      return { ok: true, projects };
+    }
+    return api.listBitwardenSmProjects();
+  }
+
+  async function refreshDefaultSecretVault(): Promise<DefaultSecretVaultResponse | null> {
+    try {
+      const res = await api.getDefaultSecretVault();
+      defaultSecretVault.value = res;
+      return res;
+    } catch {
+      return defaultSecretVault.value;
+    }
+  }
+
+  async function setDefaultSecretVault(
+    vault: string,
+    target?: string | null
+  ): Promise<DefaultSecretVaultResponse> {
+    const res = await api.setDefaultSecretVault({
+      default_secret_vault: vault,
+      default_vault_target: target ?? null,
+    });
+    defaultSecretVault.value = res;
+    void refreshAccountProfile();
+    return res;
+  }
+
+  async function migrateIntegrationsToVault(opts?: {
+    target_vault?: string | null;
+    target_project_id?: string | null;
+    force_resync?: boolean;
+    include_project_secrets?: boolean;
+  }): Promise<MigrateVaultSecretsResponse> {
+    const res = await api.migrateIntegrationsToVault(opts);
+    await Promise.all([
+      refreshIntegrations().catch(() => {}),
+      refreshProjectSecrets().catch(() => {}),
+      refreshDefaultSecretVault().catch(() => {}),
+      refreshAccountProfile().catch(() => {}),
+    ]);
+    return res;
+  }
+
+  async function createBitwardenSmSecret(req: {
+    key: string;
+    value: string;
+    project_id?: string | null;
+    note?: string | null;
+  }) {
+    if (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk) {
+      const secret = await bwsNativeCreateSecret({
+        key: req.key,
+        value: req.value,
+        projectId: req.project_id,
+        note: req.note,
+      });
+      addToast('success', `Saved ${secret.key} to Bitwarden`, secret.ref_by_key);
+      return { ok: true, secret };
+    }
+    const res = await api.createBitwardenSmSecret(req);
+    addToast('success', `Saved ${res.secret.key} to Bitwarden`, res.secret.ref_by_key);
+    return res;
+  }
+
+  async function deleteBitwardenSmSecret(id: string) {
+    if (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk) {
+      await bwsNativeDeleteSecret(id);
+      addToast('info', 'Deleted secret from Bitwarden');
+      return { ok: true, deleted_id: id };
+    }
+    const res = await api.deleteBitwardenSmSecret(id);
+    addToast('info', 'Deleted secret from Bitwarden');
+    return res;
+  }
+
+  async function importE2eeVault(passphrase: string, path?: string | null) {
+    const res = await api.importE2eeVault(passphrase, path);
+    addToast('success', 'Unlocked encrypted Vault', res.message);
+    await refreshAll(true);
+    return res;
+  }
+
+  function setCloudSession(next: CloudSyncSession | null) {
+    cloudSession.value = next;
+    if (next) {
+      saveCloudSyncSession(next);
+    } else {
+      clearCloudSyncSession();
+    }
+  }
+
+  function signOutCloudSession() {
+    clearCloudSyncSession();
+    cloudSession.value = null;
+    desktopSetupMissing.value = false;
+    settings.setupComplete = false;
+    settings.authToken = '';
+    settings.setServerUrl('http://127.0.0.1:8420');
+    syncEngine.stop();
+    addToast('info', 'Signed out', 'Sign in or scan a QR code to reconnect.');
+  }
+
+  function isInfraReachableLocally(inf: ManagedInfraSpec): boolean {
+    if (infraLiveEndpoints.value[inf.id]?.online) return true;
+    if (syncState.value === 'live_sse' && settings.serverUrl) {
+      const cur = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
+      if (inf.endpoint && inf.endpoint.trim().replace(/\/+$/, '').toLowerCase() === cur) {
+        return true;
+      }
+      if (
+        (inf.endpoints ?? []).some(
+          (e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === cur
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hydrateFromCloudBundle(bundle: SetupSyncBundle) {
+    projects.value = Array.isArray(bundle.projects) ? [...bundle.projects] : [];
+    managedInfras.value = Array.isArray(bundle.managed_infras)
+      ? bundle.managed_infras.map((inf) =>
+          isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
+        )
+      : [];
+    if (Array.isArray(bundle.tasks)) {
+      tasks.value = [...bundle.tasks];
+    }
+    const incomingSecrets = bundle.project_secrets ?? bundle.secrets;
+    if (Array.isArray(incomingSecrets)) {
+      projectSecrets.value = [...incomingSecrets];
+    }
+    if (bundle.profile) {
+      accountProfileRes.value = {
+        ok: true,
+        profile: bundle.profile,
+        oauth_configured: { google: true, github: false, gitlab: false, oidc: false },
+        linkable_integrations: [],
+        android_sync_uri: '',
+      };
+      applySyncedPreferencesIfNewer(bundle.profile);
+    }
+    if (!settings.activeProjectId && projects.value.length > 0) {
+      settings.activeProjectId = projects.value[0].id;
+    }
+    saveCachedDriveBundle(bundle);
+  }
+
+  async function tryAttachReachableInfraFromBundle(
+    infras: ManagedInfraSpec[],
+    bearerToken?: string,
+    deferRefresh = false
+  ): Promise<boolean> {
+    attachingInfra.value = true;
+    try {
+      // Auto-heal: if Android previously saved a standalone ae-infra (:8430) URL as settings.serverUrl,
+      // clear it so /api/v1/* calls don't spam HTTP 404s.
+      if (
+        isAndroidNativeApp() &&
+        settings.serverUrl &&
+        !settings.serverUrl.includes('127.0.0.1') &&
+        !settings.serverUrl.includes('localhost')
+      ) {
+        const stillDaemon = await probeIsDaemonEndpoint(settings.serverUrl, bearerToken, 1800);
+        if (!stillDaemon) {
+          syncEngine.stop();
+          settings.setServerUrl('http://127.0.0.1:8420');
+        }
+      }
+
+      if (!infras.length) return false;
+      const ordered = [...infras].sort((a, b) => {
+        if (a.mode === 'local_hosted' && b.mode !== 'local_hosted') return -1;
+        if (b.mode === 'local_hosted' && a.mode !== 'local_hosted') return 1;
+        return 0;
+      });
+
+      let attachedDaemon = false;
+      const preferTailscale = isAndroidNativeApp();
+
+      await Promise.all(
+        ordered.map(async (infra) => {
+          const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');
+          if (candidates.length === 0) return;
+          const race = await raceInfraEndpoints(candidates, bearerToken, 2400, {
+            preferTailscale,
+          });
+          infraLiveEndpoints.value = {
+            ...infraLiveEndpoints.value,
+            [infra.id]: {
+              url: race.reachable ? race.url : infra.endpoint,
+              kind: race.kind,
+              latencyMs: race.latencyMs,
+              online: race.reachable,
+              isDaemon: race.isDaemon,
+              version: typeof race.info?.version === 'string' ? race.info.version : undefined,
+            },
+          };
+          if (race.reachable) {
+            managedInfras.value = managedInfras.value.map((m) =>
+              m.id === infra.id ? { ...m, health: 'healthy' } : m
+            );
+          }
+          // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430)
+          if (race.reachable && race.isDaemon && !attachedDaemon) {
+            attachedDaemon = true;
+            settings.setServerUrl(race.url);
+            if (bearerToken) settings.authToken = bearerToken;
+            syncEngine.start();
+            if (!deferRefresh) {
+              void refreshAll(true);
+            }
+          }
+        })
+      );
+      return attachedDaemon;
+    } finally {
+      attachingInfra.value = false;
+    }
+  }
+
+  async function syncFromGoogleDrive(silent = false): Promise<SetupSyncBundle | null> {
+    if (!cloudSession.value || settings.simulatedOffline) return null;
+    cloudSyncing.value = true;
+    try {
+      const { bundle, session } = await pullDriveBundleDirect();
+      syncOidcAuthTokenFromSession(session);
+      cloudSession.value = session;
+      desktopSetupMissing.value = false;
+      hydrateFromCloudBundle(bundle);
+      lastSyncedAt.value = session.lastCloudSyncAt ?? new Date().toISOString();
+      // Best-effort attach live compute Infra in background if any PC/homelab is reachable
+      if (syncState.value !== 'live_sse' && !attachingInfra.value) {
+        void tryAttachReachableInfraFromBundle(
+          bundle.managed_infras ?? [],
+          session.idToken || session.accessToken
+        );
+      }
+      return bundle;
+    } catch (err) {
+      if (err instanceof DesktopNotSetUpError) {
+        desktopSetupMissing.value = true;
+        const dev = currentDeviceDescriptor();
+        const initial = createInitialCloudBundle({
+          email: cloudSession.value.email,
+          displayName: cloudSession.value.displayName,
+          clientId: settings.clientId,
+          deviceName: dev.device_name,
+          theme: settings.theme,
+        });
+        hydrateFromCloudBundle(initial);
+        void pushDriveBundleDirect(initial).catch(() => {});
+        return initial;
+      }
+      void silent;
+      return loadCachedDriveBundle();
+    } finally {
+      cloudSyncing.value = false;
+    }
+  }
+
+  async function pushCloudBundleToDrive(silent = true): Promise<boolean> {
+    if (!cloudSession.value || settings.simulatedOffline) return false;
+    cloudSyncing.value = true;
+    try {
+      const dev = currentDeviceDescriptor();
+      const now = new Date().toISOString();
+      const baseProfile =
+        accountProfile.value ??
+        createInitialCloudBundle({
+          email: cloudSession.value.email,
+          displayName: cloudSession.value.displayName,
+          clientId: settings.clientId,
+          deviceName: dev.device_name,
+          theme: settings.theme,
+        }).profile;
+
+      const otherDevices = (baseProfile.devices ?? []).filter(
+        (d) => d.client_id !== settings.clientId
+      );
+      const existingCached = loadCachedDriveBundle();
+      const bundle: SetupSyncBundle = {
+        profile: {
+          ...baseProfile,
+          sync_revision: (baseProfile.sync_revision ?? 0) + 1,
+          last_synced_at: now,
+          updated_at: now,
+          devices: [
+            ...otherDevices,
+            {
+              client_id: settings.clientId,
+              device_name: dev.device_name,
+              platform: dev.platform,
+              last_sync_at: now,
+            },
+          ],
+          preferences: {
+            project_tab_order: [...settings.projectTabOrder],
+            active_project_id: settings.activeProjectId,
+            theme: settings.theme,
+            spawn_yolo_mode: settings.spawnYoloMode,
+            pinned_project_tabs: settings.pinnedProjectTabs,
+            extra: {
+              ...(baseProfile.preferences?.extra ?? {}),
+              favorite_project_ids: [...settings.favoriteProjectIds],
+            },
+          },
+        },
+        projects: projects.value,
+        managed_infras: managedInfras.value,
+        extensions: extensions.value,
+        tasks: tasks.value,
+        notes: existingCached?.notes ?? {},
+        project_secrets: projectSecrets.value,
+        tombstones: existingCached?.tombstones ?? {},
+        exported_at: now,
+      };
+      const res = await pushDriveBundleDirect(bundle);
+      lastSyncedAt.value = res.syncedAt;
+      void silent;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      cloudSyncing.value = false;
+    }
+  }
+
+  return {
+    // Domain state
+    overview,
+    projects,
+    tasks,
+    agents,
+    entities,
+    approvals,
+    infraNodes,
+    tools,
+    permissions,
+    toolAllowRules,
+    transcriptVersions,
+    hosts,
+    hostStatuses,
+    clawtreeSessions,
+    notifications,
+    eventLog,
+    agentQueues,
+    integrations,
+    activeLogins,
+    usageSummary,
+    managedInfras,
+    localInfra,
+    storageStatus,
+    extensions,
+    extensionCatalog,
+    accountProfileRes,
+    accountProfile,
+    projectSecrets,
+    externalSecretClis,
+    e2eeVaultPresent,
+    // Sync state
+    syncState,
+    lastSeenSeq,
+    lastSyncedAt,
+    serverTime,
+    reconnectInSec,
+    outbox,
+    recentAcks,
+    outboxDrawerOpen,
+    // Runtime/UI
+    platform,
+    loading,
+    attachingInfra,
+    initialSyncDone,
+    bootStatus,
+    bootProgress,
+    lastRefreshError,
+    toasts,
+    prefetchedTranscripts,
+    // Computed
+    pendingApprovals,
+    pendingOutboxCount,
+    ambiguousOutboxCount,
+    failedOutboxCount,
+    criticalUpsNodes,
+    criticalInfraAlerts,
+    agentsNeedingInput,
+    sttAvailable,
+    connectedIntegrations,
+    connectedGitIntegrations,
+    activeProject,
+    lastProjectId,
+    // Methods
+    init,
+    skipBootScreen,
+    refreshAll,
+    syncNow,
+    forceReconnect,
+    handleForegroundResume,
+    checkDaemonHealth,
+    addToast,
+    dismissToast,
+    queueCommand,
+    setActiveProject,
+    switchToLastProject,
+    createProject,
+    updateProject,
+    linkProjectResource,
+    unlinkProjectResource,
+    createTask,
+    updateTask,
+    spawnAgent,
+    promptAgent,
+    shutdownAgent,
+    forkAgent,
+    interruptAgent,
+    setAgentQueue,
+    sendQueuedPromptNow,
+    deleteQueuedPrompt,
+    updateAgentQueuedPrompt,
+    getAgentGoal,
+    setAgentGoal,
+    stopAgentGoal,
+    getAgentBackground,
+    respondAgentApproval,
+    uploadAgentAttachment,
+    getAgentTranscript,
+    captureAgentTmux,
+    sendAgentTmux,
+    decideApproval,
+    invokeToolQueued,
+    clawtreeSend,
+    cancelQueuedCommand,
+    dismissFailedCommand,
+    retryFailedWithNewId,
+    upsertHost,
+    probeHostStatus,
+    spinUpHost,
+    spinDownHost,
+    ingestInfraTelemetry,
+    sendSampleUpsTelemetry,
+    registerTool,
+    upsertPermission,
+    listToolPermissions,
+    addToolPermission,
+    deleteToolPermission,
+    registerBuiltinInvoiceWorkflow,
+    registerBuiltinSttTool,
+    triggerDemoInvoiceDraft,
+    refreshIntegrations,
+    upsertIntegration,
+    deleteIntegration,
+    startIntegrationLogin,
+    pollIntegrationLogin,
+    sendIntegrationLoginInput,
+    cancelIntegrationLogin,
+    openIntegrationLoginBrowser,
+    setIntegrationCredentials,
+    verifyIntegration,
+    logoutIntegration,
+    setAgentIntegration,
+    syncIntegrationSessions,
+    listIntegrationRepos,
+    createIntegrationRepo,
+    projectWorkspaceInfo,
+    projectReadFile,
+    notesList,
+    notesReadFile,
+    notesWriteFile,
+    notesCreateFolder,
+    notesDeleteEntry,
+    notesHistory,
+    notesCheckpoint,
+    notesUndo,
+    notesRestore,
+    notesMoveEntry,
+    exportNotesKeep,
+    syncNotesGoogleDrive,
+    projectGitStatus,
+    projectGitInit,
+    projectGitFetch,
+    projectGitPull,
+    projectGitPush,
+    switchProjectGitAccount,
+    loadUsage,
+    refreshUsage,
+    recordUsage,
+    updateUsageConfig,
+    defaultSessionByProject,
+    isOrchestratorRole,
+    getProjectOrchestrator,
+    getDefaultSessionForProject,
+    setDefaultSessionForProject,
+    spawnProjectOrchestrator,
+    orchestratorSend,
+    listProjectVms,
+    listInfraEnvironments,
+    listVmTerminals,
+    createVmTerminal,
+    closeVmTerminal,
+    pendingCodeReviews,
+    projectPipelineMode,
+    getVsCodeStatus,
+    startVsCodeWeb,
+    openInVsCode,
+    submitCodeReview,
+    getApprovalDiff,
+    setProjectPipelineMode,
+    refreshLocalInfra,
+    hostEnvironments,
+    refreshHostEnvironments,
+    updateLocalInfra,
+    setupLocalTailscale,
+    setupInfraTailscale,
+    connectInfra,
+    installInfraSsh,
+    installInfraProvider,
+    deleteManagedInfra,
+    patchManagedInfra,
+    retryManagedInfraInstall,
+    getManagedInfraAudit,
+    getStackTopology,
+    probeManagedInfra,
+    triggerInfraUpdate,
+    infraPowerAction,
+    getInfraRemoteConfig,
+    putInfraRemoteConfig,
+    updateProjectInfras,
+    refreshStorageStatus,
+    migrateStorage,
+    syncStorageNow,
+    restoreStorage,
+    installExtension,
+    updateExtension,
+    deleteExtension,
+    discoverExtension,
+    testExtensionAction,
+    deleteTool,
+    deletePermission,
+    refreshAccountProfile,
+    completeOnboarding,
+    linkAccount,
+    unlinkAccount,
+    setPrimaryAccount,
+    signOutAccount,
+    lastOAuthError,
+    saveOAuthClientConfig,
+    startOAuthLink,
+    syncSetupBundleNow,
+    systemUpdateStatus,
+    checkingUpdates,
+    daemonVersion,
+    daemonRestartRequired,
+    updateAvailable,
+    versionMismatch,
+    refreshUpdateStatus,
+    checkForUpdates,
+    saveUpdateConfig,
+    applySystemUpdate,
+    rollbackSystemUpdate,
+    restartSystemDaemon,
+    refreshProjectSecrets,
+    createProjectSecret,
+    pushExternalSecret,
+    updateProjectSecret,
+    deleteProjectSecret,
+    verifyProjectSecret,
+    exportE2eeVault,
+    importE2eeVault,
+    bitwardenStatus,
+    bitwardenSmSecrets,
+    refreshBitwardenStatus,
+    configureBitwarden,
+    unlockBitwarden,
+    disconnectBitwarden,
+    testBitwardenRef,
+    installBitwardenCli,
+    listBitwardenSmSecrets,
+    listBitwardenSmProjects,
+    defaultSecretVault,
+    refreshDefaultSecretVault,
+    setDefaultSecretVault,
+    migrateIntegrationsToVault,
+    createBitwardenSmSecret,
+    deleteBitwardenSmSecret,
+    linkBitwardenSecretToVault,
+    cloudSession,
+    cloudSyncing,
+    desktopSetupMissing,
+    infraLiveEndpoints,
+    resolveLiveEndpointForInfra,
+    isInfraReachableLocally,
+    isCloudSyncMode,
+    setCloudSession,
+    signOutCloudSession,
+    hydrateFromCloudBundle,
+    syncFromGoogleDrive,
+    pushCloudBundleToDrive,
+  };
+});

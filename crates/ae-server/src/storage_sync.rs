@@ -1,0 +1,1788 @@
+//! Pluggable Portable State Storage, Backups, and Secret-Free Private GitHub Sync.
+//!
+//! Strictly enforces the `portable/` vs `vault/` boundary:
+//! - `portable/` holds deterministic JSON & Markdown project configs, tasks, notes, and secret-free
+//!   Managed Infra topology (safe for replicated disks, NAS, or private GitHub/GitLab repos).
+//! - `vault/` holds ALL credentials, OAuth tokens, API keys, SSH keys, and DB connection strings
+//!   and is NEVER exported or committed to Git.
+
+use std::path::{Path, PathBuf};
+
+use ae_protocol::{
+    ManagedInfraSpec, MigrateStorageRequest, Project, StorageBackendConfig, StorageBackendKind,
+    TaskItem,
+};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::Utc;
+use serde_json::{json, Value};
+use tokio::process::Command;
+
+use crate::infra_registry::vault_root_dir;
+use crate::state::AppState;
+
+const STORAGE_SETTING_KEY: &str = "storage_backend_config";
+
+/// Hard-coded secret-leak guard that inspects every exported text payload before writing or
+/// pushing to Git / replicated disks.
+pub fn scan_for_secrets(content: &str) -> Result<(), String> {
+    const FORBIDDEN_PATTERNS: &[(&str, &str)] = &[
+        ("ghp_", "GitHub personal access token"),
+        ("gho_", "GitHub OAuth token"),
+        ("github_pat_", "GitHub fine-grained PAT"),
+        ("glpat-", "GitLab personal access token"),
+        ("sk-ant-", "Anthropic API key"),
+        ("sk-proj-", "OpenAI project API key"),
+        ("AIzaSy", "Google API key"),
+        ("BEGIN PRIVATE KEY", "PEM private key"),
+        ("BEGIN RSA PRIVATE KEY", "RSA private key"),
+        ("BEGIN OPENSSH PRIVATE KEY", "OpenSSH private key"),
+        ("aei_", "Raw Infra pairing token"),
+        ("\"access_token\"", "OAuth access_token field"),
+        ("\"refresh_token\"", "OAuth refresh_token field"),
+    ];
+
+    for (needle, label) in FORBIDDEN_PATTERNS {
+        if content.contains(needle) {
+            return Err(format!(
+                "secret-leak guard blocked export: detected potential {label}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn default_portable_dir(state: &AppState) -> PathBuf {
+    let base = state
+        .config
+        .workspaces_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let dir = base.join("portable");
+    if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(dir)
+    }
+}
+
+pub fn get_storage_config(state: &AppState) -> StorageBackendConfig {
+    state
+        .store
+        .get_system_setting::<StorageBackendConfig>(STORAGE_SETTING_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn sanitize_seg(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn write_checked_file(path: &Path, content: &str) -> Result<(), String> {
+    scan_for_secrets(content)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Export all portable state (projects, tasks, notes, and secret-free Managed Infra specs) into
+/// `target_dir`. Never touches `vault/` or provider credentials.
+pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("mkdir {}: {e}", target_dir.display()))?;
+
+    let projects = state.store.list_projects().map_err(|e| e.to_string())?;
+    let tasks = state.store.list_tasks(None).map_err(|e| e.to_string())?;
+    let infras = state.store.list_managed_infras().map_err(|e| e.to_string())?;
+
+    let mut count = 0usize;
+
+    // Hardened .gitignore inside the portable tree so vault/secret files can never be staged.
+    let gitignore = "# Auto-Entity secret boundary — NEVER commit credentials\nvault/\n*.token\n*.key\n*.pem\n.env\n.env.*\n";
+    write_checked_file(&target_dir.join(".gitignore"), gitignore)?;
+    count += 1;
+
+    // Export Projects + their tasks + scratchpad markdown notes
+    let projects_root = target_dir.join("projects");
+    for proj in &projects {
+        let pdir = projects_root.join(sanitize_seg(&proj.id));
+        let proj_json = serde_json::to_string_pretty(proj).map_err(|e| e.to_string())?;
+        write_checked_file(&pdir.join("project.json"), &proj_json)?;
+        count += 1;
+
+        let proj_tasks: Vec<&TaskItem> = tasks
+            .iter()
+            .filter(|t| t.project_id == proj.id)
+            .collect();
+        let tasks_json = serde_json::to_string_pretty(&proj_tasks).map_err(|e| e.to_string())?;
+        write_checked_file(&pdir.join("tasks.json"), &tasks_json)?;
+        count += 1;
+
+        // Copy markdown notes from `<workspace>/.auto-entity/notes/` if present
+        if let Some(ws) = proj.workspace_seed.as_deref() {
+            let src_notes = Path::new(ws).join(".auto-entity").join("notes");
+            if src_notes.is_dir() {
+                count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
+            }
+        }
+    }
+
+    // Export secret-free Managed Infra topology (and prune deleted infra files)
+    let infras_root = target_dir.join("infras");
+    let mut active_infra_files = std::collections::HashSet::new();
+    for infra in &infras {
+        let mut clean = infra.clone();
+        clean.has_credentials = false; // purely local vault state
+        let infra_json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+        let fname = format!("{}.json", sanitize_seg(&infra.id));
+        write_checked_file(&infras_root.join(&fname), &infra_json)?;
+        active_infra_files.insert(fname);
+        count += 1;
+    }
+    if let Ok(entries) = std::fs::read_dir(&infras_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if !active_infra_files.contains(name) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Export secret-free Extensions (Vault secret values are strictly excluded)
+    let extensions = state.store.list_extensions().unwrap_or_default();
+    let exts_root = target_dir.join("extensions");
+    for ext in &extensions {
+        let mut clean = ext.clone();
+        for sf in &mut clean.secret_fields {
+            sf.is_set = false;
+        }
+        let ext_json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+        write_checked_file(
+            &exts_root.join(format!("{}.json", sanitize_seg(&ext.id))),
+            &ext_json,
+        )?;
+        count += 1;
+    }
+
+    // Export secret-free Project Secret metadata & External Secret Manager references (`op://`, `bw://`, etc.)
+    // Raw secret values live strictly in `vault/project-secrets/` (or optional E2EE `vault.enc`).
+    let project_secrets = state.store.list_project_secrets().unwrap_or_default();
+    let secrets_root = target_dir.join("secrets");
+    for sec in &project_secrets {
+        let mut clean = sec.clone();
+        clean.is_set = false;
+        let sec_json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+        write_checked_file(
+            &secrets_root.join(format!("{}.json", sanitize_seg(&sec.id))),
+            &sec_json,
+        )?;
+        count += 1;
+    }
+
+    // Export secret-free AI & Git Integration stubs (keeps external_secret_ref URI like op://, bw://, vault://;
+    // raw tokens stay strictly inside local host vault or optional E2EE `vault.enc`).
+    let integrations = state.store.list_provider_integrations().unwrap_or_default();
+    let integrations_root = target_dir.join("integrations");
+    for intg in &integrations {
+        let mut clean = intg.clone();
+        clean.status = ae_protocol::IntegrationStatus::Disconnected;
+        clean.credential_hint = None;
+        clean.last_error = None;
+        let intg_json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+        write_checked_file(
+            &integrations_root.join(format!("{}.json", sanitize_seg(&intg.id))),
+            &intg_json,
+        )?;
+        count += 1;
+    }
+
+    // Export secret-free Setup Sync Profile & UI preferences (Google/GitHub/GitLab identity metadata only)
+    let mut profile = crate::account_sync::get_or_init_profile(state);
+    for acct in &mut profile.linked_accounts {
+        acct.has_vault_token = false;
+    }
+    let profile_json = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
+    write_checked_file(&target_dir.join("profile.json"), &profile_json)?;
+    count += 1;
+
+    let manifest = json!({
+        "schema_version": 1,
+        "exported_at": Utc::now().to_rfc3339(),
+        "secrets_excluded": true,
+        "project_count": projects.len(),
+        "task_count": tasks.len(),
+        "infra_count": infras.len(),
+        "extension_count": extensions.len(),
+        "files_written": count + 1,
+    });
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    write_checked_file(&target_dir.join("manifest.json"), &manifest_json)?;
+    count += 1;
+
+    Ok(count)
+}
+
+fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> {
+    let mut written = 0usize;
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            written += copy_markdown_notes_checked(&path, &dst.join(&name))?;
+        } else if name_str.to_lowercase().ends_with(".md") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                write_checked_file(&dst.join(&name), &text)?;
+                written += 1;
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// Restore projects, tasks, and secret-free Managed Infra specs from a `portable/` tree.
+pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize, usize, usize), String> {
+    let mut restored_projects = 0usize;
+    let mut restored_tasks = 0usize;
+    let mut restored_infras = 0usize;
+
+    let projects_root = src_dir.join("projects");
+    if let Ok(entries) = std::fs::read_dir(&projects_root) {
+        for entry in entries.flatten() {
+            let pdir = entry.path();
+            if !pdir.is_dir() {
+                continue;
+            }
+            let pfile = pdir.join("project.json");
+            if let Ok(raw) = std::fs::read_to_string(&pfile) {
+                if let Ok(proj) = serde_json::from_str::<Project>(&raw) {
+                    if state.store.get_project(&proj.id).is_ok() {
+                        let _ = state.store.update_project(proj);
+                    } else {
+                        let _ = state.store.create_project(proj);
+                    }
+                    restored_projects += 1;
+                }
+            }
+            let tfile = pdir.join("tasks.json");
+            if let Ok(raw) = std::fs::read_to_string(&tfile) {
+                if let Ok(tasks) = serde_json::from_str::<Vec<TaskItem>>(&raw) {
+                    let existing_ids: std::collections::HashSet<String> = state
+                        .store
+                        .list_tasks(None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| t.id)
+                        .collect();
+                    for t in tasks {
+                        if !existing_ids.contains(&t.id) {
+                            let _ = state.store.create_task(t);
+                            restored_tasks += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>> = state
+        .store
+        .get_system_setting("sync_tombstones")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let infras_root = src_dir.join("infras");
+    if let Ok(entries) = std::fs::read_dir(&infras_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(mut spec) = serde_json::from_str::<ManagedInfraSpec>(&raw) {
+                    if let Some(del_at) = tombstones.get(&spec.id) {
+                        if *del_at >= spec.updated_at {
+                            continue;
+                        }
+                    }
+                    spec.has_credentials =
+                        crate::infra_registry::load_infra_token(state, &spec.id).is_some();
+                    let _ = state.store.upsert_managed_infra(spec);
+                    restored_infras += 1;
+                }
+            }
+        }
+    }
+
+    let exts_root = src_dir.join("extensions");
+    if let Ok(entries) = std::fs::read_dir(&exts_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(ext) = serde_json::from_str::<ae_protocol::ExtensionPackage>(&raw) {
+                    if let Ok((saved, _)) = state.store.upsert_extension(ext) {
+                        let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
+                    }
+                }
+            }
+        }
+    }
+
+    let secrets_root = src_dir.join("secrets");
+    if let Ok(entries) = std::fs::read_dir(&secrets_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(sec) = serde_json::from_str::<ae_protocol::ProjectSecretSpec>(&raw) {
+                    let _ = state.store.upsert_project_secret(sec);
+                }
+            }
+        }
+    }
+
+    // Restore secret-free Integration stubs (preserve already-connected local status if present on this host).
+    let integrations_root = src_dir.join("integrations");
+    if let Ok(entries) = std::fs::read_dir(&integrations_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(mut stub) = serde_json::from_str::<ae_protocol::ProviderIntegration>(&raw) {
+                    if let Ok(existing) = state.store.get_provider_integration(&stub.id) {
+                        if existing.status == ae_protocol::IntegrationStatus::Connected {
+                            stub.status = existing.status;
+                            stub.credential_hint = existing.credential_hint;
+                            stub.last_verified_at = existing.last_verified_at;
+                        }
+                    }
+                    let _ = state.store.upsert_provider_integration(stub);
+                }
+            }
+        }
+    }
+    state.integrations.reconcile_restored_vault_integrations();
+
+    let profile_path = src_dir.join("profile.json");
+    if let Ok(raw) = std::fs::read_to_string(&profile_path) {
+        if let Ok(mut prof) = serde_json::from_str::<ae_protocol::SetupSyncProfile>(&raw) {
+            let _ = crate::account_sync::save_profile(state, &mut prof);
+        }
+    }
+
+    Ok((restored_projects, restored_tasks, restored_infras))
+}
+
+async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(usize, String), String> {
+    let repo_url = cfg
+        .git_repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "git_repo_url is required for private_git storage".to_string())?;
+    let branch = if cfg.git_branch.trim().is_empty() {
+        "main"
+    } else {
+        cfg.git_branch.trim()
+    };
+
+    let sync_dir = default_portable_dir(state).join("_git_sync");
+    let git_bundle = state
+        .integrations
+        .resolve_git_credentials(cfg.git_integration_id.as_deref(), false)
+        .ok()
+        .flatten();
+
+    let apply_git_env = |cmd: &mut Command| {
+        if let Some(ref gb) = git_bundle {
+            for (k, v) in &gb.env {
+                cmd.env(k, v);
+            }
+        }
+    };
+
+    if !sync_dir.join(".git").is_dir() {
+        let _ = std::fs::create_dir_all(&sync_dir);
+        let mut init = Command::new("git");
+        init.args(["init", "-b", branch]).current_dir(&sync_dir);
+        let _ = init.output().await;
+        let mut add_remote = Command::new("git");
+        add_remote
+            .args(["remote", "add", "origin", repo_url])
+            .current_dir(&sync_dir);
+        let _ = add_remote.output().await;
+        let mut pull = Command::new("git");
+        apply_git_env(&mut pull);
+        pull.args(["pull", "--rebase", "origin", branch])
+            .current_dir(&sync_dir);
+        let _ = pull.output().await;
+    } else {
+        let mut set_url = Command::new("git");
+        set_url
+            .args(["remote", "set-url", "origin", repo_url])
+            .current_dir(&sync_dir);
+        let _ = set_url.output().await;
+    }
+
+    let files = export_portable_tree(state, &sync_dir)?;
+
+    let mut add = Command::new("git");
+    add.args(["add", "-A"]).current_dir(&sync_dir);
+    let _ = add.output().await;
+
+    let mut status = Command::new("git");
+    status.args(["status", "--porcelain"]).current_dir(&sync_dir);
+    let st_out = status.output().await.map_err(|e| e.to_string())?;
+    let has_changes = !String::from_utf8_lossy(&st_out.stdout).trim().is_empty();
+
+    if has_changes {
+        let mut commit = Command::new("git");
+        apply_git_env(&mut commit);
+        commit
+            .args([
+                "-c",
+                "user.name=Auto-Entity Sync",
+                "-c",
+                "user.email=sync@auto-entity.local",
+                "commit",
+                "-m",
+                &format!("auto-entity portable sync ({files} files, secret-free)"),
+            ])
+            .current_dir(&sync_dir);
+        let c_out = commit.output().await.map_err(|e| e.to_string())?;
+        if !c_out.status.success() {
+            return Err(format!(
+                "git commit failed: {}",
+                String::from_utf8_lossy(&c_out.stderr).trim()
+            ));
+        }
+    }
+
+    let mut push = Command::new("git");
+    apply_git_env(&mut push);
+    push.args(["push", "-u", "origin", branch])
+        .current_dir(&sync_dir);
+    let p_out = push.output().await.map_err(|e| e.to_string())?;
+    if p_out.status.success() {
+        Ok((files, format!("Synced {files} secret-free files to {repo_url} ({branch})")))
+    } else {
+        let stderr = String::from_utf8_lossy(&p_out.stderr).trim().to_string();
+        Ok((
+            files,
+            format!("Exported {files} secret-free files locally (push deferred: {stderr})"),
+        ))
+    }
+}
+
+const GOOGLE_DRIVE_BUNDLE_NAME: &str = "auto-entity-portable-bundle.json";
+
+/// Bidirectional Last-Write-Wins (LWW) merge of a remote `SetupSyncBundle` (e.g. pushed by Android
+/// in Serverless Cloud Mode) into this host's SQLite store & workspace markdown notes.
+/// Returns `(merged_projects, merged_tasks, merged_infras, merged_notes)`.
+pub fn merge_remote_sync_bundle(
+    state: &AppState,
+    remote: ae_protocol::SetupSyncBundle,
+) -> (usize, usize, usize, usize) {
+    let mut merged_projects = 0usize;
+    let mut merged_tasks = 0usize;
+    let mut merged_infras = 0usize;
+    let mut merged_notes = 0usize;
+
+    // 1. Merge tombstones (newest deletion timestamp per item_id wins)
+    let mut tombstones = state
+        .store
+        .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+            "sync_tombstones",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for (id, deleted_at) in &remote.tombstones {
+        tombstones
+            .entry(id.clone())
+            .and_modify(|cur| {
+                if *deleted_at > *cur {
+                    *cur = *deleted_at;
+                }
+            })
+            .or_insert(*deleted_at);
+    }
+    if !tombstones.is_empty() {
+        let _ = state
+            .store
+            .set_system_setting("sync_tombstones", &tombstones);
+    }
+
+    // 2. Merge Projects (union by id; newer updated_at wins; skip if tombstoned after updated_at)
+    for proj in remote.projects {
+        if let Some(del_at) = tombstones.get(&proj.id) {
+            if *del_at >= proj.updated_at {
+                continue;
+            }
+        }
+        match state.store.get_project(&proj.id) {
+            Ok(local) => {
+                if proj.updated_at > local.updated_at {
+                    let mut merged = proj;
+                    // Preserve local host workspace path if remote (e.g. Android) omitted it
+                    if merged.workspace_seed.is_none() {
+                        merged.workspace_seed = local.workspace_seed;
+                    }
+                    if state.store.update_project(merged).is_ok() {
+                        merged_projects += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                if state.store.create_project(proj).is_ok() {
+                    merged_projects += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Merge Tasks (union by id; newer updated_at wins; skip if tombstoned after updated_at)
+    for task in remote.tasks {
+        if let Some(del_at) = tombstones.get(&task.id) {
+            if *del_at >= task.updated_at {
+                continue;
+            }
+        }
+        match state.store.get_task(&task.id) {
+            Ok(local) => {
+                if task.updated_at > local.updated_at {
+                    let patch = ae_protocol::UpdateTaskRequest {
+                        title: Some(task.title),
+                        description: Some(task.description),
+                        status: Some(task.status),
+                        priority: Some(task.priority),
+                        assignee_entity_id: Some(task.assignee_entity_id),
+                        tags: Some(task.tags),
+                    };
+                    if state.store.update_task(&task.id, patch).is_ok() {
+                        merged_tasks += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                if state.store.create_task(task).is_ok() {
+                    merged_tasks += 1;
+                }
+            }
+        }
+    }
+
+    // 4. Merge Managed Infras (preserve local vault has_credentials; respect deletion tombstones)
+    let local_infras: std::collections::HashMap<String, ManagedInfraSpec> = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    // Apply incoming tombstones to already-present local infras deleted on another device.
+    for (id, local) in &local_infras {
+        if let Some(del_at) = tombstones.get(id) {
+            if *del_at >= local.updated_at {
+                let _ = state.store.delete_managed_infra(id);
+            }
+        }
+    }
+    for mut infra in remote.managed_infras {
+        if let Some(del_at) = tombstones.get(&infra.id) {
+            if *del_at >= infra.updated_at {
+                continue;
+            }
+        }
+        let should_apply = match local_infras.get(&infra.id) {
+            Some(local) => {
+                // Only merge when durable config actually differs and remote is newer;
+                // ignore pure health/last_seen_at timestamp churn to prevent sync ping-pong.
+                let durable_diff = local.name != infra.name
+                    || local.mode != infra.mode
+                    || local.endpoint != infra.endpoint
+                    || local.endpoints != infra.endpoints
+                    || local.connectivity != infra.connectivity
+                    || local.auth_mode != infra.auth_mode
+                    || local.allocation_mode != infra.allocation_mode
+                    || local.tags != infra.tags
+                    || local.metadata != infra.metadata;
+                durable_diff && infra.updated_at > local.updated_at
+            }
+            None => true,
+        };
+        if should_apply {
+            infra.has_credentials =
+                crate::infra_registry::resolve_infra_auth_token(state, &infra).is_some();
+            if state.store.upsert_managed_infra(infra).is_ok() {
+                merged_infras += 1;
+            }
+        }
+    }
+
+    // 5. Merge Extensions
+    let local_exts: std::collections::HashMap<String, ae_protocol::ExtensionPackage> = state
+        .store
+        .list_extensions()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect();
+    for ext in remote.extensions {
+        let should_apply = match local_exts.get(&ext.id) {
+            Some(local) => ext.updated_at > local.updated_at,
+            None => true,
+        };
+        if should_apply {
+            if let Ok((saved, _)) = state.store.upsert_extension(ext) {
+                let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
+            }
+        }
+    }
+
+    // 6. Merge Secret-Free Project Secret Refs (bw://, op://, vault://; raw values never synced here)
+    let local_secs: std::collections::HashMap<String, ae_protocol::ProjectSecretSpec> = state
+        .store
+        .list_project_secrets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    for mut sec in remote.secrets {
+        let should_apply = match local_secs.get(&sec.id) {
+            Some(local) => sec.updated_at > local.updated_at,
+            None => true,
+        };
+        if should_apply {
+            let has_ext_ref = sec
+                .external_ref
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            sec.is_set = has_ext_ref
+                || local_secs.get(&sec.id).map(|l| l.is_set).unwrap_or(false);
+            let _ = state.store.upsert_project_secret(sec);
+        }
+    }
+
+    // 6b. Merge Secret-Free Provider Integration Stubs (multi-account GitHub/Claude/etc.;
+    // preserves local connected status & credential_hint so local vault logins are never wiped,
+    // and auto-activates cross-machine `external_secret_ref` vault pointers like `bws://` / `bw://`).
+    let local_ints: std::collections::HashMap<String, ae_protocol::ProviderIntegration> = state
+        .store
+        .list_provider_integrations()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    for mut intg in remote.integrations {
+        if let Some(del_at) = tombstones.get(&intg.id) {
+            if *del_at >= intg.updated_at {
+                continue;
+            }
+        }
+        let has_ext_ref = intg
+            .metadata
+            .get("external_secret_ref")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if let Some(local) = local_ints.get(&intg.id) {
+            if intg.updated_at <= local.updated_at {
+                continue;
+            }
+            // Preserve local connection state and credential hint while adopting updated labels/refs.
+            if local.status == ae_protocol::IntegrationStatus::Connected || has_ext_ref {
+                intg.status = ae_protocol::IntegrationStatus::Connected;
+                intg.credential_hint = local.credential_hint.clone().or_else(|| {
+                    intg.metadata
+                        .get("external_secret_ref")
+                        .map(|r| format!("Vault ({r})"))
+                });
+                intg.last_verified_at = local.last_verified_at;
+                intg.last_error = local.last_error.clone();
+            } else {
+                intg.status = local.status;
+                intg.credential_hint = local.credential_hint.clone();
+                intg.last_verified_at = local.last_verified_at;
+                intg.last_error = local.last_error.clone();
+            }
+        } else if has_ext_ref {
+            intg.status = ae_protocol::IntegrationStatus::Connected;
+            intg.credential_hint = intg
+                .metadata
+                .get("external_secret_ref")
+                .map(|r| format!("Vault ({r})"));
+            intg.metadata
+                .insert("storage_mode".into(), "memory_only".into());
+        } else {
+            intg.status = ae_protocol::IntegrationStatus::Disconnected;
+            intg.credential_hint = None;
+        }
+        let _ = state.store.upsert_provider_integration(intg);
+    }
+    state.integrations.reconcile_restored_vault_integrations();
+
+    // 7. Merge Markdown Notes into project workspaces (guarded against path traversal & secret leaks)
+    for (proj_id, proj_notes) in remote.notes {
+        let Ok(proj) = state.store.get_project(&proj_id) else {
+            continue;
+        };
+        let Some(ws) = proj.workspace_seed.as_deref() else {
+            continue;
+        };
+        let notes_root = Path::new(ws).join(".auto-entity").join("notes");
+        for (rel_path, content) in proj_notes {
+            let trimmed = rel_path.trim().trim_start_matches('/');
+            if trimmed.is_empty()
+                || trimmed.contains("..")
+                || trimmed.contains('\\')
+                || !trimmed.to_lowercase().ends_with(".md")
+            {
+                continue;
+            }
+            if scan_for_secrets(&content).is_err() {
+                continue;
+            }
+            let target = notes_root.join(trimmed);
+            let should_write = match std::fs::metadata(&target).and_then(|m| m.modified()) {
+                Ok(mtime) => {
+                    let local_dt: chrono::DateTime<Utc> = mtime.into();
+                    remote.exported_at > local_dt
+                }
+                Err(_) => true,
+            };
+            if should_write && write_checked_file(&target, &content).is_ok() {
+                merged_notes += 1;
+            }
+        }
+    }
+
+    // 8. Merge Setup Profile devices & preferences (keep local linked_accounts vault status intact)
+    let mut local_prof = crate::account_sync::get_or_init_profile(state);
+    let mut prof_changed = false;
+    for dev in remote.profile.devices {
+        if let Some(existing) = local_prof
+            .devices
+            .iter_mut()
+            .find(|d| d.client_id == dev.client_id)
+        {
+            if dev.last_sync_at > existing.last_sync_at {
+                *existing = dev;
+                prof_changed = true;
+            }
+        } else {
+            local_prof.devices.push(dev);
+            prof_changed = true;
+        }
+    }
+    if remote.profile.sync_revision > local_prof.sync_revision {
+        local_prof.preferences = remote.profile.preferences;
+        if remote.profile.default_secret_vault.is_some() {
+            local_prof.default_secret_vault = remote.profile.default_secret_vault;
+            local_prof.default_vault_target = remote.profile.default_vault_target;
+        }
+        local_prof.sync_revision = remote.profile.sync_revision;
+        prof_changed = true;
+    } else if local_prof.default_secret_vault.is_none() && remote.profile.default_secret_vault.is_some() {
+        local_prof.default_secret_vault = remote.profile.default_secret_vault;
+        local_prof.default_vault_target = remote.profile.default_vault_target;
+        prof_changed = true;
+    }
+    if prof_changed {
+        let _ = crate::account_sync::save_profile(state, &mut local_prof);
+    }
+
+    (merged_projects, merged_tasks, merged_infras, merged_notes)
+}
+
+/// Bidirectional secret-free Google Drive `appDataFolder` sync:
+/// 1. Pull existing `auto-entity-portable-bundle.json` (if any) and LWW-merge remote changes
+///    (e.g. projects/tasks/notes created on Android in Serverless Cloud Mode).
+/// 2. Rebuild canonical secret-free bundle and push back to Google Drive `appDataFolder`.
+async fn run_google_drive_sync(
+    state: &AppState,
+    cfg: &mut StorageBackendConfig,
+) -> Result<(usize, String), String> {
+    let dir = default_portable_dir(state);
+    let Some(mut access_token) =
+        crate::account_sync::load_fresh_google_drive_token(state, false).await
+    else {
+        let files = export_portable_tree(state, &dir)?;
+        let bundle = crate::account_sync::build_sync_bundle_pub(state);
+        let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+        scan_for_secrets(&bundle_json)?;
+        write_checked_file(&dir.join(GOOGLE_DRIVE_BUNDLE_NAME), &bundle_json)?;
+        return Ok((
+            files + 1,
+            format!(
+                "Exported {} secret-free files locally (connect Google OAuth / Drive token to upload to Google Drive appDataFolder)",
+                files + 1
+            ),
+        ));
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // 1. Find existing file in hidden `appDataFolder` (with automatic 401 refresh_token retry!)
+    let mut file_id = if let Some(existing) = cfg.google_drive_file_id.clone() {
+        Some(existing)
+    } else {
+        let list_url = format!(
+            "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&fields=files(id,name,modifiedTime)"
+        );
+        let mut resp = client
+            .get(&list_url)
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Google Drive list failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(refreshed) =
+                crate::account_sync::load_fresh_google_drive_token(state, true).await
+            {
+                access_token = refreshed;
+                resp = client
+                    .get(&list_url)
+                    .bearer_auth(&access_token)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Google Drive list retry failed: {e}"))?;
+            }
+        }
+        if resp.status().is_success() {
+            resp.json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/files/0/id")
+                        .and_then(|id| id.as_str())
+                        .map(String::from)
+                })
+        } else {
+            None
+        }
+    };
+
+    // 1b. Bidirectional Pull & LWW Merge BEFORE pushing so Android/cloud edits are never overwritten!
+    if let Some(ref fid) = file_id.clone() {
+        let dl_url = format!("https://www.googleapis.com/drive/v3/files/{fid}?alt=media");
+        if let Ok(mut dl_resp) = client.get(&dl_url).bearer_auth(&access_token).send().await {
+            if dl_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                if let Some(refreshed) =
+                    crate::account_sync::load_fresh_google_drive_token(state, true).await
+                {
+                    access_token = refreshed;
+                    if let Ok(retry_resp) =
+                        client.get(&dl_url).bearer_auth(&access_token).send().await
+                    {
+                        dl_resp = retry_resp;
+                    }
+                }
+            }
+            if dl_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                // Stale file_id (deleted or different Google account); clear so step 2 creates fresh.
+                cfg.google_drive_file_id = None;
+                file_id = None;
+            } else if dl_resp.status().is_success() {
+                if let Ok(remote_bundle) = dl_resp.json::<ae_protocol::SetupSyncBundle>().await {
+                    let (mp, mt, mi, mn) = merge_remote_sync_bundle(state, remote_bundle);
+                    if mp > 0 || mt > 0 || mi > 0 || mn > 0 {
+                        tracing::info!(
+                            merged_projects = mp,
+                            merged_tasks = mt,
+                            merged_infras = mi,
+                            merged_notes = mn,
+                            "merged remote changes from Google Drive appDataFolder"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Export updated local tree + canonical merged bundle JSON
+    let files = export_portable_tree(state, &dir)?;
+    let bundle = crate::account_sync::build_sync_bundle_pub(state);
+    let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    scan_for_secrets(&bundle_json)?;
+    write_checked_file(&dir.join(GOOGLE_DRIVE_BUNDLE_NAME), &bundle_json)?;
+
+    // 2. Upload or update the bundle JSON inside `appDataFolder` (with 401 token refresh + 404 stale-id fallback)
+    let mut saved_id: Option<String> = None;
+    if let Some(fid) = file_id {
+        let patch_url = format!(
+            "https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media"
+        );
+        let mut resp = client
+            .patch(&patch_url)
+            .bearer_auth(&access_token)
+            .header("Content-Type", "application/json")
+            .body(bundle_json.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Google Drive update failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(refreshed) =
+                crate::account_sync::load_fresh_google_drive_token(state, true).await
+            {
+                access_token = refreshed;
+                resp = client
+                    .patch(&patch_url)
+                    .bearer_auth(&access_token)
+                    .header("Content-Type", "application/json")
+                    .body(bundle_json.clone())
+                    .send()
+                    .await
+                    .map_err(|e| format!("Google Drive update retry failed: {e}"))?;
+            }
+        }
+        if resp.status().is_success() {
+            saved_id = Some(fid);
+        } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            // File was deleted or belonged to a different Google account; clear stale ID and create fresh below.
+            cfg.google_drive_file_id = None;
+        } else {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Ok((
+                files + 1,
+                format!("Saved secret-free bundle locally (Google Drive upload returned HTTP {st}: {err_txt})"),
+            ));
+        }
+    }
+
+    let saved_id = if let Some(fid) = saved_id {
+        fid
+    } else {
+        let boundary = "ae_drive_boundary_7f9a2b";
+        let meta = json!({
+            "name": GOOGLE_DRIVE_BUNDLE_NAME,
+            "parents": ["appDataFolder"],
+            "mimeType": "application/json",
+        });
+        let multipart_body = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n{}\r\n--{boundary}--\r\n",
+            meta, bundle_json
+        );
+        let mut resp = client
+            .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+            .bearer_auth(&access_token)
+            .header(
+                "Content-Type",
+                format!("multipart/related; boundary={boundary}"),
+            )
+            .body(multipart_body.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Google Drive create failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(refreshed) =
+                crate::account_sync::load_fresh_google_drive_token(state, true).await
+            {
+                access_token = refreshed;
+                resp = client
+                    .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
+                    .bearer_auth(&access_token)
+                    .header(
+                        "Content-Type",
+                        format!("multipart/related; boundary={boundary}"),
+                    )
+                    .body(multipart_body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Google Drive create retry failed: {e}"))?;
+            }
+        }
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Ok((
+                files + 1,
+                format!("Saved secret-free bundle locally (Google Drive create returned HTTP {st}: {err_txt})"),
+            ));
+        }
+        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+        body.get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("appdata-bundle")
+            .to_string()
+    };
+
+    cfg.google_drive_file_id = Some(saved_id.clone());
+    Ok((
+        files + 1,
+        format!(
+            "Synced {} secret-free files & {} Infra(s) to Google Drive appDataFolder (file {})",
+            files + 1,
+            bundle.managed_infras.len(),
+            saved_id
+        ),
+    ))
+}
+
+async fn restore_from_google_drive(
+    state: &AppState,
+    cfg: &StorageBackendConfig,
+) -> Result<(usize, usize, usize), String> {
+    let Some(mut access_token) =
+        crate::account_sync::load_fresh_google_drive_token(state, false).await
+    else {
+        return Err("No Google Drive OAuth token in local Vault".into());
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let file_id = if let Some(fid) = cfg.google_drive_file_id.clone() {
+        fid
+    } else {
+        let list_url = format!(
+            "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&fields=files(id)"
+        );
+        let mut resp = client
+            .get(&list_url)
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .map_err(|e| format!("Google Drive list failed: {e}"))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(refreshed) =
+                crate::account_sync::load_fresh_google_drive_token(state, true).await
+            {
+                access_token = refreshed;
+                resp = client
+                    .get(&list_url)
+                    .bearer_auth(&access_token)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Google Drive list retry failed: {e}"))?;
+            }
+        }
+        let val = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+        val.pointer("/files/0/id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or_else(|| "No Auto-Entity sync bundle found in Google Drive appDataFolder".to_string())?
+    };
+
+    let dl_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
+    let mut resp = client
+        .get(&dl_url)
+        .bearer_auth(&access_token)
+        .send()
+        .await
+        .map_err(|e| format!("Google Drive download failed: {e}"))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(refreshed) =
+            crate::account_sync::load_fresh_google_drive_token(state, true).await
+        {
+            access_token = refreshed;
+            resp = client
+                .get(&dl_url)
+                .bearer_auth(&access_token)
+                .send()
+                .await
+                .map_err(|e| format!("Google Drive download retry failed: {e}"))?;
+        }
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Google Drive download returned HTTP {}", resp.status()));
+    }
+    let bundle: ae_protocol::SetupSyncBundle = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid Google Drive sync bundle JSON: {e}"))?;
+
+    let (restored_projects, restored_tasks, restored_infras, _restored_notes) =
+        merge_remote_sync_bundle(state, bundle);
+    Ok((restored_projects, restored_tasks, restored_infras))
+}
+
+pub async fn execute_storage_sync(
+    state: &AppState,
+    cfg: &mut StorageBackendConfig,
+) -> Result<String, String> {
+    let (files, msg) = match cfg.backend {
+        StorageBackendKind::Local => {
+            let dir = default_portable_dir(state);
+            let n = export_portable_tree(state, &dir)?;
+            (n, format!("Exported {n} portable files to {}", dir.display()))
+        }
+        StorageBackendKind::ReplicatedDir => {
+            let target = cfg
+                .replicated_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "replicated_dir path is required".to_string())?;
+            let dir = PathBuf::from(target);
+            let n = export_portable_tree(state, &dir)?;
+            if state.config.db_path.is_file() {
+                let dst_db = dir.join("auto-entity-snapshot.db");
+                let _ = std::fs::copy(&state.config.db_path, &dst_db);
+            }
+            (
+                n,
+                format!("Mirrored {n} secret-free portable files + DB snapshot to {}", dir.display()),
+            )
+        }
+        StorageBackendKind::PrivateGit => run_git_sync(state, cfg).await?,
+        StorageBackendKind::GoogleDrive => run_google_drive_sync(state, cfg).await?,
+        StorageBackendKind::ExternalDb => {
+            let dir = default_portable_dir(state);
+            let n = export_portable_tree(state, &dir)?;
+            (
+                n,
+                format!(
+                    "Exported {n} portable files (external DB '{}' credentials kept in vault/)",
+                    cfg.external_db_label.as_deref().unwrap_or("configured")
+                ),
+            )
+        }
+    };
+
+    cfg.last_sync_at = Some(Utc::now());
+    cfg.last_sync_status = Some(msg.clone());
+    cfg.last_exported_files = files;
+    cfg.updated_at = Utc::now();
+    let _ = state.store.set_system_setting(STORAGE_SETTING_KEY, cfg);
+    let _ = state.store.append_event(
+        "storage.synced",
+        None,
+        None,
+        json!({
+            "backend": cfg.backend,
+            "auto_sync_enabled": cfg.auto_sync_enabled,
+            "files": files,
+            "status": msg,
+        }),
+    );
+    Ok(msg)
+}
+
+/// Automatically enable Google Drive `appDataFolder` sync right after a user signs into Google
+/// (unless they have explicitly configured a different external backend such as Private Git,
+/// Replicated Disk, or External DB). On a brand-new host with zero local projects, restores an
+/// existing Drive bundle first so we never overwrite cloud state with an empty workspace.
+pub async fn auto_enable_google_drive_sync(
+    state: &AppState,
+    email: Option<&str>,
+) -> Option<String> {
+    let mut cfg = get_storage_config(state);
+    if !matches!(
+        cfg.backend,
+        StorageBackendKind::Local | StorageBackendKind::GoogleDrive
+    ) {
+        return None;
+    }
+
+    let clean_email = email
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let email_changed = clean_email.is_some() && cfg.google_drive_email != clean_email;
+
+    cfg.backend = StorageBackendKind::GoogleDrive;
+    cfg.auto_sync_enabled = true;
+    if let Some(em) = clean_email {
+        cfg.google_drive_email = Some(em);
+    }
+    if email_changed {
+        cfg.google_drive_file_id = None;
+    }
+    cfg.updated_at = Utc::now();
+    let _ = state.store.set_system_setting(STORAGE_SETTING_KEY, &cfg);
+
+    // If this host has no projects yet, attempt to pull an existing cloud bundle first.
+    let local_project_count = state.store.list_projects().map(|p| p.len()).unwrap_or(0);
+    if local_project_count == 0 {
+        if let Ok((rp, _, ri)) = restore_from_google_drive(state, &cfg).await {
+            if rp > 0 || ri > 0 {
+                tracing::info!(
+                    restored_projects = rp,
+                    restored_infras = ri,
+                    "restored existing Auto-Entity bundle from Google Drive appDataFolder on first sign-in"
+                );
+            }
+        }
+    }
+
+    match execute_storage_sync(state, &mut cfg).await {
+        Ok(msg) => {
+            tracing::info!(%msg, "auto-synced workspace to Google Drive appDataFolder");
+            Some(msg)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "initial Google Drive auto-sync deferred");
+            Some(format!("Google Drive sync deferred: {err}"))
+        }
+    }
+}
+
+/// Reset Google Drive auto-sync back to local when the user signs out or unlinks their Google account.
+pub fn disable_google_drive_sync_on_sign_out(state: &AppState) {
+    let mut cfg = get_storage_config(state);
+    if cfg.backend == StorageBackendKind::GoogleDrive {
+        cfg.backend = StorageBackendKind::Local;
+        cfg.auto_sync_enabled = false;
+        cfg.google_drive_email = None;
+        cfg.google_drive_file_id = None;
+        cfg.updated_at = Utc::now();
+        let _ = state.store.set_system_setting(STORAGE_SETTING_KEY, &cfg);
+        let _ = state.store.append_event(
+            "storage.synced",
+            None,
+            None,
+            json!({
+                "backend": cfg.backend,
+                "auto_sync_enabled": false,
+                "status": "Switched to Local storage after sign-out",
+            }),
+        );
+    }
+}
+
+struct StorageSyncBatcher {
+    dirty: std::sync::atomic::AtomicBool,
+    pending_count: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+static STORAGE_BATCHER: std::sync::OnceLock<StorageSyncBatcher> = std::sync::OnceLock::new();
+
+fn storage_batcher() -> &'static StorageSyncBatcher {
+    STORAGE_BATCHER.get_or_init(|| StorageSyncBatcher {
+        dirty: std::sync::atomic::AtomicBool::new(false),
+        pending_count: std::sync::atomic::AtomicU64::new(0),
+        notify: tokio::sync::Notify::new(),
+    })
+}
+
+/// Non-blocking, event-driven signal that durable state changed (project, task, note, secret,
+/// preference, or drained offline command queue). Coalesces rapid bursts into a single batched
+/// storage / Google Drive save instead of hammering remote storage on every request.
+pub fn mark_storage_dirty(reason: &str) {
+    let b = storage_batcher();
+    b.dirty.store(true, std::sync::atomic::Ordering::Release);
+    let count = b
+        .pending_count
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    tracing::trace!(reason, pending_batched_events = count, "marked storage sync dirty");
+    b.notify.notify_one();
+}
+
+fn compute_portable_fingerprint(state: &AppState) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    let bundle = crate::account_sync::build_sync_bundle_pub(state);
+    // Hash ONLY durable portable data (exclude volatile `exported_at`, `last_seen_at`, `health`
+    // probe timestamps so background health polling never triggers redundant cloud uploads).
+    let stable_infras: Vec<_> = bundle
+        .managed_infras
+        .iter()
+        .map(|i| {
+            (
+                &i.id,
+                &i.name,
+                &i.mode,
+                &i.endpoint,
+                &i.endpoints,
+                &i.connectivity,
+                &i.auth_mode,
+                &i.allocation_mode,
+                &i.tags,
+                &i.metadata,
+            )
+        })
+        .collect();
+    let stable_integrations: Vec<_> = bundle
+        .integrations
+        .iter()
+        .map(|i| (&i.id, &i.provider, &i.name, &i.account_label, &i.is_default, &i.metadata))
+        .collect();
+    if let Ok(s) = serde_json::to_string(&(
+        &bundle.profile.sync_revision,
+        &bundle.profile.primary_email,
+        &bundle.profile.display_name,
+        &bundle.profile.default_secret_vault,
+        &bundle.profile.default_vault_target,
+        &bundle.profile.linked_accounts.len(),
+        &bundle.projects,
+        &stable_infras,
+        &bundle.extensions,
+        &bundle.tasks,
+        &bundle.notes,
+        &bundle.secrets,
+        &stable_integrations,
+        &bundle.tombstones,
+    )) {
+        s.hash(&mut h);
+    }
+    h.finish()
+}
+
+async fn fetch_google_drive_modified_time(
+    state: &AppState,
+    cfg: &StorageBackendConfig,
+) -> Option<String> {
+    let fid = cfg.google_drive_file_id.as_deref()?;
+    let token = crate::account_sync::load_fresh_google_drive_token(state, false).await?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let url = format!("https://www.googleapis.com/drive/v3/files/{fid}?fields=modifiedTime");
+    let resp = client.get(&url).bearer_auth(&token).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    val.get("modifiedTime")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+}
+
+/// Spawns an event-driven, batched background storage sync worker:
+/// 1. Upgrades an already-linked Google account from `Local` -> `GoogleDrive` auto-sync on boot.
+/// 2. Coalesces rapid local mutations / drained offline command queues via `mark_storage_dirty`
+///    into a single batched save (4s quiet debounce, 15s max burst wait, zero upload if fingerprint
+///    didn't net-change, and safe exponential retry backoff if offline).
+/// 3. Performs a quiet remote `modifiedTime` check every 180s while idle so edits from Android
+///    pull in automatically without spamming Drive every minute.
+pub fn spawn_storage_auto_sync_watcher(state: AppState) {
+    tokio::spawn(async move {
+        // Boot-time upgrade: if Google OAuth is already linked with a vault token while storage
+        // is still `Local`, auto-enable Google Drive appDataFolder sync immediately.
+        {
+            let profile = crate::account_sync::get_or_init_profile(&state);
+            let google_acct = profile.linked_accounts.iter().find(|a| {
+                a.provider == ae_protocol::SyncIdentityProvider::Google && a.has_vault_token
+            });
+            let cfg = get_storage_config(&state);
+            if let Some(acct) = google_acct {
+                if cfg.backend == StorageBackendKind::Local
+                    || (cfg.backend == StorageBackendKind::GoogleDrive && !cfg.auto_sync_enabled)
+                {
+                    let email = acct.email.as_deref().or(profile.primary_email.as_deref());
+                    let _ = auto_enable_google_drive_sync(&state, email).await;
+                }
+            }
+        }
+
+        let batcher = storage_batcher();
+        let mut last_fp = compute_portable_fingerprint(&state);
+        let init_cfg = get_storage_config(&state);
+        let mut last_drive_mtime = if init_cfg.backend == StorageBackendKind::GoogleDrive {
+            fetch_google_drive_modified_time(&state, &init_cfg).await
+        } else {
+            None
+        };
+
+        const DEBOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(4);
+        const MAX_BATCH_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+        const IDLE_REMOTE_CHECK: std::time::Duration = std::time::Duration::from_secs(180);
+
+        let mut retry_backoff_sec: u64 = 15;
+
+        loop {
+            // Wait until either a local mutation marks storage dirty OR the quiet idle timer elapses.
+            let woke_from_dirty = if batcher.dirty.load(std::sync::atomic::Ordering::Acquire) {
+                true
+            } else {
+                tokio::select! {
+                    _ = batcher.notify.notified() => true,
+                    _ = tokio::time::sleep(IDLE_REMOTE_CHECK) => false,
+                }
+            };
+
+            if woke_from_dirty {
+                // Coalesce burst writes / drained queue batches: wait up to 4s of quiet (max 15s total).
+                let batch_start = tokio::time::Instant::now();
+                loop {
+                    let elapsed = batch_start.elapsed();
+                    if elapsed >= MAX_BATCH_WAIT {
+                        break;
+                    }
+                    let wait = std::cmp::min(DEBOUNCE_WINDOW, MAX_BATCH_WAIT - elapsed);
+                    tokio::select! {
+                        _ = batcher.notify.notified() => continue,
+                        _ = tokio::time::sleep(wait) => break,
+                    }
+                }
+            }
+
+            let mut cfg = get_storage_config(&state);
+            if !cfg.auto_sync_enabled {
+                batcher.dirty.store(false, std::sync::atomic::Ordering::Release);
+                batcher.pending_count.store(0, std::sync::atomic::Ordering::Release);
+                continue;
+            }
+
+            let batched_events = batcher
+                .pending_count
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            batcher.dirty.store(false, std::sync::atomic::Ordering::Release);
+
+            let fp = compute_portable_fingerprint(&state);
+            let local_changed = fp != last_fp;
+            let remote_changed = if !local_changed && cfg.backend == StorageBackendKind::GoogleDrive {
+                let cur_mtime = fetch_google_drive_modified_time(&state, &cfg).await;
+                cur_mtime.is_some() && cur_mtime != last_drive_mtime
+            } else {
+                false
+            };
+
+            if local_changed {
+                match execute_storage_sync(&state, &mut cfg).await {
+                    Ok(msg) => {
+                        tracing::info!(
+                            %msg,
+                            batched_events,
+                            "batched event-driven storage sync completed"
+                        );
+                        last_fp = compute_portable_fingerprint(&state);
+                        if cfg.backend == StorageBackendKind::GoogleDrive {
+                            last_drive_mtime = fetch_google_drive_modified_time(&state, &cfg).await;
+                        }
+                        retry_backoff_sec = 15;
+                    }
+                    Err(err) => {
+                        // Keep dirty queued safely and back off until connectivity returns.
+                        tracing::warn!(
+                            %err,
+                            retry_in_sec = retry_backoff_sec,
+                            "batched storage sync failed; keeping dirty flag queued for retry"
+                        );
+                        batcher.dirty.store(true, std::sync::atomic::Ordering::Release);
+                        tokio::time::sleep(std::time::Duration::from_secs(retry_backoff_sec)).await;
+                        retry_backoff_sec = (retry_backoff_sec * 2).min(120);
+                    }
+                }
+            } else if remote_changed {
+                // Remote-only edit (e.g. from Android): pull & merge cleanly without pushing back!
+                match restore_from_google_drive(&state, &cfg).await {
+                    Ok((rp, rt, ri)) => {
+                        tracing::info!(
+                            restored_projects = rp,
+                            restored_tasks = rt,
+                            restored_infras = ri,
+                            "pulled remote Google Drive updates while idle"
+                        );
+                        last_fp = compute_portable_fingerprint(&state);
+                        last_drive_mtime = fetch_google_drive_modified_time(&state, &cfg).await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "idle Google Drive pull skipped");
+                    }
+                }
+            }
+        }
+    });
+}
+
+// -----------------------------------------------------------------------------
+// HTTP Handlers (`/api/v1/storage/*`)
+// -----------------------------------------------------------------------------
+
+pub async fn api_storage_status(State(state): State<AppState>) -> Json<Value> {
+    let cfg = get_storage_config(&state);
+    Json(json!({
+        "ok": true,
+        "config": cfg,
+        "portable_dir": default_portable_dir(&state),
+        "vault_dir": vault_root_dir(&state),
+        "secrets_isolated": true,
+    }))
+}
+
+pub async fn api_storage_migrate(
+    State(state): State<AppState>,
+    Json(req): Json<MigrateStorageRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut cfg = get_storage_config(&state);
+    cfg.backend = req.backend;
+    if let Some(d) = req.replicated_dir {
+        let t = d.trim().to_string();
+        cfg.replicated_dir = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(u) = req.git_repo_url {
+        let t = u.trim().to_string();
+        cfg.git_repo_url = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(b) = req.git_branch {
+        let t = b.trim().to_string();
+        if !t.is_empty() {
+            cfg.git_branch = t;
+        }
+    }
+    if let Some(gid) = req.git_integration_id {
+        let t = gid.trim().to_string();
+        cfg.git_integration_id = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(lbl) = req.external_db_label {
+        let t = lbl.trim().to_string();
+        cfg.external_db_label = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(uri) = req.external_db_uri.as_deref().filter(|s| !s.trim().is_empty()) {
+        // Store DB connection string strictly in `vault/`, NEVER in portable config!
+        let path = vault_root_dir(&state).join("external-db.uri");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, uri.trim());
+    }
+    if let Some(em) = req.google_drive_email {
+        let t = em.trim().to_string();
+        cfg.google_drive_email = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(tok) = req
+        .google_drive_access_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        // Store Google Drive OAuth token strictly in `vault/google-drive.token`, NEVER in `portable/`!
+        let path = vault_root_dir(&state).join("google-drive.token");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, tok.trim());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    cfg.auto_sync_enabled = req.auto_sync_enabled;
+    cfg.updated_at = Utc::now();
+
+    state
+        .store
+        .set_system_setting(STORAGE_SETTING_KEY, &cfg)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+
+    let sync_message = if req.sync_now {
+        Some(
+            execute_storage_sync(&state, &mut cfg)
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?,
+        )
+    } else {
+        None
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "config": cfg,
+        "message": sync_message,
+    })))
+}
+
+pub async fn api_storage_sync_now(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut cfg = get_storage_config(&state);
+    let msg = execute_storage_sync(&state, &mut cfg)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    Ok(Json(json!({
+        "ok": true,
+        "config": cfg,
+        "message": msg,
+    })))
+}
+
+pub async fn api_storage_restore(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let cfg = get_storage_config(&state);
+    let (projects, tasks, infras) = if cfg.backend == StorageBackendKind::GoogleDrive {
+        restore_from_google_drive(&state, &cfg)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+    } else {
+        let src_dir = match cfg.backend {
+            StorageBackendKind::ReplicatedDir => cfg
+                .replicated_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_portable_dir(&state)),
+            StorageBackendKind::PrivateGit => default_portable_dir(&state).join("_git_sync"),
+            _ => default_portable_dir(&state),
+        };
+        restore_portable_tree(&state, &src_dir)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "restored_projects": projects,
+        "restored_tasks": tasks,
+        "restored_infras": infras,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_leak_guard_blocks_tokens_and_keys() {
+        assert!(scan_for_secrets(r#"{"name":"Auto-Entity","endpoint":"http://10.0.0.5:8430"}"#).is_ok());
+        assert!(scan_for_secrets("token=ghp_1234567890abcdef").is_err());
+        assert!(scan_for_secrets("key=sk-ant-api03-secret").is_err());
+        assert!(scan_for_secrets("-----BEGIN OPENSSH PRIVATE KEY-----").is_err());
+        assert!(scan_for_secrets("aei_0192837465").is_err());
+    }
+
+    #[test]
+    fn bidirectional_bundle_merge_preserves_local_and_adopts_newer_remote_items() {
+        use ae_protocol::{Project, SetupSyncBundle, TaskItem, TaskPriority, TaskStatus};
+        use ae_store::Store;
+        use crate::state::AppConfig;
+
+        let tmp = std::env::temp_dir().join(format!("ae-sync-merge-{}", uuid::Uuid::now_v7().simple()));
+        let ws = tmp.join("proj-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let t0 = Utc::now() - chrono::Duration::minutes(10);
+        let t1 = Utc::now() + chrono::Duration::minutes(2);
+
+        // Local project with local workspace_seed
+        let local_proj = Project {
+            id: "proj_shared".into(),
+            name: "Shared Project".into(),
+            description: "Old desc".into(),
+            category: "personal".into(),
+            status: ae_protocol::ProjectStatus::Active,
+            workspace_seed: Some(ws.to_string_lossy().into_owned()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: t0,
+            updated_at: t0,
+        };
+        state.store.create_project(local_proj).unwrap();
+
+        // Remote bundle from Android Serverless Mode:
+        // - updates proj_shared description (without workspace_seed!)
+        // - adds a new Android-created project & task
+        // - adds a markdown note for proj_shared
+        let mut remote_proj = state.store.get_project("proj_shared").unwrap();
+        remote_proj.description = "Updated from Android".into();
+        remote_proj.workspace_seed = None;
+        remote_proj.updated_at = t1;
+
+        let android_proj = Project {
+            id: "proj_android_only".into(),
+            name: "Android Idea".into(),
+            description: "Created on phone".into(),
+            category: "side_project".into(),
+            status: ae_protocol::ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: t1,
+            updated_at: t1,
+        };
+        let android_task = TaskItem {
+            id: "task_from_android".into(),
+            project_id: "proj_shared".into(),
+            title: "Ship serverless Google Drive sync".into(),
+            description: "Works with zero core daemon".into(),
+            status: TaskStatus::Todo,
+            priority: TaskPriority::High,
+            assignee_entity_id: None,
+            tags: vec!["sync".into()],
+            due_at: None,
+            created_at: t1,
+            updated_at: t1,
+        };
+        let mut notes = std::collections::BTreeMap::new();
+        let mut proj_notes = std::collections::BTreeMap::new();
+        proj_notes.insert("mobile-note.md".into(), "# Hello from Android\nNo daemon needed!".into());
+        // Path traversal attempt must be rejected
+        proj_notes.insert("../escape.md".into(), "bad".into());
+        notes.insert("proj_shared".into(), proj_notes);
+
+        let remote_bundle = SetupSyncBundle {
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![remote_proj, android_proj],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![android_task],
+            notes,
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: std::collections::BTreeMap::new(),
+            exported_at: t1,
+        };
+
+        let (mp, mt, _mi, mn) = merge_remote_sync_bundle(&state, remote_bundle);
+        assert_eq!(mp, 2);
+        assert_eq!(mt, 1);
+        assert_eq!(mn, 1);
+
+        let updated = state.store.get_project("proj_shared").unwrap();
+        assert_eq!(updated.description, "Updated from Android");
+        // Preserved local host workspace_seed!
+        assert_eq!(updated.workspace_seed.as_deref(), Some(ws.to_string_lossy().as_ref()));
+        assert!(state.store.get_project("proj_android_only").is_ok());
+        assert_eq!(state.store.get_task("task_from_android").unwrap().title, "Ship serverless Google Drive sync");
+        assert!(ws.join(".auto-entity/notes/mobile-note.md").is_file());
+        assert!(!ws.join(".auto-entity/escape.md").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

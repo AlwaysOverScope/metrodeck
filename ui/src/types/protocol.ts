@@ -1,0 +1,2162 @@
+// ============================================================================
+// 1:1 TypeScript wire mirrors of Rust `crates/ae-protocol/src/*.rs`
+// ============================================================================
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | unknown[]
+  | Record<string, unknown>;
+
+// ----------------------------------------------------------------------------
+// entity.rs
+// ----------------------------------------------------------------------------
+
+export type EntityKind =
+  | 'host'
+  | 'infra'
+  | 'ups'
+  | 'sandbox'
+  | 'agent'
+  | 'project'
+  | 'task'
+  | 'tool'
+  | 'person'
+  | 'device'
+  | { custom: string };
+
+export type EntityStatus =
+  | 'unknown'
+  | 'provisioning'
+  | 'active'
+  | 'idle'
+  | 'working'
+  | 'waiting_on_subagents'
+  | 'needs_input'
+  | 'degraded'
+  | 'stopped'
+  | 'error';
+
+export interface Entity {
+  id: string;
+  kind: EntityKind;
+  name: string;
+  status: EntityStatus;
+  parent_id?: string | null;
+  labels: Record<string, string>;
+  attributes: JsonValue;
+  granted_capabilities: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertEntityRequest {
+  id?: string | null;
+  kind: EntityKind;
+  name: string;
+  status?: EntityStatus;
+  parent_id?: string | null;
+  labels?: Record<string, string>;
+  attributes?: JsonValue;
+}
+
+export type AgentRuntime = 'agy' | 'claude' | 'codex' | { custom: string };
+
+export type SessionExecutionTarget = 'native' | 'windows' | 'wsl';
+
+export interface HostEnvironmentCapabilities {
+  daemon_os: string;
+  current_wsl_distro?: string | null;
+  windows_interop_available: boolean;
+  windows_shell?: string | null;
+  windows_clis: Record<string, string | null>;
+  wsl_available: boolean;
+  wsl_distros: string[];
+  supported_targets: SessionExecutionTarget[];
+}
+
+export type AgentGoalStatus = 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export interface AgentGoalState {
+  id: string;
+  objective: string;
+  criteria?: string | null;
+  status: AgentGoalStatus;
+  iteration: number;
+  max_iterations: number;
+  delay_secs: number;
+  started_at: string;
+  updated_at: string;
+  last_summary?: string | null;
+}
+
+export interface AgentBackgroundShell {
+  id: string;
+  pid: number;
+  command: string;
+  status: string;
+  tmux_window?: string | null;
+  output_preview?: string | null;
+}
+
+export interface AgentSubagentInfo {
+  id: string;
+  name: string;
+  kind: string;
+  status: string;
+  summary?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AgentBackgroundActivity {
+  agent_id: string;
+  shells: AgentBackgroundShell[];
+  subagents: AgentSubagentInfo[];
+  active_count: number;
+}
+
+export interface InteractivePromptInfo {
+  kind: string;
+  prompt_text: string;
+  options: string[];
+  tool_name?: string | null;
+}
+
+export interface AgentSessionSpec {
+  entity_id: string;
+  name?: string;
+  runtime: AgentRuntime;
+  role: string;
+  host_id: string;
+  sandbox_id: string;
+  lockai_session_id?: string | null;
+  conversation_id?: string | null;
+  project_id?: string | null;
+  integration_id?: string | null;
+  clawtree_session?: string | null;
+  infra_id?: string | null;
+  environment_id?: string | null;
+  execution_target?: SessionExecutionTarget;
+  execution_distro?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  yolo?: boolean;
+  permission_mode?: string | null;
+  active_goal?: AgentGoalState | null;
+  status: EntityStatus;
+  updated_at: string;
+}
+
+export interface SpawnAgentRequest {
+  name: string;
+  runtime: AgentRuntime;
+  role?: string;
+  host_id?: string | null;
+  sandbox_id?: string | null;
+  project_id?: string | null;
+  integration_id?: string | null;
+  infra_id?: string | null;
+  workspace_seed?: string | null;
+  initial_prompt?: string | null;
+  yolo?: boolean;
+  permission_mode?: string | null;
+  execution_target?: SessionExecutionTarget;
+  execution_distro?: string | null;
+  model?: string | null;
+  effort?: string | null;
+}
+
+export interface PromptAgentRequest {
+  prompt: string;
+  source?: string | null;
+  metadata?: Record<string, string>;
+}
+
+// ----------------------------------------------------------------------------
+// project.rs
+// ----------------------------------------------------------------------------
+
+export type ProjectStatus = 'active' | 'paused' | 'completed' | 'archived';
+
+export type ProjectResourceKind =
+  | 'github_repo'
+  | 'gitlab_repo'
+  | 'git_repo'
+  | 'lock_ai_host'
+  | 'lock_ai_sandbox'
+  | 'tool'
+  | 'url'
+  | { custom: string };
+
+export interface ProjectResource {
+  id: string;
+  kind: ProjectResourceKind;
+  label: string;
+  target: string;
+  metadata?: Record<string, string>;
+}
+
+export interface LinkProjectResourceRequest {
+  kind: ProjectResourceKind;
+  label: string;
+  target: string;
+  metadata?: Record<string, string>;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  status: ProjectStatus;
+  workspace_seed?: string | null;
+  default_host_id?: string | null;
+  default_infra_id?: string | null;
+  infra_bindings?: ProjectInfraBinding[];
+  allowed_capabilities: string[];
+  resources?: ProjectResource[];
+  metadata: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  description?: string;
+  category?: string;
+  workspace_seed?: string | null;
+  default_host_id?: string | null;
+  allowed_capabilities?: string[];
+  resources?: ProjectResource[];
+  metadata?: Record<string, string>;
+  git?: ProjectGitSetup | null;
+}
+
+export interface BreadcrumbItem {
+  name: string;
+  rel_path: string;
+}
+
+export interface DiscoveredRepo {
+  name: string;
+  rel_path: string;
+  abs_path: string;
+  is_worktree: boolean;
+  is_bare_container: boolean;
+  branch?: string | null;
+  remote_url?: string | null;
+}
+
+export interface FsEntry {
+  name: string;
+  rel_path: string;
+  kind: 'dir' | 'file' | 'symlink';
+  size_bytes?: number | null;
+  is_git_repo: boolean;
+  is_worktree: boolean;
+  git_branch?: string | null;
+  child_count?: number | null;
+  modified_at?: string | null;
+}
+
+export interface FilePreviewResponse {
+  name: string;
+  rel_path: string;
+  size_bytes: number;
+  is_binary: boolean;
+  truncated: boolean;
+  content: string;
+}
+
+export interface ProjectWorkspaceInfo {
+  project_id: string;
+  project_name: string;
+  is_local: boolean;
+  exists: boolean;
+  local_path?: string | null;
+  notes_dir?: string | null;
+  workspace_seed?: string | null;
+  current_subpath: string;
+  breadcrumbs: BreadcrumbItem[];
+  repos: DiscoveredRepo[];
+  entries: FsEntry[];
+  readme?: FilePreviewResponse | null;
+}
+
+export interface NoteTreeEntry {
+  name: string;
+  rel_path: string;
+  abs_path: string;
+  kind: 'folder' | 'file';
+  updated_at?: string | null;
+}
+
+export interface NotesTreeResponse {
+  project_id?: string | null;
+  root_dir: string;
+  entries: NoteTreeEntry[];
+}
+
+export interface NoteFileResponse {
+  rel_path: string;
+  abs_path: string;
+  root_dir: string;
+  content: string;
+  updated_at?: string | null;
+  version_count?: number;
+  latest_author_kind?: string | null;
+  latest_author_label?: string | null;
+}
+
+export interface NoteDiffLine {
+  kind: 'same' | 'add' | 'del';
+  old_line?: number | null;
+  new_line?: number | null;
+  text: string;
+}
+
+export interface NoteVersionItem {
+  version_id: string;
+  rel_path: string;
+  created_at: string;
+  author_kind: 'user' | 'session' | 'external' | 'restore' | 'checkpoint' | string;
+  author_label: string;
+  session_id?: string | null;
+  runtime?: string | null;
+  summary: string;
+  added_lines: number;
+  removed_lines: number;
+  diff_lines: NoteDiffLine[];
+}
+
+export interface NoteHistoryResponse {
+  rel_path: string;
+  versions: NoteVersionItem[];
+}
+
+export type TaskStatus =
+  | 'todo'
+  | 'queued'
+  | 'in_progress'
+  | 'waiting_approval'
+  | 'blocked'
+  | 'done'
+  | 'cancelled';
+
+export type TaskPriority = 'low' | 'normal' | 'high' | 'urgent';
+
+export interface TaskItem {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  assignee_entity_id?: string | null;
+  tags: string[];
+  due_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateTaskRequest {
+  project_id: string;
+  title: string;
+  description?: string;
+  priority?: TaskPriority;
+  assignee_entity_id?: string | null;
+  tags?: string[];
+  due_at?: string | null;
+}
+
+export interface UpdateTaskRequest {
+  title?: string;
+  description?: string;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  assignee_entity_id?: string | null;
+  tags?: string[];
+}
+
+// ----------------------------------------------------------------------------
+// infra.rs
+// ----------------------------------------------------------------------------
+
+export type InfraKind =
+  | 'homelab_host'
+  | 'proxmox_node'
+  | 'proxmox_vm'
+  | 'docker_host'
+  | 'digital_ocean_droplet'
+  | 'cloud_vm'
+  | 'ups'
+  | 'nas'
+  | 'network_device'
+  | 'sensor'
+  | { custom: string };
+
+export type HealthState = 'healthy' | 'warning' | 'critical' | 'offline' | 'unknown';
+
+export interface UpsTelemetry {
+  status: string; // "OL" | "OB" | "OB LB" | "CHRG"
+  battery_charge_pct?: number | null;
+  battery_runtime_sec?: number | null;
+  load_pct?: number | null;
+  input_voltage?: number | null;
+  output_watts?: number | null;
+}
+
+export interface ComputeTelemetry {
+  cpu_usage_pct?: number | null;
+  memory_used_mb?: number | null;
+  memory_total_mb?: number | null;
+  disk_used_gb?: number | null;
+  disk_total_gb?: number | null;
+  temperature_c?: number | null;
+  uptime_sec?: number | null;
+  active_vms?: number | null;
+}
+
+export interface InfraTelemetryIngest {
+  node_id: string;
+  name: string;
+  kind: InfraKind;
+  health?: HealthState | null;
+  compute?: ComputeTelemetry | null;
+  ups?: UpsTelemetry | null;
+  labels?: Record<string, string>;
+  extra?: JsonValue;
+}
+
+export interface InfraSnapshot {
+  node_id: string;
+  name: string;
+  kind: InfraKind;
+  health: HealthState;
+  compute?: ComputeTelemetry | null;
+  ups?: UpsTelemetry | null;
+  labels: Record<string, string>;
+  extra?: JsonValue;
+  alerts: string[];
+  observed_at: string;
+}
+
+export interface DashboardOverview {
+  server_time: string;
+  latest_seq: number;
+  infra_nodes: InfraSnapshot[];
+  pending_approvals: number;
+  active_agents: number;
+  active_projects: number;
+  open_tasks: number;
+  registered_tools: number;
+}
+
+// ----------------------------------------------------------------------------
+// policy.rs
+// ----------------------------------------------------------------------------
+
+export type PolicyEffect = 'deny' | 'require_approval' | 'allow';
+
+export interface PermissionRule {
+  id: string;
+  subject: string;
+  capability: string;
+  effect: PolicyEffect;
+  expires_at?: string | null;
+  reason: string;
+}
+
+export interface PolicyDecision {
+  effect: PolicyEffect;
+  matched_rule_id: string | null;
+  reason: string;
+}
+
+export type ApprovalKind =
+  | 'lock_ai_permission'
+  | 'lock_ai_feature_or_tool'
+  | 'tool_action_review'
+  | 'tool_permission_grant'
+  | 'code_review'
+  | 'user_question'
+  | 'suggestion'
+  | 'access_request'
+  | 'extension_install'
+  | { custom: string };
+
+export type ApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'denied'
+  | 'fulfilled'
+  | 'expired';
+
+export type CodeReviewAction = 'create_pr' | 'merge_and_push' | 'push_branch' | 'merge_local';
+
+export type ApprovalContinuation =
+  | {
+      type: 'invoke_tool';
+      tool_name: string;
+      args: JsonValue;
+    }
+  | {
+      type: 'approve_lock_ai_request';
+      host_id: string;
+      request_id: string;
+      ttl_seconds?: number | null;
+    }
+  | {
+      type: 'grant_permission';
+      subject: string;
+      capability: string;
+      ttl_seconds?: number | null;
+    }
+  | {
+      type: 'complete_code_review';
+      project_id: string;
+      repo_path: string;
+      branch: string;
+      base_branch: string;
+      action: CodeReviewAction | string;
+      title: string;
+      summary: string;
+    }
+  | {
+      type: 'answer_user_question';
+      agent_id: string;
+    }
+  | {
+      type: 'create_suggestion_pr';
+      project_id?: string | null;
+      repo_url?: string | null;
+      title: string;
+      body: string;
+      branch_name?: string | null;
+      file_path?: string | null;
+      patch_or_script?: string | null;
+    }
+  | {
+      type: 'grant_resource_access';
+      resource_kind: string;
+      target: string;
+      scope?: string | null;
+      runtime?: string | null;
+      ttl_seconds?: number | null;
+    }
+  | {
+      type: 'install_extension';
+      catalog_id?: string | null;
+      manifest_url?: string | null;
+      name?: string | null;
+    };
+
+export interface ToolAllowRule {
+  id: string;
+  scope: string;
+  runtime: string;
+  tool_pattern: string;
+  created_at: string;
+}
+
+export interface CodeReviewFileStat {
+  path: string;
+  status: string;
+  insertions: number;
+  deletions: number;
+}
+
+export interface CodeReviewCommitSummary {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
+export interface CodeReviewPreview {
+  kind: 'code_review';
+  project_id: string;
+  repo_path: string;
+  repo_name: string;
+  branch: string;
+  base_branch: string;
+  head_sha: string;
+  has_remote: boolean;
+  remote_url?: string | null;
+  action: CodeReviewAction | string;
+  session_id?: string | null;
+  session_name?: string | null;
+  commit_count: number;
+  commits: CodeReviewCommitSummary[];
+  files_changed: CodeReviewFileStat[];
+  total_insertions: number;
+  total_deletions: number;
+  diff_patch: string;
+  diff_truncated: boolean;
+  approval_url?: string | null;
+  review_url?: string | null;
+}
+
+export interface VsCodeStatusResponse {
+  ok: boolean;
+  desktop_available: boolean;
+  desktop_binary?: string | null;
+  web_available: boolean;
+  web_running: boolean;
+  web_ready?: boolean;
+  web_status_message?: string | null;
+  web_backend?: string | null;
+  web_url?: string | null;
+  folder_url?: string | null;
+  project_path?: string | null;
+  wsl_distro?: string | null;
+  vscode_uri?: string | null;
+}
+
+export interface SubmitCodeReviewRequest {
+  project_id?: string | null;
+  agent_id?: string | null;
+  agent_name?: string | null;
+  title?: string | null;
+  summary?: string | null;
+  branch_name?: string | null;
+  base_branch?: string | null;
+  commit_message?: string | null;
+  repo_subpath?: string | null;
+  action?: CodeReviewAction | string | null;
+}
+
+export interface ApprovalItem {
+  id: string;
+  kind: ApprovalKind;
+  title: string;
+  summary: string;
+  status: ApprovalStatus;
+  requester_entity_id?: string | null;
+  project_id?: string | null;
+  target?: string | null;
+  preview: Record<string, unknown> | JsonValue;
+  on_approve_action?: ApprovalContinuation | null;
+  decision_note?: string | null;
+  decided_by?: string | null;
+  execution_result?: JsonValue | null;
+  created_at: string;
+  updated_at: string;
+  expires_at?: string | null;
+}
+
+export interface DecideApprovalRequest {
+  approve: boolean;
+  note?: string | null;
+  decided_by?: string | null;
+  override_args?: JsonValue | null;
+}
+
+// ----------------------------------------------------------------------------
+// tools.rs
+// ----------------------------------------------------------------------------
+
+export type ToolTransport = 'http' | 'unix' | 'exec' | 'builtin';
+
+export interface DeclaredToolPermissions {
+  lockai_capabilities: string[];
+  required_domains: string[];
+  required_secrets: string[];
+  requires_operator_opt_in: boolean;
+}
+
+export interface ReviewWorkflowSpec {
+  follow_up_tool: string;
+  review_title: string;
+  notify_priority: string;
+}
+
+export interface ToolDefinition {
+  name: string;
+  provider_id: string;
+  category: string;
+  description: string;
+  args_hint: string;
+  transport: ToolTransport;
+  endpoint: string;
+  args: string[];
+  auth_token?: string | null;
+  timeout_ms: number;
+  default_effect: PolicyEffect;
+  expose_to_lockai: boolean;
+  declared_permissions: DeclaredToolPermissions;
+  review_workflow?: ReviewWorkflowSpec | null;
+  enabled: boolean;
+  metadata: Record<string, string>;
+  registered_at: string;
+}
+
+export interface ToolInvokeRequest {
+  tool_name: string;
+  requester_entity_id?: string | null;
+  project_id?: string | null;
+  args: JsonValue;
+  metadata?: Record<string, string>;
+}
+
+export interface ToolInvokeResponse {
+  ok: boolean;
+  result?: JsonValue | null;
+  error?: string | null;
+  approval_id?: string | null;
+  awaiting_review: boolean;
+}
+
+// ----------------------------------------------------------------------------
+// lockai.rs (HostSpec / HostRuntimeStatus)
+// ----------------------------------------------------------------------------
+
+export type HostProviderKind =
+  | 'local'
+  | 'docker'
+  | 'proxmox'
+  | 'ssh'
+  | 'digital_ocean'
+  | 'cloud_vm';
+
+export interface HostSpec {
+  id: string;
+  name: string;
+  provider: HostProviderKind;
+  lockai_endpoint: string;
+  default_driver: string;
+  multi_tenant_vm: boolean;
+  config: Record<string, unknown>;
+}
+
+export interface HostRuntimeStatus {
+  host_id: string;
+  provider: HostProviderKind;
+  running: boolean;
+  lockai_healthy: boolean;
+  endpoint: string;
+  detail?: string | null;
+  checked_at: string;
+}
+
+// ----------------------------------------------------------------------------
+// clawtree.rs
+// ----------------------------------------------------------------------------
+
+export type ClawtreeStatus =
+  | 'idle'
+  | 'working'
+  | 'needs_input'
+  | 'waiting_on_subagents';
+
+export interface ClawtreeSession {
+  name: string;
+  nickname?: string | null;
+  agent: string;
+  folder: string;
+  status: ClawtreeStatus;
+  entity_id?: string | null;
+  project_id?: string | null;
+}
+
+export interface ClawtreeSendRequest {
+  to: string;
+  message: string;
+  from?: string | null;
+}
+
+export interface ClawtreeSendResponse {
+  delivered: boolean;
+  target: string;
+  note: string;
+}
+
+// ----------------------------------------------------------------------------
+// sync.rs
+// ----------------------------------------------------------------------------
+
+export interface ServerEvent {
+  seq: number;
+  event_id: string;
+  event_type: string;
+  entity_id?: string | null;
+  project_id?: string | null;
+  payload: JsonValue;
+  created_at: string;
+}
+
+export type CommandAction =
+  | ({ type: 'upsert_entity' } & UpsertEntityRequest)
+  | ({ type: 'create_project' } & CreateProjectRequest)
+  | {
+      type: 'link_project_resource';
+      project_id: string;
+      resource: LinkProjectResourceRequest;
+    }
+  | {
+      type: 'unlink_project_resource';
+      project_id: string;
+      resource_id: string;
+    }
+  | ({ type: 'create_task' } & CreateTaskRequest)
+  | {
+      type: 'update_task';
+      task_id: string;
+      patch: UpdateTaskRequest;
+    }
+  | ({ type: 'spawn_agent' } & SpawnAgentRequest)
+  | {
+      type: 'prompt_agent';
+      agent_id: string;
+      request: PromptAgentRequest;
+    }
+  | {
+      type: 'decide_approval';
+      approval_id: string;
+      decision: DecideApprovalRequest;
+    }
+  | {
+      type: 'invoke_tool';
+      tool_name: string;
+      requester_entity_id?: string | null;
+      project_id?: string | null;
+      args: JsonValue;
+    }
+  | {
+      type: 'clawtree_send';
+      to: string;
+      message: string;
+    };
+
+export interface ClientCommand {
+  command_id: string;
+  client_id: string;
+  queued_at: string;
+  action: CommandAction;
+}
+
+export interface CommandAck {
+  command_id: string;
+  ok: boolean;
+  deduplicated: boolean;
+  result?: JsonValue | null;
+  error?: string | null;
+  event_seq?: number | null;
+  processed_at: string;
+}
+
+export interface SyncRequest {
+  client_id: string;
+  after_seq: number;
+  limit: number;
+  commands: ClientCommand[];
+}
+
+export interface SyncResponse {
+  server_time: string;
+  acks: CommandAck[];
+  events: ServerEvent[];
+  latest_seq: number;
+  has_more: boolean;
+}
+
+export interface NotificationRecord {
+  id: string;
+  channel: string;
+  title: string;
+  body: string;
+  priority: string;
+  approval_id?: string | null;
+  data: JsonValue;
+  delivered: boolean;
+  created_at: string;
+}
+
+// ----------------------------------------------------------------------------
+// Frontend Sync & UI Helper Types
+// ----------------------------------------------------------------------------
+
+export type SyncConnectionState =
+  | 'live_sse'
+  | 'syncing'
+  | 'reconnecting'
+  | 'ambiguous_retry'
+  | 'offline';
+
+export interface OutboxEntry {
+  command: ClientCommand;
+  status: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+  attempts: number;
+  lastAttemptAt?: string;
+  lastError?: string;
+  summary: string;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  service: string;
+  version: string;
+  latest_seq: number;
+  time: string;
+}
+
+// ----------------------------------------------------------------------------
+// integrations.rs
+// ----------------------------------------------------------------------------
+
+export type AiProviderKind =
+  | 'anthropic'
+  | 'gemini'
+  | 'openai'
+  | 'github'
+  | 'gitlab'
+  | { custom: string };
+
+export type IntegrationAuthMethod = 'cli_oauth' | 'api_key';
+
+export type IntegrationStatus =
+  | 'disconnected'
+  | 'logging_in'
+  | 'connected'
+  | 'expired'
+  | 'error';
+
+export type LoginFlowStatus =
+  | 'starting'
+  | 'awaiting_user'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface ProviderIntegration {
+  id: string;
+  name: string;
+  provider: AiProviderKind;
+  auth_method: IntegrationAuthMethod;
+  status: IntegrationStatus;
+  is_default: boolean;
+  account_label?: string | null;
+  credential_hint?: string | null;
+  cli_binary?: string | null;
+  default_model?: string | null;
+  isolate_from_host_user: boolean;
+  supported_runtimes: AgentRuntime[];
+  last_verified_at?: string | null;
+  last_error?: string | null;
+  metadata: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertProviderIntegrationRequest {
+  id?: string | null;
+  name: string;
+  provider: AiProviderKind;
+  auth_method?: IntegrationAuthMethod;
+  is_default?: boolean;
+  cli_binary?: string | null;
+  default_model?: string | null;
+  supported_runtimes?: AgentRuntime[];
+  metadata?: Record<string, string>;
+}
+
+export interface StartProviderLoginRequest {
+  mode?: string | null;
+  email?: string | null;
+  hostname?: string | null;
+  remote_client?: boolean;
+}
+
+export interface SetProviderCredentialsRequest {
+  secret?: string;
+  external_secret_ref?: string | null;
+  account_label?: string | null;
+  default_model?: string | null;
+  hostname?: string | null;
+  git_user_name?: string | null;
+  git_user_email?: string | null;
+}
+
+// ----------------------------------------------------------------------------
+// git.rs (GitHub / GitLab repositories & project git operations)
+// ----------------------------------------------------------------------------
+
+export type GitProviderKind = 'github' | 'gitlab' | 'generic';
+
+export interface GitRepoSummary {
+  provider: GitProviderKind;
+  full_name: string;
+  name: string;
+  owner: string;
+  clone_url: string;
+  ssh_url?: string | null;
+  html_url?: string | null;
+  default_branch?: string | null;
+  private: boolean;
+  description?: string | null;
+}
+
+export interface CreateRemoteRepoRequest {
+  name: string;
+  description?: string;
+  private?: boolean;
+  namespace?: string | null;
+  auto_init?: boolean;
+}
+
+export type ProjectGitMode = 'clone' | 'create_remote' | 'init_local';
+
+export interface ProjectGitSetup {
+  mode: ProjectGitMode;
+  integration_id?: string | null;
+  remote_url?: string | null;
+  additional_remote_urls?: string[];
+  repo_name?: string | null;
+  namespace?: string | null;
+  private?: boolean;
+  default_branch?: string | null;
+  local_path?: string | null;
+  create_readme?: boolean;
+  push_initial_commit?: boolean;
+}
+
+export interface ProjectRepoGitStatus {
+  resource_id?: string | null;
+  label: string;
+  is_primary?: boolean;
+  configured: boolean;
+  local_path?: string | null;
+  branch?: string | null;
+  remote_name?: string | null;
+  remote_url?: string | null;
+  provider?: GitProviderKind | null;
+  integration_id?: string | null;
+  ahead: number;
+  behind: number;
+  dirty: boolean;
+  changed_files: string[];
+  last_commit?: string | null;
+  error?: string | null;
+}
+
+export interface GitStatusResponse {
+  project_id: string;
+  configured: boolean;
+  local_path?: string | null;
+  branch?: string | null;
+  remote_name?: string | null;
+  remote_url?: string | null;
+  provider?: GitProviderKind | null;
+  integration_id?: string | null;
+  ahead: number;
+  behind: number;
+  dirty: boolean;
+  changed_files: string[];
+  last_commit?: string | null;
+  error?: string | null;
+  repos?: ProjectRepoGitStatus[];
+}
+
+export interface GitFetchRequest {
+  remote?: string | null;
+  prune?: boolean;
+  integration_id?: string | null;
+  resource_id?: string | null;
+}
+
+export interface GitPullRequest {
+  remote?: string | null;
+  branch?: string | null;
+  rebase?: boolean;
+  integration_id?: string | null;
+  resource_id?: string | null;
+}
+
+export interface GitPushRequest {
+  remote?: string | null;
+  branch?: string | null;
+  set_upstream?: boolean;
+  force_with_lease?: boolean;
+  integration_id?: string | null;
+  resource_id?: string | null;
+}
+
+export interface GitOperationResponse {
+  ok: boolean;
+  operation: string;
+  local_path: string;
+  branch?: string | null;
+  remote?: string | null;
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+}
+
+// ----------------------------------------------------------------------------
+// usage.rs (Session Limits for Subscriptions & Unified Segmented API Cost Bar)
+// ----------------------------------------------------------------------------
+
+export type BillingMode = 'subscription' | 'api_key';
+
+export interface UsageLimitWindow {
+  label: string;
+  window_minutes: number;
+  used_pct: number;
+  remaining_pct: number;
+  used_tokens: number;
+  limit_tokens?: number | null;
+  used_requests: number;
+  resets_at?: string | null;
+  source: string;
+}
+
+export interface IntegrationUsageSummary {
+  integration_id: string;
+  name: string;
+  provider: AiProviderKind;
+  account_label?: string | null;
+  status: IntegrationStatus;
+  billing_mode: BillingMode;
+  plan_label?: string | null;
+  session_window?: UsageLimitWindow | null;
+  weekly_window?: UsageLimitWindow | null;
+  windows?: UsageLimitWindow[];
+  period_spend_usd: number;
+  period_budget_usd?: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  request_count: number;
+  last_updated_at: string;
+}
+
+export interface ApiSpendSegment {
+  provider: AiProviderKind;
+  provider_key: string;
+  label: string;
+  color: string;
+  spend_usd: number;
+  share_of_spend_pct: number;
+  share_of_budget_pct: number;
+  input_tokens: number;
+  output_tokens: number;
+  request_count: number;
+  integration_ids: string[];
+}
+
+export interface ApiCostBarSummary {
+  period_label: string;
+  period_start: string;
+  total_spend_usd: number;
+  budget_usd: number;
+  remaining_budget_usd: number;
+  budget_used_pct: number;
+  segments: ApiSpendSegment[];
+}
+
+export interface UsageSummaryResponse {
+  generated_at: string;
+  subscriptions: IntegrationUsageSummary[];
+  api_integrations: IntegrationUsageSummary[];
+  api_cost_bar: ApiCostBarSummary;
+}
+
+export interface RecordUsageRequest {
+  integration_id: string;
+  agent_id?: string | null;
+  project_id?: string | null;
+  model?: string | null;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  cost_usd?: number | null;
+  source?: string | null;
+}
+
+export interface UpdateUsageConfigRequest {
+  monthly_api_budget_usd?: number | null;
+  integration_id?: string | null;
+  plan_label?: string | null;
+  session_window_hours?: number | null;
+  session_limit_tokens?: number | null;
+  weekly_limit_tokens?: number | null;
+  budget_usd?: number | null;
+  reported_session_used_pct?: number | null;
+  reported_session_resets_at?: string | null;
+  reported_weekly_used_pct?: number | null;
+  reported_weekly_resets_at?: string | null;
+  clear_reported_override?: boolean;
+}
+
+export interface ProviderLoginSession {
+  session_id: string;
+  integration_id: string;
+  provider: AiProviderKind;
+  status: LoginFlowStatus;
+  command: string[];
+  auth_url?: string | null;
+  user_code?: string | null;
+  output_lines: string[];
+  started_at: string;
+  finished_at?: string | null;
+  error?: string | null;
+}
+
+// ----------------------------------------------------------------------------
+// transcript.rs (Structured JSONL conversation transcript for live agents)
+// ----------------------------------------------------------------------------
+
+export interface AgentTranscriptToolCall {
+  name: string;
+  summary: string;
+  args?: JsonValue | null;
+}
+
+export interface AgentTranscriptMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'error' | 'system' | string;
+  text: string;
+  thinking?: string | null;
+  tool_calls?: AgentTranscriptToolCall[];
+  model?: string | null;
+  created_at?: string | null;
+}
+
+export interface AgentTranscriptResponse {
+  ok: boolean;
+  source: string;
+  conversation_id?: string | null;
+  messages: AgentTranscriptMessage[];
+  interactive_prompt?: InteractivePromptInfo | null;
+  active_goal?: AgentGoalState | null;
+  background?: AgentBackgroundActivity | null;
+}
+
+// ----------------------------------------------------------------------------
+// vm_terminal.rs (Project VMs & Persistent Interactive VM Terminals)
+// ----------------------------------------------------------------------------
+
+export type VmTerminalTransport =
+  | 'local_shell'
+  | 'ssh'
+  | 'docker_exec'
+  | 'proxmox_console'
+  | 'windows_host'
+  | 'wsl_distro';
+
+export type ProjectVmRelation =
+  | 'default_host'
+  | 'linked_resource'
+  | 'active_agent'
+  | 'local_workspace'
+  | 'registered_host';
+
+export type VmTerminalStatus = 'running' | 'exited';
+
+export interface ProjectVmTarget {
+  host_id: string;
+  name: string;
+  provider: HostProviderKind;
+  relation: ProjectVmRelation;
+  transport: VmTerminalTransport;
+  connect_hint: string;
+  ssh_target?: string | null;
+  lockai_endpoint?: string | null;
+  default_driver?: string | null;
+  sandbox_ids: string[];
+  agent_count: number;
+  active_terminals: number;
+  can_connect: boolean;
+  config_hint?: string | null;
+}
+
+export interface VmTerminalSession {
+  id: string;
+  label: string;
+  project_id?: string | null;
+  host_id: string;
+  host_name: string;
+  provider: HostProviderKind;
+  transport: VmTerminalTransport;
+  target_summary: string;
+  sandbox_id?: string | null;
+  cwd?: string | null;
+  status: VmTerminalStatus;
+  exit_code?: number | null;
+  cols: number;
+  rows: number;
+  created_at: string;
+}
+
+export interface CreateVmTerminalRequest {
+  project_id?: string | null;
+  host_id?: string | null;
+  sandbox_id?: string | null;
+  label?: string | null;
+  ssh_target?: string | null;
+  save_ssh_target?: boolean;
+  cwd?: string | null;
+  cols?: number;
+  rows?: number;
+}
+
+// ----------------------------------------------------------------------------
+// managed_infra.rs (auto-entity-infra, Local PC Host Mode, Multi-Infra, Storage)
+// ----------------------------------------------------------------------------
+
+export type ManagedInfraMode = 'host_node' | 'control_plane' | 'local_hosted';
+
+export type InfraAuthMode = 'disabled' | 'pairing_token' | 'oidc';
+
+export type SessionAllocationMode = 'shared_host' | 'vm_per_tenant' | 'vm_per_session';
+
+export type InfraEndpointKind = 'localhost' | 'lan' | 'tailscale' | 'public';
+
+export type InfraConnectivityMode = 'lan_only' | 'tailscale' | 'public_port';
+
+export interface InfraEndpointCandidate {
+  kind: InfraEndpointKind;
+  url: string;
+  priority: number;
+}
+
+export interface TailscaleSummary {
+  installed: boolean;
+  active: boolean;
+  dns_name?: string | null;
+  ip?: string | null;
+}
+
+export interface FirewallPortHelp {
+  port: string;
+  windows_powershell: string;
+  linux_ufw: string;
+  linux_firewalld: string;
+}
+
+export interface InfraOidcSettings {
+  issuer_url: string;
+  client_id: string;
+  audience?: string | null;
+  admin_groups: string[];
+  allowed_subjects?: string[];
+  allowed_emails?: string[];
+}
+
+export type InfraSetupState = 'installing' | 'ready' | 'failed';
+
+export interface ManagedInfraSpec {
+  id: string;
+  name: string;
+  mode: ManagedInfraMode;
+  endpoint: string;
+  endpoints?: InfraEndpointCandidate[];
+  connectivity?: InfraConnectivityMode;
+  auth_mode: InfraAuthMode;
+  oidc?: InfraOidcSettings | null;
+  allocation_mode: SessionAllocationMode;
+  drivers: string[];
+  has_credentials: boolean;
+  health: HealthState;
+  version?: string | null;
+  last_seen_at?: string | null;
+  setup_state?: InfraSetupState | null;
+  setup_error?: string | null;
+  setup_steps?: string[];
+  last_setup_at?: string | null;
+  strict_mode?: boolean;
+  ssh_target?: string | null;
+  ssh_port?: number | null;
+  ssh_secret_id?: string | null;
+  tags: string[];
+  metadata: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectInfraBinding {
+  infra_id: string;
+  label?: string | null;
+  workspace_path?: string | null;
+  allocation_mode?: SessionAllocationMode | null;
+  tags?: string[];
+}
+
+export interface LocalHostInfraConfig {
+  enabled: boolean;
+  auth_mode: InfraAuthMode;
+  bind_addr: string;
+  public_url?: string | null;
+  connectivity?: InfraConnectivityMode;
+  endpoints?: InfraEndpointCandidate[];
+  oidc?: InfraOidcSettings | null;
+  pairing_token_hint?: string | null;
+  monitoring_enabled: boolean;
+  ups_policy_enabled: boolean;
+  updated_at: string;
+}
+
+export interface LocalInfraStatusResponse {
+  ok?: boolean;
+  config: LocalHostInfraConfig;
+  detected_urls: string[];
+  endpoints?: InfraEndpointCandidate[];
+  tailscale?: TailscaleSummary;
+  firewall_help?: FirewallPortHelp;
+  account_oidc_available?: boolean;
+  pairing_url?: string | null;
+  pairing_token?: string | null;
+  active_sessions?: number;
+}
+
+export interface UpdateLocalInfraRequest {
+  enabled?: boolean;
+  auth_mode?: InfraAuthMode;
+  use_account_oidc?: boolean;
+  connectivity?: InfraConnectivityMode;
+  bind_addr?: string;
+  public_url?: string;
+  oidc?: InfraOidcSettings | null;
+  rotate_token?: boolean;
+  monitoring_enabled?: boolean;
+  ups_policy_enabled?: boolean;
+}
+
+export type StorageBackendKind =
+  | 'local'
+  | 'replicated_dir'
+  | 'private_git'
+  | 'google_drive'
+  | 'external_db';
+
+export interface StorageBackendConfig {
+  backend: StorageBackendKind;
+  replicated_dir?: string | null;
+  git_repo_url?: string | null;
+  git_branch: string;
+  git_integration_id?: string | null;
+  external_db_label?: string | null;
+  google_drive_file_id?: string | null;
+  google_drive_email?: string | null;
+  auto_sync_enabled: boolean;
+  last_sync_at?: string | null;
+  last_sync_status?: string | null;
+  last_exported_files: number;
+  updated_at: string;
+}
+
+export interface StorageStatusResponse {
+  ok?: boolean;
+  config: StorageBackendConfig;
+  portable_dir: string;
+  vault_dir: string;
+  secrets_isolated: boolean;
+}
+
+export interface ConnectInfraRequest {
+  name: string;
+  endpoint: string;
+  endpoints?: InfraEndpointCandidate[];
+  connectivity?: InfraConnectivityMode;
+  mode?: ManagedInfraMode;
+  auth_mode?: InfraAuthMode;
+  use_account_oidc?: boolean;
+  auth_token?: string | null;
+  oidc?: InfraOidcSettings | null;
+  allocation_mode?: SessionAllocationMode;
+  tags?: string[];
+}
+
+export interface InstallInfraSshRequest {
+  name: string;
+  ssh_target: string;
+  ssh_port?: number;
+  ssh_auth_mode?: 'auto' | 'ssh_key' | 'password';
+  ssh_secret_id?: string | null;
+  ssh_key_path?: string | null;
+  ssh_private_key?: string | null;
+  ssh_key_name?: string | null;
+  ssh_key_passphrase?: string | null;
+  ssh_password?: string | null;
+  save_ssh_key_to_vault?: boolean;
+  ssh_key_vault_source?: SecretSource | null;
+  ssh_key_vault_target?: string | null;
+  ssh_external_ref?: string | null;
+  bootstrap_ssh_key?: boolean;
+  mode?: ManagedInfraMode;
+  auth_mode?: InfraAuthMode;
+  use_account_oidc?: boolean;
+  oidc?: InfraOidcSettings | null;
+  infra_port?: number;
+  connectivity?: InfraConnectivityMode;
+  connectivity_methods?: Array<'tailscale' | 'lan' | 'public_port'>;
+  preferred_connectivity?: 'tailscale' | 'lan' | 'public_port' | null;
+  tailscale_endpoint?: string | null;
+  lan_endpoint?: string | null;
+  enable_tailscale?: boolean;
+  tailscale_auto_install?: boolean;
+  tailscale_advertise_subnet?: boolean;
+  tailscale_auth_key?: string | null;
+  sudo_password?: string | null;
+  open_firewall_port?: boolean;
+  public_url?: string | null;
+  allocation_mode?: SessionAllocationMode;
+  enable_ups?: boolean;
+  tags?: string[];
+}
+
+export interface InstallInfraProviderRequest {
+  name: string;
+  provider: 'proxmox' | 'docker' | 'digitalocean' | 'cloud_vm' | string;
+  mode?: ManagedInfraMode;
+  auth_mode?: InfraAuthMode;
+  use_account_oidc?: boolean;
+  oidc?: InfraOidcSettings | null;
+  connectivity?: InfraConnectivityMode;
+  enable_tailscale?: boolean;
+  tailscale_auto_install?: boolean;
+  tailscale_advertise_subnet?: boolean;
+  tailscale_auth_key?: string | null;
+  sudo_password?: string | null;
+  open_firewall_port?: boolean;
+  public_url?: string | null;
+  allocation_mode?: SessionAllocationMode;
+  endpoint?: string | null;
+  region?: string | null;
+  template_or_image?: string | null;
+  api_token?: string | null;
+  tags?: string[];
+}
+
+export interface UpdateProjectInfrasRequest {
+  default_infra_id?: string | null;
+  infra_bindings: ProjectInfraBinding[];
+}
+
+export interface MigrateStorageRequest {
+  backend: StorageBackendKind;
+  replicated_dir?: string | null;
+  git_repo_url?: string | null;
+  git_branch?: string | null;
+  git_integration_id?: string | null;
+  external_db_label?: string | null;
+  external_db_uri?: string | null;
+  google_drive_access_token?: string | null;
+  google_drive_email?: string | null;
+  auto_sync_enabled: boolean;
+  sync_now?: boolean;
+}
+
+export interface SetupTailscaleRequest {
+  advertise_lan_subnet?: boolean;
+  custom_routes?: string | null;
+  auth_key?: string | null;
+  sudo_password?: string | null;
+  ssh_password?: string | null;
+  enable_ssh?: boolean;
+  install_windows_client?: boolean;
+}
+
+export interface SetupTailscaleResponse {
+  ok: boolean;
+  installed: boolean;
+  active: boolean;
+  ip?: string | null;
+  dns_name?: string | null;
+  auth_url?: string | null;
+  advertised_subnet?: string | null;
+  needs_sudo_password: boolean;
+  admin_console_url: string;
+  output: string;
+  infra?: ManagedInfraSpec | null;
+}
+
+// ----------------------------------------------------------------------------
+// extensions.rs (Core & Custom Extensions, MCP, Vault Secrets, Visual Policy)
+// ----------------------------------------------------------------------------
+
+export type ExtensionKind = 'core' | 'custom';
+
+export type ExtensionRuntime = 'builtin' | 'script' | 'http' | 'mcp_stdio' | 'mcp_http';
+
+export type ExtensionPermissionMode = 'off' | 'ask_approval' | 'auto_allow';
+
+export type ExtensionScope = 'all_projects' | 'selected_projects';
+
+export interface ExtensionSecretField {
+  key: string;
+  label: string;
+  required: boolean;
+  description: string;
+  is_set: boolean;
+}
+
+export interface ExtensionConfigField {
+  key: string;
+  label: string;
+  field_type: 'text' | 'url' | 'number' | 'boolean' | 'select' | string;
+  required: boolean;
+  description: string;
+  default_value?: JsonValue | null;
+  options: string[];
+}
+
+export interface ExtensionActionSpec {
+  name: string;
+  description: string;
+  args_hint: string;
+  default_effect?: PolicyEffect | null;
+  expose_to_lockai: boolean;
+  review_workflow?: ReviewWorkflowSpec | null;
+}
+
+export interface ExtensionPackage {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  kind: ExtensionKind;
+  runtime: ExtensionRuntime;
+  extends_core: string[];
+  source_url?: string | null;
+  endpoint: string;
+  args: string[];
+  target_infra_id?: string | null;
+  enabled: boolean;
+  permission_mode: ExtensionPermissionMode;
+  scope: ExtensionScope;
+  project_ids: string[];
+  config_schema: ExtensionConfigField[];
+  config_values: Record<string, JsonValue>;
+  secret_fields: ExtensionSecretField[];
+  actions: ExtensionActionSpec[];
+  required_domains: string[];
+  health: HealthState;
+  health_detail?: string | null;
+  tags: string[];
+  installed_at: string;
+  updated_at: string;
+}
+
+export interface ExtensionCatalogItem {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  kind: ExtensionKind;
+  runtime: ExtensionRuntime;
+  extends_core: string[];
+  default_permission_mode: ExtensionPermissionMode;
+  actions: ExtensionActionSpec[];
+  config_schema: ExtensionConfigField[];
+  secret_fields: ExtensionSecretField[];
+  tags: string[];
+  installed: boolean;
+}
+
+export interface InstallExtensionRequest {
+  catalog_id?: string | null;
+  manifest_url?: string | null;
+  id?: string | null;
+  name?: string | null;
+  version?: string | null;
+  description?: string | null;
+  runtime?: ExtensionRuntime | null;
+  extends_core?: string[];
+  endpoint?: string | null;
+  args?: string[];
+  target_infra_id?: string | null;
+  enabled?: boolean | null;
+  permission_mode?: ExtensionPermissionMode | null;
+  scope?: ExtensionScope | null;
+  project_ids?: string[];
+  config_schema?: ExtensionConfigField[];
+  config_values?: Record<string, JsonValue>;
+  secret_fields?: ExtensionSecretField[];
+  secrets?: Record<string, string>;
+  actions?: ExtensionActionSpec[];
+  required_domains?: string[];
+  tags?: string[];
+}
+
+export interface UpdateExtensionRequest {
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  permission_mode?: ExtensionPermissionMode;
+  scope?: ExtensionScope;
+  project_ids?: string[];
+  target_infra_id?: string;
+  extends_core?: string[];
+  endpoint?: string;
+  args?: string[];
+  config_values?: Record<string, JsonValue>;
+  actions?: ExtensionActionSpec[];
+  secrets?: Record<string, string>;
+}
+
+export interface TestExtensionActionRequest {
+  action_name: string;
+  args?: JsonValue;
+  project_id?: string | null;
+  direct_operator_test?: boolean;
+}
+
+// ----------------------------------------------------------------------------
+// account_sync.rs (Setup Sync Profile, Linked Accounts, Desktop <-> Android Sync)
+// ----------------------------------------------------------------------------
+
+export type SyncStorageMode =
+  | 'local_only'
+  | 'account_sync'
+  | 'google_drive'
+  | 'private_git'
+  | 'replicated_dir';
+
+export type SyncIdentityProvider = 'google' | 'github' | 'gitlab' | 'oidc' | 'local';
+
+export interface LinkedIdentityAccount {
+  id: string;
+  provider: SyncIdentityProvider;
+  email?: string | null;
+  display_name: string;
+  avatar_url?: string | null;
+  subject: string;
+  is_primary: boolean;
+  integration_id?: string | null;
+  has_vault_token: boolean;
+  linked_at: string;
+}
+
+export interface SyncedDeviceRecord {
+  client_id: string;
+  device_name: string;
+  platform: string;
+  last_sync_at: string;
+}
+
+export interface SyncedClientPreferences {
+  project_tab_order: string[];
+  active_project_id?: string | null;
+  theme?: string | null;
+  spawn_yolo_mode: boolean;
+  pinned_project_tabs: boolean;
+  extra: Record<string, JsonValue>;
+}
+
+export interface SetupSyncProfile {
+  profile_id: string;
+  onboarding_completed: boolean;
+  storage_mode: SyncStorageMode;
+  display_name: string;
+  primary_email?: string | null;
+  cloud_sync_endpoint?: string | null;
+  auto_sync_android: boolean;
+  linked_accounts: LinkedIdentityAccount[];
+  devices: SyncedDeviceRecord[];
+  preferences: SyncedClientPreferences;
+  default_secret_vault?: string | null;
+  default_vault_target?: string | null;
+  collab_ready: boolean;
+  sync_revision: number;
+  last_synced_at?: string | null;
+  updated_at: string;
+}
+
+export interface LinkableIntegrationHint {
+  integration_id: string;
+  provider: 'google' | 'github' | 'gitlab';
+  name: string;
+  account_label?: string | null;
+  status: string;
+}
+
+export interface VaultAuditSummary {
+  total_connected: number;
+  in_default_vault: number;
+  in_other_vault: number;
+  in_local_disk: number;
+  oauth_cli: number;
+  local_project_secrets: number;
+  migratable_count: number;
+  split_brained: boolean;
+}
+
+export interface DefaultSecretVaultResponse {
+  ok: boolean;
+  default_secret_vault: string;
+  explicit_default_vault?: string | null;
+  default_vault_target?: string | null;
+  bitwarden_connected: boolean;
+  bitwarden_mode?: string;
+  external_clis?: ExternalSecretClis;
+  summary: VaultAuditSummary;
+}
+
+export interface MigrateVaultSecretsResponse {
+  ok: boolean;
+  target_vault: string;
+  migrated_integrations: Array<{
+    id: string;
+    name: string;
+    provider: string;
+    external_secret_ref: string;
+  }>;
+  migrated_project_secrets: Array<{
+    id: string;
+    name: string;
+    external_ref: string;
+  }>;
+  already_in_vault: string[];
+  skipped_oauth: string[];
+  errors: Array<{ id: string; name: string; error: string }>;
+  summary: VaultAuditSummary;
+}
+
+export interface AccountProfileResponse {
+  ok?: boolean;
+  profile: SetupSyncProfile;
+  oauth_configured: {
+    google: boolean;
+    github: boolean;
+    gitlab: boolean;
+    oidc: boolean;
+  };
+  oauth_client_ids?: {
+    google?: string | null;
+    github?: string | null;
+    gitlab?: string | null;
+    oidc?: string | null;
+    oidc_issuer_url?: string | null;
+  };
+  oauth_redirect_uri?: string;
+  linkable_integrations: LinkableIntegrationHint[];
+  android_sync_uri: string;
+}
+
+export interface LinkAccountRequest {
+  provider: SyncIdentityProvider;
+  email?: string | null;
+  display_name?: string | null;
+  subject?: string | null;
+  avatar_url?: string | null;
+  integration_id?: string | null;
+  access_token?: string | null;
+  oidc_issuer_url?: string | null;
+  make_primary?: boolean;
+}
+
+export interface CompleteOnboardingRequest {
+  storage_mode: SyncStorageMode;
+  display_name?: string | null;
+  cloud_sync_endpoint?: string | null;
+  auto_sync_android?: boolean;
+  initial_account?: LinkAccountRequest | null;
+}
+
+export interface StartOAuthLinkRequest {
+  provider: SyncIdentityProvider;
+  client_id?: string | null;
+  client_secret?: string | null;
+  oidc_issuer_url?: string | null;
+  redirect_base_url?: string | null;
+  mobile_redirect_uri?: string | null;
+  save_client_config?: boolean;
+  open_host_browser?: boolean;
+}
+
+export interface SaveOAuthClientConfigRequest {
+  provider: SyncIdentityProvider;
+  client_id: string;
+  client_secret?: string | null;
+  oidc_issuer_url?: string | null;
+}
+
+export interface SetupSyncBundle {
+  profile: SetupSyncProfile;
+  projects: Project[];
+  managed_infras: ManagedInfraSpec[];
+  extensions: ExtensionPackage[];
+  tasks?: TaskItem[];
+  notes?: Record<string, Record<string, string>>;
+  project_secrets?: ProjectSecretSpec[];
+  secrets?: ProjectSecretSpec[];
+  tombstones?: Record<string, string>;
+  exported_at: string;
+}
+
+export interface PushSetupSyncRequest {
+  client_id: string;
+  device_name?: string | null;
+  platform?: string | null;
+  base_revision?: number | null;
+  preferences?: SyncedClientPreferences | null;
+}
+
+// ----------------------------------------------------------------------------
+// secrets.rs (Project & Cross-Project Secrets, External Managers, E2EE Vault)
+// ----------------------------------------------------------------------------
+
+export type SecretKind = 'ssh_key' | 'api_token' | 'env_var' | 'certificate' | 'generic';
+
+export type SecretSource =
+  | 'local_vault'
+  | 'one_password'
+  | 'bitwarden'
+  | 'hashicorp_vault'
+  | 'infisical'
+  | 'host_env';
+
+export type SecretInjectionMode = 'host_broker_only' | 'ssh_agent_forward' | 'scoped_agent_env';
+
+export interface ProjectSecretSpec {
+  id: string;
+  name: string;
+  description: string;
+  kind: SecretKind;
+  source: SecretSource;
+  external_ref?: string | null;
+  injection_mode: SecretInjectionMode;
+  env_var_name?: string | null;
+  owner_project_id?: string | null;
+  shared_with_projects: string[];
+  target_infra_id?: string | null;
+  ssh_host_hint?: string | null;
+  require_approval: boolean;
+  is_set: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExternalSecretClis {
+  one_password: boolean;
+  bitwarden: boolean;
+  bitwarden_bw?: boolean;
+  bitwarden_bws?: boolean;
+  hashicorp_vault: boolean;
+  infisical: boolean;
+}
+
+export interface BitwardenStatusResponse {
+  ok: boolean;
+  mode: 'vault' | 'secrets_manager';
+  server_url: string;
+  email?: string | null;
+  bw_installed: boolean;
+  bws_installed: boolean;
+  has_api_key: boolean;
+  has_session: boolean;
+  has_bws_token: boolean;
+  bws_secret_count?: number | null;
+  cli_status: string;
+  unlocked: boolean;
+  connected: boolean;
+  detail?: string | null;
+  updated_at?: string | null;
+  native_sdk?: boolean;
+}
+
+export interface ConfigureBitwardenRequest {
+  mode?: 'vault' | 'secrets_manager';
+  server_url?: string | null;
+  email?: string | null;
+  client_id?: string | null;
+  client_secret?: string | null;
+  session_key?: string | null;
+  bws_access_token?: string | null;
+}
+
+export interface UnlockBitwardenRequest {
+  master_password?: string | null;
+  session_key?: string | null;
+  totp_code?: string | null;
+}
+
+export interface CreateProjectSecretRequest {
+  name: string;
+  description?: string;
+  kind?: SecretKind;
+  source?: SecretSource;
+  external_ref?: string | null;
+  value?: string | null;
+  injection_mode?: SecretInjectionMode;
+  env_var_name?: string | null;
+  owner_project_id?: string | null;
+  shared_with_projects?: string[];
+  target_infra_id?: string | null;
+  ssh_host_hint?: string | null;
+  require_approval?: boolean;
+}
+
+export interface UpdateProjectSecretRequest {
+  name?: string;
+  description?: string;
+  kind?: SecretKind;
+  source?: SecretSource;
+  external_ref?: string;
+  value?: string;
+  injection_mode?: SecretInjectionMode;
+  env_var_name?: string;
+  shared_with_projects?: string[];
+  target_infra_id?: string;
+  ssh_host_hint?: string;
+  require_approval?: boolean;
+}
+
+export interface PushExternalSecretRequest {
+  name: string;
+  description?: string;
+  kind?: SecretKind;
+  source: SecretSource;
+  value: string;
+  external_target?: string | null;
+  injection_mode?: SecretInjectionMode;
+  env_var_name?: string | null;
+  owner_project_id?: string | null;
+  target_infra_id?: string | null;
+  ssh_host_hint?: string | null;
+}
+
+// ----------------------------------------------------------------------------
+// updater.rs (Unified Versioning, Release Channels, Self-Update & Rollback)
+// ----------------------------------------------------------------------------
+
+export type UpdateChannel = 'stable' | 'beta' | 'nightly' | 'git';
+
+export interface RepoVersionSnapshot {
+  path: string;
+  branch: string;
+  head_sha: string;
+  dirty: boolean;
+  remote_url?: string | null;
+  latest_tag?: string | null;
+  ahead_count: number;
+  behind_count: number;
+  package_version?: string | null;
+}
+
+export interface BuildVersionInfo {
+  service: string;
+  version: string;
+  git_sha: string;
+  git_full_sha: string;
+  git_branch: string;
+  git_dirty: boolean;
+  build_time: string;
+  target_triple: string;
+  build_profile: string;
+  protocol_version: number;
+  started_at: string;
+  uptime_secs: number;
+  executable_path?: string | null;
+  binary_drift_detected: boolean;
+  source_repo?: RepoVersionSnapshot | null;
+  dashboard_repo?: RepoVersionSnapshot | null;
+  changelog_excerpt?: string | null;
+}
+
+export interface IncomingCommit {
+  sha: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
+export interface UpdateConfig {
+  channel: UpdateChannel | string;
+  auto_check: boolean;
+  auto_apply: boolean;
+  release_repo: string;
+  dashboard_repo: string;
+  custom_manifest_url?: string | null;
+  source_repo_dir?: string | null;
+  dashboard_repo_dir?: string | null;
+}
+
+export interface UpdateCheckResult {
+  checked_at: string;
+  channel: string;
+  source: string;
+  current_version: string;
+  available_version?: string | null;
+  update_available: boolean;
+  restart_required: boolean;
+  release_url?: string | null;
+  release_notes?: string | null;
+  published_at?: string | null;
+  asset_url?: string | null;
+  asset_name?: string | null;
+  asset_sha256?: string | null;
+  incoming_commits: IncomingCommit[];
+  status_message: string;
+}
+
+export interface UpdateJobState {
+  state:
+    | 'idle'
+    | 'checking'
+    | 'downloading'
+    | 'pulling'
+    | 'building'
+    | 'installing'
+    | 'completed'
+    | 'failed'
+    | string;
+  strategy?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  message?: string | null;
+  error?: string | null;
+  logs: string[];
+  restart_required: boolean;
+}
+
+export interface RollbackBackupInfo {
+  path: string;
+  version_label: string;
+  modified_at?: string | null;
+}
+
+export interface SystemUpdateStatusResponse {
+  ok: boolean;
+  version_info: BuildVersionInfo;
+  config: UpdateConfig;
+  last_check?: UpdateCheckResult | null;
+  check?: UpdateCheckResult | null;
+  job: UpdateJobState;
+  rollback_backups: RollbackBackupInfo[];
+}
+
+export interface UpdateConfigPatch {
+  channel?: UpdateChannel | string;
+  auto_check?: boolean;
+  auto_apply?: boolean;
+  release_repo?: string;
+  dashboard_repo?: string;
+  custom_manifest_url?: string;
+}
+
+export interface ApplyUpdateRequest {
+  strategy?: 'auto' | 'git' | 'release';
+  rebuild_dashboard?: boolean;
+  auto_restart?: boolean;
+}
+
+// Helpers for Rust externally-tagged Custom(String) enums
+export function formatKind(
+  kind:
+    | EntityKind
+    | InfraKind
+    | ApprovalKind
+    | AgentRuntime
+    | ProjectResourceKind
+    | AiProviderKind
+): string {
+  if (typeof kind === 'string') return kind;
+  return kind.custom;
+}

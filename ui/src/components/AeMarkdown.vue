@@ -1,0 +1,783 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+
+const props = defineProps<{
+  text: string;
+}>();
+
+const rootEl = ref<HTMLElement | null>(null);
+const isAndroid = isAndroidNativeApp();
+
+function updateTableOverflowFlags() {
+  const el = rootEl.value;
+  if (!el) return;
+  const blocks = el.querySelectorAll<HTMLElement>('.md-table-block');
+  for (const block of blocks) {
+    if (block.classList.contains('md-table-block--fit')) {
+      block.classList.add('md-table-block--overflowing');
+      continue;
+    }
+    const wrap = block.querySelector<HTMLElement>('.md-table-wrap');
+    if (!wrap) continue;
+    const overflows = wrap.scrollWidth > wrap.clientWidth + 4;
+    block.classList.toggle('md-table-block--overflowing', overflows);
+  }
+}
+
+let resizeObs: ResizeObserver | null = null;
+onMounted(() => {
+  void nextTick(updateTableOverflowFlags);
+  if (typeof ResizeObserver !== 'undefined' && rootEl.value) {
+    resizeObs = new ResizeObserver(() => updateTableOverflowFlags());
+    resizeObs.observe(rootEl.value);
+  }
+  window.addEventListener('resize', updateTableOverflowFlags);
+});
+
+onUnmounted(() => {
+  resizeObs?.disconnect();
+  resizeObs = null;
+  window.removeEventListener('resize', updateTableOverflowFlags);
+});
+
+function handleMarkdownClick(ev: MouseEvent) {
+  const target = ev.target as HTMLElement | null;
+  const fitBtn = target?.closest?.('button.md-table-fit-btn') as HTMLButtonElement | null;
+  if (fitBtn) {
+    ev.preventDefault();
+    const block = fitBtn.closest('.md-table-block');
+    if (block) {
+      const nextFit = !block.classList.contains('md-table-block--fit');
+      block.classList.toggle('md-table-block--fit', nextFit);
+      fitBtn.textContent = nextFit ? 'Scroll view' : 'Fit screen';
+      fitBtn.setAttribute('aria-pressed', String(nextFit));
+      if (isAndroid) triggerHaptic('tick');
+      if (!nextFit) {
+        void nextTick(updateTableOverflowFlags);
+      }
+    }
+    return;
+  }
+
+  const anchor = target?.closest?.('a.md-link') as HTMLAnchorElement | null;
+  if (!anchor) return;
+  const href = anchor.getAttribute('href')?.trim();
+  if (!href || !/^https?:\/\//i.test(href)) return;
+  if (isAndroid) {
+    ev.preventDefault();
+    openAuthBrowser(href);
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function applyEmphasis(s: string): string {
+  let out = s;
+  // Bold
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  // Strikethrough
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  // Italic
+  out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  return out;
+}
+
+function renderInline(line: string): string {
+  const codeSpans: string[] = [];
+  // Extract inline code spans BEFORE formatting regexes so `*`, `~`, URLs, or `[...]` inside code stay intact.
+  let out = escapeHtml(line).replace(/`([^`]+)`/g, (_m, code: string) => {
+    const idx = codeSpans.push(`<code class="md-inline-code">${code}</code>`) - 1;
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Markdown links [label](https://...)
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+    (_m, label: string, href: string) =>
+      `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer">${applyEmphasis(label)}</a>`
+  );
+
+  // Protect existing <a ...>...</a> tags before autolinking bare URLs
+  const protectedLinks: string[] = [];
+  out = out.replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, (tag) => {
+    const idx = protectedLinks.push(tag) - 1;
+    return `\u0000LINK${idx}\u0000`;
+  });
+
+  // Autolink bare http(s):// URLs while trimming trailing punctuation & escaped angle/quote entities
+  out = out.replace(/https?:\/\/[^\s<>"'`)\]]+/g, (rawMatch) => {
+    let url = rawMatch;
+    let trailing = '';
+    while (url.length > 0) {
+      const entityMatch = url.match(/(&quot;|&lt;|&gt;)$/);
+      if (entityMatch) {
+        trailing = entityMatch[1] + trailing;
+        url = url.slice(0, -entityMatch[1].length);
+        continue;
+      }
+      const lastCh = url[url.length - 1];
+      if (/[.,;:!?)]/.test(lastCh)) {
+        if (lastCh === ')') {
+          const opens = (url.match(/\(/g) || []).length;
+          const closes = (url.match(/\)/g) || []).length;
+          if (opens >= closes) break;
+        }
+        trailing = lastCh + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    if (!/^https?:\/\/\S/i.test(url)) return rawMatch;
+    const idx =
+      protectedLinks.push(
+        `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`
+      ) - 1;
+    return `\u0000LINK${idx}\u0000${trailing}`;
+  });
+
+  out = applyEmphasis(out);
+
+  // Restore protected links, then protected inline code spans
+  out = out.replace(/\u0000LINK(\d+)\u0000/g, (_m, i: string) => protectedLinks[Number(i)] ?? '');
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i: string) => codeSpans[Number(i)] ?? '');
+  return out;
+}
+
+const BOX_DRAWING_RE = /[┌┐└┘├┤┬┴┼─│═║╔╗╚╝╠╣╦╩╬▲▼◄►╭╮╰╯━┃┏┓┗┛┣┫┳┻╋]/;
+const BOX_DRAWING_GLOBAL_RE = /[┌┐└┘├┤┬┴┼─│═║╔╗╚╝╠╣╦╩╬▲▼◄►╭╮╰╯━┃┏┓┗┛┣┫┳┻╋]/g;
+const ASCII_BORDER_RE = /\+[-=]{2,}\+/;
+const ASCII_PIPE_BOX_RE = /^\s*\|.*\|\s*$/;
+const ASCII_ARROW_RE = /(?:-->|<--|==>|<=+|--->|<---)/;
+const ASCII_STEM_RE = /^\s*(?:[|\\/^v]|\/\s*\\|\\\s*\/)\s*$/;
+const ASCII_VERTICAL_TAIL_RE = /[│|v^▼▲\\\/]\s*$/;
+
+function isAsciiDiagramLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (/^```/.test(trimmed)) return false;
+  if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return false;
+  if (BOX_DRAWING_RE.test(line)) return true;
+  if (ASCII_BORDER_RE.test(line)) return true;
+  if (ASCII_PIPE_BOX_RE.test(line)) return true;
+  if (ASCII_STEM_RE.test(line)) return true;
+  if (
+    ASCII_ARROW_RE.test(line) &&
+    (/^\s{2,}/.test(line) || /[+[\]|]/.test(line) || /^(?:-->|<--|==>|<==)/.test(trimmed))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isSingleLineStrongAscii(line: string): boolean {
+  const boxMatches = line.match(BOX_DRAWING_GLOBAL_RE);
+  if (boxMatches && boxMatches.length >= 2) return true;
+  if (ASCII_BORDER_RE.test(line)) return true;
+  return false;
+}
+
+function splitTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  const cells: string[] = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+  const cells = splitTableCells(trimmed);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+const renderedHtml = computed(() => {
+  const src = (props.text || '').replace(/\r\n/g, '\n');
+  if (!src.trim()) return '';
+
+  const lines = src.split('\n');
+  const html: string[] = [];
+  let inCode = false;
+  let codeLang = '';
+  let codeBuf: string[] = [];
+  let inUl = false;
+  let inOl = false;
+  let inOlLiOpen = false;
+  let inOlNestedUl = false;
+  let olExpectedNum = 1;
+  let paraBuf: string[] = [];
+
+  const flushPara = () => {
+    if (paraBuf.length === 0) return;
+    html.push(`<p class="md-p">${paraBuf.map(renderInline).join('<br />')}</p>`);
+    paraBuf = [];
+  };
+
+  const closeUl = () => {
+    if (inUl) {
+      html.push('</ul>');
+      inUl = false;
+    }
+  };
+
+  const closeOl = () => {
+    if (inOlNestedUl) {
+      html.push('</ul>');
+      inOlNestedUl = false;
+    }
+    if (inOlLiOpen) {
+      html.push('</li>');
+      inOlLiOpen = false;
+    }
+    if (inOl) {
+      html.push('</ol>');
+      inOl = false;
+      olExpectedNum = 1;
+    }
+  };
+
+  const closeLists = () => {
+    closeUl();
+    closeOl();
+  };
+
+  const isTableStartAt = (idx: number): boolean => {
+    if (idx >= lines.length - 1) return false;
+    const t = lines[idx].trim();
+    return t.includes('|') && isTableSeparator(lines[idx + 1]);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = inCode ? line.match(/^\s*```\s*$/) : line.match(/^\s*```(\w*)\s*$/);
+    if (fence) {
+      if (!inCode) {
+        flushPara();
+        closeLists();
+        inCode = true;
+        codeLang = fence[1] || '';
+        codeBuf = [];
+      } else {
+        const langBadge = codeLang
+          ? `<div class="md-code-lang">${escapeHtml(codeLang)}</div>`
+          : '';
+        html.push(
+          `<div class="md-code-wrap">${langBadge}<pre class="md-pre"><code>${escapeHtml(
+            codeBuf.join('\n')
+          )}</code></pre></div>`
+        );
+        inCode = false;
+        codeLang = '';
+        codeBuf = [];
+      }
+      continue;
+    }
+
+    if (inCode) {
+      codeBuf.push(line);
+      continue;
+    }
+
+    // Outside fenced code blocks, detect unfenced ASCII diagrams/graphs BEFORE line.trim()
+    // so leading spaces and box-drawing alignment are preserved verbatim.
+    if (!isTableStartAt(i) && isAsciiDiagramLine(line)) {
+      const asciiLines: string[] = [line];
+      let j = i + 1;
+      while (j < lines.length) {
+        const candidate = lines[j];
+        if (!candidate.trim()) break;
+        if (/^\s*```/.test(candidate)) break;
+        if (isTableStartAt(j)) break;
+        if (isAsciiDiagramLine(candidate)) {
+          asciiLines.push(candidate);
+          j++;
+          continue;
+        }
+        const prev = asciiLines[asciiLines.length - 1];
+        if (
+          /^\s+\[[^\]]+\]/.test(candidate) &&
+          (ASCII_STEM_RE.test(prev) || ASCII_VERTICAL_TAIL_RE.test(prev))
+        ) {
+          asciiLines.push(candidate);
+          j++;
+          continue;
+        }
+        break;
+      }
+      if (
+        asciiLines.length >= 2 ||
+        (asciiLines.length === 1 && isSingleLineStrongAscii(asciiLines[0]))
+      ) {
+        flushPara();
+        closeLists();
+        html.push(
+          `<div class="md-code-wrap md-ascii-wrap"><pre class="md-pre md-pre--ascii"><code>${escapeHtml(
+            asciiLines.join('\n')
+          )}</code></pre></div>`
+        );
+        i = j - 1;
+        continue;
+      }
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushPara();
+      closeUl();
+      if (inOl) {
+        // Keep active <ol> open across a single blank line when the next line continues the list
+        const nextLine = i + 1 < lines.length ? lines[i + 1] : '';
+        const nextTrimmed = nextLine.trim();
+        const continuesOl =
+          nextTrimmed.length > 0 &&
+          (/^\d+\.\s+/.test(nextTrimmed) ||
+            (/^(?: {2,}|\t)\S/.test(nextLine) && !/^\s*```/.test(nextLine)));
+        if (!continuesOl) {
+          closeOl();
+        }
+      }
+      continue;
+    }
+
+    // GFM Markdown Table: header row + separator row (`|---|---|`) + body rows
+    if (isTableStartAt(i)) {
+      flushPara();
+      closeLists();
+      const headers = splitTableCells(trimmed);
+      i += 2; // skip header & separator
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && !lines[i].trim().startsWith('```')) {
+        rows.push(splitTableCells(lines[i]));
+        i++;
+      }
+      i--; // outer loop will increment
+
+      const thead = `<thead><tr>${headers
+        .map((h) => `<th>${renderInline(h)}</th>`)
+        .join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows
+        .map(
+          (r) =>
+            `<tr>${headers
+              .map((_, idx) => `<td>${renderInline(r[idx] ?? '')}</td>`)
+              .join('')}</tr>`
+        )
+        .join('')}</tbody>`;
+      const tableBar =
+        '<div class="md-table-bar"><button type="button" class="md-table-fit-btn" aria-pressed="false">Fit screen</button></div>';
+      html.push(
+        `<div class="md-table-block">${tableBar}<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div></div>`
+      );
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushPara();
+      closeLists();
+      html.push('<hr class="md-hr" />');
+      continue;
+    }
+
+    const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      flushPara();
+      closeLists();
+      const level = heading[1].length;
+      html.push(`<div class="md-h md-h${level}">${renderInline(heading[2])}</div>`);
+      continue;
+    }
+
+    // Indented nested bullets inside an active <ol> item
+    if (inOl && inOlLiOpen) {
+      const nestedUl = line.match(/^(?: {2,}|\t)[-*•]\s+(.+)$/);
+      if (nestedUl) {
+        flushPara();
+        if (!inOlNestedUl) {
+          html.push('<ul class="md-list md-list--nested">');
+          inOlNestedUl = true;
+        }
+        html.push(`<li>${renderInline(nestedUl[1])}</li>`);
+        continue;
+      }
+    }
+
+    const ol = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (ol) {
+      flushPara();
+      closeUl();
+      const num = parseInt(ol[1], 10);
+      if (!inOl) {
+        const startAttr = Number.isFinite(num) && num !== 1 ? ` start="${num}"` : '';
+        html.push(`<ol class="md-list md-list--ol"${startAttr}>`);
+        inOl = true;
+        olExpectedNum = Number.isFinite(num) ? num : 1;
+      } else {
+        if (inOlNestedUl) {
+          html.push('</ul>');
+          inOlNestedUl = false;
+        }
+        if (inOlLiOpen) {
+          html.push('</li>');
+          inOlLiOpen = false;
+        }
+      }
+      if (Number.isFinite(num) && num !== 1 && num !== olExpectedNum) {
+        html.push(`<li value="${num}">${renderInline(ol[2])}`);
+        olExpectedNum = num + 1;
+      } else {
+        html.push(`<li>${renderInline(ol[2])}`);
+        olExpectedNum += 1;
+      }
+      inOlLiOpen = true;
+      continue;
+    }
+
+    const ul = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (ul) {
+      flushPara();
+      closeOl();
+      if (!inUl) {
+        html.push('<ul class="md-list">');
+        inUl = true;
+      }
+      html.push(`<li>${renderInline(ul[1])}</li>`);
+      continue;
+    }
+
+    if (trimmed.startsWith('> ')) {
+      flushPara();
+      closeLists();
+      html.push(`<blockquote class="md-quote">${renderInline(trimmed.slice(2))}</blockquote>`);
+      continue;
+    }
+
+    // Indented continuation line inside an active <ol> item
+    if (inOl && inOlLiOpen && /^(?: {2,}|\t)\S/.test(line)) {
+      flushPara();
+      if (inOlNestedUl) {
+        html.push('</ul>');
+        inOlNestedUl = false;
+      }
+      html.push(`<div class="md-li-cont">${renderInline(trimmed)}</div>`);
+      continue;
+    }
+
+    closeLists();
+    paraBuf.push(trimmed);
+  }
+
+  if (inCode && codeBuf.length > 0) {
+    html.push(`<div class="md-code-wrap"><pre class="md-pre"><code>${escapeHtml(codeBuf.join('\n'))}</code></pre></div>`);
+  }
+  flushPara();
+  closeLists();
+
+  return html.join('');
+});
+
+watch(renderedHtml, () => {
+  void nextTick(updateTableOverflowFlags);
+});
+</script>
+
+<template>
+  <!-- eslint-disable-next-line vue/no-v-html -->
+  <div
+    ref="rootEl"
+    class="ae-md"
+    :class="{ 'ae-md--android': isAndroid }"
+    @click="handleMarkdownClick"
+    v-html="renderedHtml"
+  />
+</template>
+
+<style scoped>
+.ae-md {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 1.68;
+  color: var(--ae-text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ae-md :deep(.md-p) {
+  margin: 0 0 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ae-md :deep(.md-p:last-child) {
+  margin-bottom: 0;
+}
+
+.ae-md :deep(.md-h) {
+  font-weight: 600;
+  margin: 12px 0 6px;
+  color: var(--ae-text-primary);
+}
+
+.ae-md :deep(.md-h1) { font-size: 15.5px; }
+.ae-md :deep(.md-h2) { font-size: 14.5px; }
+.ae-md :deep(.md-h3) { font-size: 13.5px; }
+
+.ae-md :deep(.md-list) {
+  margin: 4px 0 10px;
+  padding-left: 22px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ae-md :deep(.md-list > li + li) {
+  margin-top: 4px;
+}
+
+.ae-md :deep(.md-list--ol) {
+  list-style-type: decimal;
+}
+
+.ae-md :deep(.md-list--nested) {
+  margin: 4px 0 2px;
+  padding-left: 18px;
+  list-style-type: disc;
+}
+
+.ae-md :deep(.md-li-cont) {
+  margin-top: 4px;
+}
+
+.ae-md :deep(.md-list:last-child) {
+  margin-bottom: 0;
+}
+
+.ae-md :deep(.md-inline-code) {
+  font-family: var(--ae-font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ae-md :deep(.md-code-wrap) {
+  margin: 8px 0;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  overflow: hidden;
+}
+
+.ae-md :deep(.md-code-lang) {
+  padding: 4px 10px;
+  font-family: var(--ae-font-mono);
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+}
+
+.ae-md :deep(.md-pre) {
+  margin: 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  white-space: pre;
+  overflow-x: auto;
+  word-break: normal;
+  overflow-wrap: normal;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  font-family: var(--ae-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ae-md :deep(.md-pre--ascii) {
+  line-height: 1.3;
+  font-size: 11.5px;
+}
+
+.ae-md :deep(.md-quote) {
+  margin: 6px 0;
+  padding: 4px 12px;
+  border-left: 2px solid var(--ae-border-strong);
+  color: var(--ae-text-secondary);
+}
+
+.ae-md :deep(.md-link) {
+  color: var(--ae-accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
+.ae-md :deep(.md-hr) {
+  border: none;
+  border-top: 1px solid var(--ae-border-subtle);
+  margin: 12px 0;
+}
+
+.ae-md :deep(.md-table-block) {
+  margin: 10px 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ae-md :deep(.md-table-bar) {
+  display: none;
+  justify-content: flex-end;
+  margin-bottom: 5px;
+}
+
+.ae-md--android :deep(.md-table-block--overflowing .md-table-bar),
+.ae-md--android :deep(.md-table-block--fit .md-table-bar) {
+  display: flex;
+}
+
+@media (max-width: 820px) {
+  .ae-md :deep(.md-table-block--overflowing .md-table-bar),
+  .ae-md :deep(.md-table-block--fit .md-table-bar) {
+    display: flex;
+  }
+}
+
+.ae-md :deep(.md-table-fit-btn) {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.ae-md :deep(.md-table-fit-btn[aria-pressed='true']) {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.ae-md :deep(.md-table-wrap) {
+  margin: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+}
+
+.ae-md :deep(.md-table-block--fit .md-table-wrap) {
+  overflow-x: hidden;
+}
+
+.ae-md :deep(.md-table-block--fit .md-table) {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  font-size: 11px;
+  line-height: 1.38;
+}
+
+.ae-md :deep(.md-table-block--fit .md-table th),
+.ae-md :deep(.md-table-block--fit .md-table td) {
+  padding: 5px 6px;
+  min-width: 0;
+  max-width: none;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ae-md :deep(.md-table-block--fit .md-table .md-inline-code) {
+  font-size: 10.5px;
+  padding: 0 3px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ae-md :deep(.md-table) {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ae-md :deep(.md-table th),
+.ae-md :deep(.md-table td) {
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.ae-md :deep(.md-table th) {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ae-text-muted);
+  background: var(--ae-bg-elevated);
+  white-space: nowrap;
+}
+
+.ae-md :deep(.md-table td) {
+  min-width: 72px;
+  max-width: 280px;
+}
+
+.ae-md :deep(.md-table .md-inline-code) {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.ae-md :deep(.md-table tbody tr:last-child td) {
+  border-bottom: none;
+}
+
+.ae-md :deep(.md-table tbody tr:hover td) {
+  background: var(--ae-bg-hover);
+}
+</style>

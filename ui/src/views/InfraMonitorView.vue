@@ -1,0 +1,6206 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import {
+  formatKind,
+  type HostProviderKind,
+  type HostSpec,
+  type InfraAuthMode,
+  type InfraConnectivityMode,
+  type InfraSnapshot,
+  type ManagedInfraMode,
+  type ManagedInfraSpec,
+  type SecretSource,
+  type SessionAllocationMode,
+  type SetupTailscaleResponse,
+} from '@/types/protocol';
+import AeStatusBadge from '@/components/AeStatusBadge.vue';
+import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
+import AeAllocationModePicker, {
+  describeAllocationMode,
+} from '@/components/AeAllocationModePicker.vue';
+import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+
+const app = useAppStore();
+const settings = useSettingsStore();
+const router = useRouter();
+const isAndroid = isAndroidNativeApp();
+
+function stationApiBase(): string {
+  return (settings.serverUrl || 'http://127.0.0.1:8420').replace(/\/+$/, '');
+}
+
+function stationAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (settings.authToken?.trim()) {
+    headers.Authorization = `Bearer ${settings.authToken.trim()}`;
+  }
+  return headers;
+}
+
+// Persistent Setup State / Strict Mode / Unopened PC Station helpers (safe optional access)
+function getStationSetupState(inf: ManagedInfraSpec): 'installing' | 'failed' | 'ready' | null {
+  const raw = String((inf as any).setup_state ?? inf.metadata?.setup_state ?? '')
+    .trim()
+    .toLowerCase();
+  if (raw === 'installing' || raw === 'failed' || raw === 'ready') return raw;
+  return null;
+}
+
+function getStationSetupError(inf: ManagedInfraSpec): string | null {
+  const err = (inf as any).setup_error ?? inf.metadata?.setup_error ?? null;
+  return typeof err === 'string' && err.trim() ? err.trim() : null;
+}
+
+function getStationSetupSteps(inf: ManagedInfraSpec): string[] {
+  const raw = (inf as any).setup_steps;
+  if (Array.isArray(raw)) {
+    return raw.map((s) => (typeof s === 'string' ? s : JSON.stringify(s))).filter(Boolean);
+  }
+  if (typeof inf.metadata?.setup_steps === 'string' && inf.metadata.setup_steps.trim()) {
+    return inf.metadata.setup_steps
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function getStationStrictMode(inf: ManagedInfraSpec): boolean {
+  const raw = (inf as any).strict_mode;
+  if (typeof raw === 'boolean') return raw;
+  return inf.metadata?.strict_mode === 'true';
+}
+
+function isUnopenedPcStation(inf: ManagedInfraSpec): boolean {
+  const st = getStationSetupState(inf);
+  if (st === 'installing' || st === 'failed') return false;
+  if (inf.mode === 'local_hosted' && inf.health !== 'healthy') return true;
+  if (inf.health === 'offline') return true;
+  return false;
+}
+
+// Add Station Modal Mode: Simple Setup (default) vs Detailed Setup
+const addStationMode = ref<'simple' | 'detailed'>('simple');
+const simpleForm = reactive({
+  name: '',
+  method: 'ssh' as 'ssh' | 'manual',
+  ssh_target: '',
+  ssh_secret_id: '',
+  manual_endpoint: '',
+  usage_style: 'solo_shared' as 'solo_shared' | 'isolated_vms',
+  network: 'tailscale' as 'tailscale' | 'open_port',
+  public_url: '',
+});
+
+const simpleManualInstallCmd = computed(() => {
+  const hostName = simpleForm.name.trim() || 'my-station';
+  const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
+  const netFlag = simpleForm.network === 'tailscale' ? '--connectivity tailscale' : '--connectivity public-port';
+  return `curl -fsSL https://get.auto-entity.dev/station.sh | sh -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
+});
+
+// Host This Station Step 2: Workspace & Local VM Paths
+const LOCAL_PATHS_STORAGE_KEY = 'ae.station.local_paths';
+function loadStoredLocalPaths(): { workspace: string; vm: string } {
+  try {
+    const raw = localStorage.getItem(LOCAL_PATHS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { workspace?: string; vm?: string };
+      return { workspace: parsed.workspace || '', vm: parsed.vm || '' };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { workspace: '', vm: '' };
+}
+const initialLocalPaths = loadStoredLocalPaths();
+const localWorkspacePath = ref(initialLocalPaths.workspace);
+const localVmStoragePath = ref(initialLocalPaths.vm);
+const savingLocalPaths = ref(false);
+const localPathsSavedAt = ref<string | null>(null);
+
+watch(
+  () => app.localInfra?.config,
+  (cfg) => {
+    if (!cfg) return;
+    const ws = (cfg as any).workspace_base_path ?? (cfg as any).default_workspace_path;
+    const vm = (cfg as any).local_vm_storage_path ?? (cfg as any).docker_vm_storage_path;
+    if (typeof ws === 'string' && ws && !localWorkspacePath.value) localWorkspacePath.value = ws;
+    if (typeof vm === 'string' && vm && !localVmStoragePath.value) localVmStoragePath.value = vm;
+  },
+  { immediate: true }
+);
+
+const isLocalOnlyDataStore = computed(
+  () =>
+    app.accountProfile?.storage_mode === 'local_only' ||
+    (app.localInfra !== null && !app.localInfra.account_oidc_available)
+);
+
+async function saveLocalStationPaths() {
+  savingLocalPaths.value = true;
+  try {
+    try {
+      localStorage.setItem(
+        LOCAL_PATHS_STORAGE_KEY,
+        JSON.stringify({
+          workspace: localWorkspacePath.value.trim(),
+          vm: localVmStoragePath.value.trim(),
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+    await app.updateLocalInfra({
+      workspace_base_path: localWorkspacePath.value.trim() || null,
+      local_vm_storage_path: localVmStoragePath.value.trim() || null,
+    } as any);
+    localPathsSavedAt.value = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch (err) {
+    app.addToast('danger', 'Failed to save Station paths', String(err));
+  } finally {
+    savingLocalPaths.value = false;
+  }
+}
+
+// Station Details Drawer: In-place Edit, Retry Install, Strict Mode & Audit Log
+const editStationOpen = ref(false);
+const savingStationPatch = ref(false);
+const retryingStationInstall = ref(false);
+const retryInstallMessage = ref<string | null>(null);
+const togglingStrictMode = ref(false);
+const editStationForm = reactive({
+  name: '',
+  ssh_target: '',
+  ssh_secret_id: '',
+  connectivity: 'tailscale' as InfraConnectivityMode,
+  strict_mode: false,
+});
+
+interface StationAuditEntry {
+  id?: string;
+  timestamp: string;
+  action: string;
+  actor: string;
+  outcome: string;
+  detail?: string;
+}
+
+const auditLogOpen = ref(false);
+const loadingAuditLog = ref(false);
+const auditLogError = ref<string | null>(null);
+const auditLogEntries = ref<StationAuditEntry[]>([]);
+
+function syncEditStationForm(inf: ManagedInfraSpec) {
+  editStationForm.name = inf.name;
+  editStationForm.ssh_target = (inf as any).ssh_target ?? inf.metadata?.ssh_target ?? '';
+  editStationForm.ssh_secret_id = (inf as any).ssh_secret_id ?? inf.metadata?.ssh_secret_id ?? '';
+  editStationForm.connectivity = inf.connectivity ?? 'tailscale';
+  editStationForm.strict_mode = getStationStrictMode(inf);
+}
+
+async function saveStationPatch() {
+  if (!inspectingInfra.value || savingStationPatch.value) return;
+  savingStationPatch.value = true;
+  try {
+    const id = inspectingInfra.value.id;
+    const resp = await fetch(`${stationApiBase()}/api/v1/infras/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: stationAuthHeaders(),
+      body: JSON.stringify({
+        name: editStationForm.name.trim() || inspectingInfra.value.name,
+        ssh_target: editStationForm.ssh_target.trim() || null,
+        ssh_secret_id: editStationForm.ssh_secret_id || null,
+        connectivity: editStationForm.connectivity,
+        strict_mode: editStationForm.strict_mode,
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(txt || `HTTP ${resp.status}`);
+    }
+    await app.refreshAll(true);
+    retryInstallMessage.value = 'Station settings saved.';
+  } catch (err) {
+    app.addToast('danger', 'Failed to update Station settings', String(err));
+  } finally {
+    savingStationPatch.value = false;
+  }
+}
+
+async function toggleStationStrictMode() {
+  if (!inspectingInfra.value || togglingStrictMode.value) return;
+  togglingStrictMode.value = true;
+  const nextVal = !getStationStrictMode(inspectingInfra.value);
+  try {
+    const id = inspectingInfra.value.id;
+    const resp = await fetch(`${stationApiBase()}/api/v1/infras/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: stationAuthHeaders(),
+      body: JSON.stringify({ strict_mode: nextVal }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(txt || `HTTP ${resp.status}`);
+    }
+    editStationForm.strict_mode = nextVal;
+    await app.refreshAll(true);
+  } catch (err) {
+    app.addToast('danger', 'Failed to toggle Strict Mode', String(err));
+  } finally {
+    togglingStrictMode.value = false;
+  }
+}
+
+async function retryStationInstall() {
+  if (!inspectingInfra.value || retryingStationInstall.value) return;
+  retryingStationInstall.value = true;
+  retryInstallMessage.value = null;
+  try {
+    const id = inspectingInfra.value.id;
+    const resp = await fetch(`${stationApiBase()}/api/v1/infras/${encodeURIComponent(id)}/retry-install`, {
+      method: 'POST',
+      headers: stationAuthHeaders(),
+      body: JSON.stringify({
+        ssh_target: editStationForm.ssh_target.trim() || undefined,
+        ssh_secret_id: editStationForm.ssh_secret_id || undefined,
+        connectivity: editStationForm.connectivity,
+        strict_mode: editStationForm.strict_mode,
+      }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      error?: string;
+      install_output?: string;
+    };
+    if (!resp.ok) {
+      throw new Error(data.error || data.message || `HTTP ${resp.status}`);
+    }
+    retryInstallMessage.value = data.message || data.install_output || 'Retry install started.';
+    await app.refreshAll(true);
+  } catch (err) {
+    retryInstallMessage.value = err instanceof Error ? err.message : String(err);
+    app.addToast('danger', 'Retry install failed', String(err));
+  } finally {
+    retryingStationInstall.value = false;
+  }
+}
+
+async function loadStationAuditLog(stationId: string) {
+  loadingAuditLog.value = true;
+  auditLogError.value = null;
+  try {
+    const resp = await fetch(`${stationApiBase()}/api/v1/infras/${encodeURIComponent(stationId)}/audit`, {
+      method: 'GET',
+      headers: stationAuthHeaders(),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(txt || `HTTP ${resp.status}`);
+    }
+    const raw = (await resp.json().catch(() => [])) as any;
+    const list: any[] = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.entries)
+        ? raw.entries
+        : Array.isArray(raw?.events)
+          ? raw.events
+          : Array.isArray(raw?.audit_log)
+            ? raw.audit_log
+            : [];
+    auditLogEntries.value = list.map((item, idx) => ({
+      id: item.id || `${idx}`,
+      timestamp: item.timestamp || item.created_at || item.at || '',
+      action: item.action || item.event || item.operation || 'action',
+      actor: item.actor || item.user || item.subject || 'system',
+      outcome: item.outcome || item.result || item.status || 'ok',
+      detail: item.detail || item.message || item.resource || undefined,
+    }));
+  } catch (err) {
+    auditLogError.value = err instanceof Error ? err.message : String(err);
+    auditLogEntries.value = [];
+  } finally {
+    loadingAuditLog.value = false;
+  }
+}
+
+function toggleAuditLog(stationId: string) {
+  auditLogOpen.value = !auditLogOpen.value;
+  if (auditLogOpen.value) {
+    void loadStationAuditLog(stationId);
+  }
+}
+
+function formatAuditTime(ts: string): string {
+  if (!ts) return '—';
+  try {
+    return new Date(ts).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return ts;
+  }
+}
+
+function openExternalLink(url?: string | null, ev?: Event) {
+  if (!url) return;
+  if (isAndroid) {
+    ev?.preventDefault();
+    openAuthBrowser(url);
+  }
+}
+
+const filterTab = ref<'all' | 'hosts' | 'telemetry' | 'ups'>('all');
+const showAddHost = ref(false);
+const showAddInfra = ref(false);
+const addInfraTab = ref<'ssh' | 'provider' | 'connect'>('ssh');
+const addInfraStep = ref(1);
+
+type ConnectivityMethodKey = 'tailscale' | 'lan' | 'public_port';
+
+const wizardSteps = computed(() => {
+  if (addInfraTab.value === 'ssh') {
+    return [
+      { id: 1, label: 'Type' },
+      { id: 2, label: 'Target' },
+      { id: 3, label: 'SSH Login' },
+      { id: 4, label: 'Settings' },
+      { id: 5, label: 'Connectivity' },
+    ];
+  }
+  return [
+    { id: 1, label: 'Type' },
+    { id: 2, label: 'Details' },
+    { id: 3, label: 'Connectivity' },
+  ];
+});
+
+const wizardLastStep = computed(() => wizardSteps.value.length);
+
+function openAddInfraWizard() {
+  addStationMode.value = 'simple';
+  addInfraStep.value = 1;
+  addInfraOutput.value = null;
+  creatingSshCred.value = false;
+  showKeyPassphrase.value = false;
+  showAddInfra.value = true;
+  void app.refreshProjectSecrets().catch(() => {});
+  void loadBitwardenHelpersIfReady();
+}
+
+const canSubmitSimple = computed(() => {
+  if (!simpleForm.name.trim()) return false;
+  if (simpleForm.method === 'ssh') {
+    return Boolean(simpleForm.ssh_target.trim());
+  }
+  return Boolean(simpleForm.manual_endpoint.trim());
+});
+
+async function submitSimpleStation() {
+  if (!canSubmitSimple.value || addInfraBusy.value) return;
+  addInfraBusy.value = true;
+  addInfraOutput.value = null;
+  try {
+    const mode: ManagedInfraMode =
+      simpleForm.usage_style === 'isolated_vms' ? 'control_plane' : 'host_node';
+    const allocation_mode: SessionAllocationMode =
+      simpleForm.usage_style === 'isolated_vms' ? 'vm_per_session' : 'shared_host';
+    const isTailscale = simpleForm.network === 'tailscale';
+    const connectivity: InfraConnectivityMode = isTailscale ? 'tailscale' : 'public_port';
+
+    if (simpleForm.method === 'manual') {
+      const res = await app.connectInfra({
+        name: simpleForm.name.trim(),
+        endpoint: simpleForm.manual_endpoint.trim(),
+        mode,
+        auth_mode: 'oidc',
+        use_account_oidc: true,
+        connectivity,
+        allocation_mode,
+      });
+      simpleForm.name = '';
+      simpleForm.manual_endpoint = '';
+      addInfraOutput.value = {
+        ok: res.infra.health === 'healthy',
+        title: `Connected Station "${res.infra.name}"`,
+        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)}`,
+        steps: [`Registered Station at ${res.infra.endpoint}`, `Health: ${res.infra.health}`],
+        infraId: res.infra.id,
+      };
+      return;
+    }
+
+    const useSecretKey = Boolean(simpleForm.ssh_secret_id);
+    const res = await app.installInfraSsh({
+      name: simpleForm.name.trim(),
+      ssh_target: simpleForm.ssh_target.trim(),
+      ssh_port: 22,
+      ssh_auth_mode: useSecretKey ? 'ssh_key' : 'auto',
+      ssh_secret_id: useSecretKey ? simpleForm.ssh_secret_id : null,
+      infra_port: 8430,
+      mode,
+      auth_mode: 'oidc',
+      use_account_oidc: true,
+      connectivity,
+      connectivity_methods: isTailscale ? ['tailscale', 'lan'] : ['public_port', 'lan'],
+      preferred_connectivity: isTailscale ? 'tailscale' : 'public_port',
+      enable_tailscale: isTailscale,
+      tailscale_auto_install: isTailscale,
+      tailscale_advertise_subnet: false,
+      open_firewall_port: !isTailscale,
+      public_url: !isTailscale ? simpleForm.public_url.trim() || null : null,
+      allocation_mode,
+      enable_ups: false,
+    });
+    simpleForm.name = '';
+    simpleForm.ssh_target = '';
+    simpleForm.public_url = '';
+    void app.refreshProjectSecrets();
+    const rawSteps = (res.install_output || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const isOnline = res.infra.health === 'healthy';
+    addInfraOutput.value = {
+      ok: isOnline,
+      title: isOnline
+        ? `Station "${res.infra.name}" installed & online`
+        : res.infra.health === 'warning'
+          ? `Station "${res.infra.name}" installed — still starting`
+          : `Station "${res.infra.name}" registered — check SSH output`,
+      subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)} · ${authLabel(res.infra.auth_mode)}`,
+      steps: rawSteps.length > 0 ? rawSteps : ['Registered Station record.'],
+      manualCommand: isOnline ? null : res.install_command || null,
+      token: res.pairing_token,
+      tailscaleAuthUrl: res.tailscale_auth_url ?? null,
+      tailscaleSubnet: res.tailscale_advertised_subnet ?? null,
+      infraId: res.infra.id,
+    };
+  } catch (err) {
+    app.addToast('danger', 'Add Station failed', String(err));
+  } finally {
+    addInfraBusy.value = false;
+  }
+}
+
+function chooseInfraConnectionType(type: 'ssh' | 'connect' | 'provider') {
+  addInfraTab.value = type;
+  addInfraOutput.value = null;
+  creatingSshCred.value = false;
+  addInfraStep.value = 2;
+  if (type === 'ssh') {
+    void app.refreshProjectSecrets().catch(() => {});
+    void loadBitwardenHelpersIfReady();
+  }
+}
+
+const canAdvanceWizard = computed(() => {
+  if (addInfraStep.value === 1) return true;
+  if (addInfraTab.value === 'ssh') {
+    if (addInfraStep.value === 2) {
+      return Boolean(sshInstallForm.name.trim() && sshInstallForm.ssh_target.trim());
+    }
+    if (addInfraStep.value === 3) {
+      if (creatingSshCred.value) return false;
+      if (sshInstallForm.ssh_auth_mode === 'ssh_key') {
+        return Boolean(sshInstallForm.ssh_secret_id);
+      }
+      if (sshInstallForm.ssh_auth_mode === 'password') {
+        return Boolean(sshInstallForm.ssh_password);
+      }
+      return true;
+    }
+    if (addInfraStep.value === 5) {
+      return sshInstallForm.connectivity_methods.length > 0;
+    }
+    return true;
+  }
+  if (addInfraTab.value === 'connect') {
+    if (addInfraStep.value === 2) {
+      return Boolean(connectForm.name.trim() && connectForm.endpoint.trim());
+    }
+    return true;
+  }
+  if (addInfraTab.value === 'provider') {
+    if (addInfraStep.value === 2) {
+      return Boolean(providerInstallForm.name.trim());
+    }
+    return true;
+  }
+  return true;
+});
+
+function nextWizardStep() {
+  if (!canAdvanceWizard.value) {
+    if (addInfraTab.value === 'ssh' && addInfraStep.value === 2) {
+      app.addToast('warning', 'Enter Station Name and SSH Target to continue');
+    } else if (addInfraTab.value === 'ssh' && addInfraStep.value === 3) {
+      if (creatingSshCred.value) {
+        app.addToast('warning', 'Save your new SSH credential first (or click Cancel)');
+      } else if (sshInstallForm.ssh_auth_mode === 'password') {
+        app.addToast('warning', 'Enter your SSH password to continue');
+      } else {
+        app.addToast('warning', 'Select an SSH credential from your vaults or create a new one');
+      }
+    } else if (addInfraTab.value === 'connect' && addInfraStep.value === 2) {
+      app.addToast('warning', 'Enter Station Name and Endpoint URL to continue');
+    } else if (addInfraTab.value === 'provider' && addInfraStep.value === 2) {
+      app.addToast('warning', 'Enter Station Name to continue');
+    }
+    return;
+  }
+  if (addInfraStep.value < wizardLastStep.value) {
+    addInfraStep.value += 1;
+  }
+}
+
+function prevWizardStep() {
+  if (addInfraStep.value > 1) {
+    addInfraStep.value -= 1;
+  }
+}
+
+function toggleSshConnectivityMethod(method: ConnectivityMethodKey) {
+  const cur = sshInstallForm.connectivity_methods;
+  if (cur.includes(method)) {
+    if (cur.length <= 1) {
+      app.addToast('info', 'At least one connectivity method must stay enabled');
+      return;
+    }
+    sshInstallForm.connectivity_methods = cur.filter((m) => m !== method);
+    if (sshInstallForm.preferred_connectivity === method) {
+      sshInstallForm.preferred_connectivity = sshInstallForm.connectivity_methods[0];
+    }
+  } else {
+    sshInstallForm.connectivity_methods = [...cur, method];
+  }
+  sshInstallForm.connectivity =
+    sshInstallForm.preferred_connectivity === 'tailscale'
+      ? 'tailscale'
+      : sshInstallForm.preferred_connectivity === 'public_port'
+        ? 'public_port'
+        : 'lan_only';
+}
+
+function setPreferredSshConnectivity(method: ConnectivityMethodKey) {
+  if (!sshInstallForm.connectivity_methods.includes(method)) {
+    sshInstallForm.connectivity_methods = [...sshInstallForm.connectivity_methods, method];
+  }
+  sshInstallForm.preferred_connectivity = method;
+  sshInstallForm.connectivity =
+    method === 'tailscale' ? 'tailscale' : method === 'public_port' ? 'public_port' : 'lan_only';
+}
+
+function connectivityMethodLabel(m: ConnectivityMethodKey): string {
+  if (m === 'tailscale') return 'Tailscale';
+  if (m === 'public_port') return 'Public Port';
+  return 'LAN';
+}
+const showSimTools = ref(false);
+const busySample = ref(false);
+const busyHostId = ref<string | null>(null);
+const busyLocalInfra = ref(false);
+const busyInfraId = ref<string | null>(null);
+const inspectingNodeId = ref<string | null>(null);
+const inspectingHostId = ref<string | null>(null);
+const inspectingInfraId = ref<string | null>(null);
+const remoteConfigJson = ref('');
+const remoteConfigObj = ref<Record<string, any> | null>(null);
+const loadingRemoteConfig = ref(false);
+const savingRemoteConfig = ref(false);
+const inviteUserInput = ref('');
+const inviteUserRole = ref<'member' | 'admin'>('member');
+const customOidcIssuerInput = ref('');
+const infraUpdateBusy = ref(false);
+const infraUpdateStatus = ref<{ ok: boolean; status?: string; message?: string; method?: string } | null>(null);
+
+interface InfraAccessUser {
+  identifier: string;
+  kind: 'email' | 'subject';
+  role: 'admin' | 'member';
+}
+
+const OAUTH_PROVIDER_PRESETS: Array<{ id: string; label: string; issuer: string; isGithub?: boolean }> = [
+  { id: 'google', label: 'Google', issuer: 'https://accounts.google.com' },
+  { id: 'github', label: 'GitHub OAuth', issuer: '', isGithub: true },
+  { id: 'gitlab', label: 'GitLab', issuer: 'https://gitlab.com' },
+  { id: 'microsoft', label: 'Microsoft Entra', issuer: 'https://login.microsoftonline.com/common/v2.0' },
+];
+
+const infraAccessUsers = computed<InfraAccessUser[]>(() => {
+  const oidc = remoteConfigObj.value?.auth?.oidc;
+  if (!oidc) return [];
+  const adminEmails: string[] = Array.isArray(oidc.admin_emails) ? oidc.admin_emails : [];
+  const adminSubs: string[] = Array.isArray(oidc.admin_subjects) ? oidc.admin_subjects : [];
+  const allowedEmails: string[] = Array.isArray(oidc.allowed_emails) ? oidc.allowed_emails : [];
+  const allowedSubs: string[] = Array.isArray(oidc.allowed_subjects) ? oidc.allowed_subjects : [];
+  const hasExplicitAdmins =
+    adminEmails.length > 0 || adminSubs.length > 0 || (Array.isArray(oidc.admin_groups) && oidc.admin_groups.length > 0);
+
+  const users: InfraAccessUser[] = [];
+  const seen = new Set<string>();
+  const push = (id: string, kind: 'email' | 'subject', role: 'admin' | 'member') => {
+    const key = `${kind}:${id.toLowerCase()}`;
+    if (!id.trim() || seen.has(key)) return;
+    seen.add(key);
+    users.push({ identifier: id.trim(), kind, role });
+  };
+  adminEmails.forEach((e) => push(e, 'email', 'admin'));
+  adminSubs.forEach((s) => push(s, 'subject', 'admin'));
+  allowedEmails.forEach((e) => push(e, 'email', hasExplicitAdmins ? 'member' : 'admin'));
+  allowedSubs.forEach((s) => push(s, 'subject', hasExplicitAdmins ? 'member' : 'admin'));
+  return users;
+});
+
+function isOauthProviderEnabled(presetId: string): boolean {
+  const oidc = remoteConfigObj.value?.auth?.oidc;
+  if (!oidc) return false;
+  if (presetId === 'github') {
+    return Boolean(
+      oidc.allow_github_oauth ||
+        (Array.isArray(oidc.trusted_providers) &&
+          oidc.trusted_providers.some((p: any) => p.enabled !== false && p.provider === 'github'))
+    );
+  }
+  const preset = OAUTH_PROVIDER_PRESETS.find((p) => p.id === presetId);
+  const primary = String(oidc.issuer_url || '').toLowerCase();
+  if (preset && preset.issuer && primary.startsWith(preset.issuer.toLowerCase())) return true;
+  return Boolean(
+    Array.isArray(oidc.trusted_providers) &&
+      oidc.trusted_providers.some((p: any) => p.enabled !== false && p.provider === presetId)
+  );
+}
+
+async function pushRemoteConfigObj(nextObj: Record<string, any>) {
+  if (!inspectingInfra.value) return;
+  savingRemoteConfig.value = true;
+  try {
+    await app.putInfraRemoteConfig(inspectingInfra.value.id, nextObj);
+    remoteConfigObj.value = nextObj;
+    remoteConfigJson.value = JSON.stringify(nextObj, null, 2);
+  } catch (err) {
+    app.addToast('danger', 'Failed to update Infra settings', String(err));
+  } finally {
+    savingRemoteConfig.value = false;
+  }
+}
+
+function ensureOidcConfig(cfg: Record<string, any>): Record<string, any> {
+  if (!cfg.auth) cfg.auth = { mode: 'oidc' };
+  if (!cfg.auth.oidc) {
+    cfg.auth.oidc = {
+      issuer_url: 'https://accounts.google.com',
+      client_id: 'auto-entity-client',
+      admin_groups: [],
+      admin_subjects: [],
+      admin_emails: [],
+      allowed_subjects: [],
+      allowed_emails: [],
+      trusted_providers: [],
+      allow_github_oauth: false,
+    };
+  }
+  const oidc = cfg.auth.oidc;
+  oidc.admin_emails = Array.isArray(oidc.admin_emails) ? [...oidc.admin_emails] : [];
+  oidc.admin_subjects = Array.isArray(oidc.admin_subjects) ? [...oidc.admin_subjects] : [];
+  oidc.allowed_emails = Array.isArray(oidc.allowed_emails) ? [...oidc.allowed_emails] : [];
+  oidc.allowed_subjects = Array.isArray(oidc.allowed_subjects) ? [...oidc.allowed_subjects] : [];
+  oidc.trusted_providers = Array.isArray(oidc.trusted_providers) ? [...oidc.trusted_providers] : [];
+  // Migrate legacy single-owner allowlist into explicit admins before adding members so owner never loses admin!
+  if (
+    oidc.admin_emails.length === 0 &&
+    oidc.admin_subjects.length === 0 &&
+    (oidc.allowed_emails.length > 0 || oidc.allowed_subjects.length > 0)
+  ) {
+    oidc.admin_emails = [...oidc.allowed_emails];
+    oidc.admin_subjects = [...oidc.allowed_subjects];
+  }
+  return oidc;
+}
+
+async function addInfraAccessUser() {
+  const val = inviteUserInput.value.trim();
+  if (!val || !remoteConfigObj.value) return;
+  const next = JSON.parse(JSON.stringify(remoteConfigObj.value));
+  const oidc = ensureOidcConfig(next);
+  const isEmail = val.includes('@');
+  if (inviteUserRole.value === 'admin') {
+    const arr = isEmail ? oidc.admin_emails : oidc.admin_subjects;
+    if (!arr.some((x: string) => x.toLowerCase() === val.toLowerCase())) arr.push(val);
+  } else {
+    const arr = isEmail ? oidc.allowed_emails : oidc.allowed_subjects;
+    if (!arr.some((x: string) => x.toLowerCase() === val.toLowerCase())) arr.push(val);
+    // Ensure not in admin lists
+    if (isEmail) oidc.admin_emails = oidc.admin_emails.filter((x: string) => x.toLowerCase() !== val.toLowerCase());
+    else oidc.admin_subjects = oidc.admin_subjects.filter((x: string) => x.toLowerCase() !== val.toLowerCase());
+  }
+  inviteUserInput.value = '';
+  await pushRemoteConfigObj(next);
+}
+
+async function toggleInfraUserRole(u: InfraAccessUser) {
+  if (!remoteConfigObj.value) return;
+  const next = JSON.parse(JSON.stringify(remoteConfigObj.value));
+  const oidc = ensureOidcConfig(next);
+  const match = (x: string) => x.toLowerCase() === u.identifier.toLowerCase();
+  if (u.role === 'admin') {
+    // Demote to sandboxed member (prevent removing last admin!)
+    const totalAdmins = oidc.admin_emails.length + oidc.admin_subjects.length;
+    if (totalAdmins <= 1) {
+      app.addToast('warning', 'Cannot demote the only Admin on this Infra');
+      return;
+    }
+    if (u.kind === 'email') {
+      oidc.admin_emails = oidc.admin_emails.filter((x: string) => !match(x));
+      if (!oidc.allowed_emails.some(match)) oidc.allowed_emails.push(u.identifier);
+    } else {
+      oidc.admin_subjects = oidc.admin_subjects.filter((x: string) => !match(x));
+      if (!oidc.allowed_subjects.some(match)) oidc.allowed_subjects.push(u.identifier);
+    }
+  } else {
+    // Promote to Admin
+    if (u.kind === 'email') {
+      if (!oidc.admin_emails.some(match)) oidc.admin_emails.push(u.identifier);
+    } else {
+      if (!oidc.admin_subjects.some(match)) oidc.admin_subjects.push(u.identifier);
+    }
+  }
+  await pushRemoteConfigObj(next);
+}
+
+async function removeInfraAccessUser(u: InfraAccessUser) {
+  if (!remoteConfigObj.value) return;
+  const next = JSON.parse(JSON.stringify(remoteConfigObj.value));
+  const oidc = ensureOidcConfig(next);
+  const match = (x: string) => x.toLowerCase() === u.identifier.toLowerCase();
+  if (u.role === 'admin' && oidc.admin_emails.length + oidc.admin_subjects.length <= 1) {
+    app.addToast('warning', 'Cannot remove the last Admin — add another Admin first');
+    return;
+  }
+  if (u.kind === 'email') {
+    oidc.admin_emails = oidc.admin_emails.filter((x: string) => !match(x));
+    oidc.allowed_emails = oidc.allowed_emails.filter((x: string) => !match(x));
+  } else {
+    oidc.admin_subjects = oidc.admin_subjects.filter((x: string) => !match(x));
+    oidc.allowed_subjects = oidc.allowed_subjects.filter((x: string) => !match(x));
+  }
+  await pushRemoteConfigObj(next);
+}
+
+async function toggleOauthProvider(preset: { id: string; label: string; issuer: string; isGithub?: boolean }) {
+  if (!remoteConfigObj.value) return;
+  const next = JSON.parse(JSON.stringify(remoteConfigObj.value));
+  const oidc = ensureOidcConfig(next);
+  if (preset.isGithub) {
+    oidc.allow_github_oauth = !isOauthProviderEnabled('github');
+    oidc.trusted_providers = oidc.trusted_providers.filter((p: any) => p.provider !== 'github');
+    if (oidc.allow_github_oauth) {
+      oidc.trusted_providers.push({ provider: 'github', issuer_url: '', enabled: true });
+    }
+  } else {
+    const currently = isOauthProviderEnabled(preset.id);
+    const isPrimary = String(oidc.issuer_url || '').toLowerCase().startsWith(preset.issuer.toLowerCase());
+    if (isPrimary && currently) {
+      app.addToast('info', `${preset.label} is the primary OIDC issuer on this Infra`);
+      return;
+    }
+    oidc.trusted_providers = oidc.trusted_providers.filter((p: any) => p.provider !== preset.id);
+    if (!currently) {
+      oidc.trusted_providers.push({
+        provider: preset.id,
+        issuer_url: preset.issuer,
+        enabled: true,
+      });
+    }
+  }
+  await pushRemoteConfigObj(next);
+}
+
+async function addCustomOidcIssuer() {
+  const url = customOidcIssuerInput.value.trim();
+  if (!url || !remoteConfigObj.value) return;
+  const next = JSON.parse(JSON.stringify(remoteConfigObj.value));
+  const oidc = ensureOidcConfig(next);
+  oidc.trusted_providers.push({
+    provider: 'custom_oidc',
+    issuer_url: url,
+    enabled: true,
+  });
+  customOidcIssuerInput.value = '';
+  await pushRemoteConfigObj(next);
+}
+
+async function saveInfraUpdatePolicy(patch: { auto_update?: boolean; allow_client_ping_update?: boolean; github_repo?: string }) {
+  if (!remoteConfigObj.value) return;
+  const next = JSON.parse(JSON.stringify(remoteConfigObj.value));
+  next.update_policy = {
+    auto_update: false,
+    allow_client_ping_update: true,
+    channel: 'stable',
+    github_repo: 'AlwaysOverScope/metrodeck-infra',
+    check_interval_minutes: 60,
+    ...(next.update_policy ?? {}),
+    ...patch,
+  };
+  await pushRemoteConfigObj(next);
+}
+
+async function runInfraUpdateNow(infraId: string, preferSshPush = false) {
+  infraUpdateBusy.value = true;
+  infraUpdateStatus.value = null;
+  try {
+    const res = await app.triggerInfraUpdate(infraId, {
+      auto_restart: true,
+      prefer_ssh_push: preferSshPush,
+    });
+    infraUpdateStatus.value = {
+      ok: Boolean(res.ok),
+      status: res.result?.status,
+      message: res.result?.message,
+      method: res.method,
+    };
+  } catch (err) {
+    infraUpdateStatus.value = { ok: false, message: String(err) };
+    app.addToast('danger', 'Infra update failed', String(err));
+  } finally {
+    infraUpdateBusy.value = false;
+  }
+}
+const latestLocalToken = ref<string | null>(null);
+const copiedText = ref<string | null>(null);
+const localOidcIssuer = ref('');
+const localOidcClientId = ref('');
+const localPublicUrl = ref('');
+
+// 1-Click Tailscale setup state (Local PC & Remote SSH Infras)
+const showLocalTsSetup = ref(false);
+const localTsBusy = ref(false);
+const localTsResult = ref<SetupTailscaleResponse | null>(null);
+const localTsForm = reactive({
+  install_windows_client: false,
+  advertise_lan_subnet: false,
+  auth_key: '',
+  sudo_password: '',
+});
+
+const showInfraTsSetup = ref(false);
+const infraTsBusy = ref(false);
+const infraTsResult = ref<SetupTailscaleResponse | null>(null);
+const infraTsForm = reactive({
+  advertise_lan_subnet: true,
+  custom_routes: '',
+  auth_key: '',
+  sudo_password: '',
+  enable_ssh: false,
+});
+
+watch(inspectingInfraId, () => {
+  showInfraTsSetup.value = false;
+  infraTsResult.value = null;
+  infraTsForm.sudo_password = '';
+  infraTsForm.auth_key = '';
+});
+
+async function runLocalTailscaleSetup() {
+  localTsBusy.value = true;
+  try {
+    const res = await app.setupLocalTailscale({
+      install_windows_client: localTsForm.install_windows_client,
+      advertise_lan_subnet: localTsForm.advertise_lan_subnet,
+      auth_key: localTsForm.auth_key.trim() || null,
+      sudo_password: localTsForm.sudo_password || null,
+    });
+    localTsResult.value = res;
+    localTsForm.sudo_password = '';
+    localTsForm.auth_key = '';
+  } catch (err) {
+    app.addToast('danger', 'Local Tailscale setup failed', String(err));
+  } finally {
+    localTsBusy.value = false;
+  }
+}
+
+async function runInfraTailscaleSetup(infraId: string) {
+  infraTsBusy.value = true;
+  try {
+    const res = await app.setupInfraTailscale(infraId, {
+      advertise_lan_subnet: infraTsForm.advertise_lan_subnet,
+      custom_routes: infraTsForm.custom_routes.trim() || null,
+      auth_key: infraTsForm.auth_key.trim() || null,
+      sudo_password: infraTsForm.sudo_password || null,
+      enable_ssh: infraTsForm.enable_ssh,
+    });
+    infraTsResult.value = res;
+    infraTsForm.sudo_password = '';
+    infraTsForm.auth_key = '';
+  } catch (err) {
+    app.addToast('danger', 'Remote Tailscale setup failed', String(err));
+  } finally {
+    infraTsBusy.value = false;
+  }
+}
+
+// 1-Click Add Infra forms
+const addInfraBusy = ref(false);
+const addInfraOutput = ref<{
+  ok: boolean;
+  title: string;
+  subtitle?: string;
+  steps: string[];
+  detail?: string;
+  manualCommand?: string | null;
+  token?: string | null;
+  tailscaleAuthUrl?: string | null;
+  tailscaleSubnet?: string | null;
+  infraId?: string;
+} | null>(null);
+
+const connectForm = reactive({
+  name: '',
+  endpoint: 'http://192.168.1.50:8430',
+  mode: 'host_node' as ManagedInfraMode,
+  auth_mode: 'disabled' as InfraAuthMode,
+  use_account_oidc: false,
+  connectivity: 'tailscale' as InfraConnectivityMode,
+  auth_token: '',
+  allocation_mode: 'shared_host' as SessionAllocationMode,
+  oidc_issuer: '',
+  oidc_client_id: '',
+});
+
+const sshInstallForm = reactive({
+  name: '',
+  ssh_target: 'ubuntu@192.168.1.50',
+  ssh_port: 22,
+  ssh_auth_mode: 'ssh_key' as 'ssh_key' | 'password' | 'auto',
+  ssh_secret_id: '',
+  ssh_key_path: '',
+  ssh_private_key: '',
+  ssh_key_name: '',
+  ssh_key_passphrase: '',
+  ssh_password: '',
+  save_ssh_key_to_vault: true,
+  ssh_key_vault_source: 'local_vault' as SecretSource,
+  ssh_key_vault_target: '',
+  ssh_external_ref: '',
+  bootstrap_ssh_key: true,
+  infra_port: 8430,
+  mode: 'host_node' as ManagedInfraMode,
+  auth_mode: 'oidc' as InfraAuthMode,
+  use_account_oidc: true,
+  connectivity: 'tailscale' as InfraConnectivityMode,
+  connectivity_methods: ['tailscale', 'lan'] as ConnectivityMethodKey[],
+  preferred_connectivity: 'tailscale' as ConnectivityMethodKey,
+  tailscale_endpoint: '',
+  tailscale_auto_install: false,
+  tailscale_advertise_subnet: true,
+  tailscale_auth_key: '',
+  sudo_password: '',
+  lan_endpoint: '',
+  public_url: '',
+  allocation_mode: 'shared_host' as SessionAllocationMode,
+  enable_ups: false,
+  oidc_issuer: '',
+  oidc_client_id: '',
+  oidc_admin_email: '',
+  oidc_allowed_members: '',
+  oidc_allowed_domains: '',
+});
+
+const showSshPassword = ref(false);
+const showKeyPassphrase = ref(false);
+const creatingSshCred = ref(false);
+const createCredMode = ref<'key' | 'vault_ref'>('key');
+const createCredRefSource = ref<SecretSource>('bitwarden');
+const linkingSshKey = ref(false);
+const linkingBwsKey = ref<string | null>(null);
+const sshKeyFileInput = ref<HTMLInputElement | null>(null);
+const bwsProjects = ref<Array<{ id: string; name: string }>>([]);
+const bwsSecrets = ref<Array<{ id: string; key: string; ref_by_key: string; ref_by_id: string }>>([]);
+const loadingBwsMeta = ref(false);
+
+const vaultSshKeys = computed(() =>
+  app.projectSecrets.filter((s) => s.kind === 'ssh_key')
+);
+
+const selectedVaultSshKey = computed(
+  () => vaultSshKeys.value.find((k) => k.id === sshInstallForm.ssh_secret_id) ?? null
+);
+
+const unlinkedBitwardenSecrets = computed(() =>
+  app.bitwardenSmSecrets.filter(
+    (s) => !vaultSshKeys.value.some((k) => k.external_ref === s.ref_by_key || k.external_ref === s.ref_by_id)
+  )
+);
+
+function vaultSourceBadge(src: SecretSource): string {
+  switch (src) {
+    case 'bitwarden':
+      return 'Bitwarden';
+    case 'one_password':
+      return '1Password';
+    case 'hashicorp_vault':
+      return 'HashiCorp Vault';
+    case 'infisical':
+      return 'Infisical';
+    case 'host_env':
+      return 'Host Env';
+    default:
+      return 'Local Vault';
+  }
+}
+
+function externalRefPlaceholder(src: SecretSource): string {
+  switch (src) {
+    case 'one_password':
+      return 'op://Private/Server SSH Key/private_key';
+    case 'hashicorp_vault':
+      return 'vault://secret/auto-entity/prod#ssh_key';
+    case 'infisical':
+      return 'infisical://prod/SSH_PRIVATE_KEY';
+    case 'host_env':
+      return 'env://PROD_SSH_KEY';
+    default:
+      return 'bws://<secret-key-or-id> or bw://Item#notes';
+  }
+}
+
+const selectedSshCredentialLabel = computed(() => {
+  if (sshInstallForm.ssh_auth_mode === 'password') {
+    return 'One-time Password';
+  }
+  if (sshInstallForm.ssh_auth_mode === 'auto') {
+    return 'Host Default (~/.ssh)';
+  }
+  if (selectedVaultSshKey.value) {
+    return `${selectedVaultSshKey.value.name} (${vaultSourceBadge(selectedVaultSshKey.value.source)})`;
+  }
+  return 'Not selected';
+});
+
+const canSaveNewCredential = computed(() => {
+  if (linkingSshKey.value) return false;
+  if (createCredMode.value === 'vault_ref') {
+    return Boolean(sshInstallForm.ssh_external_ref.trim());
+  }
+  return Boolean(sshInstallForm.ssh_private_key.trim());
+});
+
+function selectVaultCredential(secretId: string) {
+  sshInstallForm.ssh_auth_mode = 'ssh_key';
+  sshInstallForm.ssh_secret_id = secretId;
+  sshInstallForm.ssh_private_key = '';
+  sshInstallForm.ssh_key_path = '';
+  creatingSshCred.value = false;
+}
+
+async function selectBitwardenSecretCard(sec: {
+  id: string;
+  key: string;
+  ref_by_key: string;
+  ref_by_id: string;
+}) {
+  if (linkingBwsKey.value) return;
+  linkingBwsKey.value = sec.key;
+  try {
+    const linked = await app.linkBitwardenSecretToVault(sec, {
+      kind: 'ssh_key',
+      owner_project_id: null,
+    });
+    selectVaultCredential(linked.id);
+  } catch (err) {
+    app.addToast('danger', 'Failed to link Bitwarden credential', String(err));
+  } finally {
+    linkingBwsKey.value = null;
+  }
+}
+
+function selectAlternativeAuth(mode: 'password' | 'auto') {
+  sshInstallForm.ssh_auth_mode = mode;
+  sshInstallForm.ssh_secret_id = '';
+  creatingSshCred.value = false;
+}
+
+function openCreateSshCredential() {
+  createCredMode.value = 'key';
+  sshInstallForm.ssh_private_key = '';
+  sshInstallForm.ssh_external_ref = '';
+  if (!sshInstallForm.ssh_key_name.trim() && sshInstallForm.name.trim()) {
+    sshInstallForm.ssh_key_name = `${sshInstallForm.name.trim()} SSH Key`;
+  }
+  creatingSshCred.value = true;
+  void loadBitwardenHelpersIfReady();
+}
+
+function cancelCreateSshCredential() {
+  creatingSshCred.value = false;
+  sshInstallForm.ssh_private_key = '';
+  sshInstallForm.ssh_external_ref = '';
+}
+
+const vaultDestLabel = computed(() => vaultSourceBadge(sshInstallForm.ssh_key_vault_source));
+
+async function loadBitwardenHelpersIfReady() {
+  if (loadingBwsMeta.value) return;
+  loadingBwsMeta.value = true;
+  try {
+    await app.refreshBitwardenStatus().catch(() => null);
+    if (app.bitwardenStatus?.connected || app.bitwardenStatus?.unlocked) {
+      const [projRes, secRes] = await Promise.all([
+        app.listBitwardenSmProjects().catch(() => ({ ok: false, projects: [] })),
+        app.listBitwardenSmSecrets().catch(() => ({ ok: false, secrets: [] })),
+      ]);
+      bwsProjects.value = projRes.projects ?? [];
+      bwsSecrets.value = secRes.secrets ?? [];
+      if (
+        sshInstallForm.ssh_key_vault_source === 'bitwarden' &&
+        !sshInstallForm.ssh_key_vault_target &&
+        bwsProjects.value.length > 0
+      ) {
+        sshInstallForm.ssh_key_vault_target = bwsProjects.value[0].id;
+      }
+    }
+  } finally {
+    loadingBwsMeta.value = false;
+  }
+}
+
+watch(
+  () => [showAddInfra.value, addInfraTab.value, sshInstallForm.ssh_key_vault_source] as const,
+  ([open, tab, src]) => {
+    if (open && tab === 'ssh' && (src === 'bitwarden' || bwsProjects.value.length === 0)) {
+      void loadBitwardenHelpersIfReady();
+    }
+  }
+);
+
+function handleSshKeyFilePicked(ev: Event) {
+  const input = ev.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = typeof reader.result === 'string' ? reader.result : '';
+    const trimmed = text.trim();
+    if (
+      /^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-)\s+/i.test(trimmed) ||
+      file.name.toLowerCase().endsWith('.pub')
+    ) {
+      app.addToast(
+        'warning',
+        'That looks like a public key (.pub)',
+        'Please select the matching private key file without .pub (e.g. id_ed25519 or id_rsa).'
+      );
+      return;
+    }
+    sshInstallForm.ssh_private_key = text;
+    if (!sshInstallForm.ssh_key_name.trim()) {
+      sshInstallForm.ssh_key_name = file.name.replace(/\.(pem|key)$/i, '');
+    }
+  };
+  reader.readAsText(file);
+  if (input) input.value = '';
+}
+
+async function saveNewSshCredential() {
+  const rawPem = sshInstallForm.ssh_private_key.trim();
+  const extRef = sshInstallForm.ssh_external_ref.trim();
+
+  if (createCredMode.value === 'vault_ref') {
+    if (!extRef) {
+      app.addToast('warning', 'Select or enter a vault reference URI first');
+      return;
+    }
+    linkingSshKey.value = true;
+    try {
+      const inferredSource: SecretSource = extRef.startsWith('op://')
+        ? 'one_password'
+        : extRef.startsWith('vault://')
+          ? 'hashicorp_vault'
+          : extRef.startsWith('infisical://')
+            ? 'infisical'
+            : extRef.startsWith('env://')
+              ? 'host_env'
+              : extRef.startsWith('bws://') || extRef.startsWith('bw://')
+                ? 'bitwarden'
+                : createCredRefSource.value;
+      const keyName =
+        sshInstallForm.ssh_key_name.trim() ||
+        (sshInstallForm.name.trim()
+          ? `${sshInstallForm.name.trim()} SSH Key`
+          : `SSH Key (${sshInstallForm.ssh_target.trim() || 'vault'})`);
+      const res = await app.createProjectSecret({
+        name: keyName,
+        description: `Vault SSH credential for ${sshInstallForm.ssh_target.trim() || 'SSH install'}`,
+        kind: 'ssh_key',
+        source: inferredSource,
+        external_ref: extRef,
+        injection_mode: 'host_broker_only',
+        ssh_host_hint: sshInstallForm.ssh_target.trim() || null,
+      });
+      if (res?.secret?.id) {
+        selectVaultCredential(res.secret.id);
+        sshInstallForm.ssh_external_ref = '';
+        sshInstallForm.ssh_key_name = '';
+      }
+    } catch (err) {
+      app.addToast('danger', 'Failed to save vault credential', String(err));
+    } finally {
+      linkingSshKey.value = false;
+    }
+    return;
+  }
+
+  if (!rawPem) {
+    app.addToast('warning', 'Upload a key file or paste a private key first');
+    return;
+  }
+  linkingSshKey.value = true;
+  try {
+    const keyName =
+      sshInstallForm.ssh_key_name.trim() ||
+      (sshInstallForm.name.trim()
+        ? `${sshInstallForm.name.trim()} SSH Key`
+        : `SSH Key (${sshInstallForm.ssh_target.trim() || 'host'})`);
+    const res = await app.pushExternalSecret({
+      name: keyName,
+      description: `Host-brokered SSH credential for ${sshInstallForm.ssh_target.trim() || 'SSH install'}`,
+      kind: 'ssh_key',
+      source: sshInstallForm.ssh_key_vault_source,
+      value: rawPem,
+      external_target: sshInstallForm.ssh_key_vault_target.trim() || null,
+      injection_mode: 'host_broker_only',
+      ssh_host_hint: sshInstallForm.ssh_target.trim() || null,
+    });
+    if (res?.secret?.id) {
+      selectVaultCredential(res.secret.id);
+      sshInstallForm.ssh_private_key = '';
+      sshInstallForm.ssh_key_name = '';
+      sshInstallForm.ssh_key_path = '';
+    }
+  } catch (err) {
+    app.addToast('danger', `Failed to save SSH credential to ${vaultDestLabel.value}`, String(err));
+  } finally {
+    linkingSshKey.value = false;
+  }
+}
+
+const providerInstallForm = reactive({
+  name: '',
+  provider: 'proxmox',
+  mode: 'control_plane' as ManagedInfraMode,
+  auth_mode: 'oidc' as InfraAuthMode,
+  use_account_oidc: true,
+  connectivity: 'tailscale' as InfraConnectivityMode,
+  public_url: '',
+  allocation_mode: 'vm_per_session' as SessionAllocationMode,
+  endpoint: 'https://proxmox.lan:8006/api2/json',
+  region: 'nyc3',
+  template_or_image: 'ubuntu-24.04-ae-infra',
+  api_token: '',
+  oidc_issuer: '',
+  oidc_client_id: '',
+});
+
+const inspectingInfra = computed(
+  () => app.managedInfras.find((i) => i.id === inspectingInfraId.value) ?? null
+);
+
+function modeLabel(mode: ManagedInfraMode): string {
+  if (mode === 'control_plane') return 'Control Plane';
+  if (mode === 'local_hosted') return 'This PC (Hosted)';
+  return 'Host Node';
+}
+
+function authLabel(auth: InfraAuthMode): string {
+  if (auth === 'oidc') return 'OIDC Multi-Tenant';
+  if (auth === 'pairing_token') return 'Pairing Token';
+  return 'Open (Auth Disabled)';
+}
+
+function getDaemonEndpoints(inf: ManagedInfraSpec): Array<{ url: string; kind: string }> {
+  const raw: string[] = [];
+  if (inf.metadata?.daemon_endpoints) {
+    for (const part of inf.metadata.daemon_endpoints.split(/[,;\n]+/)) {
+      const clean = part.trim().replace(/\/+$/, '');
+      if (clean) raw.push(clean);
+    }
+  }
+  if (inf.metadata?.daemon_endpoint) {
+    const clean = inf.metadata.daemon_endpoint.trim().replace(/\/+$/, '');
+    if (clean) raw.push(clean);
+  }
+  const seen = new Set<string>();
+  const out: Array<{ url: string; kind: string }> = [];
+  for (const url of raw) {
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const kind =
+      url.includes('.ts.net') || url.includes('://100.')
+        ? 'tailscale'
+        : url.startsWith('https://')
+          ? 'public'
+          : 'lan';
+    out.push({ url, kind });
+  }
+  return out;
+}
+
+function getDaemonAuthMode(inf: ManagedInfraSpec): InfraAuthMode {
+  const raw = (inf.metadata?.daemon_auth_mode || inf.auth_mode || 'disabled').trim().toLowerCase();
+  if (raw === 'oidc') return 'oidc';
+  if (raw === 'pairing_token' || raw === 'pairing') return 'pairing_token';
+  return 'disabled';
+}
+
+async function copyString(val: string, tag: string) {
+  try {
+    await navigator.clipboard.writeText(val);
+    copiedText.value = tag;
+    setTimeout(() => {
+      if (copiedText.value === tag) copiedText.value = null;
+    }, 1800);
+  } catch {
+    app.addToast('info', 'Copy manually', val);
+  }
+}
+
+async function toggleLocalHostInfra() {
+  busyLocalInfra.value = true;
+  try {
+    const currentlyEnabled = Boolean(app.localInfra?.config.enabled);
+    const res = await app.updateLocalInfra({
+      enabled: !currentlyEnabled,
+    });
+    if (res.pairing_token) {
+      latestLocalToken.value = res.pairing_token;
+    }
+  } catch (err) {
+    app.addToast('danger', 'Failed to toggle Local PC Infra', String(err));
+  } finally {
+    busyLocalInfra.value = false;
+  }
+}
+
+async function setLocalInfraAuthMode(mode: InfraAuthMode) {
+  busyLocalInfra.value = true;
+  try {
+    const res = await app.updateLocalInfra({
+      auth_mode: mode,
+      oidc:
+        mode === 'oidc' && localOidcIssuer.value.trim()
+          ? {
+              issuer_url: localOidcIssuer.value.trim(),
+              client_id: localOidcClientId.value.trim(),
+              admin_groups: [],
+            }
+          : undefined,
+    });
+    if (res.pairing_token) {
+      latestLocalToken.value = res.pairing_token;
+    }
+  } catch (err) {
+    app.addToast('danger', 'Failed to update Local Infra auth', String(err));
+  } finally {
+    busyLocalInfra.value = false;
+  }
+}
+
+async function useMyAccountOidcForLocal() {
+  busyLocalInfra.value = true;
+  try {
+    await app.updateLocalInfra({
+      auth_mode: 'oidc',
+      use_account_oidc: true,
+    });
+  } catch (err) {
+    app.addToast('danger', 'Failed to bind OIDC account', String(err));
+  } finally {
+    busyLocalInfra.value = false;
+  }
+}
+
+async function setLocalConnectivity(conn: InfraConnectivityMode) {
+  busyLocalInfra.value = true;
+  try {
+    await app.updateLocalInfra({
+      connectivity: conn,
+      public_url: localPublicUrl.value.trim() || undefined,
+    });
+  } catch (err) {
+    app.addToast('danger', 'Failed to update connectivity mode', String(err));
+  } finally {
+    busyLocalInfra.value = false;
+  }
+}
+
+async function rotateLocalToken() {
+  busyLocalInfra.value = true;
+  try {
+    const res = await app.updateLocalInfra({
+      auth_mode: 'pairing_token',
+      rotate_token: true,
+    });
+    if (res.pairing_token) {
+      latestLocalToken.value = res.pairing_token;
+    }
+  } catch (err) {
+    app.addToast('danger', 'Failed to rotate pairing token', String(err));
+  } finally {
+    busyLocalInfra.value = false;
+  }
+}
+
+async function openInfraInspector(infra: ManagedInfraSpec) {
+  inspectingInfraId.value = infra.id;
+  syncEditStationForm(infra);
+  editStationOpen.value = getStationSetupState(infra) === 'failed';
+  retryInstallMessage.value = null;
+  auditLogOpen.value = false;
+  auditLogEntries.value = [];
+  auditLogError.value = null;
+  remoteConfigJson.value = '';
+  remoteConfigObj.value = null;
+  infraUpdateStatus.value = null;
+  loadingRemoteConfig.value = true;
+  void app.refreshProjectSecrets().catch(() => {});
+  try {
+    const res = await app.getInfraRemoteConfig(infra.id);
+    if (res && typeof res === 'object') {
+      remoteConfigObj.value = res as Record<string, any>;
+      remoteConfigJson.value = JSON.stringify(res, null, 2);
+    }
+  } catch {
+    remoteConfigJson.value = '';
+    remoteConfigObj.value = null;
+  } finally {
+    loadingRemoteConfig.value = false;
+  }
+}
+
+async function saveInfraRemoteConfig() {
+  if (!inspectingInfra.value || !remoteConfigJson.value.trim()) return;
+  savingRemoteConfig.value = true;
+  try {
+    const parsed = JSON.parse(remoteConfigJson.value) as Record<string, unknown>;
+    await app.putInfraRemoteConfig(inspectingInfra.value.id, parsed);
+    remoteConfigObj.value = parsed as Record<string, any>;
+  } catch (err) {
+    app.addToast('danger', 'Failed to update remote Station config', String(err));
+  } finally {
+    savingRemoteConfig.value = false;
+  }
+}
+
+async function probeInfra(id: string) {
+  busyInfraId.value = id;
+  try {
+    await app.probeManagedInfra(id);
+  } catch (err) {
+    app.addToast('danger', 'Station probe failed', String(err));
+  } finally {
+    busyInfraId.value = null;
+  }
+}
+
+const confirmRemoveInfraId = ref<string | null>(null);
+let confirmRemoveInfraTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function removeInfra(id: string) {
+  if (confirmRemoveInfraId.value !== id) {
+    confirmRemoveInfraId.value = id;
+    if (confirmRemoveInfraTimer) clearTimeout(confirmRemoveInfraTimer);
+    confirmRemoveInfraTimer = setTimeout(() => {
+      if (confirmRemoveInfraId.value === id) confirmRemoveInfraId.value = null;
+    }, 3500);
+    return;
+  }
+  confirmRemoveInfraId.value = null;
+  busyInfraId.value = id;
+  try {
+    await app.deleteManagedInfra(id);
+    if (inspectingInfraId.value === id) inspectingInfraId.value = null;
+  } catch (err) {
+    app.addToast('danger', 'Remove Station failed', String(err));
+  } finally {
+    busyInfraId.value = null;
+  }
+}
+
+async function runInfraPower(id: string, action: string) {
+  busyInfraId.value = id;
+  try {
+    await app.infraPowerAction(id, action);
+  } catch (err) {
+    app.addToast('danger', `Power action "${action}" failed`, String(err));
+  } finally {
+    busyInfraId.value = null;
+  }
+}
+
+async function submitAddInfra() {
+  addInfraBusy.value = true;
+  addInfraOutput.value = null;
+  try {
+    if (addInfraTab.value === 'connect') {
+      if (!connectForm.name.trim() || !connectForm.endpoint.trim()) return;
+      const res = await app.connectInfra({
+        name: connectForm.name.trim(),
+        endpoint: connectForm.endpoint.trim(),
+        mode: connectForm.mode,
+        auth_mode: connectForm.use_account_oidc ? 'oidc' : connectForm.auth_mode,
+        use_account_oidc: connectForm.use_account_oidc,
+        connectivity: connectForm.connectivity,
+        auth_token: connectForm.auth_token.trim() || null,
+        allocation_mode: connectForm.allocation_mode,
+        oidc:
+          !connectForm.use_account_oidc && connectForm.auth_mode === 'oidc'
+            ? {
+                issuer_url: connectForm.oidc_issuer.trim(),
+                client_id: connectForm.oidc_client_id.trim(),
+                admin_groups: [],
+              }
+            : null,
+      });
+      connectForm.name = '';
+      connectForm.auth_token = '';
+      addInfraOutput.value = {
+        ok: res.infra.health === 'healthy',
+        title: `Connected "${res.infra.name}"`,
+        subtitle: `${res.infra.endpoint} · ${res.infra.endpoints?.length ?? 1} endpoint(s) · ${res.infra.health}`,
+        steps: [`Connected to ${res.infra.endpoint}`, `Health: ${res.infra.health}`],
+        infraId: res.infra.id,
+      };
+    } else if (addInfraTab.value === 'ssh') {
+      if (!sshInstallForm.name.trim() || !sshInstallForm.ssh_target.trim()) return;
+      if (sshInstallForm.ssh_auth_mode === 'password' && !sshInstallForm.ssh_password) {
+        app.addToast('warning', 'SSH password required', 'Enter your SSH password or switch to SSH Key.');
+        return;
+      }
+      const res = await app.installInfraSsh({
+        name: sshInstallForm.name.trim(),
+        ssh_target: sshInstallForm.ssh_target.trim(),
+        ssh_port: Number(sshInstallForm.ssh_port) || 22,
+        ssh_auth_mode: sshInstallForm.ssh_auth_mode,
+        ssh_secret_id:
+          sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_secret_id
+            ? sshInstallForm.ssh_secret_id
+            : null,
+        ssh_key_path:
+          sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_key_path.trim()
+            ? sshInstallForm.ssh_key_path.trim()
+            : null,
+        ssh_private_key:
+          sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_private_key.trim()
+            ? sshInstallForm.ssh_private_key.trim()
+            : null,
+        ssh_key_name: sshInstallForm.ssh_key_name.trim() || null,
+        ssh_key_passphrase:
+          sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_key_passphrase
+            ? sshInstallForm.ssh_key_passphrase
+            : null,
+        ssh_password:
+          sshInstallForm.ssh_auth_mode === 'password' ? sshInstallForm.ssh_password : null,
+        save_ssh_key_to_vault: sshInstallForm.save_ssh_key_to_vault,
+        ssh_key_vault_source: sshInstallForm.ssh_key_vault_source,
+        ssh_key_vault_target: sshInstallForm.ssh_key_vault_target.trim() || null,
+        ssh_external_ref:
+          sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_external_ref.trim()
+            ? sshInstallForm.ssh_external_ref.trim()
+            : null,
+        bootstrap_ssh_key:
+          sshInstallForm.ssh_auth_mode === 'password' && sshInstallForm.bootstrap_ssh_key,
+        infra_port: Number(sshInstallForm.infra_port) || 8430,
+        mode: sshInstallForm.mode,
+        auth_mode: sshInstallForm.use_account_oidc ? 'oidc' : sshInstallForm.auth_mode,
+        use_account_oidc: sshInstallForm.use_account_oidc,
+        connectivity:
+          sshInstallForm.preferred_connectivity === 'tailscale'
+            ? 'tailscale'
+            : sshInstallForm.preferred_connectivity === 'public_port'
+              ? 'public_port'
+              : 'lan_only',
+        connectivity_methods: [...sshInstallForm.connectivity_methods],
+        preferred_connectivity: sshInstallForm.preferred_connectivity,
+        tailscale_endpoint: sshInstallForm.tailscale_endpoint.trim() || null,
+        lan_endpoint: sshInstallForm.lan_endpoint.trim() || null,
+        enable_tailscale: sshInstallForm.connectivity_methods.includes('tailscale'),
+        tailscale_auto_install:
+          sshInstallForm.connectivity_methods.includes('tailscale') &&
+          sshInstallForm.tailscale_auto_install,
+        tailscale_advertise_subnet: sshInstallForm.tailscale_advertise_subnet,
+        tailscale_auth_key: sshInstallForm.tailscale_auth_key.trim() || null,
+        sudo_password: sshInstallForm.sudo_password || null,
+        open_firewall_port: sshInstallForm.connectivity_methods.includes('public_port'),
+        public_url: sshInstallForm.public_url.trim() || null,
+        allocation_mode: sshInstallForm.allocation_mode,
+        enable_ups: sshInstallForm.enable_ups,
+        oidc:
+          !sshInstallForm.use_account_oidc && sshInstallForm.auth_mode === 'oidc'
+            ? ({
+                issuer_url: sshInstallForm.oidc_issuer.trim(),
+                client_id: sshInstallForm.oidc_client_id.trim(),
+                admin_groups: [],
+                admin_emails: sshInstallForm.oidc_admin_email
+                  .split(/[,\s]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+                allowed_emails: sshInstallForm.oidc_allowed_members
+                  .split(/[,\s]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+                allowed_domains: sshInstallForm.oidc_allowed_domains
+                  .split(/[,\s]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              } as any)
+            : null,
+      });
+      sshInstallForm.name = '';
+      sshInstallForm.ssh_password = '';
+      sshInstallForm.ssh_key_passphrase = '';
+      sshInstallForm.ssh_private_key = '';
+      sshInstallForm.tailscale_auth_key = '';
+      sshInstallForm.sudo_password = '';
+      void app.refreshProjectSecrets();
+      const rawSteps = (res.install_output || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const isOnline = res.infra.health === 'healthy';
+      addInfraOutput.value = {
+        ok: isOnline,
+        title: isOnline
+          ? `Station "${res.infra.name}" installed & online`
+          : res.infra.health === 'warning'
+            ? `Station "${res.infra.name}" installed — still starting`
+            : `Station "${res.infra.name}" registered — check SSH output`,
+        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)} · ${authLabel(res.infra.auth_mode)}`,
+        steps: rawSteps.length > 0 ? rawSteps : ['Registered Station record.'],
+        manualCommand: isOnline ? null : res.install_command || null,
+        token: res.pairing_token,
+        tailscaleAuthUrl: res.tailscale_auth_url ?? null,
+        tailscaleSubnet: res.tailscale_advertised_subnet ?? null,
+        infraId: res.infra.id,
+      };
+    } else {
+      if (!providerInstallForm.name.trim()) return;
+      const res = await app.installInfraProvider({
+        name: providerInstallForm.name.trim(),
+        provider: providerInstallForm.provider,
+        mode: providerInstallForm.mode,
+        auth_mode: providerInstallForm.use_account_oidc ? 'oidc' : providerInstallForm.auth_mode,
+        use_account_oidc: providerInstallForm.use_account_oidc,
+        connectivity: providerInstallForm.connectivity,
+        enable_tailscale: providerInstallForm.connectivity === 'tailscale',
+        open_firewall_port: providerInstallForm.connectivity === 'public_port',
+        public_url: providerInstallForm.public_url.trim() || null,
+        allocation_mode: providerInstallForm.allocation_mode,
+        endpoint: providerInstallForm.endpoint.trim() || null,
+        region: providerInstallForm.region.trim() || null,
+        template_or_image: providerInstallForm.template_or_image.trim() || null,
+        api_token: providerInstallForm.api_token.trim() || null,
+        oidc:
+          !providerInstallForm.use_account_oidc && providerInstallForm.auth_mode === 'oidc'
+            ? {
+                issuer_url: providerInstallForm.oidc_issuer.trim(),
+                client_id: providerInstallForm.oidc_client_id.trim(),
+                admin_groups: [],
+              }
+            : null,
+      });
+      providerInstallForm.name = '';
+      providerInstallForm.api_token = '';
+      addInfraOutput.value = {
+        ok: true,
+        title: `Provisioned Station "${res.infra.name}" (${providerInstallForm.provider})`,
+        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)}`,
+        steps: res.provider_status ? [res.provider_status] : ['Registered provider Station.'],
+        detail: res.cloud_init || undefined,
+        token: res.pairing_token,
+        infraId: res.infra.id,
+      };
+    }
+  } catch (err) {
+    app.addToast('danger', 'Add Station failed', String(err));
+  } finally {
+    addInfraBusy.value = false;
+  }
+}
+
+const inspectingNode = computed(
+  () => app.infraNodes.find((n) => n.node_id === inspectingNodeId.value) ?? null
+);
+const inspectingHost = computed(
+  () => app.hosts.find((h) => h.id === inspectingHostId.value) ?? null
+);
+
+const upsNodes = computed(() => app.infraNodes.filter((n) => Boolean(n.ups)));
+const computeNodes = computed(() => app.infraNodes.filter((n) => !n.ups));
+
+const showHosts = computed(() => filterTab.value === 'all' || filterTab.value === 'hosts');
+const visibleNodes = computed(() => {
+  if (filterTab.value === 'hosts') return [];
+  if (filterTab.value === 'ups') return upsNodes.value;
+  if (filterTab.value === 'telemetry') return computeNodes.value;
+  return app.infraNodes;
+});
+
+function providerLabel(p: HostProviderKind): string {
+  switch (p) {
+    case 'digital_ocean':
+      return 'DigitalOcean';
+    case 'cloud_vm':
+      return 'Cloud VM';
+    case 'proxmox':
+      return 'Proxmox VE';
+    case 'docker':
+      return 'Docker';
+    case 'ssh':
+      return 'Remote SSH';
+    default:
+      return 'Local';
+  }
+}
+
+function agentCountForHost(hostId: string): number {
+  return app.agents.filter((a) => a.host_id === hostId).length;
+}
+
+const hostForm = reactive({
+  id: '',
+  name: '',
+  provider: 'digital_ocean' as HostProviderKind,
+  lockai_endpoint: 'http://10.20.0.50:7700',
+  default_driver: 'firecracker',
+  multi_tenant_vm: true,
+  // Provider-specific fields
+  region: 'nyc3',
+  size: 's-2vcpu-4gb',
+  droplet_id: '',
+  token_env: 'DO_API_TOKEN',
+  vendor: 'hetzner',
+  pve_url: 'https://proxmox.lan:8006/api2/json',
+  pve_node: 'pve',
+  pve_vmid: 201,
+  ssh_target: 'operator@10.20.0.50',
+});
+
+async function submitAddHost() {
+  if (!hostForm.name.trim()) return;
+  // Leave id empty so the backend generates a unique `<slug(name)>-<randomhash>` ID;
+  // names are purely descriptive display details.
+  const id = hostForm.id.trim();
+
+  let config: Record<string, unknown> = {};
+  if (hostForm.provider === 'digital_ocean') {
+    config = {
+      region: hostForm.region,
+      size: hostForm.size,
+      droplet_id: hostForm.droplet_id.trim() || undefined,
+      token_env: hostForm.token_env.trim() || 'DO_API_TOKEN',
+    };
+  } else if (hostForm.provider === 'cloud_vm') {
+    config = {
+      vendor: hostForm.vendor.trim() || 'cloud',
+      region: hostForm.region.trim() || 'remote',
+      token_env: hostForm.token_env.trim() || undefined,
+    };
+  } else if (hostForm.provider === 'proxmox') {
+    config = {
+      api_url: hostForm.pve_url.trim(),
+      node: hostForm.pve_node.trim(),
+      vmid: Number(hostForm.pve_vmid) || 201,
+      token_secret_env: 'PVE_TOKEN_SECRET',
+    };
+  } else if (hostForm.provider === 'ssh') {
+    config = { ssh_target: hostForm.ssh_target.trim() };
+  }
+
+  const spec: HostSpec = {
+    id,
+    name: hostForm.name.trim(),
+    provider: hostForm.provider,
+    lockai_endpoint: hostForm.lockai_endpoint.trim() || 'http://127.0.0.1:7700',
+    default_driver: hostForm.default_driver,
+    multi_tenant_vm: hostForm.multi_tenant_vm,
+    config,
+  };
+
+  await app.upsertHost(spec);
+  hostForm.id = '';
+  hostForm.name = '';
+  showAddHost.value = false;
+}
+
+async function runHostOp(hostId: string, op: 'status' | 'up' | 'down') {
+  busyHostId.value = hostId;
+  try {
+    if (op === 'status') await app.probeHostStatus(hostId);
+    else if (op === 'up') await app.spinUpHost(hostId);
+    else await app.spinDownHost(hostId);
+  } catch (err) {
+    app.addToast('danger', `Host ${op} failed`, String(err));
+  } finally {
+    busyHostId.value = null;
+  }
+}
+
+async function triggerUps(mode: 'ob' | 'ob_lb' | 'ol') {
+  busySample.value = true;
+  try {
+    await app.sendSampleUpsTelemetry(mode);
+  } catch (err) {
+    app.addToast('danger', 'Failed to ingest telemetry', String(err));
+  } finally {
+    busySample.value = false;
+  }
+}
+
+async function seedSampleCloudNode() {
+  busySample.value = true;
+  try {
+    await app.ingestInfraTelemetry({
+      node_id: 'do-nyc3-lockai-01',
+      name: 'DigitalOcean nyc3 (lock-ai)',
+      kind: 'digital_ocean_droplet',
+      health: 'healthy',
+      compute: {
+        cpu_usage_pct: 22.5,
+        memory_used_mb: 1620,
+        memory_total_mb: 4096,
+        disk_used_gb: 24,
+        disk_total_gb: 80,
+        uptime_sec: 864200,
+        active_vms: 3,
+      },
+      labels: { provider: 'digital_ocean', region: 'nyc3' },
+    });
+    app.addToast('success', 'Cloud VM telemetry ingested', 'do-nyc3-lockai-01');
+  } catch (err) {
+    app.addToast('danger', 'Failed to ingest telemetry', String(err));
+  } finally {
+    busySample.value = false;
+  }
+}
+
+function ramPct(n: InfraSnapshot): number {
+  const used = n.compute?.memory_used_mb;
+  const total = n.compute?.memory_total_mb;
+  if (!used || !total) return 0;
+  return Math.min(100, Math.round((used / total) * 100));
+}
+
+function diskPct(n: InfraSnapshot): number {
+  const used = n.compute?.disk_used_gb;
+  const total = n.compute?.disk_total_gb;
+  if (!used || !total) return 0;
+  return Math.min(100, Math.round((used / total) * 100));
+}
+
+function formatRuntime(sec?: number | null): string {
+  if (sec == null) return '—';
+  const m = Math.floor(sec / 60);
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return `${m}m`;
+}
+
+function formatUptime(sec?: number | null): string {
+  if (!sec) return '—';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  return d > 0 ? `${d}d ${h}h` : `${h}h`;
+}
+</script>
+
+<template>
+  <div class="infra-view">
+    <header class="view-head">
+      <h1 class="ae-page-title">Stations</h1>
+      <div class="head-controls">
+        <div class="ae-segmented">
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': filterTab === 'all' }"
+            @click="filterTab = 'all'"
+          >
+            All
+          </button>
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': filterTab === 'hosts' }"
+            @click="filterTab = 'hosts'"
+          >
+            Hosts &amp; VMs
+          </button>
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': filterTab === 'telemetry' }"
+            @click="filterTab = 'telemetry'"
+          >
+            Nodes
+          </button>
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': filterTab === 'ups' }"
+            @click="filterTab = 'ups'"
+          >
+            UPS
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost"
+          @click="showSimTools = !showSimTools"
+        >
+          {{ showSimTools ? 'Hide Test' : 'Test ▾' }}
+        </button>
+
+        <button type="button" class="ae-btn ae-btn--ghost" @click="showAddHost = true">
+          + Legacy Host
+        </button>
+
+        <button
+          type="button"
+          class="ae-btn ae-btn--primary"
+          @click="
+            addInfraOutput = null;
+            openAddInfraWizard();
+          "
+        >
+          + Add Station
+        </button>
+      </div>
+    </header>
+
+    <!-- Host This Station Card (Desktop only) -->
+    <section v-if="!isAndroid" class="ae-card local-infra-card">
+      <div class="local-infra-top">
+        <div>
+          <div class="local-infra-title-row">
+            <strong>Host This Station</strong>
+            <span
+              class="ae-pill"
+              :class="app.localInfra?.config.enabled ? 'ae-pill--emerald' : ''"
+            >
+              {{ app.localInfra?.config.enabled ? 'Hosting Active' : 'Not Hosted (Local Only)' }}
+            </span>
+            <span v-if="app.localInfra?.config.enabled" class="ae-pill ae-pill--cyan">
+              {{ authLabel(app.localInfra.config.auth_mode) }}
+            </span>
+          </div>
+          <p class="muted" style="font-size: 12px; margin: 4px 0 0">
+            Make this PC reachable as a Station so your phone, web dashboard, or remote laptops can connect securely.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          class="ae-btn"
+          :class="app.localInfra?.config.enabled ? 'ae-btn--danger' : 'ae-btn--primary'"
+          :disabled="busyLocalInfra"
+          @click="toggleLocalHostInfra"
+        >
+          {{
+            busyLocalInfra
+              ? 'Updating…'
+              : app.localInfra?.config.enabled
+                ? 'Stop Hosting'
+                : 'Host This Station'
+          }}
+        </button>
+      </div>
+
+      <div class="local-infra-controls">
+        <!-- Step 1: Connectivity -->
+        <div class="host-step-block">
+          <div class="host-step-label">
+            <span class="host-step-num">1</span>
+            <span>Connectivity &amp; Owner-Only Access</span>
+          </div>
+
+          <div class="local-infra-auth-row">
+            <span class="muted" style="font-size: 11.5px; font-weight: 600">Connectivity:</span>
+            <div class="ae-segmented">
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{
+                  'ae-segmented__btn--active':
+                    !app.localInfra?.config.connectivity ||
+                    app.localInfra.config.connectivity === 'tailscale',
+                }"
+                :disabled="busyLocalInfra"
+                @click="setLocalConnectivity('tailscale')"
+              >
+                VPN / Tailscale (Recommended)
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{
+                  'ae-segmented__btn--active': app.localInfra?.config.connectivity === 'public_port',
+                }"
+                :disabled="busyLocalInfra"
+                @click="setLocalConnectivity('public_port')"
+              >
+                Open Port (Owner-Only Auth)
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{
+                  'ae-segmented__btn--active': app.localInfra?.config.connectivity === 'lan_only',
+                }"
+                :disabled="busyLocalInfra"
+                @click="setLocalConnectivity('lan_only')"
+              >
+                LAN Only
+              </button>
+            </div>
+            <span
+              v-if="app.localInfra?.tailscale"
+              class="ae-pill"
+              :class="app.localInfra.tailscale.active ? 'ae-pill--emerald' : 'ae-pill--amber'"
+            >
+              {{
+                app.localInfra.tailscale.active
+                  ? `Tailscale: ${app.localInfra.tailscale.dns_name || app.localInfra.tailscale.ip}`
+                  : 'Tailscale Not Active'
+              }}
+            </span>
+            <button
+              v-if="!app.localInfra?.tailscale?.active"
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :class="showLocalTsSetup ? 'ae-btn--primary' : ''"
+              @click="showLocalTsSetup = !showLocalTsSetup"
+            >
+              {{ showLocalTsSetup ? 'Hide Tailscale Setup' : '1-Click Setup Tailscale' }}
+            </button>
+          </div>
+
+          <!-- Open Port Strict Owner-Only Callout -->
+          <div
+            v-if="app.localInfra?.config.connectivity === 'public_port'"
+            class="station-callout station-callout--cyan"
+          >
+            <strong>Strict owner-only authentication:</strong> Open Port hosting refuses any connection that isn't authenticated as you.
+          </div>
+
+          <!-- Local-Only Data Store OIDC Callout -->
+          <div
+            v-if="isLocalOnlyDataStore"
+            class="station-callout station-callout--amber"
+          >
+            <strong>Local-only data store active:</strong> Account OIDC sign-in isn't available without a synced account, so only paired or explicitly allowlisted stations using your pairing token can connect.
+          </div>
+
+          <div class="local-infra-auth-row">
+            <span class="muted" style="font-size: 11.5px; font-weight: 600">Access Mode:</span>
+            <div class="ae-segmented">
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': app.localInfra?.config.auth_mode === 'disabled' }"
+                :disabled="busyLocalInfra"
+                @click="setLocalInfraAuthMode('disabled')"
+              >
+                Disabled (Open)
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{
+                  'ae-segmented__btn--active':
+                    !app.localInfra || app.localInfra.config.auth_mode === 'pairing_token',
+                }"
+                :disabled="busyLocalInfra"
+                @click="setLocalInfraAuthMode('pairing_token')"
+              >
+                Pairing Token
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': app.localInfra?.config.auth_mode === 'oidc' }"
+                :disabled="busyLocalInfra"
+                @click="setLocalInfraAuthMode('oidc')"
+              >
+                OIDC Owner / Multi-Tenant
+              </button>
+            </div>
+            <button
+              v-if="app.localInfra?.account_oidc_available"
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              :disabled="busyLocalInfra"
+              @click="useMyAccountOidcForLocal"
+            >
+              Use My Login (OIDC)
+            </button>
+            <button
+              v-if="app.localInfra?.config.auth_mode === 'pairing_token'"
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              :disabled="busyLocalInfra"
+              @click="rotateLocalToken"
+            >
+              Rotate Token
+            </button>
+          </div>
+        </div>
+
+        <!-- Inline 1-Click Local Tailscale Installer -->
+        <div v-if="showLocalTsSetup" class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+            <strong style="font-size: 12.5px">1-Click Tailscale Setup (This Station)</strong>
+            <span class="muted" style="font-size: 11px">Installs Tailscale &amp; opens browser authorization — zero open ports</span>
+          </div>
+          <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+              <input v-model="localTsForm.install_windows_client" type="checkbox" />
+              <span>Install Windows Client (winget)</span>
+            </label>
+            <label v-if="!localTsForm.install_windows_client" style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+              <input v-model="localTsForm.advertise_lan_subnet" type="checkbox" />
+              <span>Advertise local LAN subnet router</span>
+            </label>
+          </div>
+          <div v-if="!localTsForm.install_windows_client" class="ae-grid-2">
+            <input
+              v-model="localTsForm.auth_key"
+              type="password"
+              class="ae-input ae-input--sm mono"
+              placeholder="Optional Auth Key (tskey-auth-...) — leave blank for browser login"
+              autocomplete="off"
+            />
+            <input
+              v-model="localTsForm.sudo_password"
+              type="password"
+              class="ae-input ae-input--sm mono"
+              :placeholder="localTsResult?.needs_sudo_password ? 'Sudo password required (in-memory only)' : 'Optional sudo password (only if prompted)'"
+              autocomplete="off"
+            />
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              :disabled="localTsBusy"
+              @click="runLocalTailscaleSetup"
+            >
+              {{ localTsBusy ? 'Setting up Tailscale…' : 'Run 1-Click Tailscale Setup' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="app.refreshLocalInfra()"
+            >
+              Refresh Status
+            </button>
+          </div>
+          <div v-if="localTsResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
+            <div v-if="localTsResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <strong style="font-size: 12px; color: var(--ae-emerald-fg)">Authorize this machine →</strong>
+              <a
+                :href="localTsResult.auth_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+              >
+                Open Tailscale Login ↗
+              </a>
+              <span class="mono muted" style="font-size: 11px">{{ localTsResult.auth_url }}</span>
+            </div>
+            <div v-if="localTsResult.ip || localTsResult.dns_name" class="mono" style="font-size: 11.5px; color: var(--ae-emerald-fg)">
+              ✓ Connected: {{ localTsResult.dns_name || localTsResult.ip }}
+              <span v-if="localTsResult.ip && localTsResult.dns_name"> ({{ localTsResult.ip }})</span>
+            </div>
+            <pre v-if="localTsResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ localTsResult.output }}</pre>
+          </div>
+        </div>
+
+        <div
+          v-if="app.localInfra?.config.connectivity === 'public_port'"
+          class="status-note"
+          style="display: flex; flex-direction: column; gap: 8px"
+        >
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
+            <input
+              v-model="localPublicUrl"
+              type="url"
+              class="ae-input mono"
+              style="flex: 1; min-width: 240px"
+              placeholder="Public URL (e.g. https://pc.yourdomain.com or http://<public-ip>:8420)"
+            />
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              :disabled="busyLocalInfra"
+              @click="setLocalConnectivity('public_port')"
+            >
+              Save Public URL
+            </button>
+          </div>
+          <div v-if="app.localInfra.firewall_help" class="mono" style="font-size: 11px; display: flex; flex-direction: column; gap: 4px">
+            <div class="muted">
+              Open TCP port {{ app.localInfra.firewall_help.port }} on your host firewall &amp; router (or use HTTPS reverse proxy):
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <span>Windows: {{ app.localInfra.firewall_help.windows_powershell }}</span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="copyString(app.localInfra.firewall_help.windows_powershell, 'fw-win')"
+              >
+                {{ copiedText === 'fw-win' ? 'Copied' : 'Copy' }}
+              </button>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <span>Linux: {{ app.localInfra.firewall_help.linux_ufw }}</span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="copyString(app.localInfra.firewall_help.linux_ufw, 'fw-ufw')"
+              >
+                {{ copiedText === 'fw-ufw' ? 'Copied' : 'Copy' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="app.localInfra?.config.auth_mode === 'oidc'"
+          class="ae-grid-2"
+          style="margin-top: 8px"
+        >
+          <input
+            v-model="localOidcIssuer"
+            type="url"
+            class="ae-input mono"
+            placeholder="OIDC Issuer URL (e.g. https://auth.example.com)"
+          />
+          <div style="display: flex; gap: 6px">
+            <input
+              v-model="localOidcClientId"
+              type="text"
+              class="ae-input mono"
+              placeholder="Client ID"
+            />
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              :disabled="busyLocalInfra"
+              @click="setLocalInfraAuthMode('oidc')"
+            >
+              Save OIDC
+            </button>
+          </div>
+        </div>
+
+        <div v-if="app.localInfra?.config.enabled" class="local-infra-endpoints">
+          <div
+            v-for="ep in (app.localInfra.endpoints ?? []).slice(0, 6)"
+            :key="ep.url"
+            class="endpoint-chip"
+          >
+            <span class="ae-pill mono" style="font-size: 10px">{{ ep.kind }}</span>
+            <span class="mono">{{ ep.url }}</span>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="copyString(ep.url, ep.url)"
+            >
+              {{ copiedText === ep.url ? 'Copied' : 'Copy' }}
+            </button>
+          </div>
+          <div v-if="latestLocalToken" class="endpoint-chip endpoint-chip--token">
+            <span class="mono">Token: {{ latestLocalToken }}</span>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="copyString(latestLocalToken, 'local-token')"
+            >
+              {{ copiedText === 'local-token' ? 'Copied' : 'Copy Token' }}
+            </button>
+          </div>
+          <div
+            v-else-if="app.localInfra.config.pairing_token_hint && app.localInfra.config.auth_mode === 'pairing_token'"
+            class="muted mono"
+            style="font-size: 11.5px; align-self: center"
+          >
+            Vault Token: {{ app.localInfra.config.pairing_token_hint }}
+          </div>
+        </div>
+
+        <!-- Step 2: Workspace & Local VM Paths -->
+        <div class="host-step-block host-step-block--paths">
+          <div class="host-step-label">
+            <span class="host-step-num">2</span>
+            <span>Workspace &amp; Local VM Paths</span>
+          </div>
+          <div class="ae-grid-2">
+            <div class="ae-field">
+              <label class="ae-label">Default Workspace Path</label>
+              <input
+                v-model="localWorkspacePath"
+                type="text"
+                class="ae-input ae-input--sm mono"
+                placeholder="~/auto-entity/workspaces"
+              />
+            </div>
+            <div class="ae-field">
+              <label class="ae-label">Local Docker VM Storage Path (optional)</label>
+              <input
+                v-model="localVmStoragePath"
+                type="text"
+                class="ae-input ae-input--sm mono"
+                placeholder="~/auto-entity/vms"
+              />
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <button
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :disabled="savingLocalPaths"
+              @click="saveLocalStationPaths"
+            >
+              {{ savingLocalPaths ? 'Saving Paths…' : 'Save Paths' }}
+            </button>
+            <span v-if="localPathsSavedAt" class="muted" style="font-size: 11px">
+              Saved at {{ localPathsSavedAt }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Managed Stations Fleet -->
+    <section class="infra-section">
+      <div class="section-label">
+        Managed Stations ({{ app.managedInfras.length }})
+      </div>
+      <div v-if="app.managedInfras.length === 0" class="ae-card empty-infra-hint">
+        <div class="muted" style="font-size: 12.5px">
+          No external Stations connected yet. Click
+          <strong>+ Add Station</strong> for Simple Setup, 1-click SSH install, Provider API deploy (Proxmox / Docker / Cloud), or to connect an existing Station.
+        </div>
+      </div>
+      <div v-else class="device-grid">
+        <div
+          v-for="inf in app.managedInfras"
+          :key="inf.id"
+          class="ae-card device-card"
+          @click="openInfraInspector(inf)"
+        >
+          <div class="device-top">
+            <div class="device-name">{{ inf.name }}</div>
+            <span
+              v-if="getStationSetupState(inf) === 'installing'"
+              class="ae-pill ae-pill--cyan station-pill--installing"
+            >
+              <span class="station-pulse-dot" />
+              Installing…
+            </span>
+            <span
+              v-else-if="getStationSetupState(inf) === 'failed'"
+              class="ae-pill ae-pill--rose"
+            >
+              Setup Failed
+            </span>
+            <span
+              v-else-if="isUnopenedPcStation(inf)"
+              class="ae-pill station-pill--muted"
+            >
+              Not hosted / Offline
+            </span>
+            <AeStatusBadge v-else :value="inf.health" variant="health" />
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 5px">
+            <span class="ae-pill ae-pill--cyan">{{ modeLabel(inf.mode) }}</span>
+            <span
+              v-if="getDaemonEndpoints(inf).length > 0"
+              class="ae-pill ae-pill--emerald"
+            >
+              Core Daemon
+            </span>
+            <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
+              Strict Mode
+            </span>
+            <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
+            <span
+              v-for="drv in inf.drivers"
+              :key="drv"
+              class="ae-pill mono"
+            >
+              {{ drv }}
+            </span>
+          </div>
+          <div
+            v-if="isUnopenedPcStation(inf)"
+            class="unopened-station-hint"
+          >
+            Open Auto-Entity on this PC and click <strong>Host This Station</strong> to make it reachable.
+          </div>
+          <div
+            v-else-if="getStationSetupState(inf) === 'failed' && getStationSetupError(inf)"
+            class="setup-failed-hint mono"
+          >
+            {{ getStationSetupError(inf) }}
+          </div>
+          <div class="muted mono" style="font-size: 11.5px; word-break: break-all">
+            {{ app.infraLiveEndpoints[inf.id]?.online ? app.infraLiveEndpoints[inf.id].url : inf.endpoint }}
+          </div>
+          <div class="device-foot" @click.stop>
+            <span
+              class="mono"
+              :title="describeAllocationMode(inf.allocation_mode)"
+              style="cursor: help"
+            >
+              {{ inf.version ? `v${inf.version}` : inf.allocation_mode }}
+            </span>
+            <div style="display: flex; gap: 6px">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="busyInfraId === inf.id"
+                @click="probeInfra(inf.id)"
+              >
+                {{ busyInfraId === inf.id ? '…' : 'Probe' }}
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="openInfraInspector(inf)"
+              >
+                {{ getStationSetupState(inf) === 'failed' ? 'Fix & Retry' : 'Configure' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Optional test telemetry tools (hidden by default) -->
+    <div v-if="showSimTools" class="sim-bar">
+      <span class="muted" style="font-size: 12px">Simulate:</span>
+      <button type="button" class="ae-btn ae-btn--sm" :disabled="busySample" @click="seedSampleCloudNode">
+        + Cloud VM (DO)
+      </button>
+      <button type="button" class="ae-btn ae-btn--sm ae-btn--warning" :disabled="busySample" @click="triggerUps('ob')">
+        UPS On-Battery
+      </button>
+      <button type="button" class="ae-btn ae-btn--sm ae-btn--danger" :disabled="busySample" @click="triggerUps('ob_lb')">
+        UPS Low Battery
+      </button>
+      <button type="button" class="ae-btn ae-btn--sm ae-btn--success" :disabled="busySample" @click="triggerUps('ol')">
+        UPS Online
+      </button>
+    </div>
+
+    <!-- Compute Hosts & Cloud VMs running lock-ai -->
+    <section v-if="showHosts && app.hosts.length > 0" class="infra-section">
+      <div class="section-label">Compute Hosts &amp; Cloud VMs</div>
+      <div class="device-grid">
+        <button
+          v-for="h in app.hosts"
+          :key="h.id"
+          type="button"
+          class="ae-card device-card"
+          @click="inspectingHostId = h.id"
+        >
+          <div class="device-top">
+            <div class="device-name">{{ h.name }}</div>
+            <span
+              class="ae-pill"
+              :class="
+                app.hostStatuses[h.id]?.lockai_healthy === true
+                  ? 'ae-pill--emerald'
+                  : app.hostStatuses[h.id]?.lockai_healthy === false
+                    ? 'ae-pill--amber'
+                    : 'ae-pill--cyan'
+              "
+            >
+              {{
+                app.hostStatuses[h.id]?.lockai_healthy === true
+                  ? 'Healthy'
+                  : app.hostStatuses[h.id]?.lockai_healthy === false
+                    ? 'Offline'
+                    : providerLabel(h.provider)
+              }}
+            </span>
+          </div>
+
+          <div class="muted" style="font-size: 12px">
+            {{ providerLabel(h.provider) }} · <span class="mono">{{ h.default_driver }}</span> ·
+            {{ agentCountForHost(h.id) }} agents
+          </div>
+
+          <div class="device-foot">
+            <span class="mono" style="text-transform: none">{{ h.lockai_endpoint.replace(/^https?:\/\//, '') }}</span>
+            <span class="details-cue">Manage →</span>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <!-- Monitored Nodes & Power Protection -->
+    <section v-if="visibleNodes.length > 0" class="infra-section">
+      <div class="section-label">Monitored Nodes &amp; Power</div>
+      <div class="device-grid">
+        <button
+          v-for="node in visibleNodes"
+          :key="node.node_id"
+          type="button"
+          class="ae-card device-card"
+          :class="{
+            'ae-card--rail-warning': node.health === 'warning',
+            'ae-card--rail-critical': node.health === 'critical',
+          }"
+          @click="inspectingNodeId = node.node_id"
+        >
+          <div class="device-top">
+            <div class="device-name">{{ node.name }}</div>
+            <AeStatusBadge :value="node.health" variant="health" />
+          </div>
+
+          <template v-if="node.ups">
+            <div class="device-metrics">
+              <div class="metric-row">
+                <span class="muted">Battery</span>
+                <span class="mono">{{ node.ups.battery_charge_pct?.toFixed(0) ?? '—' }}% · {{ formatRuntime(node.ups.battery_runtime_sec) }}</span>
+              </div>
+              <div class="ae-meter">
+                <div
+                  class="ae-meter__fill"
+                  :class="
+                    (node.ups.battery_charge_pct ?? 100) <= 25
+                      ? 'ae-meter__fill--rose'
+                      : node.ups.status.toUpperCase().includes('OB')
+                        ? 'ae-meter__fill--amber'
+                        : 'ae-meter__fill--emerald'
+                  "
+                  :style="{ width: `${Math.min(100, node.ups.battery_charge_pct ?? 0)}%` }"
+                />
+              </div>
+            </div>
+            <div class="device-foot">
+              <span>{{ node.ups.status.toUpperCase().includes('OB') ? 'On Battery' : 'AC Power' }}</span>
+              <span class="details-cue">Details →</span>
+            </div>
+          </template>
+
+          <template v-else-if="node.compute">
+            <div class="device-metrics">
+              <div class="metric-row">
+                <span class="muted">CPU</span>
+                <span class="mono">{{ node.compute.cpu_usage_pct?.toFixed(0) ?? '—' }}%</span>
+              </div>
+              <div class="ae-meter">
+                <div
+                  class="ae-meter__fill"
+                  :style="{ width: `${Math.min(100, node.compute.cpu_usage_pct ?? 0)}%` }"
+                />
+              </div>
+              <div class="metric-row" style="margin-top: 4px">
+                <span class="muted">Memory</span>
+                <span class="mono">{{ ramPct(node) }}%</span>
+              </div>
+              <div class="ae-meter">
+                <div class="ae-meter__fill ae-meter__fill--emerald" :style="{ width: `${ramPct(node)}%` }" />
+              </div>
+            </div>
+            <div class="device-foot">
+              <span>{{ formatKind(node.kind).replace(/_/g, ' ') }}</span>
+              <span class="details-cue">Details →</span>
+            </div>
+          </template>
+        </button>
+      </div>
+    </section>
+
+    <div v-if="app.hosts.length === 0 && app.infraNodes.length === 0" class="ae-empty">
+      Connect a cloud VM (DigitalOcean, Hetzner, AWS), Proxmox server, or local machine to host
+      <span class="mono">lock-ai</span> and monitor telemetry.
+      <div style="margin-top: 12px">
+        <button type="button" class="ae-btn ae-btn--primary" @click="showAddHost = true">
+          + Add Host / VM
+        </button>
+      </div>
+    </div>
+
+    <!-- Host Management Drawer (Click any Compute Host / Cloud VM) -->
+    <Teleport to="body">
+      <div v-if="inspectingHost" class="drawer-scrim" @click.self="inspectingHostId = null">
+        <aside class="drawer-panel">
+          <header class="drawer-head">
+            <div>
+              <h2 style="margin: 0; font-size: 16px">{{ inspectingHost.name }}</h2>
+              <div class="muted" style="font-size: 12px; margin-top: 2px">
+                {{ providerLabel(inspectingHost.provider) }} · {{ inspectingHost.default_driver }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="inspectingHostId = null"
+            >
+              Close
+            </button>
+          </header>
+
+          <div class="drawer-body">
+            <div class="detail-kv">
+              <span class="muted">Endpoint</span>
+              <span class="mono">{{ inspectingHost.lockai_endpoint }}</span>
+            </div>
+            <div class="detail-kv">
+              <span class="muted">Mode</span>
+              <span>{{ inspectingHost.multi_tenant_vm ? 'Shared VM' : 'Dedicated VM' }}</span>
+            </div>
+            <div class="detail-kv">
+              <span class="muted">Hosted Agents</span>
+              <strong class="mono">{{ agentCountForHost(inspectingHost.id) }}</strong>
+            </div>
+
+            <div style="display: flex; gap: 8px; flex-wrap: wrap">
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary"
+                @click="
+                  router.push({
+                    path: '/terminals',
+                    query: { host: inspectingHost.id, open: '1' },
+                  })
+                "
+              >
+                Open Terminal
+              </button>
+              <button
+                type="button"
+                class="ae-btn"
+                :disabled="busyHostId === inspectingHost.id"
+                @click="runHostOp(inspectingHost.id, 'status')"
+              >
+                Check Health
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--success"
+                :disabled="busyHostId === inspectingHost.id"
+                @click="runHostOp(inspectingHost.id, 'up')"
+              >
+                Spin Up
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--danger"
+                :disabled="busyHostId === inspectingHost.id"
+                @click="runHostOp(inspectingHost.id, 'down')"
+              >
+                Spin Down
+              </button>
+            </div>
+
+            <div v-if="app.hostStatuses[inspectingHost.id]?.detail" class="status-note mono">
+              {{ app.hostStatuses[inspectingHost.id].detail }}
+            </div>
+          </div>
+        </aside>
+      </div>
+    </Teleport>
+
+    <!-- Node Telemetry Detail Drawer -->
+    <Teleport to="body">
+      <div v-if="inspectingNode" class="drawer-scrim" @click.self="inspectingNodeId = null">
+        <aside class="drawer-panel">
+          <header class="drawer-head">
+            <div>
+              <h2 style="margin: 0; font-size: 16px">{{ inspectingNode.name }}</h2>
+              <div class="mono muted" style="font-size: 11px; margin-top: 2px">
+                {{ inspectingNode.node_id }} · {{ formatKind(inspectingNode.kind) }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="inspectingNodeId = null"
+            >
+              Close
+            </button>
+          </header>
+
+          <div class="drawer-body">
+            <AeUpsGaugeCard v-if="inspectingNode.ups" :snapshot="inspectingNode" compact />
+            <template v-if="inspectingNode.compute">
+              <div class="detail-grid">
+                <div class="detail-stat">
+                  <span class="muted">CPU</span>
+                  <strong class="mono">{{ inspectingNode.compute.cpu_usage_pct?.toFixed(1) ?? '—' }}%</strong>
+                </div>
+                <div class="detail-stat">
+                  <span class="muted">Memory</span>
+                  <strong class="mono">{{ ramPct(inspectingNode) }}%</strong>
+                </div>
+                <div class="detail-stat">
+                  <span class="muted">Disk</span>
+                  <strong class="mono">{{ diskPct(inspectingNode) }}%</strong>
+                </div>
+                <div class="detail-stat">
+                  <span class="muted">Temp</span>
+                  <strong class="mono">
+                    {{ inspectingNode.compute.temperature_c != null ? `${inspectingNode.compute.temperature_c.toFixed(1)}°C` : '—' }}
+                  </strong>
+                </div>
+                <div class="detail-stat">
+                  <span class="muted">Active VMs</span>
+                  <strong class="mono">{{ inspectingNode.compute.active_vms ?? '—' }}</strong>
+                </div>
+                <div class="detail-stat">
+                  <span class="muted">Uptime</span>
+                  <strong class="mono">{{ formatUptime(inspectingNode.compute.uptime_sec) }}</strong>
+                </div>
+              </div>
+            </template>
+          </div>
+        </aside>
+      </div>
+    </Teleport>
+
+    <!-- Managed Station Details Drawer -->
+    <Teleport to="body">
+      <div
+        v-if="inspectingInfra"
+        class="drawer-scrim"
+        @click.self="inspectingInfraId = null"
+      >
+        <aside class="drawer-panel">
+          <div class="drawer-head">
+            <div>
+              <div class="overline">{{ modeLabel(inspectingInfra.mode) }}</div>
+              <h2 style="margin: 2px 0 0; font-size: 16px">{{ inspectingInfra.name }}</h2>
+              <div class="muted mono" style="font-size: 11.5px; margin-top: 2px">
+                {{
+                  app.infraLiveEndpoints[inspectingInfra.id]?.online
+                    ? app.infraLiveEndpoints[inspectingInfra.id].url
+                    : inspectingInfra.endpoint
+                }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="inspectingInfraId = null"
+            >
+              Close
+            </button>
+          </div>
+          <div class="drawer-body">
+            <div class="detail-kv">
+              <span class="muted">Status</span>
+              <span
+                v-if="getStationSetupState(inspectingInfra) === 'installing'"
+                class="ae-pill ae-pill--cyan station-pill--installing"
+              >
+                <span class="station-pulse-dot" />
+                Installing…
+              </span>
+              <span
+                v-else-if="getStationSetupState(inspectingInfra) === 'failed'"
+                class="ae-pill ae-pill--rose"
+              >
+                Setup Failed
+              </span>
+              <span
+                v-else-if="isUnopenedPcStation(inspectingInfra)"
+                class="ae-pill station-pill--muted"
+              >
+                Not hosted / Offline
+              </span>
+              <AeStatusBadge v-else :value="inspectingInfra.health" variant="health" />
+            </div>
+
+            <!-- Unopened PC Station Guidance -->
+            <div v-if="isUnopenedPcStation(inspectingInfra)" class="unopened-station-hint">
+              This PC Station is synced in your workspace but isn't actively hosted. Open Auto-Entity on that machine and click <strong>Host This Station</strong> to connect.
+            </div>
+
+            <!-- Persistent Setup State Log (Installing / Failed) -->
+            <div
+              v-if="
+                getStationSetupState(inspectingInfra) === 'installing' ||
+                getStationSetupState(inspectingInfra) === 'failed'
+              "
+              class="setup-state-card"
+              :class="
+                getStationSetupState(inspectingInfra) === 'failed'
+                  ? 'setup-state-card--failed'
+                  : 'setup-state-card--installing'
+              "
+            >
+              <div class="setup-state-head">
+                <strong>
+                  {{
+                    getStationSetupState(inspectingInfra) === 'failed'
+                      ? 'Station Setup Failed'
+                      : 'Station Install In Progress'
+                  }}
+                </strong>
+                <button
+                  v-if="getStationSetupState(inspectingInfra) === 'failed'"
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  :disabled="retryingStationInstall"
+                  @click="retryStationInstall"
+                >
+                  {{ retryingStationInstall ? 'Retrying…' : 'Retry Install' }}
+                </button>
+              </div>
+              <div v-if="getStationSetupError(inspectingInfra)" class="setup-state-error mono">
+                {{ getStationSetupError(inspectingInfra) }}
+              </div>
+              <ul v-if="getStationSetupSteps(inspectingInfra).length > 0" class="install-steps-list">
+                <li
+                  v-for="(stepLine, idx) in getStationSetupSteps(inspectingInfra)"
+                  :key="idx"
+                  class="mono"
+                >
+                  <span class="install-step-mark">•</span>
+                  <span>{{ stepLine }}</span>
+                </li>
+              </ul>
+            </div>
+
+            <!-- Inline Edit Station & Fix/Retry Panel -->
+            <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 10px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                <strong style="font-size: 12.5px">Station Settings &amp; Recovery</strong>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="editStationOpen = !editStationOpen"
+                >
+                  {{ editStationOpen ? 'Hide Editor' : 'Edit / Fix' }}
+                </button>
+              </div>
+
+              <div v-if="editStationOpen" style="display: flex; flex-direction: column; gap: 8px">
+                <div class="ae-field">
+                  <label class="ae-label">Station Name</label>
+                  <input v-model="editStationForm.name" type="text" class="ae-input ae-input--sm" />
+                </div>
+                <div class="ae-field">
+                  <label class="ae-label">SSH Target</label>
+                  <input
+                    v-model="editStationForm.ssh_target"
+                    type="text"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="ubuntu@192.168.1.50"
+                  />
+                </div>
+                <div class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">SSH Key (Secrets Vault)</label>
+                    <select v-model="editStationForm.ssh_secret_id" class="ae-select" style="font-size: 12px">
+                      <option value="">Host default (~/.ssh)</option>
+                      <option v-for="k in vaultSshKeys" :key="k.id" :value="k.id">
+                        {{ k.name }} ({{ vaultSourceBadge(k.source) }})
+                      </option>
+                    </select>
+                  </div>
+                  <div class="ae-field">
+                    <label class="ae-label">Connectivity</label>
+                    <select v-model="editStationForm.connectivity" class="ae-select" style="font-size: 12px">
+                      <option value="tailscale">Tailscale VPN</option>
+                      <option value="lan_only">LAN Only</option>
+                      <option value="public_port">Open Port / Reverse Proxy</option>
+                    </select>
+                  </div>
+                </div>
+                <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer">
+                  <input v-model="editStationForm.strict_mode" type="checkbox" />
+                  <span>Strict Mode (require operator approval for sensitive actions)</span>
+                </label>
+
+                <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="savingStationPatch"
+                    @click="saveStationPatch"
+                  >
+                    {{ savingStationPatch ? 'Saving…' : 'Save Settings' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :disabled="retryingStationInstall"
+                    @click="retryStationInstall"
+                  >
+                    {{ retryingStationInstall ? 'Retrying Install…' : 'Retry Install' }}
+                  </button>
+                </div>
+
+                <div v-if="retryInstallMessage" class="status-note mono" style="font-size: 11px">
+                  {{ retryInstallMessage }}
+                </div>
+              </div>
+            </div>
+
+            <!-- Strict Mode Security Toggle -->
+            <div class="settings-subcard strict-mode-row">
+              <div style="flex: 1; min-width: 0">
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <strong style="font-size: 12.5px">Strict Mode</strong>
+                  <span
+                    class="ae-pill"
+                    :class="getStationStrictMode(inspectingInfra) ? 'ae-pill--amber' : ''"
+                  >
+                    {{ getStationStrictMode(inspectingInfra) ? 'Enabled' : 'Standard' }}
+                  </span>
+                </div>
+                <div class="muted" style="font-size: 11px; margin-top: 2px">
+                  Requires explicit operator approval for deeper tool, secret, or station resource access.
+                </div>
+              </div>
+              <button
+                type="button"
+                class="strict-switch"
+                role="switch"
+                :aria-checked="getStationStrictMode(inspectingInfra)"
+                :class="{ 'strict-switch--on': getStationStrictMode(inspectingInfra) }"
+                :disabled="togglingStrictMode"
+                @click="toggleStationStrictMode"
+              >
+                <span class="strict-switch__thumb" />
+              </button>
+            </div>
+
+            <!-- Collapsible Station Audit Log -->
+            <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                <button
+                  type="button"
+                  class="audit-toggle-btn"
+                  @click="toggleAuditLog(inspectingInfra.id)"
+                >
+                  <span class="audit-toggle-arrow">{{ auditLogOpen ? '▾' : '▸' }}</span>
+                  <strong>Audit Log</strong>
+                  <span v-if="auditLogEntries.length > 0" class="ae-pill mono" style="font-size: 10px">
+                    {{ auditLogEntries.length }}
+                  </span>
+                </button>
+                <button
+                  v-if="auditLogOpen"
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  :disabled="loadingAuditLog"
+                  @click="loadStationAuditLog(inspectingInfra.id)"
+                >
+                  {{ loadingAuditLog ? 'Loading…' : 'Refresh' }}
+                </button>
+              </div>
+
+              <div v-if="auditLogOpen" class="audit-log-panel">
+                <div v-if="loadingAuditLog" class="muted" style="font-size: 11.5px">
+                  Loading Station audit trail…
+                </div>
+                <div v-else-if="auditLogError" class="muted" style="font-size: 11.5px">
+                  Audit log unavailable: {{ auditLogError }}
+                </div>
+                <div v-else-if="auditLogEntries.length === 0" class="muted" style="font-size: 11.5px">
+                  No audit events recorded for this Station yet.
+                </div>
+                <div v-else class="audit-entries-list">
+                  <div
+                    v-for="ev in auditLogEntries.slice(0, 50)"
+                    :key="ev.id"
+                    class="audit-entry"
+                  >
+                    <div class="audit-entry__top">
+                      <span class="audit-entry__action mono">{{ ev.action }}</span>
+                      <span
+                        class="ae-pill"
+                        :class="
+                          ev.outcome === 'denied' || ev.outcome === 'error' || ev.outcome === 'failed'
+                            ? 'ae-pill--rose'
+                            : ev.outcome === 'allowed' || ev.outcome === 'approved' || ev.outcome === 'ok'
+                              ? 'ae-pill--emerald'
+                              : ''
+                        "
+                        style="font-size: 10px"
+                      >
+                        {{ ev.outcome }}
+                      </span>
+                    </div>
+                    <div class="audit-entry__meta mono muted">
+                      <span>{{ ev.actor }}</span>
+                      <span>{{ formatAuditTime(ev.timestamp) }}</span>
+                    </div>
+                    <div v-if="ev.detail" class="audit-entry__detail">
+                      {{ ev.detail }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="detail-kv">
+              <span class="muted">Authentication</span>
+              <strong>{{ authLabel(inspectingInfra.auth_mode) }}</strong>
+            </div>
+            <div class="detail-kv">
+              <span class="muted">Allocation Mode</span>
+              <strong
+                class="mono"
+                :title="describeAllocationMode(inspectingInfra.allocation_mode)"
+                style="cursor: help; text-decoration: underline dotted rgba(148, 163, 184, 0.5)"
+              >
+                {{ inspectingInfra.allocation_mode }}
+              </strong>
+            </div>
+            <div class="detail-kv">
+              <span class="muted">Credentials in Local Vault</span>
+              <strong>{{ inspectingInfra.has_credentials ? 'Stored (Encrypted Local)' : 'None' }}</strong>
+            </div>
+
+            <!-- Node Services (Unified view of Station Agent + Core Daemon running on this node) -->
+            <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 10px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                <strong style="font-size: 12.5px">Station Services</strong>
+                <span class="muted" style="font-size: 11px">
+                  {{ getDaemonEndpoints(inspectingInfra).length > 0 ? '2 active services' : '1 active service' }}
+                </span>
+              </div>
+
+              <!-- 1. Station Agent (ae-infra) -->
+              <div class="node-service-row">
+                <div class="node-service-head">
+                  <div>
+                    <div class="node-service-title">Station Agent <span class="mono muted">(ae-infra)</span></div>
+                    <div class="muted" style="font-size: 11px">Host telemetry, VM/Docker provisioning &amp; Tailscale routing</div>
+                  </div>
+                  <AeStatusBadge :value="inspectingInfra.health" variant="health" />
+                </div>
+                <div class="node-service-meta">
+                  <span class="ae-pill">{{ authLabel(inspectingInfra.auth_mode) }}</span>
+                  <span class="mono muted" style="font-size: 11px; flex: 1; overflow: hidden; text-overflow: ellipsis">
+                    {{ inspectingInfra.endpoint }}
+                  </span>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="copyString(inspectingInfra.endpoint, 'svc-infra')"
+                  >
+                    {{ copiedText === 'svc-infra' ? 'Copied' : 'Copy' }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- 2. Core Daemon (ae-daemon) when co-hosted on this node -->
+              <div v-if="getDaemonEndpoints(inspectingInfra).length > 0" class="node-service-row">
+                <div class="node-service-head">
+                  <div>
+                    <div class="node-service-title">Core Daemon <span class="mono muted">(ae-daemon)</span></div>
+                    <div class="muted" style="font-size: 11px">Live agent sessions (Claude / AGY / Codex), transcripts &amp; tmux</div>
+                  </div>
+                  <span class="ae-pill ae-pill--emerald">
+                    {{ authLabel(getDaemonAuthMode(inspectingInfra)) }}
+                  </span>
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 5px; margin-top: 4px">
+                  <div
+                    v-for="dep in getDaemonEndpoints(inspectingInfra)"
+                    :key="dep.url"
+                    class="node-service-meta"
+                  >
+                    <span
+                      class="ae-pill"
+                      :class="dep.kind === 'tailscale' ? 'ae-pill--emerald' : dep.kind === 'public' ? 'ae-pill--cyan' : ''"
+                    >
+                      {{ dep.kind }}
+                    </span>
+                    <span class="mono" style="font-size: 11px; flex: 1; overflow: hidden; text-overflow: ellipsis">
+                      {{ dep.url }}
+                    </span>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="copyString(dep.url, `svc-daemon-${dep.url}`)"
+                    >
+                      {{ copiedText === `svc-daemon-${dep.url}` ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Discovered Connectivity Endpoints & 1-Click Tailscale Setup -->
+            <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                <strong style="font-size: 12.5px">Tailscale &amp; Reachable Endpoints</strong>
+                <button
+                  v-if="inspectingInfra.metadata?.ssh_target"
+                  type="button"
+                  class="ae-btn ae-btn--sm"
+                  :class="showInfraTsSetup ? 'ae-btn--primary' : ''"
+                  @click="showInfraTsSetup = !showInfraTsSetup"
+                >
+                  {{
+                    showInfraTsSetup
+                      ? 'Hide Tailscale Setup'
+                      : inspectingInfra.endpoints?.some((e) => e.kind === 'tailscale')
+                        ? 'Configure Tailscale'
+                        : '1-Click Setup Tailscale'
+                  }}
+                </button>
+              </div>
+              <div
+                v-if="inspectingInfra.endpoints && inspectingInfra.endpoints.length > 0"
+                style="display: flex; flex-direction: column; gap: 4px"
+              >
+                <div
+                  v-for="ep in inspectingInfra.endpoints.slice(0, 6)"
+                  :key="ep.url"
+                  style="display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px"
+                >
+                  <span
+                    class="ae-pill"
+                    :class="ep.kind === 'tailscale' ? 'ae-pill--emerald' : ep.kind === 'public' ? 'ae-pill--cyan' : ''"
+                  >
+                    {{ ep.kind }}
+                  </span>
+                  <span class="mono" style="flex: 1; overflow: hidden; text-overflow: ellipsis">{{ ep.url }}</span>
+                </div>
+              </div>
+
+              <!-- 1-Click Remote Tailscale & Subnet Router Installer -->
+              <div v-if="showInfraTsSetup" style="display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--ae-border-subtle)">
+                <p class="muted" style="margin: 0; font-size: 11.5px">
+                  Installs Tailscale over SSH ({{ inspectingInfra.metadata?.ssh_target }}), enables IPv4/IPv6 forwarding + UDP GRO tuning, and auto-discovers Tailscale endpoints for Android &amp; remote access.
+                </p>
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer">
+                  <input v-model="infraTsForm.advertise_lan_subnet" type="checkbox" />
+                  <span>Advertise LAN subnet router (reach entire home LAN from Android)</span>
+                </label>
+                <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer">
+                  <input v-model="infraTsForm.enable_ssh" type="checkbox" />
+                  <span>Also enable Tailscale SSH (<code class="mono">--ssh</code>)</span>
+                </label>
+                <input
+                  v-model="infraTsForm.auth_key"
+                  type="password"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional Tailscale Auth Key (tskey-auth-...) — leave blank for login link"
+                  autocomplete="off"
+                />
+                <input
+                  v-model="infraTsForm.sudo_password"
+                  type="password"
+                  class="ae-input ae-input--sm mono"
+                  :placeholder="infraTsResult?.needs_sudo_password ? 'Host sudo password required (in-memory only, never saved)' : 'Optional host sudo password (if not passwordless sudo)'"
+                  autocomplete="off"
+                />
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="infraTsBusy"
+                    @click="runInfraTailscaleSetup(inspectingInfra.id)"
+                  >
+                    {{ infraTsBusy ? 'Installing & Configuring…' : 'Run 1-Click Tailscale Setup' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="busyInfraId === inspectingInfra.id"
+                    @click="probeInfra(inspectingInfra.id)"
+                  >
+                    Re-Probe Endpoints
+                  </button>
+                </div>
+
+                <div v-if="infraTsResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
+                  <div v-if="infraTsResult.auth_url" style="display: flex; flex-direction: column; gap: 4px">
+                    <strong style="font-size: 12px; color: #34d399">Authorize this machine in Tailscale:</strong>
+                    <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                      <a
+                        :href="infraTsResult.auth_url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="ae-btn ae-btn--primary ae-btn--sm"
+                        @click="openExternalLink(infraTsResult.auth_url, $event)"
+                      >
+                        Open Tailscale Login ↗
+                      </a>
+                      <a
+                        v-if="infraTsResult.advertised_subnet"
+                        :href="infraTsResult.admin_console_url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="ae-btn ae-btn--sm"
+                        @click="openExternalLink(infraTsResult.admin_console_url, $event)"
+                      >
+                        Approve Route ({{ infraTsResult.advertised_subnet }}) ↗
+                      </a>
+                    </div>
+                  </div>
+                  <div v-else-if="infraTsResult.active" class="mono" style="font-size: 11.5px; color: #34d399">
+                    ✓ Tailscale Online: {{ infraTsResult.dns_name || infraTsResult.ip }}
+                    <span v-if="infraTsResult.advertised_subnet"> · Subnet: {{ infraTsResult.advertised_subnet }}</span>
+                  </div>
+                  <div v-if="infraTsResult.advertised_subnet && !infraTsResult.auth_url" style="font-size: 11.5px">
+                    <a
+                      :href="infraTsResult.admin_console_url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style="color: var(--ae-accent-primary)"
+                      @click="openExternalLink(infraTsResult.admin_console_url, $event)"
+                    >
+                      Approve {{ infraTsResult.advertised_subnet }} in Tailscale Admin Console ↗
+                    </a>
+                  </div>
+                  <pre v-if="infraTsResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ infraTsResult.output }}</pre>
+                </div>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                :disabled="busyInfraId === inspectingInfra.id"
+                @click="probeInfra(inspectingInfra.id)"
+              >
+                Probe Live Telemetry
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                :disabled="busyInfraId === inspectingInfra.id"
+                @click="runInfraPower(inspectingInfra.id, 'suspend')"
+              >
+                Suspend
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--warning ae-btn--sm"
+                :disabled="busyInfraId === inspectingInfra.id"
+                @click="runInfraPower(inspectingInfra.id, 'reboot')"
+              >
+                Reboot
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--danger ae-btn--sm"
+                :disabled="busyInfraId === inspectingInfra.id"
+                @click="removeInfra(inspectingInfra.id)"
+              >
+                {{ confirmRemoveInfraId === inspectingInfra.id ? 'Confirm Remove?' : 'Remove Station' }}
+              </button>
+            </div>
+
+            <!-- Visual Access Control (Admins vs Sandboxed Members) & OAuth Providers -->
+            <div v-if="remoteConfigObj && inspectingInfra.auth_mode === 'oidc'" class="settings-subcard" style="display: flex; flex-direction: column; gap: 10px">
+              <div>
+                <strong style="font-size: 12.5px">Access Control &amp; Sign-In Providers</strong>
+                <div class="muted" style="font-size: 11px; margin-top: 2px">
+                  <strong>Admins</strong> manage host config, power &amp; updates. <strong>Members</strong> are strictly sandboxed to their own VMs &amp; sessions.
+                </div>
+              </div>
+
+              <!-- Users & Roles List -->
+              <div v-if="infraAccessUsers.length > 0" style="display: flex; flex-direction: column; gap: 6px">
+                <div
+                  v-for="u in infraAccessUsers"
+                  :key="`${u.kind}-${u.identifier}`"
+                  style="display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; padding: 5px 8px; border-radius: 6px; background: rgba(255,255,255,0.03); border: 1px solid var(--ae-border-subtle)"
+                >
+                  <div style="min-width: 0; flex: 1">
+                    <div class="mono" style="overflow: hidden; text-overflow: ellipsis">{{ u.identifier }}</div>
+                    <div class="muted" style="font-size: 10px">
+                      {{ u.kind === 'email' ? 'Email' : 'OIDC Subject' }}
+                    </div>
+                  </div>
+                  <span
+                    class="ae-pill"
+                    :class="u.role === 'admin' ? 'ae-pill--emerald' : 'ae-pill--cyan'"
+                  >
+                    {{ u.role === 'admin' ? 'Admin' : 'Member' }}
+                  </span>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="savingRemoteConfig"
+                    @click="toggleInfraUserRole(u)"
+                  >
+                    {{ u.role === 'admin' ? 'Demote' : 'Make Admin' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="savingRemoteConfig"
+                    title="Revoke access"
+                    @click="removeInfraAccessUser(u)"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              <!-- Invite User Bar -->
+              <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                <input
+                  v-model="inviteUserInput"
+                  type="text"
+                  class="ae-input ae-input--sm"
+                  placeholder="Invite email or github:username…"
+                  style="flex: 1; min-width: 150px"
+                />
+                <select v-model="inviteUserRole" class="ae-select" style="font-size: 11.5px; padding: 4px 8px">
+                  <option value="member">Member (Own VMs)</option>
+                  <option value="admin">Admin (Full Control)</option>
+                </select>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  :disabled="savingRemoteConfig || !inviteUserInput.trim()"
+                  @click="addInfraAccessUser"
+                >
+                  + Invite
+                </button>
+              </div>
+
+              <!-- Trusted Sign-In Providers (Multi-OAuth / OIDC) -->
+              <div style="display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--ae-border-subtle)">
+                <span class="muted" style="font-size: 11px; font-weight: 600">Trusted Sign-In Providers</span>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <button
+                    v-for="preset in OAUTH_PROVIDER_PRESETS"
+                    :key="preset.id"
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :class="isOauthProviderEnabled(preset.id) ? 'ae-btn--primary' : 'ae-btn--ghost'"
+                    :disabled="savingRemoteConfig"
+                    @click="toggleOauthProvider(preset)"
+                  >
+                    {{ isOauthProviderEnabled(preset.id) ? '✓ ' : '+ ' }}{{ preset.label }}
+                  </button>
+                </div>
+                <div style="display: flex; gap: 6px">
+                  <input
+                    v-model="customOidcIssuerInput"
+                    type="url"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="Add custom OIDC issuer (Authentik / Keycloak / Okta)…"
+                    style="flex: 1"
+                  />
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :disabled="savingRemoteConfig || !customOidcIssuerInput.trim()"
+                    @click="addCustomOidcIssuer"
+                  >
+                    Add IdP
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Station Version & Self-Update Panel -->
+            <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                <div>
+                  <strong style="font-size: 12.5px">Station Version &amp; Auto-Update</strong>
+                  <div class="muted mono" style="font-size: 11px">
+                    Running: v{{ inspectingInfra.version || 'unknown' }} · Repo:
+                    {{ remoteConfigObj?.update_policy?.github_repo || 'AlwaysOverScope/metrodeck-infra' }}
+                  </div>
+                </div>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="infraUpdateBusy"
+                    @click="runInfraUpdateNow(inspectingInfra.id, false)"
+                  >
+                    {{ infraUpdateBusy ? 'Updating…' : 'Check & Update Now' }}
+                  </button>
+                  <button
+                    v-if="inspectingInfra.metadata?.ssh_target"
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="infraUpdateBusy"
+                    title="Push locally compiled ae-infra binary over SSH with automatic .bak rollback"
+                    @click="runInfraUpdateNow(inspectingInfra.id, true)"
+                  >
+                    Push Local Build (SSH)
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="remoteConfigObj" style="display: flex; flex-direction: column; gap: 5px; font-size: 12px">
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+                  <input
+                    type="checkbox"
+                    :checked="Boolean(remoteConfigObj.update_policy?.auto_update)"
+                    :disabled="savingRemoteConfig"
+                    @change="(e) => saveInfraUpdatePolicy({ auto_update: (e.target as HTMLInputElement).checked })"
+                  />
+                  <span>Auto-update this Station automatically when new GitHub releases publish</span>
+                </label>
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+                  <input
+                    type="checkbox"
+                    :checked="remoteConfigObj.update_policy?.allow_client_ping_update !== false"
+                    :disabled="savingRemoteConfig"
+                    @change="(e) => saveInfraUpdatePolicy({ allow_client_ping_update: (e.target as HTMLInputElement).checked })"
+                  />
+                  <span>Allow Desktop / Mobile to ping this Station to update on version mismatch</span>
+                </label>
+              </div>
+
+              <div v-if="infraUpdateStatus" class="status-note mono" style="font-size: 11px">
+                <strong>{{ infraUpdateStatus.status || (infraUpdateStatus.ok ? 'OK' : 'Error') }}</strong>
+                <span v-if="infraUpdateStatus.method"> ({{ infraUpdateStatus.method }})</span>
+                <div v-if="infraUpdateStatus.message" style="margin-top: 2px">{{ infraUpdateStatus.message }}</div>
+              </div>
+            </div>
+
+            <details class="ae-field" style="margin-top: 6px">
+              <summary class="ae-label" style="cursor: pointer">Advanced Raw Config (/infra/v1/config JSON)</summary>
+              <div v-if="loadingRemoteConfig" class="muted" style="font-size: 12px; margin-top: 6px">
+                Fetching remote Station configuration…
+              </div>
+              <template v-else-if="remoteConfigJson">
+                <textarea
+                  v-model="remoteConfigJson"
+                  rows="10"
+                  class="ae-input mono"
+                  style="font-size: 11.5px; line-height: 1.45; margin-top: 6px"
+                />
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  style="align-self: flex-start; margin-top: 6px"
+                  :disabled="savingRemoteConfig"
+                  @click="saveInfraRemoteConfig"
+                >
+                  {{ savingRemoteConfig ? 'Saving…' : 'Push Config to Station' }}
+                </button>
+              </template>
+              <div v-else class="status-note" style="margin-top: 6px">
+                Remote config unavailable while Station is offline or running embedded local mode.
+              </div>
+            </details>
+          </div>
+        </aside>
+      </div>
+    </Teleport>
+
+    <!-- Add Managed Station Wizard (Simple Setup default + Detailed Setup toggle) -->
+    <Teleport to="body">
+      <div v-if="showAddInfra" class="ae-scrim" @click.self="showAddInfra = false">
+        <form
+          class="ae-modal"
+          style="max-width: 640px"
+          @submit.prevent="
+            addStationMode === 'simple'
+              ? submitSimpleStation()
+              : addInfraTab === 'ssh' && addInfraStep === 3 && creatingSshCred
+                ? saveNewSshCredential()
+                : addInfraStep < wizardLastStep
+                  ? nextWizardStep()
+                  : submitAddInfra()
+          "
+        >
+          <div class="ae-section-header" style="margin-bottom: 10px">
+            <div>
+              <h2 style="margin: 0; font-size: 16px">Add Station</h2>
+              <span class="muted" style="font-size: 11.5px">
+                <template v-if="addStationMode === 'simple'">
+                  3 quick questions — sensible security &amp; network defaults applied
+                </template>
+                <template v-else>
+                  Step {{ addInfraStep }} of {{ wizardLastStep }} —
+                  {{ wizardSteps.find((s) => s.id === addInfraStep)?.label }}
+                </template>
+              </span>
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="showAddInfra = false"
+            >
+              Close
+            </button>
+          </div>
+
+          <!-- Simple Setup vs Detailed Setup Mode Toggle -->
+          <div class="station-mode-toggle-bar">
+            <div class="ae-segmented" role="tablist" aria-label="Station setup mode">
+              <button
+                type="button"
+                role="tab"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': addStationMode === 'simple' }"
+                :aria-selected="addStationMode === 'simple'"
+                @click="addStationMode = 'simple'; addInfraOutput = null"
+              >
+                Simple Setup
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': addStationMode === 'detailed' }"
+                :aria-selected="addStationMode === 'detailed'"
+                @click="addStationMode = 'detailed'; addInfraOutput = null"
+              >
+                Detailed Setup
+              </button>
+            </div>
+          </div>
+
+          <!-- ==================== SIMPLE SETUP (DEFAULT, 3 PLAIN-ENGLISH QUESTIONS) ==================== -->
+          <div v-if="addStationMode === 'simple' && !addInfraOutput" class="simple-setup-pane">
+            <!-- Q1: Station Identity & Connection -->
+            <div class="simple-question-card">
+              <div class="simple-q-head">
+                <span class="host-step-num">1</span>
+                <strong>Station name &amp; connection</strong>
+                <div class="ae-segmented" style="margin-left: auto">
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': simpleForm.method === 'ssh' }"
+                    @click="simpleForm.method = 'ssh'"
+                  >
+                    SSH 1-Click
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': simpleForm.method === 'manual' }"
+                    @click="simpleForm.method = 'manual'"
+                  >
+                    Manual Command
+                  </button>
+                </div>
+              </div>
+
+              <div class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Station Name</label>
+                  <input
+                    v-model="simpleForm.name"
+                    type="text"
+                    class="ae-input"
+                    placeholder="e.g. Homelab GPU Box"
+                    required
+                  />
+                </div>
+                <div v-if="simpleForm.method === 'ssh'" class="ae-field">
+                  <label class="ae-label">SSH Target</label>
+                  <input
+                    v-model="simpleForm.ssh_target"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="ubuntu@192.168.1.50"
+                    required
+                  />
+                </div>
+                <div v-else class="ae-field">
+                  <label class="ae-label">Station Endpoint URL</label>
+                  <input
+                    v-model="simpleForm.manual_endpoint"
+                    type="url"
+                    class="ae-input mono"
+                    placeholder="http://192.168.1.50:8430"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div v-if="simpleForm.method === 'ssh'" class="ae-field">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                  <label class="ae-label" style="margin: 0">SSH Key from Secrets Vault</label>
+                  <button
+                    type="button"
+                    class="cred-link-btn"
+                    @click="
+                      addStationMode = 'detailed';
+                      addInfraTab = 'ssh';
+                      addInfraStep = 3;
+                      openCreateSshCredential();
+                    "
+                  >
+                    + Add or link SSH key
+                  </button>
+                </div>
+                <select v-model="simpleForm.ssh_secret_id" class="ae-select">
+                  <option value="">Host default (~/.ssh agent)</option>
+                  <option v-for="k in vaultSshKeys" :key="k.id" :value="k.id">
+                    {{ k.name }} ({{ vaultSourceBadge(k.source) }})
+                  </option>
+                </select>
+              </div>
+
+              <div v-else class="manual-cmd-box">
+                <div class="muted" style="font-size: 11px">
+                  Run on your target Linux host, then click Register Station:
+                </div>
+                <div class="manual-cmd-row">
+                  <code class="mono manual-cmd-code">{{ simpleManualInstallCmd }}</code>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="copyString(simpleManualInstallCmd, 'simple-manual-cmd')"
+                  >
+                    {{ copiedText === 'simple-manual-cmd' ? 'Copied' : 'Copy' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Q2: Usage Style -->
+            <div class="simple-question-card">
+              <div class="simple-q-head">
+                <span class="host-step-num">2</span>
+                <strong>How will agents run on this Station?</strong>
+              </div>
+              <div class="simple-choice-grid">
+                <button
+                  type="button"
+                  class="simple-choice-btn"
+                  :class="{ 'simple-choice-btn--active': simpleForm.usage_style === 'solo_shared' }"
+                  @click="simpleForm.usage_style = 'solo_shared'"
+                >
+                  <span class="simple-choice-btn__title">Solo / YOLO Shared Host</span>
+                  <span class="simple-choice-btn__desc">
+                    One user, agents have direct access to host &amp; tools
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="simple-choice-btn"
+                  :class="{ 'simple-choice-btn--active': simpleForm.usage_style === 'isolated_vms' }"
+                  @click="simpleForm.usage_style = 'isolated_vms'"
+                >
+                  <span class="simple-choice-btn__title">Isolated VMs</span>
+                  <span class="simple-choice-btn__desc">
+                    Docker / Proxmox isolated environments per session or tenant
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Q3: Network -->
+            <div class="simple-question-card">
+              <div class="simple-q-head">
+                <span class="host-step-num">3</span>
+                <strong>How should your devices reach this Station?</strong>
+              </div>
+              <div class="simple-choice-grid">
+                <button
+                  type="button"
+                  class="simple-choice-btn"
+                  :class="{ 'simple-choice-btn--active': simpleForm.network === 'tailscale' }"
+                  @click="simpleForm.network = 'tailscale'"
+                >
+                  <span class="simple-choice-btn__head">
+                    <span class="simple-choice-btn__title">Tailscale VPN</span>
+                    <span class="ae-pill ae-pill--emerald" style="font-size: 10px">Recommended</span>
+                  </span>
+                  <span class="simple-choice-btn__desc">
+                    Encrypted private mesh with zero open firewall ports
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="simple-choice-btn"
+                  :class="{ 'simple-choice-btn--active': simpleForm.network === 'open_port' }"
+                  @click="simpleForm.network = 'open_port'"
+                >
+                  <span class="simple-choice-btn__title">Open Port (Owner-only OIDC)</span>
+                  <span class="simple-choice-btn__desc">
+                    Direct port or HTTPS reverse proxy locked strictly to your account
+                  </span>
+                </button>
+              </div>
+              <input
+                v-if="simpleForm.network === 'open_port'"
+                v-model="simpleForm.public_url"
+                type="url"
+                class="ae-input ae-input--sm mono"
+                placeholder="Optional HTTPS Public URL (e.g. https://station.yourdomain.com)"
+              />
+            </div>
+          </div>
+
+          <!-- ==================== DETAILED SETUP (FULL GRANULAR FLOW) ==================== -->
+          <template v-else-if="addStationMode === 'detailed'">
+          <!-- Stepper Breadcrumb -->
+          <div class="wizard-stepper">
+            <button
+              v-for="s in wizardSteps"
+              :key="s.id"
+              type="button"
+              class="wizard-step-pill"
+              :class="{
+                'wizard-step-pill--active': addInfraStep === s.id,
+                'wizard-step-pill--done': addInfraStep > s.id,
+              }"
+              :disabled="s.id > addInfraStep && !canAdvanceWizard"
+              @click="() => { if (s.id <= addInfraStep || canAdvanceWizard) addInfraStep = s.id; }"
+            >
+              <span class="wizard-step-num">{{ addInfraStep > s.id ? '✓' : s.id }}</span>
+              <span>{{ s.label }}</span>
+            </button>
+          </div>
+
+          <!-- STEP 1: Choose Station Connection Type -->
+          <div v-if="addInfraStep === 1" class="wizard-pane">
+            <p class="muted" style="margin: 0; font-size: 12.5px">
+              Choose how you want to connect or deploy this Station:
+            </p>
+            <div class="conn-type-grid">
+              <button
+                type="button"
+                class="conn-type-card"
+                :class="{ 'conn-type-card--active': addInfraTab === 'ssh' }"
+                @click="chooseInfraConnectionType('ssh')"
+              >
+                <div class="conn-type-head">
+                  <strong>SSH 1-Click Install</strong>
+                  <span class="ae-pill ae-pill--emerald">Recommended</span>
+                </div>
+                <p class="conn-type-desc">
+                  Connect to any Linux server or VM over SSH using a key from your Secrets Vault to automatically install, configure, and pair
+                  <code class="mono">auto-entity-infra</code> with multi-network connectivity (Tailscale + LAN).
+                </p>
+              </button>
+
+              <button
+                type="button"
+                class="conn-type-card"
+                :class="{ 'conn-type-card--active': addInfraTab === 'connect' }"
+                @click="chooseInfraConnectionType('connect')"
+              >
+                <div class="conn-type-head">
+                  <strong>Connect Existing Station</strong>
+                  <span class="ae-pill">Manual URL</span>
+                </div>
+                <p class="conn-type-desc">
+                  Register a machine that is already running <code class="mono">auto-entity-infra</code> by entering its endpoint URL and auth credentials.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                class="conn-type-card"
+                :class="{ 'conn-type-card--active': addInfraTab === 'provider' }"
+                @click="chooseInfraConnectionType('provider')"
+              >
+                <div class="conn-type-head">
+                  <strong>Provider API Deploy (VM Host)</strong>
+                  <span class="ae-pill ae-pill--cyan">Docker / Proxmox / Cloud</span>
+                </div>
+                <p class="conn-type-desc">
+                  Provision a VM Host or Control Plane via Proxmox VE, Docker / Podman, DigitalOcean, or cloud-init bootstrap with tenant isolation policies.
+                </p>
+              </button>
+            </div>
+          </div>
+
+          <!-- ==================== SSH 1-CLICK FLOW (Steps 2–5) ==================== -->
+
+          <!-- SSH Step 2: Station Name & SSH Target -->
+          <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 2" class="wizard-pane">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Station Name</label>
+                <input
+                  v-model="sshInstallForm.name"
+                  type="text"
+                  class="ae-input"
+                  placeholder="e.g. GPU Server 01"
+                  required
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">SSH Target</label>
+                <input
+                  v-model="sshInstallForm.ssh_target"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="ubuntu@192.168.1.50"
+                  required
+                />
+              </div>
+            </div>
+
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">SSH Port</label>
+                <input v-model.number="sshInstallForm.ssh_port" type="number" class="ae-input mono" />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Infra Daemon Port</label>
+                <input v-model.number="sshInstallForm.infra_port" type="number" class="ae-input mono" />
+              </div>
+            </div>
+
+            <p class="muted" style="margin: 2px 0 0; font-size: 11.5px">
+              Enter the user and host/IP you SSH into (e.g. <code class="mono">ubuntu@192.168.1.50</code> or a Tailscale hostname).
+            </p>
+          </div>
+
+          <!-- SSH Step 3: Select or Create SSH Credential -->
+          <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 3" class="wizard-pane">
+            <!-- Sub-view B: Normal Create SSH Credential Flow -->
+            <div v-if="creatingSshCred" class="cred-create-panel">
+              <div class="cred-panel-head">
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="cancelCreateSshCredential"
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                    <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  Back
+                </button>
+                <div class="cred-panel-title-wrap">
+                  <strong class="cred-panel-title">Create SSH Credential</strong>
+                  <span class="muted" style="font-size: 11px">Save to a vault so it can be selected and reused securely.</span>
+                </div>
+              </div>
+
+              <!-- 1. Name -->
+              <div class="ae-field">
+                <label class="ae-label">Credential Name</label>
+                <input
+                  v-model="sshInstallForm.ssh_key_name"
+                  type="text"
+                  class="ae-input"
+                  placeholder="e.g. Homelab Ed25519"
+                />
+              </div>
+
+              <!-- 2. How to add -->
+              <div class="ae-field">
+                <label class="ae-label">Credential Source</label>
+                <div class="ae-segmented" style="align-self: flex-start">
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': createCredMode === 'key' }"
+                    @click="createCredMode = 'key'"
+                  >
+                    Upload / Paste Private Key
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': createCredMode === 'vault_ref' }"
+                    @click="createCredMode = 'vault_ref'; void loadBitwardenHelpersIfReady()"
+                  >
+                    Link Existing Vault Item
+                  </button>
+                </div>
+              </div>
+
+              <!-- Mode A: Upload / Paste Key + Choose Vault to Save Into -->
+              <template v-if="createCredMode === 'key'">
+                <div class="ae-field">
+                  <div class="cred-label-row">
+                    <label class="ae-label" style="margin: 0">Private Key</label>
+                    <input
+                      ref="sshKeyFileInput"
+                      type="file"
+                      style="display: none"
+                      @change="handleSshKeyFilePicked"
+                    />
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      title="Browse key files (including extensionless id_ed25519 / id_rsa)"
+                      @click="sshKeyFileInput?.click()"
+                    >
+                      Upload Key File…
+                    </button>
+                  </div>
+                  <textarea
+                    v-model="sshInstallForm.ssh_private_key"
+                    rows="3"
+                    class="ae-input mono"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    style="font-size: 11px; resize: vertical"
+                  />
+                </div>
+
+                <div class="ae-field">
+                  <label class="ae-label">Save to Vault</label>
+                  <select v-model="sshInstallForm.ssh_key_vault_source" class="ae-select">
+                    <option value="local_vault">Local Vault (0600, host-only)</option>
+                    <option value="bitwarden">
+                      Bitwarden / Vaultwarden{{ app.bitwardenStatus?.connected || app.bitwardenStatus?.unlocked ? ' (Connected)' : '' }}
+                    </option>
+                    <option value="one_password">
+                      1Password (op CLI){{ app.externalSecretClis.one_password ? ' (Detected)' : '' }}
+                    </option>
+                    <option value="hashicorp_vault">
+                      HashiCorp Vault (vault CLI){{ app.externalSecretClis.hashicorp_vault ? ' (Detected)' : '' }}
+                    </option>
+                    <option value="infisical">
+                      Infisical (infisical CLI){{ app.externalSecretClis.infisical ? ' (Detected)' : '' }}
+                    </option>
+                  </select>
+                </div>
+
+                <div v-if="sshInstallForm.ssh_key_vault_source === 'bitwarden'" class="ae-field">
+                  <label class="ae-label">Bitwarden Project</label>
+                  <select
+                    v-if="bwsProjects.length > 0"
+                    v-model="sshInstallForm.ssh_key_vault_target"
+                    class="ae-select"
+                  >
+                    <option value="">Auto-select first Bitwarden project</option>
+                    <option v-for="p in bwsProjects" :key="p.id" :value="p.id">
+                      {{ p.name }}
+                    </option>
+                  </select>
+                  <span v-else class="muted" style="font-size: 11px">
+                    Uses your configured Bitwarden integration (Settings → Integrations → Bitwarden).
+                  </span>
+                </div>
+                <div v-else-if="sshInstallForm.ssh_key_vault_source === 'one_password'" class="ae-field">
+                  <label class="ae-label">1Password Vault</label>
+                  <input
+                    v-model="sshInstallForm.ssh_key_vault_target"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="Private (default)"
+                  />
+                </div>
+                <div v-else-if="sshInstallForm.ssh_key_vault_source === 'hashicorp_vault'" class="ae-field">
+                  <label class="ae-label">Vault KV Path</label>
+                  <input
+                    v-model="sshInstallForm.ssh_key_vault_target"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="secret/auto-entity/<name>#ssh_key"
+                  />
+                </div>
+                <div v-else-if="sshInstallForm.ssh_key_vault_source === 'infisical'" class="ae-field">
+                  <label class="ae-label">Infisical Env / Key</label>
+                  <input
+                    v-model="sshInstallForm.ssh_key_vault_target"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="prod/<KEY_NAME>"
+                  />
+                </div>
+              </template>
+
+              <!-- Mode B: Link Existing External Vault Item -->
+              <template v-else>
+                <div class="ae-field">
+                  <label class="ae-label">External Vault</label>
+                  <select v-model="createCredRefSource" class="ae-select">
+                    <option value="bitwarden">
+                      Bitwarden / Vaultwarden{{ app.bitwardenStatus?.connected || app.bitwardenStatus?.unlocked ? ' (Connected)' : '' }}
+                    </option>
+                    <option value="one_password">1Password (op://)</option>
+                    <option value="hashicorp_vault">HashiCorp Vault (vault://)</option>
+                    <option value="infisical">Infisical (infisical://)</option>
+                    <option value="host_env">Host Environment (env://)</option>
+                  </select>
+                </div>
+
+                <div v-if="createCredRefSource === 'bitwarden' && bwsSecrets.length > 0" class="ae-field">
+                  <label class="ae-label">Pick from Bitwarden</label>
+                  <select
+                    class="ae-select"
+                    @change="
+                      (e) => {
+                        const val = (e.target as HTMLSelectElement).value;
+                        if (val) {
+                          sshInstallForm.ssh_external_ref = val;
+                          const found = bwsSecrets.find((s) => s.ref_by_id === val || s.ref_by_key === val);
+                          if (found && !sshInstallForm.ssh_key_name.trim()) sshInstallForm.ssh_key_name = found.key;
+                        }
+                      }
+                    "
+                  >
+                    <option value="">Choose a Bitwarden secret…</option>
+                    <option v-for="s in bwsSecrets" :key="s.id" :value="s.ref_by_id">
+                      {{ s.key }} ({{ s.ref_by_key }})
+                    </option>
+                  </select>
+                </div>
+
+                <div class="ae-field">
+                  <label class="ae-label">Vault Reference URI</label>
+                  <input
+                    v-model="sshInstallForm.ssh_external_ref"
+                    type="text"
+                    class="ae-input mono"
+                    :placeholder="externalRefPlaceholder(createCredRefSource)"
+                  />
+                  <span class="muted" style="font-size: 11px">
+                    Saves only the vault reference — the private key stays in your vault.
+                  </span>
+                </div>
+              </template>
+
+              <div class="cred-create-foot">
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="cancelCreateSshCredential"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  :disabled="!canSaveNewCredential"
+                  @click="saveNewSshCredential"
+                >
+                  {{
+                    linkingSshKey
+                      ? 'Saving…'
+                      : createCredMode === 'key'
+                        ? `Save to ${vaultDestLabel}`
+                        : 'Save Credential'
+                  }}
+                </button>
+              </div>
+            </div>
+
+            <!-- Sub-view A: Select or Create SSH Credential -->
+            <div v-else class="cred-select-panel">
+              <div class="cred-select-head">
+                <div>
+                  <div class="cred-panel-title">Select or Create SSH Credential</div>
+                  <div class="muted" style="font-size: 11.5px; margin-top: 2px">
+                    Pick a credential from your vaults, or create and save a new one.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  @click="openCreateSshCredential"
+                >
+                  + Create Credential
+                </button>
+              </div>
+
+              <!-- Vault Credentials List -->
+              <div v-if="vaultSshKeys.length > 0 || unlinkedBitwardenSecrets.length > 0" class="cred-list">
+                <button
+                  v-for="k in vaultSshKeys"
+                  :key="k.id"
+                  type="button"
+                  class="cred-card"
+                  :class="{ 'cred-card--selected': sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_secret_id === k.id }"
+                  @click="selectVaultCredential(k.id)"
+                >
+                  <span class="cred-radio" aria-hidden="true">
+                    <svg
+                      v-if="sshInstallForm.ssh_auth_mode === 'ssh_key' && sshInstallForm.ssh_secret_id === k.id"
+                      viewBox="0 0 14 14"
+                      width="10"
+                      height="10"
+                      fill="none"
+                    >
+                      <path d="M3 7.2 5.7 10 11 4.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </span>
+                  <span class="cred-card__main">
+                    <span class="cred-card__name">{{ k.name }}</span>
+                    <span v-if="k.ssh_host_hint" class="cred-card__hint mono">{{ k.ssh_host_hint }}</span>
+                  </span>
+                  <span class="ae-pill cred-vault-badge">{{ vaultSourceBadge(k.source) }}</span>
+                </button>
+
+                <!-- Unlinked Bitwarden Secrets Manager items (1-click link & select) -->
+                <template v-if="unlinkedBitwardenSecrets.length > 0">
+                  <div class="cred-group-label">From Bitwarden Vault</div>
+                  <button
+                    v-for="sec in unlinkedBitwardenSecrets"
+                    :key="sec.id"
+                    type="button"
+                    class="cred-card cred-card--remote"
+                    :disabled="linkingBwsKey === sec.key"
+                    @click="selectBitwardenSecretCard(sec)"
+                  >
+                    <span class="cred-radio" aria-hidden="true" />
+                    <span class="cred-card__main">
+                      <span class="cred-card__name">{{ sec.key }}</span>
+                      <span class="cred-card__hint mono">{{ linkingBwsKey === sec.key ? 'Linking…' : sec.ref_by_key }}</span>
+                    </span>
+                    <span class="ae-pill ae-pill--cyan cred-vault-badge">Bitwarden</span>
+                  </button>
+                </template>
+              </div>
+
+              <!-- Clean Empty State when no credentials exist yet -->
+              <div v-else class="cred-empty">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" class="cred-empty__icon" aria-hidden="true">
+                  <circle cx="8.5" cy="12" r="4.25" stroke="currentColor" stroke-width="1.6" />
+                  <path d="M12.75 12H21M18 12v3M21 12v2.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+                <div class="cred-empty__text">No SSH credentials in your vaults yet</div>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  @click="openCreateSshCredential"
+                >
+                  + Create SSH Credential
+                </button>
+              </div>
+
+              <!-- Optional Passphrase (progressive disclosure for encrypted keys) -->
+              <div v-if="sshInstallForm.ssh_auth_mode === 'ssh_key' && selectedVaultSshKey" class="cred-passphrase-row">
+                <button
+                  v-if="!showKeyPassphrase && !sshInstallForm.ssh_key_passphrase"
+                  type="button"
+                  class="cred-link-btn"
+                  @click="showKeyPassphrase = true"
+                >
+                  Encrypted key? Add passphrase
+                </button>
+                <input
+                  v-else
+                  v-model="sshInstallForm.ssh_key_passphrase"
+                  type="password"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Key passphrase (optional)"
+                  autocomplete="off"
+                />
+              </div>
+
+              <!-- Quiet Secondary Sign-In Alternatives -->
+              <div class="cred-alt-section">
+                <div class="cred-group-label">Or connect without a saved key</div>
+                <div class="cred-alt-grid">
+                  <button
+                    type="button"
+                    class="cred-alt-btn"
+                    :class="{ 'cred-alt-btn--active': sshInstallForm.ssh_auth_mode === 'password' }"
+                    @click="selectAlternativeAuth('password')"
+                  >
+                    <span class="cred-alt-btn__title">One-time Password</span>
+                    <span class="cred-alt-btn__sub">Transient SSH password</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="cred-alt-btn"
+                    :class="{ 'cred-alt-btn--active': sshInstallForm.ssh_auth_mode === 'auto' }"
+                    @click="selectAlternativeAuth('auto')"
+                  >
+                    <span class="cred-alt-btn__title">Host Default (~/.ssh)</span>
+                    <span class="cred-alt-btn__sub">Use daemon host SSH agent</span>
+                  </button>
+                </div>
+
+                <div v-if="sshInstallForm.ssh_auth_mode === 'password'" class="cred-pw-panel">
+                  <div class="ssh-pw-row">
+                    <input
+                      v-model="sshInstallForm.ssh_password"
+                      :type="showSshPassword ? 'text' : 'password'"
+                      class="ae-input mono"
+                      placeholder="Enter SSH password for target host"
+                      autocomplete="new-password"
+                      style="flex: 1"
+                      required
+                    />
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="showSshPassword = !showSshPassword"
+                    >
+                      {{ showSshPassword ? 'Hide' : 'Show' }}
+                    </button>
+                  </div>
+                  <label class="cred-bootstrap-check">
+                    <input v-model="sshInstallForm.bootstrap_ssh_key" type="checkbox" />
+                    <span>Auto-generate &amp; save an Ed25519 SSH credential for future connects</span>
+                  </label>
+                  <div v-if="sshInstallForm.bootstrap_ssh_key" class="vault-target-row">
+                    <span class="muted" style="font-size: 11px; white-space: nowrap">Save to:</span>
+                    <select
+                      v-model="sshInstallForm.ssh_key_vault_source"
+                      class="ae-select"
+                      style="flex: 1; font-size: 11.5px; padding: 4px 8px"
+                    >
+                      <option value="local_vault">Local Vault (0600, host-only)</option>
+                      <option value="bitwarden">
+                        Bitwarden / Vaultwarden{{ app.bitwardenStatus?.connected || app.bitwardenStatus?.unlocked ? ' (Connected)' : '' }}
+                      </option>
+                      <option value="one_password">1Password (op CLI)</option>
+                      <option value="hashicorp_vault">HashiCorp Vault (vault CLI)</option>
+                      <option value="infisical">Infisical (infisical CLI)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SSH Step 4: Host Type, Allocation & Auth (OIDC Admin / Members / Allowed Domains) -->
+          <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 4" class="wizard-pane">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Host Type</label>
+                <select v-model="sshInstallForm.mode" class="ae-select">
+                  <option value="host_node">Shared Host (Direct Host + Monitoring + Agents)</option>
+                  <option value="control_plane">VM Host / Control Plane (Docker / Proxmox / Cloud)</option>
+                </select>
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Tenant Sharing Policy <span class="muted">(hover for info)</span></label>
+                <AeAllocationModePicker
+                  :model-value="sshInstallForm.allocation_mode"
+                  @update:model-value="(v) => { if (v) sshInstallForm.allocation_mode = v; }"
+                />
+              </div>
+            </div>
+
+            <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
+              <label style="display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer">
+                <input v-model="sshInstallForm.use_account_oidc" type="checkbox" />
+                <span>Use my signed-in Account (OIDC) as Admin on this Station</span>
+              </label>
+
+              <div v-if="!sshInstallForm.use_account_oidc" class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Auth Mode</label>
+                  <select v-model="sshInstallForm.auth_mode" class="ae-select">
+                    <option value="oidc">OIDC (Third-Party / Custom Issuer)</option>
+                    <option value="pairing_token">Pairing Token (Auto-Generated)</option>
+                    <option value="disabled">Disabled (Open LAN / Tailscale)</option>
+                  </select>
+                </div>
+                <div v-if="sshInstallForm.auth_mode === 'oidc'" class="ae-field">
+                  <label class="ae-label">Custom OIDC Issuer URL</label>
+                  <input
+                    v-model="sshInstallForm.oidc_issuer"
+                    type="url"
+                    class="ae-input mono"
+                    placeholder="https://auth.example.com"
+                  />
+                </div>
+              </div>
+
+              <template v-if="!sshInstallForm.use_account_oidc && sshInstallForm.auth_mode === 'oidc'">
+                <div class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">OIDC Client ID</label>
+                    <input
+                      v-model="sshInstallForm.oidc_client_id"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="auto-entity-station"
+                    />
+                  </div>
+                  <div class="ae-field">
+                    <label class="ae-label">Admin Account Email</label>
+                    <input
+                      v-model="sshInstallForm.oidc_admin_email"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="admin@company.com"
+                    />
+                  </div>
+                </div>
+                <div class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">Allowed Members (comma-separated)</label>
+                    <input
+                      v-model="sshInstallForm.oidc_allowed_members"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="dev1@company.com, dev2@company.com"
+                    />
+                  </div>
+                  <div class="ae-field">
+                    <label class="ae-label">Allowed Domains (optional)</label>
+                    <input
+                      v-model="sshInstallForm.oidc_allowed_domains"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="company.com"
+                    />
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <label class="settings-subcard" style="display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer">
+              <input v-model="sshInstallForm.enable_ups" type="checkbox" />
+              <span>Enable NUT / APC UPS power-policy monitoring on this host</span>
+            </label>
+          </div>
+
+          <!-- SSH Step 5: Connectivity (Multi-Select + Preferred Method) -->
+          <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 5" class="wizard-pane">
+            <p class="muted" style="margin: 0; font-size: 12px">
+              Select all ways Auto-Entity should reach this Station (Tailscale VPN recommended, or Open Port), then choose your preferred primary path.
+            </p>
+
+            <div class="conn-methods-list">
+              <!-- Tailscale -->
+              <div
+                class="conn-method-card"
+                :class="{ 'conn-method-card--active': sshInstallForm.connectivity_methods.includes('tailscale') }"
+              >
+                <label class="conn-method-head">
+                  <input
+                    type="checkbox"
+                    :checked="sshInstallForm.connectivity_methods.includes('tailscale')"
+                    @change="toggleSshConnectivityMethod('tailscale')"
+                  />
+                  <div style="flex: 1">
+                    <strong>Tailscale Mesh</strong>
+                    <div class="muted" style="font-size: 11px">
+                      Encrypted WireGuard overlay with zero open firewall ports — reachable from anywhere.
+                    </div>
+                  </div>
+                  <span
+                    v-if="sshInstallForm.preferred_connectivity === 'tailscale'"
+                    class="ae-pill ae-pill--emerald"
+                  >
+                    Preferred
+                  </span>
+                </label>
+                <input
+                  v-if="sshInstallForm.connectivity_methods.includes('tailscale')"
+                  v-model="sshInstallForm.tailscale_endpoint"
+                  type="text"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional Tailscale URL override (auto-detected if left blank, e.g. http://100.x.y.z:8430)"
+                />
+                <div
+                  v-if="sshInstallForm.connectivity_methods.includes('tailscale')"
+                  style="display: flex; flex-direction: column; gap: 6px; padding-top: 4px"
+                >
+                  <label style="display: flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer">
+                    <input v-model="sshInstallForm.tailscale_auto_install" type="checkbox" />
+                    <span>1-Click install &amp; set up Tailscale on this host over SSH</span>
+                  </label>
+                  <template v-if="sshInstallForm.tailscale_auto_install">
+                    <label style="display: flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer; padding-left: 18px">
+                      <input v-model="sshInstallForm.tailscale_advertise_subnet" type="checkbox" />
+                      <span>Configure as LAN subnet router (reach entire home LAN from Android)</span>
+                    </label>
+                    <div class="ae-grid-2" style="padding-left: 18px">
+                      <input
+                        v-model="sshInstallForm.tailscale_auth_key"
+                        type="password"
+                        class="ae-input ae-input--sm mono"
+                        placeholder="Optional Auth Key (tskey-auth-…)"
+                        autocomplete="off"
+                      />
+                      <input
+                        v-model="sshInstallForm.sudo_password"
+                        type="password"
+                        class="ae-input ae-input--sm mono"
+                        placeholder="Optional sudo password (in-memory only)"
+                        autocomplete="off"
+                      />
+                    </div>
+                  </template>
+                </div>
+              </div>
+
+              <!-- LAN -->
+              <div
+                class="conn-method-card"
+                :class="{ 'conn-method-card--active': sshInstallForm.connectivity_methods.includes('lan') }"
+              >
+                <label class="conn-method-head">
+                  <input
+                    type="checkbox"
+                    :checked="sshInstallForm.connectivity_methods.includes('lan')"
+                    @change="toggleSshConnectivityMethod('lan')"
+                  />
+                  <div style="flex: 1">
+                    <strong>LAN / Local Network</strong>
+                    <div class="muted" style="font-size: 11px">
+                      Direct local IP connection for ultra-low latency on your home or office network.
+                    </div>
+                  </div>
+                  <span
+                    v-if="sshInstallForm.preferred_connectivity === 'lan'"
+                    class="ae-pill ae-pill--emerald"
+                  >
+                    Preferred
+                  </span>
+                </label>
+                <input
+                  v-if="sshInstallForm.connectivity_methods.includes('lan')"
+                  v-model="sshInstallForm.lan_endpoint"
+                  type="text"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional LAN URL override (defaults to SSH host IP + Infra port)"
+                />
+              </div>
+
+              <!-- Public Port / Reverse Proxy -->
+              <div
+                class="conn-method-card"
+                :class="{ 'conn-method-card--active': sshInstallForm.connectivity_methods.includes('public_port') }"
+              >
+                <label class="conn-method-head">
+                  <input
+                    type="checkbox"
+                    :checked="sshInstallForm.connectivity_methods.includes('public_port')"
+                    @change="toggleSshConnectivityMethod('public_port')"
+                  />
+                  <div style="flex: 1">
+                    <strong>Public Port / Reverse Proxy</strong>
+                    <div class="muted" style="font-size: 11px">
+                      Opens firewall port via ufw/firewalld or uses a custom HTTPS reverse-proxy domain.
+                    </div>
+                  </div>
+                  <span
+                    v-if="sshInstallForm.preferred_connectivity === 'public_port'"
+                    class="ae-pill ae-pill--emerald"
+                  >
+                    Preferred
+                  </span>
+                </label>
+                <input
+                  v-if="sshInstallForm.connectivity_methods.includes('public_port')"
+                  v-model="sshInstallForm.public_url"
+                  type="url"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional Public URL (e.g. https://node.yourdomain.com)"
+                />
+              </div>
+            </div>
+
+            <!-- Preferred Primary Method Picker -->
+            <div class="preferred-conn-bar">
+              <span class="ae-label" style="margin: 0">Preferred Method</span>
+              <div class="ae-segmented">
+                <button
+                  v-for="m in sshInstallForm.connectivity_methods"
+                  :key="m"
+                  type="button"
+                  class="ae-segmented__btn"
+                  :class="{ 'ae-segmented__btn--active': sshInstallForm.preferred_connectivity === m }"
+                  @click="setPreferredSshConnectivity(m)"
+                >
+                  {{ connectivityMethodLabel(m) }}
+                </button>
+              </div>
+            </div>
+
+            <!-- Compact Pre-Run Summary -->
+            <div class="wizard-summary mono">
+              <div>
+                <strong>{{ sshInstallForm.name || 'Unnamed Infra' }}</strong> · {{ sshInstallForm.ssh_target }}:{{ sshInstallForm.ssh_port }}
+              </div>
+              <div>
+                Login: {{ selectedSshCredentialLabel }}
+                · Role: {{ sshInstallForm.mode === 'control_plane' ? 'Control Plane' : 'Host Node' }}
+                · Paths: {{ sshInstallForm.connectivity_methods.map(connectivityMethodLabel).join(' + ') }}
+                (preferred: {{ connectivityMethodLabel(sshInstallForm.preferred_connectivity) }})
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== CONNECT EXISTING FLOW (Steps 2–3) ==================== -->
+
+          <!-- Connect Existing Step 2: Name, URL & Mode -->
+          <div v-else-if="addInfraTab === 'connect' && addInfraStep === 2" class="wizard-pane">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Station Name</label>
+                <input
+                  v-model="connectForm.name"
+                  type="text"
+                  class="ae-input"
+                  placeholder="e.g. Homelab Proxmox Station"
+                  required
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Endpoint URL</label>
+                <input
+                  v-model="connectForm.endpoint"
+                  type="url"
+                  class="ae-input mono"
+                  placeholder="http://192.168.1.50:8430"
+                  required
+                />
+              </div>
+            </div>
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Station Role</label>
+                <select v-model="connectForm.mode" class="ae-select">
+                  <option value="host_node">Host Node (Single VM / Server)</option>
+                  <option value="control_plane">Control Plane (Hypervisor / Multi-VM)</option>
+                </select>
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Allocation Mode <span class="muted">(hover for info)</span></label>
+                <AeAllocationModePicker
+                  :model-value="connectForm.allocation_mode"
+                  @update:model-value="(v) => { if (v) connectForm.allocation_mode = v; }"
+                />
+              </div>
+            </div>
+          </div>
+
+          <!-- Connect Existing Step 3: Connectivity & Auth -->
+          <div v-else-if="addInfraTab === 'connect' && addInfraStep === 3" class="wizard-pane">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Authentication</label>
+                <select v-model="connectForm.auth_mode" class="ae-select">
+                  <option value="disabled">Disabled (Open / Trusted LAN)</option>
+                  <option value="pairing_token">Pairing Token</option>
+                  <option value="oidc">OIDC (Multi-Tenant Isolation)</option>
+                </select>
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Preferred Connectivity</label>
+                <select v-model="connectForm.connectivity" class="ae-select">
+                  <option value="tailscale">Tailscale Mesh</option>
+                  <option value="lan_only">LAN / Local Network</option>
+                  <option value="public_port">Public Port / Reverse Proxy</option>
+                </select>
+              </div>
+            </div>
+
+            <div v-if="connectForm.auth_mode === 'pairing_token'" class="ae-field">
+              <label class="ae-label">Pairing Token (stored strictly in local Vault)</label>
+              <input
+                v-model="connectForm.auth_token"
+                type="password"
+                class="ae-input mono"
+                placeholder="aei_..."
+              />
+            </div>
+
+            <div v-else-if="connectForm.auth_mode === 'oidc'" class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">OIDC Issuer URL</label>
+                <input
+                  v-model="connectForm.oidc_issuer"
+                  type="url"
+                  class="ae-input mono"
+                  placeholder="https://auth.example.com"
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">OIDC Client ID</label>
+                <input
+                  v-model="connectForm.oidc_client_id"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="auto-entity-infra"
+                />
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== PROVIDER API DEPLOY FLOW (Steps 2–3) ==================== -->
+
+          <!-- Provider Step 2: Provider Details -->
+          <div v-else-if="addInfraTab === 'provider' && addInfraStep === 2" class="wizard-pane">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Station Name</label>
+                <input
+                  v-model="providerInstallForm.name"
+                  type="text"
+                  class="ae-input"
+                  placeholder="e.g. Proxmox Control Plane"
+                  required
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Provider</label>
+                <select v-model="providerInstallForm.provider" class="ae-select">
+                  <option value="proxmox">Proxmox VE Control Plane</option>
+                  <option value="docker">Docker / Podman Engine</option>
+                  <option value="digitalocean">DigitalOcean API</option>
+                  <option value="cloud_vm">Cloud VM (cloud-init)</option>
+                </select>
+              </div>
+            </div>
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">API Endpoint / Region</label>
+                <input
+                  v-model="providerInstallForm.endpoint"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="https://proxmox.lan:8006/api2/json"
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Template / Image</label>
+                <input
+                  v-model="providerInstallForm.template_or_image"
+                  type="text"
+                  class="ae-input mono"
+                />
+              </div>
+            </div>
+            <div class="ae-field">
+              <label class="ae-label">Provider API Token (Local Vault only — never synced to Git)</label>
+              <input
+                v-model="providerInstallForm.api_token"
+                type="password"
+                class="ae-input mono"
+                placeholder="Secret API key or token"
+              />
+            </div>
+          </div>
+
+          <!-- Provider Step 3: Connectivity & Policy -->
+          <div v-else class="wizard-pane">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Allocation Policy <span class="muted">(hover for info)</span></label>
+                <AeAllocationModePicker
+                  :model-value="providerInstallForm.allocation_mode"
+                  :order="['vm_per_session', 'vm_per_tenant', 'shared_host']"
+                  @update:model-value="(v) => { if (v) providerInstallForm.allocation_mode = v; }"
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Auth Mode</label>
+                <select v-model="providerInstallForm.auth_mode" class="ae-select">
+                  <option value="pairing_token">Pairing Token</option>
+                  <option value="oidc">OIDC Multi-Tenant</option>
+                  <option value="disabled">Disabled (Open)</option>
+                </select>
+              </div>
+            </div>
+            <label class="settings-subcard" style="display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer">
+              <input v-model="providerInstallForm.use_account_oidc" type="checkbox" />
+              <span>Use my signed-in Setup Account (OIDC) in cloud-init bootstrap</span>
+            </label>
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Connectivity</label>
+                <select v-model="providerInstallForm.connectivity" class="ae-select">
+                  <option value="tailscale">Tailscale Mesh (Zero Open Ports)</option>
+                  <option value="public_port">Public Port (Open Firewall Port)</option>
+                  <option value="lan_only">Private LAN Only</option>
+                </select>
+              </div>
+              <div v-if="providerInstallForm.connectivity === 'public_port'" class="ae-field">
+                <label class="ae-label">Public URL (Optional)</label>
+                <input
+                  v-model="providerInstallForm.public_url"
+                  type="url"
+                  class="ae-input mono"
+                  placeholder="https://cp.yourdomain.com"
+                />
+              </div>
+            </div>
+          </div>
+          </template>
+
+          <!-- Completion / Result Screen -->
+          <div v-if="addInfraOutput" class="install-done-card" :class="addInfraOutput.ok ? 'install-done-card--ok' : 'install-done-card--warn'">
+            <div class="install-done-head">
+              <span class="install-done-icon" aria-hidden="true">{{ addInfraOutput.ok ? '✓' : '!' }}</span>
+              <div>
+                <div class="install-done-title">{{ addInfraOutput.title }}</div>
+                <div v-if="addInfraOutput.subtitle" class="muted mono" style="font-size: 11.5px; margin-top: 2px">
+                  {{ addInfraOutput.subtitle }}
+                </div>
+              </div>
+            </div>
+
+            <div v-if="addInfraOutput.token" class="mono" style="font-size: 12px; color: var(--ae-accent-primary)">
+              Pairing Token: {{ addInfraOutput.token }}
+            </div>
+
+            <div
+              v-if="addInfraOutput.tailscaleAuthUrl"
+              class="settings-subcard"
+              style="display: flex; flex-direction: column; gap: 6px"
+            >
+              <strong style="font-size: 12px; color: #34d399">Tailscale Authorization Link Ready:</strong>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+                <a
+                  :href="addInfraOutput.tailscaleAuthUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  @click="openExternalLink(addInfraOutput.tailscaleAuthUrl, $event)"
+                >
+                  Authorize Tailscale ↗
+                </a>
+                <a
+                  v-if="addInfraOutput.tailscaleSubnet"
+                  href="https://login.tailscale.com/admin/machines"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="ae-btn ae-btn--sm"
+                  @click="openExternalLink('https://login.tailscale.com/admin/machines', $event)"
+                >
+                  Approve Subnet ({{ addInfraOutput.tailscaleSubnet }}) ↗
+                </a>
+              </div>
+            </div>
+
+            <ul v-if="addInfraOutput.steps.length > 0" class="install-steps-list">
+              <li v-for="(line, idx) in addInfraOutput.steps" :key="idx" class="mono">
+                <span class="install-step-mark">{{ addInfraOutput.ok ? '✓' : '•' }}</span>
+                <span>{{ line }}</span>
+              </li>
+            </ul>
+
+            <pre
+              v-if="addInfraOutput.detail"
+              class="mono"
+              style="white-space: pre-wrap; margin: 0; font-size: 11.5px; max-height: 160px; overflow: auto"
+            >{{ addInfraOutput.detail }}</pre>
+
+            <div v-if="addInfraOutput.manualCommand" style="display: flex; flex-direction: column; gap: 4px">
+              <div class="muted" style="font-size: 11.5px">Manual 1-line fallback:</div>
+              <pre class="mono" style="white-space: pre-wrap; margin: 0; font-size: 11px; max-height: 100px; overflow: auto">{{ addInfraOutput.manualCommand }}</pre>
+            </div>
+          </div>
+
+          <!-- Wizard Footer Navigation -->
+          <div v-if="addInfraOutput" class="wizard-footer">
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost"
+              @click="addInfraOutput = null; addInfraStep = 1"
+            >
+              Add Another
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary"
+              @click="showAddInfra = false; addInfraOutput = null"
+            >
+              Done
+            </button>
+          </div>
+          <div v-else-if="addStationMode === 'simple'" class="wizard-footer">
+            <button type="button" class="ae-btn ae-btn--ghost" @click="showAddInfra = false">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              class="ae-btn ae-btn--primary"
+              :disabled="addInfraBusy || !canSubmitSimple"
+            >
+              {{
+                addInfraBusy
+                  ? 'Setting up Station…'
+                  : simpleForm.method === 'ssh'
+                    ? 'Install Station (SSH)'
+                    : 'Register Station'
+              }}
+            </button>
+          </div>
+          <div v-else-if="!(addInfraTab === 'ssh' && addInfraStep === 3 && creatingSshCred)" class="wizard-footer">
+            <div>
+              <button
+                v-if="addInfraStep > 1"
+                type="button"
+                class="ae-btn ae-btn--ghost"
+                @click="prevWizardStep"
+              >
+                ← Back
+              </button>
+              <button v-else type="button" class="ae-btn ae-btn--ghost" @click="showAddInfra = false">
+                Cancel
+              </button>
+            </div>
+            <div style="display: flex; gap: 8px">
+              <button
+                v-if="addInfraStep > 1 && addInfraStep < wizardLastStep"
+                type="button"
+                class="ae-btn ae-btn--primary"
+                :disabled="!canAdvanceWizard"
+                @click="nextWizardStep"
+              >
+                Next →
+              </button>
+              <button
+                v-else-if="addInfraStep === wizardLastStep"
+                type="submit"
+                class="ae-btn ae-btn--primary"
+                :disabled="addInfraBusy || !canAdvanceWizard"
+              >
+                {{
+                  addInfraBusy
+                    ? 'Working…'
+                    : addInfraTab === 'connect'
+                      ? 'Connect & Probe'
+                      : addInfraTab === 'ssh'
+                        ? 'Run SSH 1-Click Install'
+                        : 'Deploy via Provider API'
+                }}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </Teleport>
+
+    <!-- Add Host / Cloud VM Modal -->
+    <Teleport to="body">
+      <div v-if="showAddHost" class="ae-scrim" @click.self="showAddHost = false">
+        <form class="ae-modal" @submit.prevent="submitAddHost">
+          <div class="ae-section-header">
+            <h2 style="margin: 0; font-size: 16px">Add Compute Host / Cloud VM</h2>
+            <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="showAddHost = false">
+              Close
+            </button>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 12px">
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Name</label>
+                <input
+                  v-model="hostForm.name"
+                  type="text"
+                  class="ae-input"
+                  placeholder="e.g. DigitalOcean NYC3"
+                  required
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Provider</label>
+                <select v-model="hostForm.provider" class="ae-select">
+                  <option value="digital_ocean">DigitalOcean Droplet</option>
+                  <option value="cloud_vm">Cloud VM (Hetzner / AWS / Vultr / Other)</option>
+                  <option value="proxmox">Proxmox VE</option>
+                  <option value="ssh">Remote SSH / Tailscale</option>
+                  <option value="docker">Docker / Podman</option>
+                  <option value="local">Local Machine</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">lock-ai Endpoint</label>
+                <input
+                  v-model="hostForm.lockai_endpoint"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="http://100.x.y.z:7700"
+                  required
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Sandbox Driver</label>
+                <select v-model="hostForm.default_driver" class="ae-select mono">
+                  <option value="firecracker">firecracker</option>
+                  <option value="bwrap">bwrap</option>
+                  <option value="qemu">qemu</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- DigitalOcean Fields -->
+            <template v-if="hostForm.provider === 'digital_ocean'">
+              <div class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Droplet ID</label>
+                  <input v-model="hostForm.droplet_id" type="text" class="ae-input mono" placeholder="412985012" />
+                </div>
+                <div class="ae-field">
+                  <label class="ae-label">Region</label>
+                  <input v-model="hostForm.region" type="text" class="ae-input mono" placeholder="nyc3" />
+                </div>
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">API Token Env Var (never stored in DB)</label>
+                <input v-model="hostForm.token_env" type="text" class="ae-input mono" placeholder="DO_API_TOKEN" />
+              </div>
+            </template>
+
+            <!-- Generic Cloud VM Fields -->
+            <template v-else-if="hostForm.provider === 'cloud_vm'">
+              <div class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Cloud Vendor</label>
+                  <input v-model="hostForm.vendor" type="text" class="ae-input" placeholder="hetzner / aws / vultr" />
+                </div>
+                <div class="ae-field">
+                  <label class="ae-label">Region</label>
+                  <input v-model="hostForm.region" type="text" class="ae-input mono" placeholder="us-east-1" />
+                </div>
+              </div>
+            </template>
+
+            <!-- Proxmox Fields -->
+            <template v-else-if="hostForm.provider === 'proxmox'">
+              <div class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Proxmox API URL</label>
+                  <input v-model="hostForm.pve_url" type="text" class="ae-input mono" />
+                </div>
+                <div class="ae-field">
+                  <label class="ae-label">Node / VMID</label>
+                  <div style="display: flex; gap: 6px">
+                    <input v-model="hostForm.pve_node" type="text" class="ae-input mono" placeholder="pve" />
+                    <input v-model.number="hostForm.pve_vmid" type="number" class="ae-input mono" style="width: 90px" />
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- SSH Fields -->
+            <template v-else-if="hostForm.provider === 'ssh'">
+              <div class="ae-field">
+                <label class="ae-label">SSH Target</label>
+                <input v-model="hostForm.ssh_target" type="text" class="ae-input mono" placeholder="operator@100.x.y.z" />
+              </div>
+            </template>
+
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px">
+              <button type="button" class="ae-btn" @click="showAddHost = false">Cancel</button>
+              <button type="submit" class="ae-btn ae-btn--primary">Save Host</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </Teleport>
+  </div>
+</template>
+
+<style scoped>
+.infra-view {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.head-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.infra-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ae-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.sim-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
+  gap: 14px;
+}
+
+.device-card {
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.device-card:hover {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-bg-elevated);
+}
+
+.device-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.device-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.device-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.metric-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.device-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+  text-transform: capitalize;
+}
+
+.details-cue {
+  color: var(--ae-accent-primary);
+  font-weight: 600;
+  text-transform: none;
+}
+
+.drawer-scrim {
+  position: fixed;
+  inset: 0;
+  background: var(--ae-bg-overlay);
+  backdrop-filter: blur(4px);
+  z-index: 65;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.drawer-panel {
+  width: min(460px, 100vw);
+  height: 100%;
+  background: var(--ae-bg-elevated);
+  border-left: 1px solid var(--ae-border-default);
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer-head {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.drawer-body {
+  padding: 18px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.detail-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  font-size: 12.5px;
+}
+
+.node-service-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.node-service-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.node-service-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.node-service-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.status-note {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 11.5px;
+  color: var(--ae-text-secondary);
+}
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .detail-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.detail-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 12px;
+}
+
+.detail-stat strong {
+  font-size: 16px;
+}
+
+.local-infra-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-color: var(--ae-accent-border);
+}
+
+.local-infra-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.local-infra-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.local-infra-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.local-infra-auth-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.local-infra-endpoints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.endpoint-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 11.5px;
+}
+
+.endpoint-chip--token {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+}
+
+.empty-infra-hint {
+  padding: 14px 16px;
+}
+
+.ssh-auth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.ssh-auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ssh-auth-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ssh-key-select-row,
+.ssh-pw-row,
+.key-linker-top,
+.key-linker-bottom,
+.linked-key-ok {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-key-linker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  background: var(--ae-bg-elevated, rgba(255, 255, 255, 0.02));
+  border: 1px dashed var(--ae-border);
+}
+
+.vault-dest-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.vault-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Redesigned Select / Create SSH Credential Step */
+.cred-select-panel,
+.cred-create-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cred-select-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cred-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.cred-panel-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cred-panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.cred-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cred-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cred-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--ae-duration-fast) var(--ae-ease-standard),
+    background var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.cred-card:hover {
+  border-color: var(--ae-border-strong);
+  background: var(--ae-bg-hover);
+}
+
+.cred-card--selected {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+}
+
+.cred-card--remote {
+  border-style: dashed;
+}
+
+.cred-radio {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--ae-border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--ae-text-inverse);
+  transition: all var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.cred-card--selected .cred-radio {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+}
+
+.cred-card__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cred-card__name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cred-card__hint {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cred-vault-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+}
+
+.cred-group-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+  margin-top: 4px;
+}
+
+.cred-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px 16px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px dashed var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  text-align: center;
+}
+
+.cred-empty__icon {
+  color: var(--ae-text-muted);
+}
+
+.cred-empty__text {
+  font-size: 12.5px;
+  color: var(--ae-text-secondary);
+}
+
+.cred-passphrase-row {
+  display: flex;
+  align-items: center;
+}
+
+.cred-link-btn {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cred-link-btn:hover {
+  color: var(--ae-text-primary);
+}
+
+.cred-alt-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.cred-alt-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .cred-alt-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ae-segmented {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+}
+
+.cred-alt-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 11px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--ae-duration-fast) var(--ae-ease-standard),
+    background var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.cred-alt-btn:hover {
+  border-color: var(--ae-border-strong);
+  background: var(--ae-bg-hover);
+}
+
+.cred-alt-btn--active {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+}
+
+.cred-alt-btn__title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cred-alt-btn__sub {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+}
+
+.cred-pw-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+}
+
+.cred-bootstrap-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ae-text-secondary);
+  cursor: pointer;
+}
+
+.cred-create-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.wizard-stepper {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  overflow-x: auto;
+}
+
+.wizard-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wizard-step-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wizard-step-pill--active {
+  background: var(--ae-accent-primary-soft, rgba(37, 99, 235, 0.16));
+  border-color: var(--ae-accent-primary, #3b82f6);
+  color: var(--ae-text-primary);
+  font-weight: 600;
+}
+
+.wizard-step-pill--done {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #34d399;
+}
+
+.wizard-step-num {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+}
+
+.wizard-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 210px;
+}
+
+.conn-type-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.conn-type-card {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.conn-type-card:hover,
+.conn-type-card--active {
+  border-color: var(--ae-accent-primary, #3b82f6);
+  background: var(--ae-accent-primary-soft, rgba(37, 99, 235, 0.08));
+}
+
+.conn-type-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.conn-type-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+  line-height: 1.4;
+}
+
+.settings-subcard {
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.conn-methods-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.conn-method-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+}
+
+.conn-method-card--active {
+  border-color: var(--ae-accent-primary, #3b82f6);
+}
+
+.conn-method-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.preferred-conn-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.wizard-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+}
+
+.wizard-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.install-done-card {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.install-done-card--ok {
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.install-done-card--warn {
+  background: rgba(251, 191, 36, 0.08);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+.install-done-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.install-done-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: rgba(52, 211, 153, 0.18);
+  color: var(--ae-emerald-fg, #34d399);
+}
+
+.install-done-card--warn .install-done-icon {
+  background: rgba(251, 191, 36, 0.18);
+  color: var(--ae-amber-fg, #fbbf24);
+}
+
+.install-done-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ae-text-primary);
+}
+
+.install-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.install-steps-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.35;
+}
+
+.install-step-mark {
+  color: var(--ae-emerald-fg, #34d399);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.install-done-card--warn .install-step-mark {
+  color: var(--ae-amber-fg, #fbbf24);
+}
+
+/* Unified Stations Page Additions */
+.host-step-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.host-step-block--paths {
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.host-step-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.host-step-num {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--ae-accent-primary-soft);
+  border: 1px solid var(--ae-accent-border);
+  color: var(--ae-accent-primary);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.station-callout {
+  padding: 8px 11px;
+  border-radius: var(--ae-radius-sm, 8px);
+  font-size: 11.5px;
+  line-height: 1.45;
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.station-callout--cyan {
+  background: var(--ae-cyan-bg);
+  border-color: var(--ae-cyan-border);
+  color: var(--ae-cyan-fg);
+}
+
+.station-callout--amber {
+  background: var(--ae-amber-bg);
+  border-color: var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+}
+
+.station-pill--muted {
+  background: var(--ae-offline-bg);
+  border: 1px solid var(--ae-offline-border);
+  color: var(--ae-offline-fg);
+}
+
+.station-pill--installing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.station-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: ae-pulse 1.2s ease-in-out infinite;
+}
+
+.unopened-station-hint {
+  padding: 7px 10px;
+  border-radius: var(--ae-radius-xs, 6px);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ae-text-secondary);
+}
+
+.setup-failed-hint {
+  padding: 6px 9px;
+  border-radius: var(--ae-radius-xs, 6px);
+  background: var(--ae-rose-bg);
+  border: 1px solid var(--ae-rose-border);
+  color: var(--ae-rose-fg);
+  font-size: 11px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.setup-state-card {
+  padding: 11px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-state-card--failed {
+  background: var(--ae-rose-bg);
+  border: 1px solid var(--ae-rose-border);
+}
+
+.setup-state-card--installing {
+  background: var(--ae-cyan-bg);
+  border: 1px solid var(--ae-cyan-border);
+}
+
+.setup-state-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.setup-state-error {
+  font-size: 11.5px;
+  color: var(--ae-rose-fg);
+  word-break: break-word;
+}
+
+.strict-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.strict-switch {
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-strong);
+  background: var(--ae-bg-sunken);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.strict-switch--on {
+  background: var(--ae-amber-fg);
+  border-color: var(--ae-amber-fg);
+}
+
+.strict-switch__thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ae-text-primary);
+  transform: translateX(0);
+  transition: transform 150ms ease;
+}
+
+.strict-switch--on .strict-switch__thumb {
+  transform: translateX(18px);
+  background: #0b0d11;
+}
+
+.audit-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-primary);
+  font-size: 12.5px;
+  padding: 0;
+  cursor: pointer;
+}
+
+.audit-toggle-arrow {
+  color: var(--ae-text-muted);
+  font-size: 11px;
+}
+
+.audit-log-panel {
+  padding-top: 6px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.audit-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.audit-entry {
+  padding: 7px 9px;
+  border-radius: var(--ae-radius-xs, 6px);
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.audit-entry__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.audit-entry__action {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.audit-entry__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+}
+
+.audit-entry__detail {
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+}
+
+.station-mode-toggle-bar {
+  display: flex;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.simple-setup-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.simple-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  border-radius: var(--ae-radius-sm, 8px);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.simple-q-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.simple-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .simple-choice-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.simple-choice-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.simple-choice-btn:hover {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-bg-hover);
+}
+
+.simple-choice-btn--active {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+}
+
+.simple-choice-btn__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.simple-choice-btn__title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.simple-choice-btn__desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ae-text-secondary);
+}
+
+.manual-cmd-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.manual-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--ae-radius-xs, 6px);
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.manual-cmd-code {
+  flex: 1;
+  font-size: 11px;
+  overflow-x: auto;
+  white-space: nowrap;
+  color: var(--ae-text-primary);
+}
+</style>

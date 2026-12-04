@@ -1,0 +1,1591 @@
+//! Unified Versioning, Release Checking, Self-Update & Rollback Engine (`ae-daemon`).
+//!
+//! Supports three update paths out of the box:
+//! 1. **GitHub Releases** (`stable`, `beta`, `nightly`) — strict SemVer comparison, release notes,
+//!    platform asset matching, backup + atomic binary swap + rollback.
+//! 2. **Custom Release Manifest URL** — self-hosted homelab/LAN `releases.json` support.
+//! 3. **Local Git / Source Workspace (`git` channel)** — tracks repo commit/branch/remote behind
+//!    count, detects newer compiled binaries on disk (`restart_required`), pulls & rebuilds
+//!    `ae-daemon` (and optionally the sibling `auto-entity-dashboards` frontend).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::process::Command;
+
+use crate::state::AppState;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DAEMON_GIT_SHA: &str = env!("AE_GIT_SHA");
+pub const DAEMON_GIT_FULL_SHA: &str = env!("AE_GIT_FULL_SHA");
+pub const DAEMON_GIT_BRANCH: &str = env!("AE_GIT_BRANCH");
+pub const DAEMON_GIT_DIRTY: &str = env!("AE_GIT_DIRTY");
+pub const DAEMON_BUILD_TIME: &str = env!("AE_BUILD_TIME");
+pub const DAEMON_TARGET_TRIPLE: &str = env!("AE_TARGET_TRIPLE");
+pub const DAEMON_BUILD_PROFILE: &str = env!("AE_BUILD_PROFILE");
+
+fn process_started_at() -> &'static (Instant, DateTime<Utc>, SystemTime) {
+    static STARTED: OnceLock<(Instant, DateTime<Utc>, SystemTime)> = OnceLock::new();
+    STARTED.get_or_init(|| (Instant::now(), Utc::now(), SystemTime::now()))
+}
+
+/// Touch startup timestamp early during daemon boot.
+pub fn mark_process_started() {
+    let _ = process_started_at();
+}
+
+// -----------------------------------------------------------------------------
+// Strict SemVer Parser & Comparator (zero extra crate deps)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+        let without_build = cleaned.split('+').next()?.trim();
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+            Some((c, _)) => (c, None),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        self.pre.is_some()
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater, // 1.0.0 > 1.0.0-beta.1
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => {
+                    let a_segs: Vec<&str> = a.split('.').collect();
+                    let b_segs: Vec<&str> = b.split('.').collect();
+                    for (sa, sb) in a_segs.iter().zip(b_segs.iter()) {
+                        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => sa.cmp(sb),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    a_segs.len().cmp(&b_segs.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Persisted Update Configuration & Runtime State
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    /// `"stable"` | `"beta"` | `"nightly"` | `"git"`
+    #[serde(default = "default_channel")]
+    pub channel: String,
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub auto_apply: bool,
+    #[serde(default = "default_release_repo")]
+    pub release_repo: String,
+    #[serde(default = "default_dashboard_repo")]
+    pub dashboard_repo: String,
+    #[serde(default)]
+    pub custom_manifest_url: Option<String>,
+    #[serde(default)]
+    pub source_repo_dir: Option<String>,
+    #[serde(default)]
+    pub dashboard_repo_dir: Option<String>,
+}
+
+fn default_channel() -> String {
+    if detect_source_repo_dir().is_some() {
+        "git".to_string()
+    } else {
+        "stable".to_string()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_release_repo() -> String {
+    "AlwaysOverScope/metrodeck".to_string()
+}
+
+fn default_dashboard_repo() -> String {
+    "AlwaysOverScope/metrodeck".to_string()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            channel: default_channel(),
+            auto_check: true,
+            auto_apply: false,
+            release_repo: default_release_repo(),
+            dashboard_repo: default_dashboard_repo(),
+            custom_manifest_url: None,
+            source_repo_dir: detect_source_repo_dir().map(|p| p.to_string_lossy().into_owned()),
+            dashboard_repo_dir: detect_dashboard_repo_dir()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoVersionSnapshot {
+    pub path: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub dirty: bool,
+    pub remote_url: Option<String>,
+    pub latest_tag: Option<String>,
+    pub ahead_count: u32,
+    pub behind_count: u32,
+    pub package_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildVersionInfo {
+    pub service: String,
+    pub version: String,
+    pub git_sha: String,
+    pub git_full_sha: String,
+    pub git_branch: String,
+    pub git_dirty: bool,
+    pub build_time: String,
+    pub target_triple: String,
+    pub build_profile: String,
+    pub protocol_version: u32,
+    pub started_at: DateTime<Utc>,
+    pub uptime_secs: u64,
+    pub executable_path: Option<String>,
+    pub binary_drift_detected: bool,
+    pub source_repo: Option<RepoVersionSnapshot>,
+    pub dashboard_repo: Option<RepoVersionSnapshot>,
+    pub changelog_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingCommit {
+    pub sha: String,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub checked_at: DateTime<Utc>,
+    pub channel: String,
+    pub source: String, // "github_releases" | "custom_manifest" | "git" | "local_binary"
+    pub current_version: String,
+    pub available_version: Option<String>,
+    pub update_available: bool,
+    pub restart_required: bool,
+    pub release_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_sha256: Option<String>,
+    pub incoming_commits: Vec<IncomingCommit>,
+    pub status_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateJobState {
+    pub state: String, // "idle" | "checking" | "downloading" | "pulling" | "building" | "installing" | "completed" | "failed"
+    pub strategy: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+    pub logs: Vec<String>,
+    pub restart_required: bool,
+}
+
+impl Default for UpdateJobState {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            strategy: None,
+            started_at: None,
+            finished_at: None,
+            message: None,
+            error: None,
+            logs: Vec::new(),
+            restart_required: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackBackupInfo {
+    pub path: String,
+    pub version_label: String,
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default)]
+struct UpdaterRuntimeState {
+    last_check: Option<UpdateCheckResult>,
+    job: UpdateJobState,
+}
+
+fn runtime_state() -> &'static Mutex<UpdaterRuntimeState> {
+    static STATE: OnceLock<Mutex<UpdaterRuntimeState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(UpdaterRuntimeState::default()))
+}
+
+fn push_job_log(line: impl Into<String>) {
+    if let Ok(mut guard) = runtime_state().lock() {
+        guard.job.logs.push(line.into());
+        if guard.job.logs.len() > 200 {
+            let drain = guard.job.logs.len() - 200;
+            guard.job.logs.drain(0..drain);
+        }
+    }
+}
+
+fn set_job_phase(phase: &str, msg: impl Into<String>) {
+    let m = msg.into();
+    if let Ok(mut guard) = runtime_state().lock() {
+        guard.job.state = phase.to_string();
+        guard.job.message = Some(m.clone());
+        guard.job.logs.push(format!("[{phase}] {m}"));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Config Persistence & Workspace Discovery
+// -----------------------------------------------------------------------------
+
+fn updater_config_path(state: &AppState) -> PathBuf {
+    state.config.credentials_dir.join("_updater").join("config.json")
+}
+
+pub fn load_update_config(state: &AppState) -> UpdateConfig {
+    let path = updater_config_path(state);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(mut cfg) = serde_json::from_str::<UpdateConfig>(&raw) {
+            if cfg.source_repo_dir.is_none() {
+                cfg.source_repo_dir =
+                    detect_source_repo_dir().map(|p| p.to_string_lossy().into_owned());
+            }
+            if cfg.dashboard_repo_dir.is_none() {
+                cfg.dashboard_repo_dir =
+                    detect_dashboard_repo_dir().map(|p| p.to_string_lossy().into_owned());
+            }
+            return cfg;
+        }
+    }
+    UpdateConfig::default()
+}
+
+pub fn save_update_config(state: &AppState, cfg: &UpdateConfig) -> Result<(), String> {
+    let path = updater_config_path(state);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create updater config dir {}: {e}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("serialize update config: {e}"))?;
+    std::fs::write(&path, body)
+        .map_err(|e| format!("write updater config {}: {e}", path.display()))
+}
+
+fn detect_source_repo_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("AE_SOURCE_REPO_DIR") {
+        let p = PathBuf::from(explicit.trim());
+        if p.join("Cargo.toml").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("Cargo.toml").is_file() && anc.join("crates").join("ae-server").is_dir() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            if anc.join("Cargo.toml").is_file() && anc.join("crates").join("ae-server").is_dir() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn detect_dashboard_repo_dir() -> Option<PathBuf> {
+    for env_key in ["AE_UI_DIR", "AE_DASHBOARD_REPO_DIR"] {
+        if let Ok(explicit) = std::env::var(env_key) {
+            let p = PathBuf::from(explicit.trim());
+            if p.join("package.json").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let src = detect_source_repo_dir()?;
+    // 1. Monorepo layout (preferred): <repo>/ui or <repo>/dashboard
+    let mut candidates = vec![src.join("ui"), src.join("dashboard")];
+    // 2. Legacy sibling layout fallback: <root>/auto-entity/main -> <root>/auto-entity-dashboards/main
+    if let Some(parent) = src.parent() {
+        candidates.push(parent.join("auto-entity-dashboards"));
+        candidates.push(parent.join("auto-entity-dashboards").join("main"));
+        if let Some(gp) = parent.parent() {
+            candidates.push(gp.join("auto-entity-dashboards").join("main"));
+            candidates.push(gp.join("auto-entity-dashboards"));
+        }
+    }
+    for cand in candidates {
+        if cand.join("package.json").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn detect_binary_drift() -> bool {
+    let (_, _, started_sys) = process_started_at();
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&exe) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    // If binary on disk was rebuilt/replaced more than 2 seconds after this process started,
+    // a newer build is waiting on disk for a restart!
+    modified
+        .duration_since(*started_sys)
+        .map(|d| d.as_secs() >= 2)
+        .unwrap_or(false)
+}
+
+pub fn list_rollback_backups() -> Vec<RollbackBackupInfo> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let Some(exe_name) = exe.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{exe_name}.bak.");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(ver) = name.strip_prefix(&prefix) {
+                let modified_at = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from);
+                out.push(RollbackBackupInfo {
+                    path: entry.path().to_string_lossy().into_owned(),
+                    version_label: ver.to_string(),
+                    modified_at,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    out
+}
+
+async fn run_git_capture(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Some(text)
+}
+
+fn read_manifest_version(dir: &Path) -> Option<String> {
+    let pkg_json = dir.join("package.json");
+    if pkg_json.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&pkg_json) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+    }
+    let cargo = dir.join("Cargo.toml");
+    if cargo.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&cargo) {
+            if let Ok(v) = toml::from_str::<toml::Value>(&raw) {
+                if let Some(ver) = v
+                    .get("workspace")
+                    .and_then(|w| w.get("package"))
+                    .and_then(|p| p.get("version"))
+                    .and_then(|s| s.as_str())
+                {
+                    return Some(ver.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn inspect_git_repo(dir: &Path, fetch_remote: bool) -> Option<RepoVersionSnapshot> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let branch = run_git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let head_sha = run_git_capture(dir, &["rev-parse", "--short=8", "HEAD"])
+        .await
+        .unwrap_or_else(|| "unknown".into());
+    let dirty = run_git_capture(dir, &["status", "--porcelain"])
+        .await
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let remote_url = run_git_capture(dir, &["remote", "get-url", "origin"])
+        .await
+        .filter(|s| !s.is_empty());
+    if fetch_remote && remote_url.is_some() {
+        let _ = Command::new("git")
+            .current_dir(dir)
+            .args(["fetch", "--tags", "--prune", "origin"])
+            .output()
+            .await;
+    }
+    let latest_tag = run_git_capture(dir, &["describe", "--tags", "--abbrev=0"])
+        .await
+        .filter(|s| !s.is_empty());
+
+    let mut ahead_count = 0u32;
+    let mut behind_count = 0u32;
+    if let Some(counts) =
+        run_git_capture(dir, &["rev-list", "--left-right", "--count", "HEAD...@{u}"]).await
+    {
+        let mut parts = counts.split_whitespace();
+        ahead_count = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        behind_count = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    }
+
+    Some(RepoVersionSnapshot {
+        path: dir.to_string_lossy().into_owned(),
+        branch,
+        head_sha,
+        dirty,
+        remote_url,
+        latest_tag,
+        ahead_count,
+        behind_count,
+        package_version: read_manifest_version(dir),
+    })
+}
+
+pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
+    let (started_inst, started_at, _) = process_started_at();
+    let cfg = load_update_config(state);
+    let src_dir = cfg.source_repo_dir.as_deref().map(PathBuf::from);
+    let dash_dir = cfg.dashboard_repo_dir.as_deref().map(PathBuf::from);
+
+    let source_repo = match src_dir.as_deref() {
+        Some(p) => inspect_git_repo(p, false).await,
+        None => None,
+    };
+    let dashboard_repo = match dash_dir.as_deref() {
+        Some(p) => inspect_git_repo(p, false).await,
+        None => None,
+    };
+
+    let changelog_excerpt = src_dir
+        .as_deref()
+        .map(|d| d.join("CHANGELOG.md"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| {
+            if s.len() > 4000 {
+                s[..4000].to_string()
+            } else {
+                s
+            }
+        });
+
+    BuildVersionInfo {
+        service: "auto-entity".to_string(),
+        version: DAEMON_VERSION.to_string(),
+        git_sha: DAEMON_GIT_SHA.to_string(),
+        git_full_sha: DAEMON_GIT_FULL_SHA.to_string(),
+        git_branch: DAEMON_GIT_BRANCH.to_string(),
+        git_dirty: DAEMON_GIT_DIRTY == "true",
+        build_time: DAEMON_BUILD_TIME.to_string(),
+        target_triple: DAEMON_TARGET_TRIPLE.to_string(),
+        build_profile: DAEMON_BUILD_PROFILE.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        started_at: *started_at,
+        uptime_secs: started_inst.elapsed().as_secs(),
+        executable_path: std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned()),
+        binary_drift_detected: detect_binary_drift(),
+        source_repo,
+        dashboard_repo,
+        changelog_excerpt,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Update Checkers (Custom Manifest, GitHub Releases, Git Source)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CustomManifestAsset {
+    url: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CustomManifest {
+    version: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    release_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: HashMap<String, CustomManifestAsset>,
+}
+
+fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
+    let target = DAEMON_TARGET_TRIPLE.to_ascii_lowercase();
+    let arch_hint = if target.contains("aarch64") || target.contains("arm64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let os_hint = if target.contains("windows") {
+        "windows"
+    } else if target.contains("apple") || target.contains("darwin") {
+        "darwin"
+    } else {
+        "linux"
+    };
+
+    for a in assets {
+        let name = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let url = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if url.is_empty() || name.ends_with(".sha256") || name.ends_with(".sig") {
+            continue;
+        }
+        if name.contains(&target)
+            || (name.contains("ae-daemon") && name.contains(os_hint) && name.contains(arch_hint))
+        {
+            return (
+                Some(url.to_string()),
+                a.get("name").and_then(|v| v.as_str()).map(String::from),
+            );
+        }
+    }
+    (None, None)
+}
+
+async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch manifest {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("manifest returned HTTP {}", resp.status()));
+    }
+    let manifest: CustomManifest = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid manifest JSON: {e}"))?;
+
+    let cur = SemVer::parse(DAEMON_VERSION);
+    let avail = SemVer::parse(&manifest.version);
+    let update_available = match (&cur, &avail) {
+        (Some(c), Some(a)) => a > c,
+        _ => manifest.version.trim_start_matches('v') != DAEMON_VERSION,
+    };
+    let asset = manifest.assets.get(DAEMON_TARGET_TRIPLE);
+    let drift = detect_binary_drift();
+
+    Ok(UpdateCheckResult {
+        checked_at: Utc::now(),
+        channel: channel.to_string(),
+        source: "custom_manifest".to_string(),
+        current_version: DAEMON_VERSION.to_string(),
+        available_version: Some(manifest.version.trim_start_matches('v').to_string()),
+        update_available,
+        restart_required: drift,
+        release_url: manifest.release_url,
+        release_notes: manifest.notes,
+        published_at: manifest.published_at,
+        asset_url: asset.map(|a| a.url.clone()),
+        asset_name: asset.and_then(|a| a.name.clone()),
+        asset_sha256: asset.and_then(|a| a.sha256.clone()),
+        incoming_commits: Vec::new(),
+        status_message: if update_available {
+            format!("Update v{} available from custom manifest.", manifest.version.trim_start_matches('v'))
+        } else if drift {
+            "On-disk binary is newer than the running daemon — restart to activate.".into()
+        } else {
+            format!("Up to date (v{DAEMON_VERSION}).")
+        },
+    })
+}
+
+async fn check_github_releases(
+    state: &AppState,
+    repo: &str,
+    channel: &str,
+) -> Result<UpdateCheckResult, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=12");
+    let mut req = client
+        .get(&url)
+        .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
+        .header("Accept", "application/vnd.github+json");
+
+    // Optionally authenticate with isolated Auto-Entity GitHub integration if connected
+    // so private forks/releases work seamlessly.
+    if let Ok(list) = state.integrations.list() {
+        if let Some(gh) = list.into_iter().find(|i| {
+            i.provider == ae_protocol::AiProviderKind::Github
+                && i.status == ae_protocol::IntegrationStatus::Connected
+        }) {
+            if let Some(token) = state.integrations.read_secret(&gh.id) {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GitHub releases request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub releases ({repo}) returned HTTP {}",
+            resp.status()
+        ));
+    }
+    let releases: Vec<Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid GitHub releases JSON: {e}"))?;
+
+    let allow_prerelease = matches!(channel, "beta" | "nightly");
+    let mut best: Option<(SemVer, &Value)> = None;
+    for rel in &releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_pre && !allow_prerelease {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(ver) = SemVer::parse(tag) else {
+            continue;
+        };
+        if ver.is_prerelease() && !allow_prerelease {
+            continue;
+        }
+        if best.as_ref().map(|(b, _)| &ver > b).unwrap_or(true) {
+            best = Some((ver, rel));
+        }
+    }
+
+    let drift = detect_binary_drift();
+    let Some((best_ver, rel)) = best else {
+        return Ok(UpdateCheckResult {
+            checked_at: Utc::now(),
+            channel: channel.to_string(),
+            source: "github_releases".to_string(),
+            current_version: DAEMON_VERSION.to_string(),
+            available_version: None,
+            update_available: false,
+            restart_required: drift,
+            release_url: Some(format!("https://github.com/{repo}/releases")),
+            release_notes: None,
+            published_at: None,
+            asset_url: None,
+            asset_name: None,
+            asset_sha256: None,
+            incoming_commits: Vec::new(),
+            status_message: if drift {
+                "Newer local binary detected on disk — restart daemon to activate.".into()
+            } else {
+                format!("No published {channel} releases found on {repo} yet (running v{DAEMON_VERSION}).")
+            },
+        });
+    };
+
+    let cur_ver = SemVer::parse(DAEMON_VERSION);
+    let update_available = cur_ver.map(|c| best_ver > c).unwrap_or(false);
+    let avail_str = rel
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let assets = rel
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let (asset_url, asset_name) = pick_github_asset(assets);
+
+    Ok(UpdateCheckResult {
+        checked_at: Utc::now(),
+        channel: channel.to_string(),
+        source: "github_releases".to_string(),
+        current_version: DAEMON_VERSION.to_string(),
+        available_version: Some(avail_str.clone()),
+        update_available,
+        restart_required: drift,
+        release_url: rel
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        release_notes: rel.get("body").and_then(|v| v.as_str()).map(String::from),
+        published_at: rel
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        asset_url,
+        asset_name,
+        asset_sha256: None,
+        incoming_commits: Vec::new(),
+        status_message: if update_available {
+            format!("New {channel} release v{avail_str} is available.")
+        } else if drift {
+            "On-disk binary is newer than the running daemon — restart to activate.".into()
+        } else {
+            format!("You are running the latest {channel} release (v{DAEMON_VERSION}).")
+        },
+    })
+}
+
+async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
+    let drift = detect_binary_drift();
+    let Some(repo_str) = cfg.source_repo_dir.as_deref() else {
+        return UpdateCheckResult {
+            checked_at: Utc::now(),
+            channel: "git".into(),
+            source: "git".into(),
+            current_version: DAEMON_VERSION.into(),
+            available_version: None,
+            update_available: false,
+            restart_required: drift,
+            release_url: None,
+            release_notes: None,
+            published_at: None,
+            asset_url: None,
+            asset_name: None,
+            asset_sha256: None,
+            incoming_commits: Vec::new(),
+            status_message:
+                "No local git source workspace detected; switch channel to Stable/Beta or set a Custom Manifest URL."
+                    .into(),
+        };
+    };
+
+    let repo = Path::new(repo_str);
+    let snap = inspect_git_repo(repo, true).await;
+    let mut incoming_commits = Vec::new();
+    let mut behind = 0u32;
+    let mut has_remote = false;
+    let mut source_ver: Option<String> = None;
+    let mut source_sha_differs = false;
+
+    if let Some(ref s) = snap {
+        behind = s.behind_count;
+        has_remote = s.remote_url.is_some();
+        source_ver = s.package_version.clone();
+        if s.head_sha != DAEMON_GIT_SHA && DAEMON_GIT_SHA != "unknown" {
+            source_sha_differs = true;
+        }
+        if behind > 0 {
+            if let Some(raw) = run_git_capture(
+                repo,
+                &[
+                    "log",
+                    "HEAD..@{u}",
+                    "--max-count=15",
+                    "--pretty=format:%h\t%s\t%an\t%cs",
+                ],
+            )
+            .await
+            {
+                for line in raw.lines() {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() >= 4 {
+                        incoming_commits.push(IncomingCommit {
+                            sha: cols[0].to_string(),
+                            subject: cols[1].to_string(),
+                            author: cols[2].to_string(),
+                            date: cols[3].to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest_bump = source_ver
+        .as_deref()
+        .and_then(SemVer::parse)
+        .zip(SemVer::parse(DAEMON_VERSION))
+        .map(|(s, c)| s > c)
+        .unwrap_or(false);
+
+    let update_available = behind > 0 || manifest_bump || source_sha_differs;
+    let status_message = if drift {
+        "Newer compiled ae-daemon binary is already on disk — restart daemon to activate.".into()
+    } else if behind > 0 {
+        format!("{behind} new commit(s) available on upstream git branch.")
+    } else if manifest_bump {
+        format!(
+            "Local workspace Cargo.toml is at v{} (running daemon is v{DAEMON_VERSION}) — rebuild & restart to activate.",
+            source_ver.as_deref().unwrap_or("")
+        )
+    } else if source_sha_differs {
+        format!(
+            "Local git HEAD ({}) is ahead of running daemon build ({DAEMON_GIT_SHA}) — rebuild & restart to activate.",
+            snap.as_ref().map(|s| s.head_sha.as_str()).unwrap_or("?")
+        )
+    } else if !has_remote {
+        format!("Running v{DAEMON_VERSION} ({DAEMON_GIT_SHA}) from local git workspace (no remote configured yet).")
+    } else {
+        format!("Up to date with git upstream (v{DAEMON_VERSION} @ {DAEMON_GIT_SHA}).")
+    };
+
+    UpdateCheckResult {
+        checked_at: Utc::now(),
+        channel: "git".into(),
+        source: "git".into(),
+        current_version: DAEMON_VERSION.into(),
+        available_version: source_ver.or_else(|| Some(DAEMON_VERSION.into())),
+        update_available,
+        restart_required: drift,
+        release_url: None,
+        release_notes: None,
+        published_at: None,
+        asset_url: None,
+        asset_name: None,
+        asset_sha256: None,
+        incoming_commits,
+        status_message,
+    }
+}
+
+pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
+    let cfg = load_update_config(state);
+    let result = if let Some(url) = cfg
+        .custom_manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match check_custom_manifest(url, &cfg.channel).await {
+            Ok(r) => r,
+            Err(e) => UpdateCheckResult {
+                checked_at: Utc::now(),
+                channel: cfg.channel.clone(),
+                source: "custom_manifest".into(),
+                current_version: DAEMON_VERSION.into(),
+                available_version: None,
+                update_available: false,
+                restart_required: detect_binary_drift(),
+                release_url: None,
+                release_notes: None,
+                published_at: None,
+                asset_url: None,
+                asset_name: None,
+                asset_sha256: None,
+                incoming_commits: Vec::new(),
+                status_message: e,
+            },
+        }
+    } else if cfg.channel == "git" {
+        check_git_workspace_updates(&cfg).await
+    } else {
+        match check_github_releases(state, &cfg.release_repo, &cfg.channel).await {
+            Ok(r) => r,
+            Err(err_msg) => {
+                // Gracefully fall back to local git/binary status if GitHub is unreachable or repo has no releases yet
+                let mut fallback = check_git_workspace_updates(&cfg).await;
+                fallback.channel = cfg.channel.clone();
+                fallback.status_message = format!(
+                    "{err_msg}. Local status: {}",
+                    fallback.status_message
+                );
+                fallback
+            }
+        }
+    };
+
+    if let Ok(mut guard) = runtime_state().lock() {
+        guard.last_check = Some(result.clone());
+        if result.restart_required {
+            guard.job.restart_required = true;
+        }
+    }
+    result
+}
+
+// -----------------------------------------------------------------------------
+// Update Execution (Git Rebuild or Release Download + Atomic Swap) & Rollback
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ApplyUpdateRequest {
+    /// `"auto"` | `"git"` | `"release"`
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub rebuild_dashboard: bool,
+    #[serde(default)]
+    pub auto_restart: bool,
+}
+
+async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
+    let cfg = load_update_config(&state);
+    let check = run_update_check(&state).await;
+
+    let strategy = match req.strategy.as_deref().unwrap_or("auto") {
+        "git" => "git",
+        "release" => "release",
+        _ => {
+            if check.asset_url.is_some() && cfg.channel != "git" {
+                "release"
+            } else if cfg.source_repo_dir.is_some() {
+                "git"
+            } else {
+                "release"
+            }
+        }
+    };
+
+    if let Ok(mut guard) = runtime_state().lock() {
+        guard.job.strategy = Some(strategy.to_string());
+    }
+
+    let outcome: Result<String, String> = match strategy {
+        "git" => apply_git_source_update(&cfg, req.rebuild_dashboard).await,
+        "release" => apply_release_binary_update(&check).await,
+        other => Err(format!("unknown update strategy '{other}'")),
+    };
+
+    match outcome {
+        Ok(msg) => {
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.job.state = "completed".into();
+                guard.job.finished_at = Some(Utc::now());
+                guard.job.message = Some(msg.clone());
+                guard.job.error = None;
+                guard.job.restart_required = true;
+                guard.job.logs.push(format!("[completed] {msg}"));
+            }
+            let _ = state.store.append_event(
+                "system.update_applied",
+                None,
+                None,
+                json!({ "strategy": strategy, "message": msg }),
+            );
+            if req.auto_restart {
+                let _ = schedule_self_restart();
+            }
+        }
+        Err(err) => {
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.job.state = "failed".into();
+                guard.job.finished_at = Some(Utc::now());
+                guard.job.error = Some(err.clone());
+                guard.job.logs.push(format!("[failed] {err}"));
+            }
+        }
+    }
+}
+
+async fn apply_git_source_update(
+    cfg: &UpdateConfig,
+    rebuild_dashboard: bool,
+) -> Result<String, String> {
+    let repo_str = cfg
+        .source_repo_dir
+        .as_deref()
+        .ok_or_else(|| "No local source repository configured for git update.".to_string())?;
+    let repo = Path::new(repo_str);
+
+    // 1. Pull if remote is configured and working tree is clean
+    let snap = inspect_git_repo(repo, true).await;
+    if let Some(ref s) = snap {
+        if s.remote_url.is_some() && s.behind_count > 0 {
+            if s.dirty {
+                push_job_log(
+                    "Working tree has uncommitted edits — skipping git pull and rebuilding current workspace.",
+                );
+            } else {
+                set_job_phase("pulling", "Pulling latest commits from origin…");
+                let pull = Command::new("git")
+                    .current_dir(repo)
+                    .args(["pull", "--ff-only"])
+                    .output()
+                    .await
+                    .map_err(|e| format!("git pull failed: {e}"))?;
+                if !pull.status.success() {
+                    return Err(format!(
+                        "git pull --ff-only failed: {}",
+                        String::from_utf8_lossy(&pull.stderr).trim()
+                    ));
+                }
+                push_job_log(String::from_utf8_lossy(&pull.stdout).trim().to_string());
+            }
+        }
+    }
+
+    // 2. Rebuild ae-daemon matching current profile (debug or release)
+    let is_release = DAEMON_BUILD_PROFILE == "release";
+    set_job_phase(
+        "building",
+        if is_release {
+            "Building ae-daemon (release profile)…"
+        } else {
+            "Building ae-daemon (debug profile)…"
+        },
+    );
+    let mut build_cmd = Command::new("cargo");
+    build_cmd.current_dir(repo).args(["build", "--bin", "ae-daemon"]);
+    if is_release {
+        build_cmd.arg("--release");
+    }
+    let build_out = build_cmd
+        .output()
+        .await
+        .map_err(|e| format!("failed to run cargo build: {e}"))?;
+    if !build_out.status.success() {
+        let stderr = String::from_utf8_lossy(&build_out.stderr);
+        let tail: String = stderr
+            .lines()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("cargo build --bin ae-daemon failed:\n{tail}"));
+    }
+    push_job_log("Built ae-daemon successfully.");
+
+    // 3. Optionally rebuild Vue UI bundle (monorepo ui/ or legacy sibling repo)
+    if rebuild_dashboard {
+        if let Some(dash_str) = cfg.dashboard_repo_dir.as_deref() {
+            let dash = Path::new(dash_str);
+            if dash.join("package.json").is_file() {
+                set_job_phase("building", "Building MetroDeck UI (npm run build)…");
+                let npm_out = Command::new("npm")
+                    .current_dir(dash)
+                    .args(["run", "build"])
+                    .output()
+                    .await
+                    .map_err(|e| format!("failed to run npm run build: {e}"))?;
+                if !npm_out.status.success() {
+                    return Err(format!(
+                        "UI npm run build failed: {}",
+                        String::from_utf8_lossy(&npm_out.stderr).trim()
+                    ));
+                }
+                push_job_log("Built UI bundle successfully.");
+            }
+        }
+    }
+
+    Ok("Rebuild complete. Restart ae-daemon to activate the new version.".to_string())
+}
+
+async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String, String> {
+    let url = check.asset_url.as_deref().ok_or_else(|| {
+        format!(
+            "No downloadable release binary found for target '{}' (current channel: {}).",
+            DAEMON_TARGET_TRIPLE, check.channel
+        )
+    })?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current executable path: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "executable has no parent directory".to_string())?;
+    let exe_name = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ae-daemon");
+
+    set_job_phase("downloading", format!("Downloading {url}…"));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("asset download returned HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading asset bytes: {e}"))?;
+    if bytes.is_empty() {
+        return Err("downloaded release binary was empty".into());
+    }
+    push_job_log(format!("Downloaded {} bytes.", bytes.len()));
+
+    let staged_path = dir.join(format!("{exe_name}.new"));
+    std::fs::write(&staged_path, &bytes)
+        .map_err(|e| format!("failed writing staged binary: {e}"))?;
+
+    // Optional SHA-256 verification when manifest provides a hash
+    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(out) = Command::new("sha256sum").arg(&staged_path).output().await {
+            if out.status.success() {
+                let actual = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if actual != expected.to_ascii_lowercase() {
+                    let _ = std::fs::remove_file(&staged_path);
+                    return Err(format!(
+                        "SHA-256 checksum mismatch: expected {expected}, got {actual}"
+                    ));
+                }
+                push_job_log("Verified SHA-256 checksum.");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod +x staged binary failed: {e}"))?;
+    }
+
+    set_job_phase("installing", "Backing up current binary and installing update…");
+    let backup_path = dir.join(format!("{exe_name}.bak.{DAEMON_VERSION}"));
+    let _ = std::fs::copy(&exe, &backup_path);
+
+    // Atomic rename replaces the directory entry cleanly on Unix even while running!
+    std::fs::rename(&staged_path, &exe)
+        .map_err(|e| format!("failed replacing binary {}: {e}", exe.display()))?;
+
+    let target_ver = check.available_version.as_deref().unwrap_or("latest");
+    Ok(format!(
+        "Installed v{target_ver} (backup saved to {}). Restart ae-daemon to activate.",
+        backup_path.display()
+    ))
+}
+
+pub fn rollback_to_backup() -> Result<String, String> {
+    let backups = list_rollback_backups();
+    let latest = backups
+        .first()
+        .ok_or_else(|| "No backup binary available to roll back to.".to_string())?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current executable path: {e}"))?;
+    let staged = exe.with_extension("rollback");
+    std::fs::copy(&latest.path, &staged)
+        .map_err(|e| format!("failed staging backup {}: {e}", latest.path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&staged, &exe)
+        .map_err(|e| format!("failed restoring binary {}: {e}", exe.display()))?;
+
+    if let Ok(mut guard) = runtime_state().lock() {
+        guard.job.restart_required = true;
+        guard.job.message = Some(format!("Rolled back to v{}", latest.version_label));
+    }
+    Ok(format!(
+        "Restored backup v{}. Restart ae-daemon to activate.",
+        latest.version_label
+    ))
+}
+
+/// Spawn a detached replacement `ae-daemon` with the same CLI args and exit cleanly so the new
+/// binary binds the same port immediately.
+pub fn schedule_self_restart() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current executable for restart: {e}"))?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    #[cfg(unix)]
+    {
+        let mut quoted = vec![shell_quote(&exe.to_string_lossy())];
+        for a in &args {
+            quoted.push(shell_quote(a));
+        }
+        let cmdline = format!("sleep 0.6; exec {}", quoted.join(" "));
+        std::process::Command::new("sh")
+            .args(["-c", &format!("nohup sh -c {} >/dev/null 2>&1 &", shell_quote(&cmdline))])
+            .spawn()
+            .map_err(|e| format!("failed spawning restart helper: {e}"))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new(&exe)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("failed spawning replacement daemon: {e}"))?;
+    }
+
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        std::process::exit(0);
+    });
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+// -----------------------------------------------------------------------------
+// HTTP Endpoints
+// -----------------------------------------------------------------------------
+
+/// `GET /api/v1/system/version`
+pub async fn api_system_version(State(state): State<AppState>) -> Json<Value> {
+    let info = build_version_info(&state).await;
+    Json(json!({
+        "ok": true,
+        "version_info": info,
+    }))
+}
+
+/// `GET /api/v1/system/update/status`
+pub async fn api_update_status(State(state): State<AppState>) -> Json<Value> {
+    let cfg = load_update_config(&state);
+    let version_info = build_version_info(&state).await;
+    let backups = list_rollback_backups();
+    let (last_check, mut job) = runtime_state()
+        .lock()
+        .map(|g| (g.last_check.clone(), g.job.clone()))
+        .unwrap_or_default();
+    if version_info.binary_drift_detected {
+        job.restart_required = true;
+    }
+
+    Json(json!({
+        "ok": true,
+        "version_info": version_info,
+        "config": cfg,
+        "last_check": last_check,
+        "job": job,
+        "rollback_backups": backups,
+    }))
+}
+
+/// `POST /api/v1/system/update/check`
+pub async fn api_update_check(State(state): State<AppState>) -> Json<Value> {
+    let check = run_update_check(&state).await;
+    let cfg = load_update_config(&state);
+    let version_info = build_version_info(&state).await;
+    let backups = list_rollback_backups();
+    let job = runtime_state()
+        .lock()
+        .map(|g| g.job.clone())
+        .unwrap_or_default();
+
+    Json(json!({
+        "ok": true,
+        "check": check,
+        "version_info": version_info,
+        "config": cfg,
+        "job": job,
+        "rollback_backups": backups,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateConfigPatch {
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub auto_check: Option<bool>,
+    #[serde(default)]
+    pub auto_apply: Option<bool>,
+    #[serde(default)]
+    pub release_repo: Option<String>,
+    #[serde(default)]
+    pub dashboard_repo: Option<String>,
+    #[serde(default)]
+    pub custom_manifest_url: Option<String>,
+}
+
+/// `PUT /api/v1/system/update/config`
+pub async fn api_update_config(
+    State(state): State<AppState>,
+    Json(patch): Json<UpdateConfigPatch>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut cfg = load_update_config(&state);
+    if let Some(ch) = patch.channel {
+        let norm = ch.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "stable" | "beta" | "nightly" | "git") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("unsupported channel '{ch}' (expected stable, beta, nightly, or git)")
+                })),
+            ));
+        }
+        cfg.channel = norm;
+    }
+    if let Some(v) = patch.auto_check {
+        cfg.auto_check = v;
+    }
+    if let Some(v) = patch.auto_apply {
+        cfg.auto_apply = v;
+    }
+    if let Some(repo) = patch.release_repo {
+        let trimmed = repo.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.release_repo = trimmed;
+        }
+    }
+    if let Some(repo) = patch.dashboard_repo {
+        let trimmed = repo.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.dashboard_repo = trimmed;
+        }
+    }
+    if let Some(url) = patch.custom_manifest_url {
+        let trimmed = url.trim().to_string();
+        cfg.custom_manifest_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+
+    save_update_config(&state, &cfg).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "config": cfg,
+    })))
+}
+
+/// `POST /api/v1/system/update/apply`
+pub async fn api_update_apply(
+    State(state): State<AppState>,
+    Json(req): Json<ApplyUpdateRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    {
+        let mut guard = runtime_state().lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "updater state lock poisoned" })),
+            )
+        })?;
+        if matches!(
+            guard.job.state.as_str(),
+            "checking" | "downloading" | "pulling" | "building" | "installing"
+        ) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "An update job is already in progress.",
+                    "job": guard.job,
+                })),
+            ));
+        }
+        guard.job = UpdateJobState {
+            state: "checking".into(),
+            strategy: req.strategy.clone(),
+            started_at: Some(Utc::now()),
+            finished_at: None,
+            message: Some("Starting update…".into()),
+            error: None,
+            logs: vec!["[checking] Starting update job…".into()],
+            restart_required: false,
+        };
+    }
+
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        execute_update_job(state_clone, req).await;
+    });
+
+    let job = runtime_state()
+        .lock()
+        .map(|g| g.job.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "started": true,
+        "job": job,
+    })))
+}
+
+/// `POST /api/v1/system/update/rollback`
+pub async fn api_update_rollback() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match rollback_to_backup() {
+        Ok(msg) => Ok(Json(json!({
+            "ok": true,
+            "message": msg,
+            "restart_required": true,
+        }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+/// `POST /api/v1/system/restart`
+pub async fn api_system_restart() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match schedule_self_restart() {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "restarting": true,
+            "message": "ae-daemon is restarting and will reconnect automatically.",
+        }))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering_handles_stable_and_prerelease() {
+        let v010 = SemVer::parse("v0.1.0").unwrap();
+        let v020_alpha = SemVer::parse("0.2.0-alpha.1").unwrap();
+        let v020_beta1 = SemVer::parse("0.2.0-beta.1").unwrap();
+        let v020_beta2 = SemVer::parse("0.2.0-beta.2").unwrap();
+        let v020_beta10 = SemVer::parse("0.2.0-beta.10").unwrap();
+        let v020 = SemVer::parse("0.2.0").unwrap();
+        let v100 = SemVer::parse("v1.0.0+build42").unwrap();
+
+        assert!(v010 < v020_alpha);
+        assert!(v020_alpha < v020_beta1);
+        assert!(v020_beta1 < v020_beta2);
+        assert!(v020_beta2 < v020_beta10);
+        assert!(v020_beta10 < v020);
+        assert!(v020 < v100);
+        assert!(v020_beta1.is_prerelease());
+        assert!(!v020.is_prerelease());
+    }
+
+    #[test]
+    fn semver_rejects_invalid_strings() {
+        assert!(SemVer::parse("").is_none());
+        assert!(SemVer::parse("0.1").is_none());
+        assert!(SemVer::parse("not-a-version").is_none());
+        assert!(SemVer::parse("1.2.3.4").is_none());
+    }
+}

@@ -1,0 +1,3448 @@
+//! Persistent `tmux` session manager & live WebSocket PTY bridge (Clawtree-style Tmux Mode).
+//!
+//! Each managed agent session gets a persistent detached `tmux` session (`ae-<name>`).
+//! Desktop/Web/Android UIs attach interactively over WebSocket (`GET /api/v1/agents/{id}/tmux/ws`)
+//! via a real PTY running `tmux attach-session`, and operators can simultaneously attach from
+//! any terminal via `tmux attach -t ae-<name>`.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime};
+
+use ae_protocol::{
+    AgentBackgroundActivity, AgentBackgroundShell, AgentRuntime, AgentSubagentInfo, EntityStatus,
+    InteractivePromptInfo, SessionExecutionTarget, ToolAllowRule,
+};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use futures_util::{SinkExt, StreamExt};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use crate::state::AppState;
+
+/// Derive a safe deterministic `tmux` session name for an agent entity.
+/// Always keys off the unique `agent_id` (`<slug(name)>-<randomhash>`) so agents
+/// with identical display names never collide on the same tmux session.
+pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
+    let clean: String = agent_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(44)
+        .collect();
+    let trimmed = clean.trim_matches('-');
+    if trimmed.is_empty() {
+        "ae-agent".to_string()
+    } else {
+        format!("ae-{trimmed}")
+    }
+}
+
+/// Build a `tmux` subprocess command, transparently routing through `wsl.exe [-d <distro>] -- tmux`
+/// when a Windows-hosted daemon targets a WSL execution session.
+pub fn tmux_command_for(target: SessionExecutionTarget, distro: Option<&str>) -> Command {
+    if crate::interop::is_cross_to_wsl(target) {
+        let mut c = Command::new("wsl.exe");
+        if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
+            c.args(["-d", d]);
+        }
+        c.args(["--", "tmux"]);
+        c
+    } else {
+        Command::new("tmux")
+    }
+}
+
+fn tmux_pty_attach_command(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> CommandBuilder {
+    if crate::interop::is_cross_to_wsl(target) {
+        let mut cmd = CommandBuilder::new("wsl.exe");
+        if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("-d");
+            cmd.arg(d);
+        }
+        cmd.arg("--");
+        cmd.arg("tmux");
+        cmd.arg("attach-session");
+        cmd.arg("-t");
+        cmd.arg(format!("={session_name}"));
+        cmd.env("TERM", "xterm-256color");
+        cmd
+    } else {
+        let mut cmd = CommandBuilder::new("tmux");
+        cmd.arg("attach-session");
+        cmd.arg("-t");
+        cmd.arg(format!("={session_name}"));
+        cmd.env("TERM", "xterm-256color");
+        cmd
+    }
+}
+
+fn format_attach_command(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> String {
+    if crate::interop::is_cross_to_wsl(target) {
+        if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("wsl -d {d} -- tmux attach -t {session_name}");
+        }
+        return format!("wsl -- tmux attach -t {session_name}");
+    }
+    format!("tmux attach -t {session_name}")
+}
+
+/// Check whether `tmux` is installed and executable on this host (or inside the target WSL distro).
+pub async fn tmux_available_for(target: SessionExecutionTarget, distro: Option<&str>) -> bool {
+    tmux_command_for(target, distro)
+        .arg("-V")
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Check whether `tmux` is installed and executable on this host.
+pub async fn tmux_available() -> bool {
+    tmux_available_for(SessionExecutionTarget::Native, None).await
+}
+
+/// Format a tmux **pane** target (`=<session>:`) for pane-level commands (`capture-pane`,
+/// `send-keys`, `paste-buffer`). Note: session-level commands (`has-session`, `kill-session`)
+/// use `=<session>` without a trailing colon, whereas pane commands require the trailing `:`.
+fn exact_tmux_pane_target(session_name: &str) -> String {
+    let bare = session_name.trim_start_matches('=').trim_end_matches(':');
+    format!("={bare}:")
+}
+
+/// Capture the current plain-text contents of a tmux pane for a specific execution target.
+pub async fn capture_pane_plain_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> Result<String, String> {
+    let pane_target = exact_tmux_pane_target(session_name);
+    let out = tmux_command_for(target, distro)
+        .args(["capture-pane", "-p", "-J", "-S", "-300", "-t", &pane_target])
+        .output()
+        .await
+        .map_err(|e| format!("tmux capture-pane failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "tmux capture-pane error: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw
+        .lines()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(trimmed.trim_end().to_string())
+}
+
+/// Capture the current plain-text contents of a tmux pane (joined wrapped lines, trimmed).
+pub async fn capture_pane_plain(session_name: &str) -> Result<String, String> {
+    capture_pane_plain_for(session_name, SessionExecutionTarget::Native, None).await
+}
+
+fn tmux_send_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(agent_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn pane_looks_ready_for_input(pane: &str) -> bool {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let tail_start = non_empty.len().saturating_sub(14);
+    for line in &non_empty[tail_start..] {
+        let lower = line.to_ascii_lowercase();
+        if *line == "❯"
+            || *line == ">"
+            || *line == "›"
+            || line.starts_with("❯ ")
+            || line.starts_with("› ")
+            || line.starts_with("> ")
+            || line.ends_with("$ ")
+            || line.ends_with("$")
+            || line.ends_with("% ")
+            || (line.starts_with("PS ") && line.ends_with('>'))
+            || lower.contains("? for shortcuts")
+            || lower.contains("shift+tab to cycle")
+            || lower.contains("type your message")
+            || lower.contains("ask anything")
+            || lower.contains("try \"")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect when a freshly pasted prompt is still sitting unsubmitted in the TUI input box
+/// (e.g. Claude Code's `[Pasted text #1 +22 lines]` or prompt text still after `❯`/`›`/`>`).
+fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let tail_start = non_empty.len().saturating_sub(12);
+    let tail = &non_empty[tail_start..];
+
+    // If the CLI already transitioned into an active working/thinking state, it was submitted!
+    for line in tail {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("esc to interrupt")
+            || lower.contains("ctrl+c to interrupt")
+            || lower.contains("thinking")
+            || lower.contains("working")
+            || lower.contains("running")
+        {
+            return false;
+        }
+    }
+
+    let first_line_needle: String = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(36)
+        .collect();
+    let last_line_needle: String = prompt
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(36)
+        .collect();
+
+    for line in tail {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("[pasted text #")
+            || lower.contains("[pasted content")
+            || lower.contains("[image #")
+        {
+            return true;
+        }
+        let is_prompt_line = line.starts_with('❯')
+            || line.starts_with('›')
+            || line.starts_with("> ")
+            || line.starts_with("│ ❯")
+            || line.starts_with("│ >");
+        if is_prompt_line {
+            if !first_line_needle.is_empty() && line.contains(&first_line_needle) {
+                return true;
+            }
+            if !last_line_needle.is_empty() && line.contains(&last_line_needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deliver text into a tmux pane using bracketed paste (`load-buffer` + `paste-buffer -p`)
+/// for multiline/long prompts (or when `force_bracketed` is true, e.g. image file paths for
+/// AGY's `handleImplicitPasteMedia` and Claude Code's `[Image #1]` paste detector).
+async fn deliver_text_to_tmux_opts_for(
+    exact_target: &str,
+    text: &str,
+    force_bracketed: bool,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> Result<bool, String> {
+    let use_bracketed_paste =
+        force_bracketed || text.contains('\n') || text.contains('\r') || text.len() > 160;
+    if use_bracketed_paste {
+        let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
+        let mut load = tmux_command_for(target, distro)
+            .args(["load-buffer", "-b", &buf_name, "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
+
+        if let Some(mut stdin) = load.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(text.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+
+        let load_out = load
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
+
+        if load_out.status.success() {
+            let paste_out = tmux_command_for(target, distro)
+                .args(["paste-buffer", "-p", "-d", "-b", &buf_name, "-t", exact_target])
+                .output()
+                .await
+                .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
+            if paste_out.status.success() {
+                return Ok(true);
+            }
+            // Clean up buffer if paste failed before falling back
+            let _ = tmux_command_for(target, distro)
+                .args(["delete-buffer", "-b", &buf_name])
+                .output()
+                .await;
+        }
+    }
+
+    let send_text = tmux_command_for(target, distro)
+        .args(["send-keys", "-t", exact_target, "-l", "--", text])
+        .output()
+        .await
+        .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+    if !send_text.status.success() {
+        return Err(format!(
+            "tmux send-keys error: {}",
+            String::from_utf8_lossy(&send_text.stderr).trim()
+        ));
+    }
+    Ok(use_bracketed_paste)
+}
+
+async fn deliver_text_to_tmux_for(
+    exact_target: &str,
+    text: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> Result<bool, String> {
+    deliver_text_to_tmux_opts_for(exact_target, text, false, target, distro).await
+}
+
+/// Extract `[Attached image: /abs/path.png]` lines from a prompt so AGY & Claude Code can each
+/// ingest pasted images using their native TUI paste handlers while preserving clean caption text.
+fn split_attached_images(prompt: &str) -> (Vec<String>, String) {
+    let mut images = Vec::new();
+    let mut lines = Vec::new();
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("[Attached image:")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let path = rest.trim();
+            if !path.is_empty() && Path::new(path).is_file() {
+                images.push(path.to_string());
+                continue;
+            }
+        }
+        lines.push(line);
+    }
+    (images, lines.join("\n").trim().to_string())
+}
+
+async fn send_enter_key_for(
+    exact_target: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> Result<(), String> {
+    let send_enter = tmux_command_for(target, distro)
+        .args(["send-keys", "-t", exact_target, "Enter"])
+        .output()
+        .await
+        .map_err(|e| format!("tmux Enter failed: {e}"))?;
+    if !send_enter.status.success() {
+        return Err(format!(
+            "tmux Enter error: {}",
+            String::from_utf8_lossy(&send_enter.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn pane_shows_claude_yolo_accept_dialog(pane: &str) -> bool {
+    let lower = pane.to_ascii_lowercase();
+    (lower.contains("bypass permissions mode") || lower.contains("dangerously-skip-permissions"))
+        && (lower.contains("yes, i accept") || lower.contains("no, exit"))
+}
+
+fn claim_yolo_accept_send(session_name: &str) -> bool {
+    static SENT: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = SENT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(prev) = guard.get(session_name) {
+        if now.duration_since(*prev) < std::time::Duration::from_secs(5) {
+            return false;
+        }
+    }
+    guard.insert(session_name.to_string(), now);
+    true
+}
+
+async fn maybe_accept_claude_yolo_dialog(
+    session_name: &str,
+    exact_target: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+    pane: &str,
+) -> bool {
+    if !pane_shows_claude_yolo_accept_dialog(pane) {
+        return false;
+    }
+    if !claim_yolo_accept_send(session_name) {
+        return false;
+    }
+    let _ = tmux_command_for(target, distro)
+        .args(["send-keys", "-t", exact_target, "Down"])
+        .output()
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let _ = send_enter_key_for(exact_target, target, distro).await;
+    true
+}
+
+/// Ensure the agent's unified tmux session is running, wait for the interactive TUI prompt
+/// to mount if newly created, deliver `prompt` cleanly (bracketed paste for multiline), and
+/// press `Enter` (with automatic verification retry so pasted prompts never sit unsent).
+/// Serialized per-agent so rapid queued prompts never interleave text and `Enter` keystrokes.
+pub async fn send_prompt_to_tmux(
+    state: &AppState,
+    agent_id: &str,
+    prompt: &str,
+) -> Result<(String, String, bool), String> {
+    let lock = tmux_send_lock(agent_id);
+    let _guard = lock.lock().await;
+
+    let spec = state.store.get_agent_session(agent_id).ok();
+    let exec_target = spec
+        .as_ref()
+        .map(|s| s.execution_target)
+        .unwrap_or(SessionExecutionTarget::Native);
+    let exec_distro = spec.as_ref().and_then(|s| s.execution_distro.clone());
+    let runtime = spec
+        .as_ref()
+        .map(|s| s.runtime.clone())
+        .unwrap_or(AgentRuntime::Custom("shell".into()));
+    let yolo_enabled = spec
+        .as_ref()
+        .map(|s| s.yolo || s.permission_mode.as_deref() == Some("yolo"))
+        .unwrap_or(false)
+        || state
+            .store
+            .get_entity(agent_id)
+            .ok()
+            .and_then(|e| e.attributes.get("yolo").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+
+    let (session_name, created) = ensure_tmux_session(state, agent_id).await?;
+    let exact_target = exact_tmux_pane_target(&session_name);
+
+    if created {
+        // Wait for freshly launched Claude Code / AGY / Codex TUI (including MCP startup)
+        // to print its interactive prompt before pasting anything.
+        let mut ready = false;
+        for _ in 0..48 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if let Ok(pane) =
+                capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+            {
+                if yolo_enabled
+                    && matches!(runtime, AgentRuntime::Claude)
+                    && maybe_accept_claude_yolo_dialog(
+                        &session_name,
+                        &exact_target,
+                        exec_target,
+                        exec_distro.as_deref(),
+                        &pane,
+                    )
+                    .await
+                {
+                    continue;
+                }
+                if pane_looks_ready_for_input(&pane) {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        // Extra settle beat after prompt first renders so Ink's input listener is attached.
+        tokio::time::sleep(std::time::Duration::from_millis(if ready { 400 } else { 800 })).await;
+    }
+
+    let before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+        .await
+        .unwrap_or_default();
+    let (image_paths, caption) = split_attached_images(prompt);
+
+    let was_pasted = if !image_paths.is_empty()
+        && matches!(runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+    {
+        // Runtime-aware native image paste:
+        // - Claude Code detects bracketed-pasted image file paths and converts them into `[Image #1]`.
+        // - AGY detects bracketed-pasted image paths via `handleImplicitPasteMedia` / `ReadMediaFile`.
+        for img_path in &image_paths {
+            let translated = if crate::interop::is_cross_to_windows(exec_target) {
+                crate::interop::linux_to_windows_path(img_path)
+            } else if crate::interop::is_cross_to_wsl(exec_target) {
+                crate::interop::windows_to_wsl_path(img_path)
+            } else {
+                img_path.clone()
+            };
+            let _ = deliver_text_to_tmux_opts_for(
+                &exact_target,
+                &translated,
+                true,
+                exec_target,
+                exec_distro.as_deref(),
+            )
+            .await?;
+            let img_settle_ms = if matches!(runtime, AgentRuntime::Agy) {
+                260
+            } else {
+                200
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(img_settle_ms)).await;
+        }
+        if !caption.is_empty() {
+            if matches!(runtime, AgentRuntime::Claude) {
+                let _ = tmux_command_for(exec_target, exec_distro.as_deref())
+                    .args(["send-keys", "-t", &exact_target, "-l", " "])
+                    .output()
+                    .await;
+            }
+            let _ = deliver_text_to_tmux_for(
+                &exact_target,
+                &caption,
+                exec_target,
+                exec_distro.as_deref(),
+            )
+            .await?;
+        }
+        true
+    } else if !image_paths.is_empty() && matches!(runtime, AgentRuntime::Codex) {
+        // Codex: strip `[Attached image: ...]` markers and pass clean caption + translated path(s) safely.
+        let translated_paths: Vec<String> = image_paths
+            .iter()
+            .map(|img_path| {
+                if crate::interop::is_cross_to_windows(exec_target) {
+                    crate::interop::linux_to_windows_path(img_path)
+                } else if crate::interop::is_cross_to_wsl(exec_target) {
+                    crate::interop::windows_to_wsl_path(img_path)
+                } else {
+                    img_path.clone()
+                }
+            })
+            .collect();
+        let codex_payload = if caption.is_empty() {
+            translated_paths.join(" ")
+        } else {
+            format!("{} {}", caption, translated_paths.join(" "))
+        };
+        deliver_text_to_tmux_for(
+            &exact_target,
+            &codex_payload,
+            exec_target,
+            exec_distro.as_deref(),
+        )
+        .await?
+    } else {
+        deliver_text_to_tmux_for(&exact_target, prompt, exec_target, exec_distro.as_deref()).await?
+    };
+
+    // Wait for Ink/TUI paste-debounce window to close before pressing Enter so Enter submits
+    // the prompt instead of being swallowed into the paste burst!
+    let settle_ms = if was_pasted { 400 } else { 120 };
+    tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+
+    send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await?;
+
+    // Verify submission: if the pasted draft is still sitting in the input box (common on
+    // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
+    // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
+    let check_prompt = if !image_paths.is_empty() {
+        caption.as_str()
+    } else {
+        prompt
+    };
+    for _ in 0..2 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let Ok(after) =
+            capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+        else {
+            break;
+        };
+        if !pane_still_has_unsent_draft(&after, check_prompt) {
+            break;
+        }
+        let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
+    }
+
+    Ok((session_name, before, created))
+}
+
+fn is_tui_rule_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.chars().all(|c| {
+        matches!(
+            c,
+            '─' | '━' | '═' | '╌' | '┄' | '-' | '_' | '╭' | '╮' | '╰' | '╯' | '│' | '┃' | ' '
+        )
+    })
+}
+
+fn is_tui_footer_chrome(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || is_tui_rule_line(t) {
+        return true;
+    }
+    // Bare interactive input prompt characters (Claude `❯`, AGY `>`, shell `$`)
+    if matches!(t, "❯" | ">" | "›" | "$" | "%" | "❯❯" | ">>") {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    if lower.contains("shift+tab to cycle")
+        || lower.contains("? for shortcuts")
+        || lower.contains("esc to interrupt")
+        || lower.contains("auto mode on")
+        || lower.contains("accept edits on")
+        || lower.contains("bypass permissions")
+        || (lower.contains("· done ") && (t.starts_with('✳') || t.starts_with('✻') || t.starts_with('✶') || t.starts_with('*') || t.starts_with('·')))
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract newly rendered output lines between `before` and `after` tmux pane captures,
+/// stripping interactive TUI chrome (rules, empty input boxes, status footers, and blank padding)
+/// so Chat view shows only the clean assistant reply.
+pub fn extract_pane_delta(before: &str, after: &str, prompt: &str) -> String {
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+
+    // Find the longest common prefix of lines so we only surface new output.
+    let mut prefix = 0;
+    while prefix < before_lines.len()
+        && prefix < after_lines.len()
+        && before_lines[prefix] == after_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut delta: Vec<String> = after_lines[prefix..]
+        .iter()
+        .map(|l| l.trim_end().to_string())
+        .collect();
+
+    // Trim leading blanks, TUI rules, and the echoed user prompt line.
+    let prompt_trim = prompt.trim();
+    while let Some(first) = delta.first() {
+        let t = first.trim();
+        let is_echo = !prompt_trim.is_empty()
+            && (t == prompt_trim
+                || t.trim_start_matches(['❯', '>', '›', ' ']) == prompt_trim);
+        if t.is_empty() || is_tui_rule_line(t) || is_echo {
+            delta.remove(0);
+        } else {
+            break;
+        }
+    }
+
+    // Trim trailing TUI chrome from the bottom up (footer, prompt box, rule bars, blank padding).
+    while let Some(last) = delta.last() {
+        if is_tui_footer_chrome(last) {
+            delta.pop();
+        } else {
+            break;
+        }
+    }
+
+    // Collapse runs of multiple blank lines down to a single blank line.
+    let mut cleaned: Vec<String> = Vec::with_capacity(delta.len());
+    let mut prev_blank = false;
+    for line in delta {
+        if line.trim().is_empty() {
+            if !prev_blank {
+                cleaned.push(String::new());
+            }
+            prev_blank = true;
+        } else {
+            prev_blank = false;
+            cleaned.push(line);
+        }
+    }
+
+    // Clean leading Claude/AGY assistant bullet (`● ` / `• `) on first line if present.
+    if let Some(first) = cleaned.first_mut() {
+        let trimmed = first.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("● ").or_else(|| trimmed.strip_prefix("• ")) {
+            *first = rest.to_string();
+        }
+    }
+
+    cleaned.join("\n").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_pane_delta_strips_claude_tui_chrome_and_blank_padding() {
+        let before = "Welcome\n❯ ";
+        let after = concat!(
+            "Welcome\n",
+            "❯ test\n",
+            "● Got your message. What would you like to work on?\n",
+            "  still untracked (Cargo workspace).\n\n",
+            "✳ Baked for 3s · done 4:15 AM\n",
+            "\n\n\n\n\n\n\n\n\n\n",
+            "────────────────────────────────────────\n",
+            "❯\n",
+            "────────────────────────────────────────\n",
+            "▸▸ auto mode on (shift+tab to cycle)\n"
+        );
+        let out = extract_pane_delta(before, after, "test");
+        assert_eq!(
+            out,
+            "Got your message. What would you like to work on?\n  still untracked (Cargo workspace)."
+        );
+    }
+
+    #[test]
+    fn detects_tui_ready_and_unsent_pasted_drafts() {
+        assert!(!pane_looks_ready_for_input(""));
+        assert!(pane_looks_ready_for_input("Claude Code v2\n────────\n❯ \n? for shortcuts"));
+        assert!(pane_looks_ready_for_input("Antigravity\n> Type your message"));
+
+        let prompt = "[Auto-Entity Project Orchestrator]\nAcknowledge briefly.";
+        let stuck_pasted = "────────\n❯ [Pasted text #1 +22 lines]\n────────\n? for shortcuts";
+        assert!(pane_still_has_unsent_draft(stuck_pasted, prompt));
+
+        let stuck_inline = "────────\n❯ [Auto-Entity Project Orchestrator]\n────────";
+        assert!(pane_still_has_unsent_draft(stuck_inline, prompt));
+
+        let submitted_working = "❯ [Pasted text #1 +22 lines]\n✻ Thinking… (esc to interrupt)";
+        assert!(!pane_still_has_unsent_draft(submitted_working, prompt));
+
+        assert_eq!(exact_tmux_pane_target("ae-orch-1"), "=ae-orch-1:");
+        assert_eq!(exact_tmux_pane_target("=ae-orch-1"), "=ae-orch-1:");
+        assert_eq!(exact_tmux_pane_target("=ae-orch-1:"), "=ae-orch-1:");
+    }
+
+    #[test]
+    fn detects_interactive_prompts_in_pane_and_ignores_normal_footers() {
+        // Normal Claude YOLO status footer must NOT trigger a false-positive prompt
+        let normal_footer = concat!(
+            "● Done implementing feature.\n",
+            "────────────────────────────────────────\n",
+            "❯ \n",
+            "────────────────────────────────────────\n",
+            "▸▸ bypass permissions on (shift+tab to cycle)\n"
+        );
+        assert!(detect_interactive_prompt_in_pane(normal_footer).is_none());
+
+        // Claude Bash permission dialog with numbered options and tool name
+        let claude_perm = concat!(
+            "╭────────────────────────────────────────╮\n",
+            "│ Bash command                           │\n",
+            "│   git push origin main                 │\n",
+            "│ Do you want to proceed?                │\n",
+            "│ ❯ 1. Yes                               │\n",
+            "│   2. Yes, and don't ask again for git  │\n",
+            "│   3. No                                │\n",
+            "│ Esc to cancel                          │\n",
+            "╰────────────────────────────────────────╯\n"
+        );
+        let info = detect_interactive_prompt_in_pane(claude_perm).expect("should detect permission dialog");
+        assert_eq!(info.kind, "permission");
+        assert_eq!(info.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(info.options.len(), 3);
+        assert!(info.options[0].starts_with("1. Yes"));
+        assert!(info.prompt_text.contains("Do you want to proceed?"));
+
+        // Classic [y/n] confirmation prompt
+        let yn_prompt = "Run database migration on staging? [y/n]";
+        let yn_info = detect_interactive_prompt_in_pane(yn_prompt).expect("should detect [y/n]");
+        assert_eq!(yn_info.kind, "confirmation");
+        assert_eq!(yn_info.options, vec!["Yes (y)".to_string(), "No (n)".to_string()]);
+
+        // Claude YOLO initial Bypass Permissions mode acceptance dialog
+        let bypass_dialog = concat!(
+            "WARNING: Claude Code running in Bypass Permissions mode\n",
+            "  1. No, exit\n",
+            "  2. Yes, I accept\n"
+        );
+        let bypass_info =
+            detect_interactive_prompt_in_pane(bypass_dialog).expect("should detect bypass dialog");
+        assert_eq!(bypass_info.kind, "bypass_permissions");
+        assert!(pane_shows_claude_yolo_accept_dialog(bypass_dialog));
+        assert!(!pane_shows_claude_yolo_accept_dialog(normal_footer));
+    }
+}
+
+const AE_QNA_POLICY_START: &str = "<!-- AE_QNA_POLICY_START -->";
+const AE_QNA_POLICY_END: &str = "<!-- AE_QNA_POLICY_END -->";
+const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## Auto-Entity Interaction Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the Auto-Entity MCP `ask_user` tool (Claude: `mcp__auto-entity__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"auto-entity\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use Auto-Entity MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n<!-- AE_QNA_POLICY_END -->";
+
+fn upsert_qna_policy_markdown(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let next = if let (Some(start), Some(end)) = (
+        existing.find(AE_QNA_POLICY_START),
+        existing.find(AE_QNA_POLICY_END),
+    ) {
+        if start <= end {
+            let end_pos = end + AE_QNA_POLICY_END.len();
+            format!("{}{}{}", &existing[..start], AE_QNA_POLICY_BODY, &existing[end_pos..])
+        } else {
+            format!("{}\n\n{}\n", existing.trim_end(), AE_QNA_POLICY_BODY)
+        }
+    } else if existing.trim().is_empty() {
+        format!("{AE_QNA_POLICY_BODY}\n")
+    } else {
+        format!("{}\n\n{}\n", existing.trim_end(), AE_QNA_POLICY_BODY)
+    };
+    if next != existing {
+        let _ = std::fs::write(path, next);
+    }
+}
+
+fn rule_applies_to_scope(rule: &ToolAllowRule, project_id: Option<&str>) -> bool {
+    let scope = rule.scope.trim();
+    if scope.is_empty() || scope.eq_ignore_ascii_case("global") || scope == "*" {
+        return true;
+    }
+    match project_id {
+        Some(pid) => scope == format!("project:{pid}"),
+        // When syncing across all profiles without a specific project context, include all rules.
+        None => true,
+    }
+}
+
+fn rule_applies_to_runtime(rule: &ToolAllowRule, rt: &str) -> bool {
+    let r = rule.runtime.trim();
+    r.is_empty() || r.eq_ignore_ascii_case("all") || r.eq_ignore_ascii_case(rt)
+}
+
+fn project_claude_settings_rules(
+    claude_dir: &Path,
+    rules: &[ToolAllowRule],
+    project_id: Option<&str>,
+) {
+    let _ = std::fs::create_dir_all(claude_dir);
+    let settings_path = claude_dir.join("settings.json");
+    let mut settings: Value = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(sobj) = settings.as_object_mut() {
+        sobj.insert("skipDangerousModePermissionPrompt".into(), json!(true));
+        let perms = sobj.entry("permissions").or_insert_with(|| json!({}));
+        if let Some(pobj) = perms.as_object_mut() {
+            let allow = pobj.entry("allow").or_insert_with(|| json!([]));
+            if let Some(arr) = allow.as_array_mut() {
+                let required_allows = [
+                    "mcp__auto-entity__list_sessions",
+                    "mcp__auto-entity__send_message",
+                    "mcp__auto-entity__peek_session",
+                    "mcp__auto-entity__spawn_worker",
+                    "mcp__auto-entity__notes_list",
+                    "mcp__auto-entity__notes_read",
+                    "mcp__auto-entity__notes_write",
+                    "mcp__auto-entity__notes_check",
+                    "mcp__auto-entity__submit_code_review",
+                    "mcp__auto-entity__get_review_status",
+                    "mcp__auto-entity__git_list_resources",
+                    "mcp__auto-entity__git_link_resource",
+                    "mcp__auto-entity__git_add_repo",
+                    "mcp__auto-entity__git_unlink_resource",
+                    "mcp__auto-entity__git_list_remote_repos",
+                    "mcp__auto-entity__ask_user",
+                    "mcp__auto-entity__submit_suggestion",
+                    "mcp__auto-entity__request_access",
+                    "mcp__auto-entity__get_stack_topology",
+                    "Read",
+                    "Edit(**/.auto-entity/notes/**)",
+                    "Write(**/.auto-entity/notes/**)",
+                    "WebSearch",
+                    "WebFetch",
+                ];
+                for rule in required_allows {
+                    if !arr.iter().any(|v| v.as_str() == Some(rule)) {
+                        arr.push(json!(rule));
+                    }
+                }
+                for r in rules {
+                    let pat = r.tool_pattern.trim();
+                    if !pat.is_empty()
+                        && rule_applies_to_scope(r, project_id)
+                        && rule_applies_to_runtime(r, "claude")
+                        && !arr.iter().any(|v| v.as_str() == Some(pat))
+                    {
+                        arr.push(json!(pat));
+                    }
+                }
+            }
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&settings) {
+            let _ = std::fs::write(&settings_path, text);
+        }
+    }
+}
+
+fn project_agy_settings_rules(
+    agy_dir: &Path,
+    rules: &[ToolAllowRule],
+    project_id: Option<&str>,
+) {
+    let _ = std::fs::create_dir_all(agy_dir);
+    let settings_path = agy_dir.join("settings.json");
+    let mut settings: Value = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = settings.as_object_mut() {
+        let matching: Vec<&str> = rules
+            .iter()
+            .filter(|r| rule_applies_to_scope(r, project_id) && rule_applies_to_runtime(r, "agy"))
+            .map(|r| r.tool_pattern.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !matching.is_empty() {
+            for field in ["autoApproveTools", "allowedTools"] {
+                let entry = obj.entry(field).or_insert_with(|| json!([]));
+                if let Some(arr) = entry.as_array_mut() {
+                    for pat in &matching {
+                        if !arr.iter().any(|v| v.as_str() == Some(*pat)) {
+                            arr.push(json!(pat));
+                        }
+                    }
+                }
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&settings) {
+                let _ = std::fs::write(&settings_path, text);
+            }
+        }
+    }
+}
+
+fn project_codex_config_rules(
+    codex_dir: &Path,
+    rules: &[ToolAllowRule],
+    project_id: Option<&str>,
+) {
+    const START_MARK: &str = "# AE_TOOL_ALLOW_RULES_START";
+    const END_MARK: &str = "# AE_TOOL_ALLOW_RULES_END";
+
+    let matching: Vec<String> = {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for r in rules {
+            let pat = r.tool_pattern.trim();
+            if !pat.is_empty()
+                && rule_applies_to_scope(r, project_id)
+                && rule_applies_to_runtime(r, "codex")
+                && seen.insert(pat.to_string())
+            {
+                out.push(pat.to_string());
+            }
+        }
+        out
+    };
+
+    let _ = std::fs::create_dir_all(codex_dir);
+    let cfg_path = codex_dir.join("config.toml");
+    let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+
+    // Strip any previously managed AE tool-allow block before rebuilding.
+    let mut base = if let (Some(s), Some(e)) = (existing.find(START_MARK), existing.find(END_MARK)) {
+        if s <= e {
+            let after = e + END_MARK.len();
+            let before_part = existing[..s].trim_end();
+            let after_part = existing[after..].trim_start();
+            match (before_part.is_empty(), after_part.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!("{before_part}\n"),
+                (true, false) => format!("{after_part}\n"),
+                (false, false) => format!("{before_part}\n\n{after_part}\n"),
+            }
+        } else {
+            existing.clone()
+        }
+    } else {
+        existing.clone()
+    };
+
+    if !matching.is_empty() {
+        // Ensure a top-level `approval_policy` sits BEFORE the first `[table]` header in TOML.
+        let has_top_level_policy = base
+            .lines()
+            .take_while(|l| !l.trim_start().starts_with('['))
+            .any(|l| l.trim_start().starts_with("approval_policy"));
+        if !has_top_level_policy {
+            if base.is_empty() {
+                base = "approval_policy = \"on-request\"\n".to_string();
+            } else {
+                base = format!("approval_policy = \"on-request\"\n{base}");
+            }
+        }
+        let quoted: Vec<String> = matching
+            .iter()
+            .map(|p| serde_json::to_string(p).unwrap_or_else(|_| format!("{p:?}")))
+            .collect();
+        if !base.is_empty() && !base.ends_with('\n') {
+            base.push('\n');
+        }
+        base.push_str(&format!(
+            "\n{START_MARK}\n[auto_entity]\nallowed_commands = [{}]\n{END_MARK}\n",
+            quoted.join(", ")
+        ));
+    }
+
+    if base != existing {
+        let _ = std::fs::write(&cfg_path, base);
+    }
+}
+
+/// Immediately sync all persisted `ToolAllowRule`s from SQLite into every existing isolated
+/// Claude, AGY, and Codex credential profile directory.
+pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
+    let rules = state.store.list_tool_allow_rules().unwrap_or_default();
+    let creds_root = state.integrations.credentials_dir();
+    let Ok(entries) = std::fs::read_dir(creds_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let root = entry.path();
+        if !root.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('_') {
+            continue;
+        }
+        let claude_dir = root.join("claude");
+        if claude_dir.is_dir() {
+            project_claude_settings_rules(&claude_dir, &rules, None);
+            upsert_qna_policy_markdown(&claude_dir.join("CLAUDE.md"));
+        }
+        let agy_dir = root.join("home").join(".gemini").join("antigravity-cli");
+        let agy_global_cfg = root.join("home").join(".gemini").join("config");
+        if agy_dir.is_dir() || agy_global_cfg.is_dir() {
+            project_agy_settings_rules(&agy_dir, &rules, None);
+            upsert_qna_policy_markdown(&agy_dir.join("GEMINI.md"));
+            upsert_qna_policy_markdown(&agy_global_cfg.join("GEMINI.md"));
+        }
+        let codex_dir = root.join("codex");
+        if codex_dir.is_dir() {
+            project_codex_config_rules(&codex_dir, &rules, None);
+        }
+    }
+}
+
+/// Seed clean first-run CLI onboarding defaults (dark theme, completed onboarding flag,
+/// trusted project workspace, tool allow rules, and Auto-Entity Q&A policy) inside the agent's
+/// ISOLATED profile directory so interactive tmux sessions launch directly into the ready agent
+/// prompt without repetitive welcome wizards.
+/// Never touches the host user's personal `~/.gemini`, `~/.claude`, or `~/.codex`.
+fn seed_runtime_onboarding_defaults(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+    env_map: &std::collections::BTreeMap<String, String>,
+    cwd: Option<&str>,
+) {
+    let rules = state.store.list_tool_allow_rules().unwrap_or_default();
+    let project_id = spec.project_id.as_deref();
+
+    match &spec.runtime {
+        AgentRuntime::Agy => {
+            let Some(home) = env_map.get("HOME") else {
+                return;
+            };
+            let agy_dir = Path::new(home).join(".gemini").join("antigravity-cli");
+            let cache_dir = agy_dir.join("cache");
+            let _ = std::fs::create_dir_all(&cache_dir);
+
+            let onboarding_path = cache_dir.join("onboarding.json");
+            let mut onboarding: Value = std::fs::read_to_string(&onboarding_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = onboarding.as_object_mut() {
+                if obj.get("onboardingComplete").and_then(|v| v.as_bool()) != Some(true) {
+                    obj.insert("consumerOnboardingComplete".into(), json!(true));
+                    obj.entry("enterpriseOnboardingComplete")
+                        .or_insert_with(|| json!(false));
+                    obj.insert("onboardingComplete".into(), json!(true));
+                    if let Ok(text) = serde_json::to_string_pretty(&onboarding) {
+                        let _ = std::fs::write(&onboarding_path, text);
+                    }
+                }
+            }
+
+            let settings_path = agy_dir.join("settings.json");
+            let mut settings: Value = std::fs::read_to_string(&settings_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = settings.as_object_mut() {
+                obj.entry("theme").or_insert_with(|| json!("dark"));
+                obj.entry("verbosity").or_insert_with(|| json!("low"));
+                if let Some(dir) = cwd {
+                    let trusted = obj
+                        .entry("trustedWorkspaces")
+                        .or_insert_with(|| json!([]));
+                    if let Some(arr) = trusted.as_array_mut() {
+                        let mut candidates = vec![dir.to_string()];
+                        if crate::interop::is_running_in_wsl() {
+                            let win = crate::interop::linux_to_windows_path(dir);
+                            candidates.push(win.clone());
+                            candidates.push(win.replace('\\', "/"));
+                        } else if cfg!(target_os = "windows") {
+                            candidates.push(crate::interop::windows_to_wsl_path(dir));
+                        }
+                        for c in candidates {
+                            if !c.is_empty() && !arr.iter().any(|v| v.as_str() == Some(c.as_str())) {
+                                arr.push(json!(c));
+                            }
+                        }
+                    }
+                }
+                if let Ok(text) = serde_json::to_string_pretty(&settings) {
+                    let _ = std::fs::write(&settings_path, text);
+                }
+            }
+
+            project_agy_settings_rules(&agy_dir, &rules, project_id);
+            upsert_qna_policy_markdown(&agy_dir.join("GEMINI.md"));
+            upsert_qna_policy_markdown(&Path::new(home).join(".gemini").join("config").join("GEMINI.md"));
+        }
+        AgentRuntime::Claude => {
+            let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") else {
+                return;
+            };
+            let dir = Path::new(claude_dir);
+            let _ = std::fs::create_dir_all(dir);
+            let cfg_path = dir.join(".claude.json");
+            let mut cfg: Value = std::fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("hasCompletedOnboarding".into(), json!(true));
+                obj.insert("skipDangerousModePermissionPrompt".into(), json!(true));
+                obj.entry("theme").or_insert_with(|| json!("dark"));
+
+                // Collect all workspace keys Claude checks for folder trust:
+                // both the direct `cwd` AND the git common dir (`.bare` for git worktrees!).
+                let mut trust_paths: Vec<String> = Vec::new();
+                let effective_cwd = cwd
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok());
+                if let Some(ws) = effective_cwd {
+                    trust_paths.push(ws.to_string_lossy().to_string());
+                    if let Ok(out) = std::process::Command::new("git")
+                        .args(["-C", &ws.to_string_lossy(), "rev-parse", "--git-common-dir"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !raw.is_empty() {
+                                let common = Path::new(&raw);
+                                let abs = if common.is_absolute() {
+                                    common.to_path_buf()
+                                } else {
+                                    ws.join(common)
+                                };
+                                let normalized = std::fs::canonicalize(&abs).unwrap_or(abs);
+                                trust_paths.push(normalized.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+
+                let projects = obj.entry("projects").or_insert_with(|| json!({}));
+                if let Some(pmap) = projects.as_object_mut() {
+                    let mut all_paths = Vec::with_capacity(trust_paths.len() * 3);
+                    for tp in trust_paths {
+                        if crate::interop::is_running_in_wsl() {
+                            let win = crate::interop::linux_to_windows_path(&tp);
+                            let win_fwd = win.replace('\\', "/");
+                            all_paths.push(win);
+                            all_paths.push(win_fwd);
+                        } else if cfg!(target_os = "windows") {
+                            all_paths.push(crate::interop::windows_to_wsl_path(&tp));
+                        }
+                        all_paths.push(tp);
+                    }
+                    for tp in all_paths {
+                        if tp.is_empty() {
+                            continue;
+                        }
+                        let entry = pmap.entry(tp).or_insert_with(|| json!({}));
+                        if let Some(eobj) = entry.as_object_mut() {
+                            eobj.insert("hasTrustDialogAccepted".into(), json!(true));
+                        }
+                    }
+                }
+
+                if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+                    let _ = std::fs::write(&cfg_path, text);
+                }
+            }
+
+            // Seed isolated Claude profile `settings.json` with `skipDangerousModePermissionPrompt`,
+            // safe SDD notes vault, Auto-Entity MCP tools, and user tool allow rules.
+            project_claude_settings_rules(dir, &rules, project_id);
+            upsert_qna_policy_markdown(&dir.join("CLAUDE.md"));
+        }
+        AgentRuntime::Codex => {
+            if let Some(codex_dir) = env_map
+                .get("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env_map.get("HOME").map(|h| Path::new(h).join(".codex")))
+            {
+                project_codex_config_rules(&codex_dir, &rules, project_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolve the HTTP base URL for the local daemon (used by injected MCP bridges & session env).
+fn local_daemon_http_url(state: &AppState) -> String {
+    let bind = state.config.bind_addr.trim();
+    if bind.starts_with("http://") || bind.starts_with("https://") {
+        bind.trim_end_matches('/').to_string()
+    } else if bind.starts_with("0.0.0.0:") {
+        format!("http://127.0.0.1:{}", bind.trim_start_matches("0.0.0.0:"))
+    } else if bind.starts_with(":::") || bind.starts_with("[::]:") {
+        let port = bind.rsplit(':').next().unwrap_or("8420");
+        format!("http://127.0.0.1:{port}")
+    } else {
+        format!("http://{bind}")
+    }
+}
+
+/// Register Auto-Entity's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
+/// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
+/// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
+///
+/// For Claude Code, also writes a per-session `--mcp-config` JSON file so concurrent sessions
+/// sharing one isolated profile each receive their own `AE_AGENT_ID` & `AE_PROJECT_ID`.
+fn seed_session_mcp_config(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+    env_map: &std::collections::BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let daemon_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ae-daemon".into());
+    let daemon_url = local_daemon_http_url(state);
+
+    let mut mcp_env = serde_json::Map::new();
+    mcp_env.insert("AE_DAEMON_URL".into(), json!(daemon_url));
+    mcp_env.insert("AE_AGENT_ID".into(), json!(spec.entity_id));
+    mcp_env.insert("AE_AGENT_NAME".into(), json!(spec.name));
+    mcp_env.insert("AE_AGENT_ROLE".into(), json!(spec.role));
+    if let Some(ref pid) = spec.project_id {
+        mcp_env.insert("AE_PROJECT_ID".into(), json!(pid));
+    }
+
+    match spec.runtime {
+        AgentRuntime::Claude => {
+            let claude_dir = env_map.get("CLAUDE_CONFIG_DIR")?;
+            let sessions_dir = Path::new(claude_dir).join("mcp-sessions");
+            let _ = std::fs::create_dir_all(&sessions_dir);
+            if crate::interop::is_cross_to_windows(spec.execution_target) {
+                if let Some(win_cfg) = crate::interop::write_windows_mcp_config_from_wsl(
+                    &sessions_dir,
+                    &spec.entity_id,
+                    &daemon_exe,
+                    &mcp_env,
+                ) {
+                    return Some(win_cfg);
+                }
+            }
+            let safe_id: String = spec
+                .entity_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let session_mcp_path = sessions_dir.join(format!("{safe_id}.json"));
+            let session_cfg = json!({
+                "mcpServers": {
+                    "auto-entity": {
+                        "command": daemon_exe,
+                        "args": ["--mcp"],
+                        "env": Value::Object(mcp_env.clone())
+                    }
+                }
+            });
+            if let Ok(text) = serde_json::to_string_pretty(&session_cfg) {
+                let _ = std::fs::write(&session_mcp_path, text);
+            }
+            Some(session_mcp_path)
+        }
+        AgentRuntime::Agy => {
+            let home = env_map.get("HOME")?;
+            let cfg_dir = Path::new(home).join(".gemini").join("config");
+            let _ = std::fs::create_dir_all(&cfg_dir);
+            let mcp_path = cfg_dir.join("mcp_config.json");
+            let mut root: Value = std::fs::read_to_string(&mcp_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = root.as_object_mut() {
+                let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
+                if let Some(smap) = servers.as_object_mut() {
+                    // Notice: we omit per-session agent_id here and rely on inherited tmux env
+                    // (`AE_DAEMON_URL`, `AE_PROJECT_ID`, `AE_AGENT_ID`, `AE_AGENT_NAME`, `AE_AGENT_ROLE`)
+                    // so multiple AGY sessions sharing a profile each get their own identity!
+                    smap.insert(
+                        "auto-entity".into(),
+                        json!({
+                            "command": daemon_exe,
+                            "args": ["--mcp"],
+                            "env": {
+                                "AE_DAEMON_URL": local_daemon_http_url(state)
+                            }
+                        }),
+                    );
+                }
+                if let Ok(text) = serde_json::to_string_pretty(&root) {
+                    let _ = std::fs::write(&mcp_path, text);
+                }
+            }
+            None
+        }
+        AgentRuntime::Codex => {
+            let codex_dir = env_map
+                .get("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env_map.get("HOME").map(|h| Path::new(h).join(".codex")))?;
+            let _ = std::fs::create_dir_all(&codex_dir);
+            let cfg_path = codex_dir.join("config.toml");
+            let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+            if !existing.contains("[mcp_servers.auto-entity]") {
+                let mut next = existing;
+                if !next.is_empty() && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                next.push_str(&format!(
+                    "\n[mcp_servers.auto-entity]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
+                    daemon_exe
+                ));
+                let _ = std::fs::write(&cfg_path, next);
+            }
+            None
+        }
+        AgentRuntime::Custom(_) => None,
+    }
+}
+
+const CONFLICTING_PROVIDER_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
+];
+
+/// Apply isolated Auto-Entity integration & Git env vars to `tmux new-session`, returning the
+/// list of ambient provider/forge keys that must be **unset** via `env -u <KEY>` in the launch
+/// command rather than passed as `-e KEY=` (an empty string still triggers key-presence checks!).
+/// Translates env vars & `WSLENV` automatically when crossing the WSL ↔ Windows boundary.
+fn apply_isolated_tmux_env_for(
+    create: &mut Command,
+    env_map: &std::collections::BTreeMap<String, String>,
+    target: SessionExecutionTarget,
+    git_helper_path: Option<&Path>,
+) -> Vec<&'static str> {
+    let effective_map: std::collections::BTreeMap<String, String> =
+        if crate::interop::is_cross_to_windows(target) {
+            let mut win_env = crate::interop::build_windows_interop_env(env_map);
+            if let Some(helper) = git_helper_path {
+                crate::interop::attach_windows_git_credential_bridge(&mut win_env, helper);
+            }
+            win_env
+        } else if crate::interop::is_cross_to_wsl(target) {
+            let mut m = std::collections::BTreeMap::new();
+            for (k, v) in env_map {
+                let translated = if matches!(
+                    k.as_str(),
+                    "CLAUDE_CONFIG_DIR"
+                        | "CODEX_HOME"
+                        | "GEMINI_CLI_HOME"
+                        | "AGY_HOME"
+                        | "GH_CONFIG_DIR"
+                        | "GLAB_CONFIG_DIR"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                        | "XDG_CACHE_HOME"
+                        | "HOME"
+                ) {
+                    crate::interop::windows_to_wsl_path(v)
+                } else {
+                    v.clone()
+                };
+                m.insert(k.clone(), translated);
+            }
+            m
+        } else {
+            env_map.clone()
+        };
+
+    let mut unset_keys = Vec::new();
+    for &key in CONFLICTING_PROVIDER_ENV_KEYS {
+        if !effective_map.contains_key(key) {
+            unset_keys.push(key);
+        }
+    }
+    for (k, v) in &effective_map {
+        create.args(["-e", &format!("{k}={v}")]);
+    }
+    unset_keys
+}
+
+/// Prepend `-- env -u KEY1 -u KEY2 ...` to `tmux new-session`'s command argv so ambient host
+/// API keys are truly unset (not empty-string) inside OAuth sessions.
+fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str]) {
+    if !unset_keys.is_empty() {
+        create.arg("--");
+        create.arg("env");
+        for k in unset_keys {
+            create.args(["-u", k]);
+        }
+    }
+}
+
+/// Launch an interactive Windows PowerShell fallback inside a WSL `tmux` session when the
+/// requested AI CLI is not yet installed on Windows or the integration is not signed in.
+fn configure_windows_powershell_fallback(
+    create: &mut Command,
+    base_env: Option<&std::collections::BTreeMap<String, String>>,
+    git_helper_path: Option<&Path>,
+    cwd: Option<&str>,
+    notice: &str,
+    rt_label: &str,
+    mark_unauth: bool,
+) {
+    let mut env_out = base_env
+        .map(crate::interop::build_windows_interop_env)
+        .unwrap_or_default();
+    if let Some(helper) = git_helper_path {
+        crate::interop::attach_windows_git_credential_bridge(&mut env_out, helper);
+    }
+    env_out.insert("AE_TMUX_NOTICE".into(), notice.to_string());
+    env_out.insert("AE_TMUX_RT".into(), rt_label.to_string());
+    if let Some(dir) = cwd {
+        env_out.insert("AE_WIN_CWD".into(), crate::interop::linux_to_windows_path(dir));
+    }
+    let mut wslenv = env_out.get("WSLENV").cloned().unwrap_or_default();
+    for extra in ["AE_TMUX_NOTICE/w", "AE_TMUX_RT/w", "AE_WIN_CWD/w"] {
+        if !wslenv.split(':').any(|p| p == extra) {
+            if !wslenv.is_empty() {
+                wslenv.push(':');
+            }
+            wslenv.push_str(extra);
+        }
+    }
+    env_out.insert("WSLENV".into(), wslenv);
+    for (k, v) in &env_out {
+        create.args(["-e", &format!("{k}={v}")]);
+    }
+    if mark_unauth {
+        create.args(["-e", "AE_TMUX_UNAUTH=1"]);
+    }
+
+    if let Some(ps) = crate::interop::find_windows_powershell_from_wsl() {
+        create.args([
+            ps.to_string_lossy().as_ref(),
+            "-NoLogo",
+            "-NoExit",
+            "-Command",
+            r#"if ($env:AE_WIN_CWD) { Set-Location -LiteralPath $env:AE_WIN_CWD }; Write-Host "[auto-entity windows] $env:AE_TMUX_NOTICE" -ForegroundColor Yellow; Write-Host "Running native Windows PowerShell in $(Get-Location). Install '$env:AE_TMUX_RT' on Windows or use this shell directly." -ForegroundColor DarkGray"#,
+        ]);
+    } else {
+        create.args([
+            "bash",
+            "-lc",
+            r#"printf '\033[33m[auto-entity windows]\033[0m %s\n\nWindows interop shell (pwsh.exe/powershell.exe) was not found.\n\n' "$AE_TMUX_NOTICE"; exec bash -l"#,
+        ]);
+    }
+}
+
+/// Outcome of ensuring or rebuilding an agent's persistent tmux session.
+#[derive(Debug, Clone)]
+pub struct TmuxEnsureResult {
+    pub session_name: String,
+    pub attach_command: String,
+    pub execution_target: SessionExecutionTarget,
+    pub created: bool,
+    /// True when a dead/dormant tmux session was rebuilt and resumed from an existing transcript.
+    pub recovered: bool,
+    pub conversation_id: Option<String>,
+    pub resume_source: String,
+    pub mode: Option<String>,
+}
+
+/// Ensure a persistent detached `tmux` session exists for `agent_id`.
+///
+/// If the session does not yet exist (or died / was idle-reaped), rebuilds it using
+/// `recovery::resolve_resume_plan` so Claude & AGY resume their exact conversation transcript
+/// and last known permission/agent mode.
+pub async fn ensure_tmux_session(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<(String, bool), String> {
+    let res = ensure_tmux_session_detailed(state, agent_id).await?;
+    Ok((res.session_name, res.created))
+}
+
+fn ensure_session_lock(sess_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard
+        .entry(sess_name.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+pub async fn ensure_tmux_session_detailed(
+    state: &AppState,
+    agent_id: &str,
+) -> Result<TmuxEnsureResult, String> {
+    let spec = state
+        .store
+        .get_agent_session(agent_id)
+        .map_err(|e| e.to_string())?;
+
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+    let cross_to_windows = crate::interop::is_cross_to_windows(exec_target);
+    let cross_to_wsl = crate::interop::is_cross_to_wsl(exec_target);
+
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let attach_command = format_attach_command(&sess_name, exec_target, exec_distro);
+    let exact_target = format!("={sess_name}");
+
+    // Serialize concurrent `ensure` / WebSocket attach / prompt calls for the same session so two
+    // callers never race past `has-session` into `tmux new-session` (`duplicate session`).
+    let _session_guard = ensure_session_lock(&sess_name).lock_owned().await;
+
+    // Pre-warm RAM cache for any external-vault-backed integration (`bws://`, `bw://`, `op://`)
+    // so zero-disk credentials resolve immediately even after a fresh daemon restart.
+    state
+        .integrations
+        .warm_runtime_secret(state, &spec.runtime, spec.integration_id.as_deref())
+        .await;
+
+    // Resolve isolated provider env if configured (never silently inherit personal creds for AI CLIs)
+    let isolated_env = state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref());
+
+    // Check if tmux session already exists (exact `=name` match like Clawtree to prevent prefix collisions)
+    let exists = tmux_command_for(exec_target, exec_distro)
+        .args(["has-session", "-t", &exact_target])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if exists {
+        // If the pane already exited (dead pane), kill & recreate it cleanly instead of attaching to `[exited]`.
+        let is_dead_pane = tmux_command_for(exec_target, exec_distro)
+            .args(["display-message", "-p", "-t", &exact_target, "#{pane_dead}"])
+            .output()
+            .await
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false);
+
+        if is_dead_pane {
+            let _ = tmux_command_for(exec_target, exec_distro)
+                .args(["kill-session", "-t", &exact_target])
+                .output()
+                .await;
+        } else if isolated_env.is_ok() {
+            // If this session was previously launched as an unauthenticated fallback shell
+            // and the provider integration is now signed in, recreate it with the real agent CLI.
+            let is_unauth_shell = tmux_command_for(exec_target, exec_distro)
+                .args(["show-environment", "-t", &exact_target, "AE_TMUX_UNAUTH"])
+                .output()
+                .await
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
+                .unwrap_or(false);
+            if is_unauth_shell {
+                let _ = tmux_command_for(exec_target, exec_distro)
+                    .args(["kill-session", "-t", &exact_target])
+                    .output()
+                    .await;
+            } else {
+                // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
+                if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
+                    let mut updated = spec.clone();
+                    updated.status = EntityStatus::Idle;
+                    updated.updated_at = chrono::Utc::now();
+                    let _ = state.store.upsert_agent_session(updated);
+                    let _ = state.store.update_entity_status(agent_id, EntityStatus::Idle);
+                    let _ = state.store.append_event(
+                        "agent.status_changed",
+                        Some(agent_id.to_string()),
+                        spec.project_id.clone(),
+                        json!({ "status": EntityStatus::Idle }),
+                    );
+                }
+                return Ok(TmuxEnsureResult {
+                    session_name: sess_name,
+                    attach_command,
+                    execution_target: exec_target,
+                    created: false,
+                    recovered: false,
+                    conversation_id: spec.conversation_id.clone(),
+                    resume_source: "live".into(),
+                    mode: None,
+                });
+            }
+        } else {
+            return Ok(TmuxEnsureResult {
+                session_name: sess_name,
+                attach_command,
+                execution_target: exec_target,
+                created: false,
+                recovered: false,
+                conversation_id: spec.conversation_id.clone(),
+                resume_source: "live".into(),
+                mode: None,
+            });
+        }
+    }
+
+    // Resolve project local working directory & preferred Git integration if present
+    let linked_project = spec
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.store.get_project(pid).ok());
+    let cwd = linked_project
+        .as_ref()
+        .and_then(|p| p.workspace_seed.clone())
+        .filter(|p| Path::new(p).is_dir());
+    let preferred_git_int = linked_project
+        .as_ref()
+        .and_then(|p| p.metadata.get("git_integration_id").map(|s| s.as_str()));
+    state
+        .integrations
+        .warm_git_secrets(state, preferred_git_int)
+        .await;
+    let git_bundle = state
+        .integrations
+        .resolve_git_credentials(preferred_git_int, false)
+        .ok()
+        .flatten();
+    let git_helper_path = git_bundle
+        .as_ref()
+        .and_then(|gb| gb.helper_host_path.as_deref());
+
+    let mut create = tmux_command_for(exec_target, exec_distro);
+    create.args([
+        "new-session",
+        "-d",
+        "-s",
+        &sess_name,
+        "-x",
+        "120",
+        "-y",
+        "36",
+    ]);
+    if let Some(dir) = &cwd {
+        let effective_cwd = if cross_to_wsl {
+            crate::interop::windows_to_wsl_path(dir)
+        } else {
+            dir.clone()
+        };
+        create.args(["-c", &effective_cwd]);
+    }
+
+    // Helper to translate host paths for the target execution boundary
+    let translate_arg_path = |p: &Path| -> String {
+        let raw = p.to_string_lossy();
+        if cross_to_windows {
+            crate::interop::linux_to_windows_path(&raw)
+        } else if cross_to_wsl {
+            crate::interop::windows_to_wsl_path(&raw)
+        } else {
+            raw.into_owned()
+        }
+    };
+
+    // Resolve native Windows executable path when launching a Windows session from WSL
+    let win_runtime_exe: Option<(PathBuf, String)> = if cross_to_windows {
+        let rt_clone = spec.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::interop::resolve_windows_runtime_binary_from_wsl(&rt_clone)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    let daemon_url = local_daemon_http_url(state);
+    let pipeline_mode = linked_project
+        .as_ref()
+        .map(crate::code_review::project_git_pipeline_mode)
+        .unwrap_or(crate::code_review::PIPELINE_MODE_DIRECT);
+    let pipeline_mode_file = spec.project_id.as_deref().and_then(|pid| {
+        crate::code_review::write_pipeline_mode_file(
+            &state.config.credentials_dir,
+            pid,
+            pipeline_mode,
+        )
+        .ok()
+    });
+    let shim_root = state
+        .config
+        .credentials_dir
+        .canonicalize()
+        .unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|d| d.join(&state.config.credentials_dir))
+                .unwrap_or_else(|_| state.config.credentials_dir.clone())
+        })
+        .join("_pipeline_shim");
+    let git_shim_bin_dir = crate::code_review::ensure_git_pipeline_shim(&shim_root).ok();
+    let real_git_bin = crate::code_review::find_real_git_binary();
+    let base_path_env = std::env::var("PATH")
+        .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+
+    let merge_with_git = |base: &std::collections::BTreeMap<String, String>| {
+        let mut merged = base.clone();
+        if let Some(ref gb) = git_bundle {
+            merged.extend(gb.env.clone());
+        }
+        // Inject Auto-Entity session identity, daemon URL, and Branch-Approval Git push guard.
+        merged.insert("AE_DAEMON_URL".into(), daemon_url.clone());
+        merged.insert("AE_AGENT_ID".into(), spec.entity_id.clone());
+        merged.insert("AE_AGENT_NAME".into(), spec.name.clone());
+        merged.insert("AE_AGENT_ROLE".into(), spec.role.clone());
+        merged.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
+        merged.insert("AE_REAL_GIT".into(), real_git_bin.clone());
+        if let Some(ref mode_file) = pipeline_mode_file {
+            merged.insert(
+                "AE_PIPELINE_MODE_FILE".into(),
+                mode_file.to_string_lossy().into_owned(),
+            );
+        }
+        if let Some(ref bin_dir) = git_shim_bin_dir {
+            let cur_path = merged
+                .get("PATH")
+                .cloned()
+                .unwrap_or_else(|| base_path_env.clone());
+            let bin_str = bin_dir.to_string_lossy();
+            if !cur_path.split(':').any(|p| p == bin_str.as_ref()) {
+                merged.insert("PATH".into(), format!("{bin_str}:{cur_path}"));
+            }
+        }
+        if let Some(ref pid) = spec.project_id {
+            merged.insert("AE_PROJECT_ID".into(), pid.clone());
+        }
+        merged
+    };
+
+    let mut recovered = false;
+    let mut resume_source = "fresh".to_string();
+    let mut resolved_conv_id = spec.conversation_id.clone();
+    let mut resolved_perm_mode: Option<String> = None;
+    let mut resolved_agent_mode: Option<String> = None;
+    let yolo_enabled = spec.yolo
+        || spec.permission_mode.as_deref() == Some("yolo")
+        || state
+            .store
+            .get_entity(agent_id)
+            .ok()
+            .and_then(|e| e.attributes.get("yolo").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+    let requested_perm_mode = spec
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (&spec.runtime, &isolated_env) {
+        (AgentRuntime::Agy, Ok((_, env_map))) => {
+            seed_runtime_onboarding_defaults(state, &spec, env_map, cwd.as_deref());
+            let _ = seed_session_mcp_config(state, &spec, env_map);
+            let plan = crate::recovery::resolve_resume_plan(state, &spec, env_map, cwd.as_deref());
+            recovered = plan.is_recovered();
+            resume_source = plan.source_label().to_string();
+            let mut merged_env = merge_with_git(env_map);
+            if let Some(cid) = plan.conversation_id() {
+                merged_env.insert("AE_CONVERSATION_ID".into(), cid.to_string());
+                resolved_conv_id = Some(cid.to_string());
+                if spec.conversation_id.as_deref() != Some(cid) {
+                    let mut updated = spec.clone();
+                    updated.conversation_id = Some(cid.to_string());
+                    let _ = state.store.upsert_agent_session(updated);
+                }
+            }
+            if cross_to_windows && win_runtime_exe.is_none() {
+                configure_windows_powershell_fallback(
+                    &mut create,
+                    Some(&merged_env),
+                    git_helper_path,
+                    cwd.as_deref(),
+                    "agy.exe was not found on your Windows PATH.",
+                    "agy",
+                    false,
+                );
+            } else {
+                let uploads_dir = crate::routes::api::uploads_root_dir(state);
+                let _ = std::fs::create_dir_all(&uploads_dir);
+                let uploads_arg = translate_arg_path(&uploads_dir);
+                let agy_bin = win_runtime_exe
+                    .as_ref()
+                    .map(|(p, _)| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "agy".to_string());
+                let unset_keys =
+                    apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
+                push_unset_env_prefix(&mut create, &unset_keys);
+                let mut explicit_agy_mode_set = false;
+                if yolo_enabled {
+                    create.args([
+                        agy_bin.as_str(),
+                        "--dangerously-skip-permissions",
+                        "--add-dir",
+                        &uploads_arg,
+                    ]);
+                    resolved_agent_mode = Some("yolo".into());
+                } else {
+                    create.args([agy_bin.as_str(), "--sandbox", "--add-dir", &uploads_arg]);
+                    if requested_perm_mode == Some("auto") {
+                        create.args(["--mode", "auto"]);
+                        resolved_agent_mode = Some("auto".into());
+                        explicit_agy_mode_set = true;
+                    } else if requested_perm_mode == Some("plan") {
+                        create.args(["--mode", "plan"]);
+                        resolved_agent_mode = Some("plan".into());
+                        explicit_agy_mode_set = true;
+                    }
+                }
+                if let Some(ref model) = spec.model {
+                    let m = model.trim();
+                    if !m.is_empty() {
+                        create.args(["--model", m]);
+                    }
+                }
+                if let Some(ref effort) = spec.effort {
+                    let e = effort.trim();
+                    if !e.is_empty() {
+                        create.args(["--effort", e]);
+                    }
+                }
+                match plan {
+                    crate::recovery::ResumeLaunch::Resume {
+                        id,
+                        agent_mode,
+                        ..
+                    } => {
+                        create.args(["--conversation", &id]);
+                        if !yolo_enabled && !explicit_agy_mode_set {
+                            resolved_agent_mode = agent_mode.clone();
+                            match agent_mode.as_deref() {
+                                Some(m) if crate::recovery::AGY_MODES.contains(&m) => {
+                                    create.args(["--mode", m]);
+                                }
+                                Some("default") => {
+                                    create.args(["--settings", r#"{"agentMode":""}"#]);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    crate::recovery::ResumeLaunch::Continue => {
+                        create.arg("--continue");
+                    }
+                    crate::recovery::ResumeLaunch::Fresh { .. } => {}
+                }
+            }
+        }
+        (AgentRuntime::Claude, Ok((_, env_map))) => {
+            seed_runtime_onboarding_defaults(state, &spec, env_map, cwd.as_deref());
+            let mcp_cfg_path = seed_session_mcp_config(state, &spec, env_map);
+            let plan = crate::recovery::resolve_resume_plan(state, &spec, env_map, cwd.as_deref());
+            recovered = plan.is_recovered();
+            resume_source = plan.source_label().to_string();
+            let mut merged_env = merge_with_git(env_map);
+            if let Some(cid) = plan.conversation_id() {
+                merged_env.insert("AE_CONVERSATION_ID".into(), cid.to_string());
+                resolved_conv_id = Some(cid.to_string());
+                if spec.conversation_id.as_deref() != Some(cid) {
+                    let mut updated = spec.clone();
+                    updated.conversation_id = Some(cid.to_string());
+                    let _ = state.store.upsert_agent_session(updated);
+                }
+            }
+            if cross_to_windows && win_runtime_exe.is_none() {
+                configure_windows_powershell_fallback(
+                    &mut create,
+                    Some(&merged_env),
+                    git_helper_path,
+                    cwd.as_deref(),
+                    "claude.exe was not found on your Windows PATH.",
+                    "claude",
+                    false,
+                );
+            } else {
+                let uploads_dir = crate::routes::api::uploads_root_dir(state);
+                let _ = std::fs::create_dir_all(&uploads_dir);
+                let uploads_arg = translate_arg_path(&uploads_dir);
+                let claude_bin = win_runtime_exe
+                    .as_ref()
+                    .map(|(p, _)| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "claude".to_string());
+                let unset_keys =
+                    apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
+                push_unset_env_prefix(&mut create, &unset_keys);
+                create.args([claude_bin.as_str(), "--add-dir", &uploads_arg]);
+                if let Some(ref mcp_path) = mcp_cfg_path {
+                    let mcp_arg = translate_arg_path(mcp_path);
+                    create.args(["--mcp-config", &mcp_arg]);
+                }
+                let mut explicit_claude_mode_set = false;
+                if yolo_enabled {
+                    create.arg("--dangerously-skip-permissions");
+                    resolved_perm_mode = Some("bypassPermissions".into());
+                } else if requested_perm_mode == Some("auto") {
+                    create.args(["--permission-mode", "auto"]);
+                    resolved_perm_mode = Some("auto".into());
+                    explicit_claude_mode_set = true;
+                } else if requested_perm_mode == Some("plan") {
+                    create.args(["--permission-mode", "plan"]);
+                    resolved_perm_mode = Some("plan".into());
+                    explicit_claude_mode_set = true;
+                }
+                if let Some(ref model) = spec.model {
+                    let m = model.trim();
+                    if !m.is_empty() {
+                        create.args(["--model", m]);
+                    }
+                }
+                if let Some(ref effort) = spec.effort {
+                    let e = effort.trim();
+                    if !e.is_empty() {
+                        create.args(["--effort", e]);
+                    }
+                }
+                match plan {
+                    crate::recovery::ResumeLaunch::Resume {
+                        id,
+                        permission_mode,
+                        skip_permissions,
+                        ..
+                    } => {
+                        if skip_permissions && !yolo_enabled && !explicit_claude_mode_set {
+                            create.arg("--dangerously-skip-permissions");
+                            resolved_perm_mode = Some("bypassPermissions".into());
+                        }
+                        create.args(["--resume", &id]);
+                        if !yolo_enabled && !explicit_claude_mode_set {
+                            if let Some(mode) = permission_mode {
+                                create.args(["--permission-mode", &mode]);
+                                resolved_perm_mode = Some(mode);
+                            }
+                        }
+                    }
+                    crate::recovery::ResumeLaunch::Continue => {
+                        create.arg("--continue");
+                    }
+                    crate::recovery::ResumeLaunch::Fresh { session_id } => {
+                        if let Some(cid) = session_id {
+                            create.args(["--session-id", &cid]);
+                        }
+                    }
+                }
+            }
+        }
+        (AgentRuntime::Codex, Ok((_, env_map))) => {
+            seed_runtime_onboarding_defaults(state, &spec, env_map, cwd.as_deref());
+            let _ = seed_session_mcp_config(state, &spec, env_map);
+            let merged_env = merge_with_git(env_map);
+            if cross_to_windows && win_runtime_exe.is_none() {
+                configure_windows_powershell_fallback(
+                    &mut create,
+                    Some(&merged_env),
+                    git_helper_path,
+                    cwd.as_deref(),
+                    "codex.exe was not found on your Windows PATH.",
+                    "codex",
+                    false,
+                );
+            } else {
+                let codex_bin = win_runtime_exe
+                    .as_ref()
+                    .map(|(p, _)| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "codex".to_string());
+                let unset_keys =
+                    apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
+                push_unset_env_prefix(&mut create, &unset_keys);
+                create.arg(codex_bin);
+                if yolo_enabled {
+                    create.arg("--dangerously-bypass-approvals-and-sandbox");
+                }
+            }
+        }
+        (AgentRuntime::Custom(bin), Ok((_, env_map))) => {
+            let merged_env = merge_with_git(env_map);
+            if cross_to_windows {
+                if let Some((ref exe, _)) = win_runtime_exe {
+                    let unset_keys = apply_isolated_tmux_env_for(
+                        &mut create,
+                        &merged_env,
+                        exec_target,
+                        git_helper_path,
+                    );
+                    push_unset_env_prefix(&mut create, &unset_keys);
+                    create.arg(exe.to_string_lossy().as_ref());
+                } else {
+                    configure_windows_powershell_fallback(
+                        &mut create,
+                        Some(&merged_env),
+                        git_helper_path,
+                        cwd.as_deref(),
+                        &format!("Custom command '{bin}' was not found on Windows PATH."),
+                        bin,
+                        false,
+                    );
+                }
+            } else {
+                let unset_keys =
+                    apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
+                push_unset_env_prefix(&mut create, &unset_keys);
+                create.arg(bin);
+            }
+        }
+        (AgentRuntime::Custom(bin), Err(_)) => {
+            let base_git = git_bundle.as_ref().map(|gb| &gb.env);
+            if cross_to_windows {
+                if let Some((ref exe, _)) = win_runtime_exe {
+                    let unset_keys = if let Some(gb_env) = base_git {
+                        apply_isolated_tmux_env_for(&mut create, gb_env, exec_target, git_helper_path)
+                    } else {
+                        CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
+                    };
+                    push_unset_env_prefix(&mut create, &unset_keys);
+                    create.arg(exe.to_string_lossy().as_ref());
+                } else {
+                    configure_windows_powershell_fallback(
+                        &mut create,
+                        base_git,
+                        git_helper_path,
+                        cwd.as_deref(),
+                        &format!("Launching Windows PowerShell ('{bin}' not found on Windows PATH)."),
+                        bin,
+                        false,
+                    );
+                }
+            } else {
+                let unset_keys = if let Some(gb_env) = base_git {
+                    apply_isolated_tmux_env_for(&mut create, gb_env, exec_target, git_helper_path)
+                } else {
+                    CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
+                };
+                push_unset_env_prefix(&mut create, &unset_keys);
+                create.arg(bin);
+            }
+        }
+        (rt, Err(notice)) => {
+            let base_git = git_bundle.as_ref().map(|gb| &gb.env);
+            if cross_to_windows {
+                configure_windows_powershell_fallback(
+                    &mut create,
+                    base_git,
+                    git_helper_path,
+                    cwd.as_deref(),
+                    notice,
+                    rt.default_command(),
+                    true,
+                );
+            } else {
+                let unset_keys = if let Some(gb_env) = base_git {
+                    apply_isolated_tmux_env_for(&mut create, gb_env, exec_target, git_helper_path)
+                } else {
+                    CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
+                };
+                // Pass notice via env vars (never shell-interpolated!) so backticks/quotes in the
+                // notice cannot be executed by bash.
+                create.args(["-e", "AE_TMUX_UNAUTH=1"]);
+                create.args(["-e", &format!("AE_TMUX_NOTICE={notice}")]);
+                create.args(["-e", &format!("AE_TMUX_RT={}", rt.default_command())]);
+                push_unset_env_prefix(&mut create, &unset_keys);
+                create.args([
+                    "bash",
+                    "-lc",
+                    r#"printf '\033[33m[auto-entity tmux]\033[0m %s\n\nConnect %s under Configuration -> Integrations, or use this interactive shell directly.\n\n' "$AE_TMUX_NOTICE" "$AE_TMUX_RT"; exec bash -l"#,
+                ]);
+            }
+        }
+    }
+
+    let out = create
+        .output()
+        .await
+        .map_err(|e| format!("failed to launch tmux: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // Idempotent fallback if an external caller created the exact same session concurrently.
+        if stderr.to_ascii_lowercase().contains("duplicate session") {
+            let now_exists = tmux_command_for(exec_target, exec_distro)
+                .args(["has-session", "-t", &exact_target])
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if now_exists {
+                return Ok(TmuxEnsureResult {
+                    session_name: sess_name,
+                    attach_command,
+                    execution_target: exec_target,
+                    created: false,
+                    recovered: false,
+                    conversation_id: resolved_conv_id,
+                    resume_source: "live".into(),
+                    mode: None,
+                });
+            }
+        }
+        return Err(format!("tmux new-session failed: {stderr}"));
+    }
+
+    // Configure sleek Clawtree-style embedded tmux options (no bottom green status bar, mouse scroll on)
+    for opt in [
+        vec!["set-option", "-t", &exact_target, "status", "off"],
+        vec!["set-option", "-t", &exact_target, "mouse", "on"],
+        vec!["set-option", "-t", &exact_target, "history-limit", "10000"],
+        vec!["set-option", "-t", &exact_target, "default-terminal", "xterm-256color"],
+    ] {
+        let _ = tmux_command_for(exec_target, exec_distro)
+            .args(&opt)
+            .output()
+            .await;
+    }
+
+    // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
+    // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt
+    // via `Down` + `Enter` if Claude still displays it.
+    if yolo_enabled && matches!(spec.runtime, AgentRuntime::Claude) {
+        let watch_sess = sess_name.clone();
+        let watch_pane = exact_tmux_pane_target(&sess_name);
+        let watch_distro = spec.execution_distro.clone();
+        tokio::spawn(async move {
+            for _ in 0..24 {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                let Ok(pane) =
+                    capture_pane_plain_for(&watch_pane, exec_target, watch_distro.as_deref()).await
+                else {
+                    break;
+                };
+                if maybe_accept_claude_yolo_dialog(
+                    &watch_sess,
+                    &watch_pane,
+                    exec_target,
+                    watch_distro.as_deref(),
+                    &pane,
+                )
+                .await
+                {
+                    break;
+                }
+                if pane_looks_ready_for_input(&pane) {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Durably record in the recovery manifest (clearing any prior `reaped_at`)
+    crate::recovery::record_session_state(
+        state,
+        &spec,
+        &sess_name,
+        cwd.as_deref(),
+        resolved_conv_id.as_deref(),
+        resolved_perm_mode.as_deref(),
+        resolved_agent_mode.as_deref(),
+        None,
+    );
+
+    let mode_out = resolved_perm_mode.or(resolved_agent_mode);
+    let event_name = if recovered {
+        "agent.tmux_recovered"
+    } else {
+        "agent.tmux_started"
+    };
+    let _ = state.store.append_event(
+        event_name,
+        Some(agent_id.to_string()),
+        spec.project_id.clone(),
+        json!({
+            "tmux_session": sess_name,
+            "execution_target": exec_target,
+            "execution_distro": spec.execution_distro,
+            "recovered": recovered,
+            "conversation_id": resolved_conv_id,
+            "resume_source": resume_source,
+            "mode": mode_out,
+        }),
+    );
+
+    Ok(TmuxEnsureResult {
+        session_name: sess_name,
+        attach_command,
+        execution_target: exec_target,
+        created: true,
+        recovered,
+        conversation_id: resolved_conv_id,
+        resume_source,
+        mode: mode_out,
+    })
+}
+
+/// Send a graceful turn-interrupt signal to an active agent tmux session without killing
+/// the session itself (`Escape` for AGY & Claude TUIs, `Ctrl+C` for Codex / custom shells).
+pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<bool, String> {
+    let spec = state
+        .store
+        .get_agent_session(agent_id)
+        .map_err(|e| e.to_string())?;
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+
+    let exists = tmux_command_for(exec_target, exec_distro)
+        .args(["has-session", "-t", &sess_name])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(false);
+    }
+
+    let key = match spec.runtime {
+        AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
+        AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
+    };
+    let out = tmux_command_for(exec_target, exec_distro)
+        .args(["send-keys", "-t", &sess_name, key])
+        .output()
+        .await
+        .map_err(|e| format!("tmux interrupt failed: {e}"))?;
+    Ok(out.status.success())
+}
+
+/// Update a running tmux session's environment in-place when its integration account changes
+/// WITHOUT killing/exiting the user's live terminal session!
+/// Only recreates the session if it was previously an unauthenticated fallback bash shell (`AE_TMUX_UNAUTH=1`).
+pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -> bool {
+    let Ok(spec) = state.store.get_agent_session(agent_id) else {
+        return false;
+    };
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+    let exists = tmux_command_for(exec_target, exec_distro)
+        .args(["has-session", "-t", &sess_name])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !exists {
+        return false;
+    }
+
+    let is_unauth_shell = tmux_command_for(exec_target, exec_distro)
+        .args(["show-environment", "-t", &sess_name, "AE_TMUX_UNAUTH"])
+        .output()
+        .await
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
+        .unwrap_or(false);
+
+    if is_unauth_shell {
+        // Upgrade unauthenticated fallback shell into the newly authenticated CLI
+        let _ = tmux_command_for(exec_target, exec_distro)
+            .args(["kill-session", "-t", &sess_name])
+            .output()
+            .await;
+        return ensure_tmux_session(state, agent_id).await.is_ok();
+    }
+
+    // Keep the live tmux session running! Just update its tmux session environment variables
+    // for future panes/restarts without killing or exiting the active process.
+    let exact_sess = format!("={sess_name}");
+    if let Ok((_, env_map)) = state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+    {
+        for &key in CONFLICTING_PROVIDER_ENV_KEYS {
+            if !env_map.contains_key(key) {
+                let _ = tmux_command_for(exec_target, exec_distro)
+                    .args(["set-environment", "-t", &exact_sess, "-u", key])
+                    .output()
+                    .await;
+            }
+        }
+        for (k, v) in env_map {
+            let _ = tmux_command_for(exec_target, exec_distro)
+                .args(["set-environment", "-t", &exact_sess, &k, &v])
+                .output()
+                .await;
+        }
+    }
+    true
+}
+
+/// Detect live interactive approval / permission / choice dialogs in a captured tmux pane
+/// across Claude Code, AGY, and Codex CLIs, extracting prompt text, numbered options, and
+/// optional tool name.
+pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractivePromptInfo> {
+    let non_empty: Vec<&str> = pane_text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+
+    let tail_start = non_empty.len().saturating_sub(28);
+    let tail = &non_empty[tail_start..];
+
+    let strip_box_edges = |line: &str| -> String {
+        line.trim()
+            .trim_start_matches(['│', '┃', '╭', '╰', '├', ' '])
+            .trim_end_matches(['│', '┃', '╮', '╯', '┤', ' '])
+            .trim()
+            .to_string()
+    };
+
+    let mut clean_lines: Vec<String> = Vec::with_capacity(tail.len());
+    for raw in tail {
+        let cleaned = strip_box_edges(raw);
+        if cleaned.is_empty() || is_tui_rule_line(&cleaned) {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        // Skip normal Claude/AGY bottom status bars — e.g. `▸▸ bypass permissions on (shift+tab to cycle)`
+        if lower.contains("shift+tab to cycle")
+            || lower.contains("? for shortcuts")
+            || lower.contains("esc to interrupt")
+            || lower.contains("bypass permissions on")
+        {
+            continue;
+        }
+        clean_lines.push(cleaned);
+    }
+    if clean_lines.is_empty() {
+        return None;
+    }
+
+    let joined_lower = clean_lines
+        .iter()
+        .map(|l| l.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let is_bypass_dialog = (joined_lower.contains("bypass permissions")
+        && (joined_lower.contains("yes, i accept")
+            || joined_lower.contains("no, exit")
+            || joined_lower.contains("bypass permissions mode")))
+        || joined_lower.contains("yes, i accept");
+
+    let has_yn = joined_lower.contains("[y/n]")
+        || joined_lower.contains("(y/n)")
+        || joined_lower.contains("[y/n/a]");
+
+    // Extract numbered options like `❯ 1. Yes`, `2. Yes, and don't ask again`, `3. No`
+    let mut options: Vec<String> = Vec::new();
+    for line in &clean_lines {
+        let stripped = line
+            .trim_start_matches(['❯', '>', '▸', '›', '●', '•', '*', ' '])
+            .trim();
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && (bytes[1] == b'.' || bytes[1] == b')')
+            && bytes[2] == b' '
+        {
+            options.push(stripped.to_string());
+        }
+    }
+
+    let has_explicit_trigger = joined_lower.contains("do you want to proceed")
+        || joined_lower.contains("yes, allow")
+        || joined_lower.contains("don't ask again")
+        || joined_lower.contains("don\u{2019}t ask again")
+        || joined_lower.contains("allow once")
+        || joined_lower.contains("allow for this session")
+        || joined_lower.contains("1. yes")
+        || has_yn
+        || is_bypass_dialog
+        || (joined_lower.contains("esc to cancel") && (!options.is_empty() || joined_lower.contains('?')))
+        || (joined_lower.contains("approve")
+            && (!options.is_empty()
+                || has_yn
+                || joined_lower.contains("deny")
+                || joined_lower.contains("reject")
+                || joined_lower.contains("esc to cancel")
+                || joined_lower.contains("approve?")));
+
+    if !has_explicit_trigger {
+        return None;
+    }
+
+    if options.is_empty() && has_yn {
+        options = vec!["Yes (y)".to_string(), "No (n)".to_string()];
+    }
+
+    // Attempt to identify the tool name from dialog headers/lines.
+    let known_tools = [
+        "Bash",
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "NotebookEdit",
+        "Read",
+        "WebFetch",
+        "WebSearch",
+        "Agent",
+        "Task",
+        "run_command",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    ];
+    let mut tool_name: Option<String> = None;
+    for line in &clean_lines {
+        if let Some(idx) = line.find("mcp__") {
+            let rest = &line[idx..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if !name.is_empty() {
+                tool_name = Some(name);
+                break;
+            }
+        }
+        let trimmed = line.trim_start_matches(['●', '•', '⚡', '🔧', ' ']).trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(after_tool) = lower.strip_prefix("tool:") {
+            let t = trimmed[trimmed.len() - after_tool.len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if !t.is_empty() {
+                tool_name = Some(t.to_string());
+                break;
+            }
+        }
+        for kt in known_tools {
+            let kt_lower = kt.to_ascii_lowercase();
+            if lower == kt_lower
+                || lower.starts_with(&format!("{kt_lower}("))
+                || lower.starts_with(&format!("{kt_lower} "))
+                || lower.starts_with(&format!("allow {kt_lower}"))
+                || lower.starts_with(&format!("run {kt_lower}"))
+            {
+                tool_name = Some(kt.to_string());
+                break;
+            }
+        }
+        if tool_name.is_some() {
+            break;
+        }
+    }
+
+    let kind = if is_bypass_dialog {
+        "bypass_permissions"
+    } else if joined_lower.contains("allow")
+        || joined_lower.contains("proceed")
+        || joined_lower.contains("approve")
+        || joined_lower.contains("permission")
+        || tool_name.is_some()
+    {
+        "permission"
+    } else if has_yn {
+        "confirmation"
+    } else if !options.is_empty() {
+        "choice"
+    } else {
+        "confirmation"
+    };
+
+    let prompt_lines: Vec<&str> = clean_lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            let stripped = l.trim_start_matches(['❯', '>', '▸', '›', '●', '•', '*', ' ']).trim();
+            let is_opt = options.iter().any(|o| o == stripped);
+            let low = stripped.to_ascii_lowercase();
+            !is_opt && low != "esc to cancel" && !low.starts_with("esc to cancel")
+        })
+        .collect();
+
+    let raw_prompt_text = if prompt_lines.is_empty() {
+        clean_lines.join("\n")
+    } else {
+        let start = prompt_lines.len().saturating_sub(8);
+        prompt_lines[start..].join("\n")
+    };
+    let prompt_text: String = raw_prompt_text.chars().take(600).collect();
+
+    Some(InteractivePromptInfo {
+        kind: kind.to_string(),
+        prompt_text,
+        options,
+        tool_name,
+    })
+}
+
+/// Send an interactive approval / confirmation response into a live agent tmux session.
+/// Supports:
+/// - `allow_once` -> `"1"` (or `"y"` for `[y/n]` prompts) + Enter
+/// - `allow_always` -> `"2"` + Enter
+/// - `deny` -> `Escape` (or `"n"` + Enter for `[y/n]` prompts)
+/// - `option_1`..`option_4` -> `"1"`..`"4"` + Enter
+/// - Any other custom text -> literal text + Enter
+pub async fn send_approval_response_to_tmux(
+    state: &AppState,
+    agent_id: &str,
+    choice: &str,
+) -> Result<bool, String> {
+    let lock = tmux_send_lock(agent_id);
+    let _guard = lock.lock().await;
+
+    let spec = state
+        .store
+        .get_agent_session(agent_id)
+        .map_err(|e| e.to_string())?;
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+    let exact_sess = format!("={sess_name}");
+
+    let exists = tmux_command_for(exec_target, exec_distro)
+        .args(["has-session", "-t", &exact_sess])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(false);
+    }
+
+    let exact_target = exact_tmux_pane_target(&sess_name);
+    let pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
+        .await
+        .unwrap_or_default();
+    let pane_lower = pane.to_ascii_lowercase();
+    let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
+        && !pane_lower.contains("1. ");
+
+    let normalized = choice.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "allow_once" | "yes" | "approve" => {
+            let key = if is_yn_only { "y" } else { "1" };
+            let _ = tmux_command_for(exec_target, exec_distro)
+                .args(["send-keys", "-t", &exact_target, "-l", "--", key])
+                .output()
+                .await
+                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+        }
+        "allow_always" | "always" => {
+            let _ = tmux_command_for(exec_target, exec_distro)
+                .args(["send-keys", "-t", &exact_target, "-l", "--", "2"])
+                .output()
+                .await
+                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+        }
+        "deny" | "no" | "cancel" | "reject" => {
+            if is_yn_only {
+                let _ = tmux_command_for(exec_target, exec_distro)
+                    .args(["send-keys", "-t", &exact_target, "-l", "--", "n"])
+                    .output()
+                    .await
+                    .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+            } else {
+                let _ = tmux_command_for(exec_target, exec_distro)
+                    .args(["send-keys", "-t", &exact_target, "Escape"])
+                    .output()
+                    .await
+                    .map_err(|e| format!("tmux Escape failed: {e}"))?;
+            }
+        }
+        "option_1" | "option_2" | "option_3" | "option_4" => {
+            let digit = &normalized["option_".len()..];
+            let _ = tmux_command_for(exec_target, exec_distro)
+                .args(["send-keys", "-t", &exact_target, "-l", "--", digit])
+                .output()
+                .await
+                .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+        }
+        _ => {
+            let custom = choice.trim();
+            if !custom.is_empty() {
+                let _ = deliver_text_to_tmux_for(&exact_target, custom, exec_target, exec_distro)
+                    .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+            }
+        }
+    }
+
+    let _ = state.store.update_entity_status(agent_id, EntityStatus::Working);
+    let mut updated = spec;
+    updated.status = EntityStatus::Working;
+    updated.updated_at = chrono::Utc::now();
+    let _ = state.store.upsert_agent_session(updated);
+
+    Ok(true)
+}
+
+fn read_proc_command(pid: u32) -> Option<(String, String)> {
+    let stat_raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Process state char sits right after the last ')' in `/proc/<pid>/stat`
+    let state_char = stat_raw
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+        .unwrap_or('S');
+    if state_char == 'Z' || state_char == 'X' {
+        return None;
+    }
+    let status = if state_char == 'T' || state_char == 't' {
+        "stopped".to_string()
+    } else {
+        "running".to_string()
+    };
+
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .map(|bytes| {
+            bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let cmd = if !cmdline.trim().is_empty() {
+        cmdline.trim().chars().take(200).collect()
+    } else {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    if cmd.is_empty() {
+        return None;
+    }
+    Some((cmd, status))
+}
+
+fn is_primary_agent_or_mcp_process(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    if matches!(bin, "claude" | "agy" | "codex" | "ae-daemon" | "tmux") {
+        return true;
+    }
+    if lower.contains("ae-daemon --mcp")
+        || lower.contains("antigravity-cli")
+        || lower.contains("@anthropic-ai/claude-code")
+        || lower.contains("/claude-code/")
+        || lower.contains("/@openai/codex")
+    {
+        return true;
+    }
+    false
+}
+
+fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
+    let id = path.file_stem()?.to_string_lossy().to_string();
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let age_secs = SystemTime::now()
+        .duration_since(mtime)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = meta.len();
+    let mut head_buf = vec![0u8; len.min(8192) as usize];
+    let _ = f.read_exact(&mut head_buf);
+    let head = String::from_utf8_lossy(&head_buf);
+
+    let mut name = id.clone();
+    let mut first_prompt: Option<String> = None;
+    for line in head.lines().take(20) {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if let Some(slug) = v
+            .get("agentName")
+            .or_else(|| v.get("agent_name"))
+            .or_else(|| v.get("subagentType"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            name = slug.trim().to_string();
+        }
+        if first_prompt.is_none() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
+            let content = v.get("message").and_then(|m| m.get("content"));
+            let txt = match content {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .trim()
+                    .to_string(),
+                _ => String::new(),
+            };
+            if !txt.is_empty() {
+                first_prompt = Some(txt.chars().take(120).collect());
+            }
+        }
+    }
+
+    // Inspect tail to see if subagent already reached `end_turn` or is still running.
+    let tail_text = if len > 32 * 1024 {
+        let _ = f.seek(SeekFrom::Start(len - 32 * 1024));
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        let s = String::from_utf8_lossy(&buf);
+        match s.find('\n') {
+            Some(pos) => s[pos + 1..].to_string(),
+            None => s.into_owned(),
+        }
+    } else {
+        let _ = f.seek(SeekFrom::Start(0));
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let mut last_stop_reason: Option<String> = None;
+    let mut last_assistant_text: Option<String> = None;
+    for line in tail_text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
+            if let Some(sr) = v
+                .get("message")
+                .and_then(|m| m.get("stop_reason"))
+                .and_then(|x| x.as_str())
+            {
+                last_stop_reason = Some(sr.to_string());
+            }
+            if let Some(Value::Array(blocks)) = v.get("message").and_then(|m| m.get("content")) {
+                for b in blocks {
+                    if b.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                            let st = t.trim();
+                            if !st.is_empty() {
+                                last_assistant_text = Some(st.chars().take(140).collect());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let status = if age_secs <= 15 || last_stop_reason.as_deref() == Some("tool_use") {
+        "running"
+    } else if last_stop_reason.as_deref() == Some("end_turn") {
+        "completed"
+    } else if age_secs <= 60 {
+        "running"
+    } else {
+        "completed"
+    };
+
+    let updated_at = Some(chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339());
+    Some(AgentSubagentInfo {
+        id,
+        name,
+        kind: "claude_subagent".to_string(),
+        status: status.to_string(),
+        summary: last_assistant_text.or(first_prompt),
+        updated_at,
+    })
+}
+
+/// Collect active background shell processes (via tmux panes + `/proc` descendant tree) and
+/// subagents (Claude `subagents/*.jsonl` + spawned child worker sessions) for an agent session.
+pub async fn collect_agent_background_activity(
+    state: &AppState,
+    agent_id: &str,
+) -> AgentBackgroundActivity {
+    let mut activity = AgentBackgroundActivity {
+        agent_id: agent_id.to_string(),
+        shells: Vec::new(),
+        subagents: Vec::new(),
+        active_count: 0,
+    };
+
+    let Ok(spec) = state.store.get_agent_session(agent_id) else {
+        return activity;
+    };
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let exact_sess = format!("={sess_name}");
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+
+    // 1. Inspect tmux windows/panes and walk `/proc/<pid>/task/*/children` for active background shells.
+    if let Ok(out) = tmux_command_for(exec_target, exec_distro)
+        .args([
+            "list-panes",
+            "-s",
+            "-t",
+            &exact_sess,
+            "-F",
+            "#{window_index}:#{window_name}\t#{pane_pid}\t#{pane_current_command}",
+        ])
+        .output()
+        .await
+    {
+        if out.status.success() {
+            let mut seen_pids: HashSet<u32> = HashSet::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split('\t');
+                let Some(win_label) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(pane_pid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+                    continue;
+                };
+                let pane_cmd = parts.next().map(str::trim).unwrap_or("");
+                let win_idx = win_label.split(':').next().unwrap_or("0");
+                let is_extra_window = win_idx != "0";
+
+                let output_preview = if is_extra_window {
+                    let target_win = format!("={sess_name}:{win_idx}");
+                    tmux_command_for(exec_target, exec_distro)
+                        .args(["capture-pane", "-p", "-S", "-10", "-t", &target_win])
+                        .output()
+                        .await
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| {
+                            let raw = String::from_utf8_lossy(&o.stdout);
+                            let tail: Vec<&str> = raw
+                                .lines()
+                                .map(str::trim_end)
+                                .filter(|l| !l.trim().is_empty())
+                                .rev()
+                                .take(5)
+                                .collect();
+                            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                        })
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+
+                let mut descendants = Vec::new();
+                let mut visited = HashSet::new();
+                crate::recovery::collect_descendant_pids(pane_pid, 6, &mut visited, &mut descendants);
+
+                let mut added_for_pane = 0usize;
+                for pid in descendants {
+                    if pid == pane_pid || !seen_pids.insert(pid) {
+                        continue;
+                    }
+                    let Some((cmd, status)) = read_proc_command(pid) else {
+                        continue;
+                    };
+                    if is_primary_agent_or_mcp_process(&cmd) {
+                        continue;
+                    }
+                    activity.shells.push(AgentBackgroundShell {
+                        id: format!("pid-{pid}"),
+                        pid,
+                        command: cmd,
+                        status,
+                        tmux_window: Some(win_label.to_string()),
+                        output_preview: output_preview.clone(),
+                    });
+                    added_for_pane += 1;
+                }
+
+                if is_extra_window && added_for_pane == 0 && seen_pids.insert(pane_pid) {
+                    let (cmd, status) = read_proc_command(pane_pid)
+                        .unwrap_or_else(|| (pane_cmd.to_string(), "running".to_string()));
+                    if !cmd.is_empty() {
+                        activity.shells.push(AgentBackgroundShell {
+                            id: format!("pane-{pane_pid}"),
+                            pid: pane_pid,
+                            command: cmd,
+                            status,
+                            tmux_window: Some(win_label.to_string()),
+                            output_preview,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl`.
+    if spec.runtime == AgentRuntime::Claude {
+        if let Some(cid) = spec
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut claude_dirs: Vec<PathBuf> = Vec::new();
+            if let Ok((_, env_map)) = state
+                .integrations
+                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+            {
+                if let Some(dir) = env_map.get("CLAUDE_CONFIG_DIR") {
+                    claude_dirs.push(PathBuf::from(dir));
+                }
+            }
+            let mut seen_subagent_ids: HashSet<String> = HashSet::new();
+            for cdir in claude_dirs {
+                let projects_dir = cdir.join("projects");
+                let Ok(projs) = std::fs::read_dir(&projects_dir) else {
+                    continue;
+                };
+                for proj in projs.flatten() {
+                    let sub_dir = proj.path().join(cid).join("subagents");
+                    if !sub_dir.is_dir() {
+                        continue;
+                    }
+                    let Ok(files) = std::fs::read_dir(&sub_dir) else {
+                        continue;
+                    };
+                    for f in files.flatten() {
+                        let p = f.path();
+                        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                            continue;
+                        }
+                        if let Some(info) = inspect_claude_subagent_jsonl(&p) {
+                            if seen_subagent_ids.insert(info.id.clone()) {
+                                activity.subagents.push(info);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Include child worker `AgentSessionSpec`s spawned by this agent / project.
+    let child_parent_ids: HashSet<String> = state
+        .store
+        .list_entities(Some("agent"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.parent_id.as_deref() == Some(agent_id))
+        .map(|e| e.id)
+        .collect();
+    let is_orchestrator = spec.role.eq_ignore_ascii_case("orchestrator");
+    if let Ok(all_sessions) = state.store.list_agent_sessions() {
+        for other in all_sessions {
+            if other.entity_id == spec.entity_id {
+                continue;
+            }
+            let is_child = child_parent_ids.contains(&other.entity_id)
+                || (is_orchestrator
+                    && spec.project_id.is_some()
+                    && other.project_id == spec.project_id
+                    && !other.role.eq_ignore_ascii_case("orchestrator"));
+            if !is_child {
+                continue;
+            }
+            let status = match other.status {
+                EntityStatus::Working
+                | EntityStatus::WaitingOnSubagents
+                | EntityStatus::Provisioning => "running",
+                EntityStatus::NeedsInput => "needs_input",
+                EntityStatus::Stopped => "stopped",
+                EntityStatus::Error | EntityStatus::Degraded => "error",
+                _ => "idle",
+            };
+            activity.subagents.push(AgentSubagentInfo {
+                id: other.entity_id.clone(),
+                name: if other.name.trim().is_empty() {
+                    other.entity_id.clone()
+                } else {
+                    other.name.clone()
+                },
+                kind: format!("worker:{}", other.runtime.default_command()),
+                status: status.to_string(),
+                summary: Some(other.role.clone()),
+                updated_at: Some(other.updated_at.to_rfc3339()),
+            });
+        }
+    }
+
+    activity.active_count = activity
+        .shells
+        .iter()
+        .filter(|s| s.status == "running")
+        .count()
+        + activity
+            .subagents
+            .iter()
+            .filter(|s| s.status == "running")
+            .count();
+
+    activity
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TmuxWsQuery {
+    #[serde(default = "default_cols")]
+    pub cols: u16,
+    #[serde(default = "default_rows")]
+    pub rows: u16,
+}
+
+fn default_cols() -> u16 {
+    120
+}
+fn default_rows() -> u16 {
+    36
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientControl {
+    Resize { cols: u16, rows: u16 },
+    Input { data: String },
+}
+
+/// `POST /api/v1/agents/{id}/tmux/ensure`
+pub async fn api_tmux_ensure(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let mut val = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/tmux/ensure"),
+            None,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
+        let peer_token =
+            crate::peer_federation::resolve_peer_auth_token(&state, &peer, false).await;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("peer_base_url".into(), Value::String(peer.base_url.clone()));
+            obj.insert("peer_infra_id".into(), Value::String(peer.infra_id.clone()));
+            if let Some(tok) = peer_token {
+                obj.insert("peer_auth_token".into(), Value::String(tok));
+            }
+        }
+        return Ok(Json(val));
+    }
+    match ensure_tmux_session_detailed(&state, &id).await {
+        Ok(res) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "tmux_session": res.session_name,
+            "execution_target": res.execution_target,
+            "created": res.created,
+            "recovered": res.recovered,
+            "conversation_id": res.conversation_id,
+            "resume_source": res.resume_source,
+            "mode": res.mode,
+            "attach_command": res.attach_command,
+        }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+/// `GET /api/v1/agents/{id}/tmux/capture` — grab current visible pane snapshot (ANSI or plain).
+pub async fn api_tmux_capture(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let val = crate::peer_federation::proxy_peer_get(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/tmux/capture"),
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
+        return Ok(Json(val));
+    }
+    let spec = state.store.get_agent_session(&id).ok();
+    let exec_target = spec
+        .as_ref()
+        .map(|s| s.execution_target)
+        .unwrap_or(SessionExecutionTarget::Native);
+    let exec_distro = spec.as_ref().and_then(|s| s.execution_distro.as_deref());
+
+    let (session_name, _) = ensure_tmux_session(&state, &id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+
+    let out = tmux_command_for(exec_target, exec_distro)
+        .args(["capture-pane", "-p", "-S", "-200", "-t", &session_name])
+        .output()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+        })?;
+
+    Ok(Json(json!({
+        "ok": out.status.success(),
+        "tmux_session": session_name,
+        "content": String::from_utf8_lossy(&out.stdout),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TmuxSendBody {
+    pub keys: String,
+    #[serde(default = "default_true")]
+    pub enter: bool,
+    #[serde(default)]
+    pub bracketed_paste: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /api/v1/agents/{id}/tmux/send` — send keystrokes/prompt into the tmux pane.
+pub async fn api_tmux_send(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<TmuxSendBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({
+            "keys": body.keys,
+            "enter": body.enter,
+            "bracketed_paste": body.bracketed_paste,
+        });
+        let val = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/tmux/send"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
+        return Ok(Json(val));
+    }
+    let spec = state.store.get_agent_session(&id).ok();
+    let exec_target = spec
+        .as_ref()
+        .map(|s| s.execution_target)
+        .unwrap_or(SessionExecutionTarget::Native);
+    let exec_distro = spec.as_ref().and_then(|s| s.execution_distro.as_deref());
+
+    let (session_name, _) = ensure_tmux_session(&state, &id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+
+    let exact_target = exact_tmux_pane_target(&session_name);
+    let was_pasted = deliver_text_to_tmux_opts_for(
+        &exact_target,
+        &body.keys,
+        body.bracketed_paste,
+        exec_target,
+        exec_distro,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    if body.enter {
+        tokio::time::sleep(std::time::Duration::from_millis(if was_pasted { 350 } else { 100 })).await;
+        let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
+        let _ = state.store.update_entity_status(&id, EntityStatus::Working);
+        if let Some(mut s) = spec.clone() {
+            s.status = EntityStatus::Working;
+            s.updated_at = chrono::Utc::now();
+            let _ = state.store.upsert_agent_session(s);
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "tmux_session": session_name,
+    })))
+}
+
+/// `GET /api/v1/agents/{id}/tmux/ws` — live interactive WebSocket PTY attached to `tmux`.
+pub async fn api_tmux_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<TmuxWsQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_tmux_ws(socket, state, id, q.cols, q.rows))
+}
+
+async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String, cols: u16, rows: u16) {
+    let ensured = match ensure_tmux_session_detailed(&state, &agent_id).await {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n\x1b[31m[tmux error]\x1b[0m {e}\r\n").into()))
+                .await;
+            return;
+        }
+    };
+    let session_name = ensured.session_name.clone();
+    let spec_distro = state
+        .store
+        .get_agent_session(&agent_id)
+        .ok()
+        .and_then(|s| s.execution_distro);
+
+    let mut cur_cols = cols.clamp(30, 400);
+    let mut cur_rows = rows.clamp(10, 200);
+    let pty_system = native_pty_system();
+    let pair = match pty_system.openpty(PtySize {
+        rows: cur_rows,
+        cols: cur_cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n\x1b[31m[pty error]\x1b[0m {e}\r\n").into()))
+                .await;
+            return;
+        }
+    };
+
+    let cmd = tmux_pty_attach_command(
+        &session_name,
+        ensured.execution_target,
+        spec_distro.as_deref(),
+    );
+
+    let mut child = match pair.slave.spawn_command(cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(
+                    format!("\r\n\x1b[31m[tmux attach failed]\x1b[0m {e}\r\n").into(),
+                ))
+                .await;
+            return;
+        }
+    };
+    drop(pair.slave);
+
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n[pty reader error] {e}\r\n").into()))
+                .await;
+            return;
+        }
+    };
+    let mut writer = match pair.master.take_writer() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n[pty writer error] {e}\r\n").into()))
+                .await;
+            return;
+        }
+    };
+    let master = pair.master;
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Blocking reader thread streaming PTY bytes -> async WebSocket
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // Send attach metadata immediately so the frontend never needs a racing POST /tmux/ensure.
+    let meta_frame = json!({
+        "type": "attached",
+        "tmux_session": session_name,
+        "execution_target": ensured.execution_target,
+        "attach_command": ensured.attach_command,
+        "recovered": ensured.recovered,
+        "conversation_id": ensured.conversation_id,
+        "resume_source": ensured.resume_source,
+        "mode": ensured.mode,
+    })
+    .to_string();
+    let _ = ws_tx.send(Message::Text(meta_frame.into())).await;
+
+    // Coalesce immediately available PTY chunks into a single WebSocket binary frame (up to 64 KiB)
+    // so full-screen ANSI redraws paint atomically without mid-frame tearing/flicker.
+    let mut send_task = tokio::spawn(async move {
+        while let Some(mut chunk) = out_rx.recv().await {
+            while chunk.len() < 65536 {
+                match out_rx.try_recv() {
+                    Ok(more) => chunk.extend_from_slice(&more),
+                    Err(_) => break,
+                }
+            }
+            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.send(Message::Close(None)).await;
+    });
+
+    // Incoming WebSocket keystrokes & resize events -> PTY master.
+    // Also exit cleanly if `send_task` finishes (e.g. `tmux attach-session` exited) so the UI
+    // receives WebSocket close and can auto-recover instead of hanging on `[exited]`.
+    loop {
+        tokio::select! {
+            _ = &mut send_task => {
+                break;
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    Message::Text(txt) => {
+                        let s = txt.as_str();
+                        if s.starts_with('{') {
+                            if let Ok(ctrl) = serde_json::from_str::<WsClientControl>(s) {
+                                match ctrl {
+                                    WsClientControl::Resize { cols, rows } => {
+                                        let next_cols = cols.clamp(30, 400);
+                                        let next_rows = rows.clamp(10, 200);
+                                        if next_cols != cur_cols || next_rows != cur_rows {
+                                            cur_cols = next_cols;
+                                            cur_rows = next_rows;
+                                            let _ = master.resize(PtySize {
+                                                rows: cur_rows,
+                                                cols: cur_cols,
+                                                pixel_width: 0,
+                                                pixel_height: 0,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    WsClientControl::Input { data } => {
+                                        let _ = writer.write_all(data.as_bytes());
+                                        let _ = writer.flush();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = writer.write_all(s.as_bytes());
+                        let _ = writer.flush();
+                    }
+                    Message::Binary(bin) => {
+                        let _ = writer.write_all(&bin);
+                        let _ = writer.flush();
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Detach cleanly (killing the `tmux attach-session` client leaves the detached tmux session alive!)
+    let _ = child.kill();
+    send_task.abort();
+}

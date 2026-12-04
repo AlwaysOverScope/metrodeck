@@ -1,0 +1,4240 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import AeProviderLogo from '@/components/AeProviderLogo.vue';
+
+export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
+export type ShapeVariant = 'rect' | 'pill' | 'diamond' | 'circle';
+export type ToolMode = 'select' | 'hand' | 'sticky' | 'shape' | 'text' | 'connector' | 'pen' | 'section';
+
+export interface BoardNode {
+  id: string;
+  type: 'sticky' | 'shape' | 'text' | 'section';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  color: BoardColor;
+  shape?: ShapeVariant;
+}
+
+export interface BoardConnector {
+  id: string;
+  fromId: string;
+  toId: string;
+  label?: string;
+  color?: BoardColor;
+}
+
+export interface BoardStroke {
+  id: string;
+  color: BoardColor;
+  width: number;
+  points: Array<[number, number]>;
+}
+
+export interface BoardState {
+  version: number;
+  viewport: { x: number; y: number; zoom: number };
+  nodes: BoardNode[];
+  connectors: BoardConnector[];
+  strokes: BoardStroke[];
+}
+
+export type DispatchSelectionMode = 'modal' | 'quick-send' | 'quick-note';
+
+const props = defineProps<{
+  modelValue: string;
+}>();
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: string): void;
+  (
+    e: 'dispatch-selection',
+    payload: {
+      excerpt: string;
+      preferredRuntime?: 'claude' | 'agy' | 'codex';
+      mode?: DispatchSelectionMode;
+    }
+  ): void;
+}>();
+
+const COLOR_SWATCHES: Array<{
+  id: BoardColor;
+  label: string;
+  dot: string;
+  stickyBg: string;
+  stickyBorder: string;
+  stickyText: string;
+  shapeBg: string;
+  shapeBorder: string;
+  sectionBg: string;
+  sectionBorder: string;
+  stroke: string;
+}> = [
+  {
+    id: 'amber',
+    label: 'Amber',
+    dot: '#F59E0B',
+    stickyBg: '#FEF08A',
+    stickyBorder: '#EAB308',
+    stickyText: '#422006',
+    shapeBg: 'rgba(245, 158, 11, 0.16)',
+    shapeBorder: '#F59E0B',
+    sectionBg: 'rgba(245, 158, 11, 0.07)',
+    sectionBorder: 'rgba(245, 158, 11, 0.45)',
+    stroke: '#F59E0B',
+  },
+  {
+    id: 'sky',
+    label: 'Sky',
+    dot: '#38BDF8',
+    stickyBg: '#BAE6FD',
+    stickyBorder: '#0EA5E9',
+    stickyText: '#082F49',
+    shapeBg: 'rgba(56, 189, 248, 0.16)',
+    shapeBorder: '#38BDF8',
+    sectionBg: 'rgba(56, 189, 248, 0.07)',
+    sectionBorder: 'rgba(56, 189, 248, 0.45)',
+    stroke: '#38BDF8',
+  },
+  {
+    id: 'emerald',
+    label: 'Emerald',
+    dot: '#34D399',
+    stickyBg: '#A7F3D0',
+    stickyBorder: '#10B981',
+    stickyText: '#022C22',
+    shapeBg: 'rgba(52, 211, 153, 0.16)',
+    shapeBorder: '#34D399',
+    sectionBg: 'rgba(52, 211, 153, 0.07)',
+    sectionBorder: 'rgba(52, 211, 153, 0.45)',
+    stroke: '#34D399',
+  },
+  {
+    id: 'rose',
+    label: 'Rose',
+    dot: '#FB7185',
+    stickyBg: '#FECDD3',
+    stickyBorder: '#F43F5E',
+    stickyText: '#4C0519',
+    shapeBg: 'rgba(251, 113, 133, 0.16)',
+    shapeBorder: '#FB7185',
+    sectionBg: 'rgba(251, 113, 133, 0.07)',
+    sectionBorder: 'rgba(251, 113, 133, 0.45)',
+    stroke: '#FB7185',
+  },
+  {
+    id: 'violet',
+    label: 'Violet',
+    dot: '#A78BFA',
+    stickyBg: '#DDD6FE',
+    stickyBorder: '#8B5CF6',
+    stickyText: '#2E1065',
+    shapeBg: 'rgba(167, 139, 250, 0.16)',
+    shapeBorder: '#A78BFA',
+    sectionBg: 'rgba(167, 139, 250, 0.07)',
+    sectionBorder: 'rgba(167, 139, 250, 0.45)',
+    stroke: '#A78BFA',
+  },
+  {
+    id: 'slate',
+    label: 'Slate',
+    dot: '#94A3B8',
+    stickyBg: '#E2E8F0',
+    stickyBorder: '#64748B',
+    stickyText: '#0F172A',
+    shapeBg: 'rgba(148, 163, 184, 0.15)',
+    shapeBorder: '#94A3B8',
+    sectionBg: 'rgba(148, 163, 184, 0.07)',
+    sectionBorder: 'rgba(148, 163, 184, 0.42)',
+    stroke: '#94A3B8',
+  },
+];
+
+const COLOR_MAP = Object.fromEntries(COLOR_SWATCHES.map((c) => [c.id, c])) as Record<
+  BoardColor,
+  (typeof COLOR_SWATCHES)[number]
+>;
+
+const RUNTIME_CHOICES: Array<{
+  id: 'claude' | 'agy' | 'codex';
+  label: string;
+  provider: string;
+}> = [
+  { id: 'claude', label: 'Claude Code', provider: 'anthropic' },
+  { id: 'agy', label: 'Gemini Antigravity', provider: 'gemini' },
+  { id: 'codex', label: 'OpenAI Codex', provider: 'openai' },
+];
+
+const SHAPE_VARIANTS: Array<{ id: ShapeVariant; label: string }> = [
+  { id: 'rect', label: 'Rectangle' },
+  { id: 'pill', label: 'Pill' },
+  { id: 'diamond', label: 'Diamond' },
+  { id: 'circle', label: 'Circle' },
+];
+
+const PEN_WIDTHS = [
+  { size: 2.5, label: 'Fine' },
+  { size: 4.5, label: 'Medium' },
+  { size: 8, label: 'Bold' },
+];
+
+function createEmptyBoard(): BoardState {
+  return {
+    version: 1,
+    viewport: { x: 0, y: 0, zoom: 1 },
+    nodes: [],
+    connectors: [],
+    strokes: [],
+  };
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function validColor(c: unknown, fallback: BoardColor = 'amber'): BoardColor {
+  if (typeof c === 'string' && c in COLOR_MAP) return c as BoardColor;
+  return fallback;
+}
+
+function parseBoardJson(raw: string): BoardState {
+  if (!raw || !raw.trim()) return createEmptyBoard();
+  try {
+    const parsed = JSON.parse(raw) as Partial<BoardState>;
+    if (!parsed || typeof parsed !== 'object') return createEmptyBoard();
+    const vp = parsed.viewport;
+    const viewport = {
+      x: typeof vp?.x === 'number' && Number.isFinite(vp.x) ? vp.x : 0,
+      y: typeof vp?.y === 'number' && Number.isFinite(vp.y) ? vp.y : 0,
+      zoom:
+        typeof vp?.zoom === 'number' && Number.isFinite(vp.zoom)
+          ? Math.max(0.2, Math.min(3, vp.zoom))
+          : 1,
+    };
+    const nodes: BoardNode[] = Array.isArray(parsed.nodes)
+      ? parsed.nodes
+          .filter((n): n is BoardNode => Boolean(n && typeof n === 'object' && typeof n.id === 'string'))
+          .map((n) => ({
+            id: n.id,
+            type:
+              n.type === 'sticky' || n.type === 'shape' || n.type === 'text' || n.type === 'section'
+                ? n.type
+                : 'sticky',
+            x: typeof n.x === 'number' ? n.x : 0,
+            y: typeof n.y === 'number' ? n.y : 0,
+            w: typeof n.w === 'number' && n.w >= 40 ? n.w : 180,
+            h: typeof n.h === 'number' && n.h >= 28 ? n.h : 120,
+            text: typeof n.text === 'string' ? n.text : '',
+            color: validColor(n.color, n.type === 'sticky' ? 'amber' : 'sky'),
+            shape:
+              n.shape === 'rect' || n.shape === 'pill' || n.shape === 'diamond' || n.shape === 'circle'
+                ? n.shape
+                : n.type === 'shape'
+                  ? 'rect'
+                  : undefined,
+          }))
+      : [];
+    const connectors: BoardConnector[] = Array.isArray(parsed.connectors)
+      ? parsed.connectors
+          .filter(
+            (c): c is BoardConnector =>
+              Boolean(
+                c &&
+                  typeof c === 'object' &&
+                  typeof c.id === 'string' &&
+                  typeof c.fromId === 'string' &&
+                  typeof c.toId === 'string'
+              )
+          )
+          .map((c) => ({
+            id: c.id,
+            fromId: c.fromId,
+            toId: c.toId,
+            label: typeof c.label === 'string' ? c.label : undefined,
+            color: c.color ? validColor(c.color, 'slate') : undefined,
+          }))
+      : [];
+    const strokes: BoardStroke[] = Array.isArray(parsed.strokes)
+      ? parsed.strokes
+          .filter(
+            (s): s is BoardStroke =>
+              Boolean(s && typeof s === 'object' && typeof s.id === 'string' && Array.isArray(s.points))
+          )
+          .map((s) => ({
+            id: s.id,
+            color: validColor(s.color, 'sky'),
+            width: typeof s.width === 'number' && s.width > 0 ? s.width : 4,
+            points: s.points.filter(
+              (pt): pt is [number, number] =>
+                Array.isArray(pt) && pt.length >= 2 && typeof pt[0] === 'number' && typeof pt[1] === 'number'
+            ),
+          }))
+      : [];
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      viewport,
+      nodes,
+      connectors,
+      strokes,
+    };
+  } catch {
+    return createEmptyBoard();
+  }
+}
+
+// ---- Core Reactive Board State ----
+const board = reactive<BoardState>(parseBoardJson(props.modelValue));
+let lastEmittedJson = props.modelValue;
+
+function emitBoardState() {
+  const payload: BoardState = {
+    version: 1,
+    viewport: {
+      x: Math.round(board.viewport.x * 10) / 10,
+      y: Math.round(board.viewport.y * 10) / 10,
+      zoom: Math.round(board.viewport.zoom * 1000) / 1000,
+    },
+    nodes: board.nodes.map((n) => ({ ...n })),
+    connectors: board.connectors.map((c) => ({ ...c })),
+    strokes: board.strokes.map((s) => ({
+      ...s,
+      points: s.points.map(([px, py]) => [Math.round(px * 10) / 10, Math.round(py * 10) / 10] as [number, number]),
+    })),
+  };
+  const serialized = JSON.stringify(payload, null, 2);
+  lastEmittedJson = serialized;
+  emit('update:modelValue', serialized);
+}
+
+watch(
+  () => props.modelValue,
+  (nextVal) => {
+    if (nextVal === lastEmittedJson) return;
+    lastEmittedJson = nextVal;
+    const parsed = parseBoardJson(nextVal);
+    board.version = parsed.version;
+    board.viewport.x = parsed.viewport.x;
+    board.viewport.y = parsed.viewport.y;
+    board.viewport.zoom = parsed.viewport.zoom;
+    board.nodes = parsed.nodes;
+    board.connectors = parsed.connectors;
+    board.strokes = parsed.strokes;
+    clearSelection();
+    editingNodeId.value = null;
+    editingConnectorId.value = null;
+    pendingConnectorFromId.value = null;
+    closeContextMenu();
+  }
+);
+
+// ---- Tool & Selection State ----
+const stageRef = ref<HTMLElement | null>(null);
+const contextMenuRef = ref<HTMLElement | null>(null);
+const activeTool = ref<ToolMode>('select');
+const activeColor = ref<BoardColor>('amber');
+const activeShapeVariant = ref<ShapeVariant>('rect');
+const activePenWidth = ref<number>(4.5);
+
+const selectedNodeIds = ref<Set<string>>(new Set());
+const selectedConnectorIds = ref<Set<string>>(new Set());
+const selectedStrokeIds = ref<Set<string>>(new Set());
+
+const editingNodeId = ref<string | null>(null);
+const editingConnectorId = ref<string | null>(null);
+const pendingConnectorFromId = ref<string | null>(null);
+const cursorWorld = reactive({ x: 0, y: 0 });
+const spacePressed = ref(false);
+
+// ---- Context Menu & Internal Clipboard State ----
+type ContextMenuTarget = 'canvas' | 'node' | 'connector';
+
+const contextMenu = reactive<{
+  open: boolean;
+  target: ContextMenuTarget;
+  x: number;
+  y: number;
+  worldX: number;
+  worldY: number;
+  nodeId: string | null;
+  connectorId: string | null;
+}>({
+  open: false,
+  target: 'canvas',
+  x: 0,
+  y: 0,
+  worldX: 0,
+  worldY: 0,
+  nodeId: null,
+  connectorId: null,
+});
+
+const clipboard = reactive<{
+  nodes: BoardNode[];
+  connectors: BoardConnector[];
+  pasteCount: number;
+}>({
+  nodes: [],
+  connectors: [],
+  pasteCount: 0,
+});
+
+const hasClipboard = computed(() => clipboard.nodes.length > 0);
+
+const activeContextNodeColor = computed<BoardColor | null>(() => {
+  if (selectedNodeIds.value.size === 0) return null;
+  let shared: BoardColor | null = null;
+  for (const id of selectedNodeIds.value) {
+    const n = nodeById(id);
+    if (!n) continue;
+    if (shared === null) shared = n.color;
+    else if (shared !== n.color) return null;
+  }
+  return shared;
+});
+
+function closeContextMenu() {
+  contextMenu.open = false;
+  contextMenu.nodeId = null;
+  contextMenu.connectorId = null;
+}
+
+function clampContextMenuPosition(rawX: number, rawY: number, menuW: number, menuH: number) {
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return { x: rawX, y: rawY };
+  const pad = 10;
+  let x = rawX;
+  let y = rawY;
+  if (x + menuW + pad > rect.width) {
+    x = Math.max(pad, rawX - menuW);
+  }
+  if (y + menuH + pad > rect.height) {
+    y = Math.max(pad, rawY - menuH);
+  }
+  x = Math.max(pad, Math.min(x, Math.max(pad, rect.width - menuW - pad)));
+  y = Math.max(pad, Math.min(y, Math.max(pad, rect.height - menuH - pad)));
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+function openContextMenuAt(
+  e: MouseEvent,
+  target: ContextMenuTarget,
+  opts?: { nodeId?: string; connectorId?: string }
+) {
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return;
+  const rawX = e.clientX - rect.left;
+  const rawY = e.clientY - rect.top;
+  const world = clientToWorld(e.clientX, e.clientY);
+  const estW = 240;
+  const estH = target === 'node' ? 370 : target === 'connector' ? 180 : 320;
+  const initial = clampContextMenuPosition(rawX, rawY, estW, estH);
+
+  contextMenu.target = target;
+  contextMenu.x = initial.x;
+  contextMenu.y = initial.y;
+  contextMenu.worldX = world.x;
+  contextMenu.worldY = world.y;
+  contextMenu.nodeId = opts?.nodeId ?? null;
+  contextMenu.connectorId = opts?.connectorId ?? null;
+  contextMenu.open = true;
+
+  void nextTick(() => {
+    const el = contextMenuRef.value;
+    if (!el || !contextMenu.open) return;
+    const clamped = clampContextMenuPosition(rawX, rawY, el.offsetWidth, el.offsetHeight);
+    contextMenu.x = clamped.x;
+    contextMenu.y = clamped.y;
+  });
+}
+
+const sectionNodes = computed(() => board.nodes.filter((n) => n.type === 'section'));
+const regularNodes = computed(() => board.nodes.filter((n) => n.type !== 'section'));
+
+const totalSelectedCount = computed(
+  () => selectedNodeIds.value.size + selectedConnectorIds.value.size + selectedStrokeIds.value.size
+);
+
+const isBoardEmpty = computed(() => board.nodes.length === 0 && board.strokes.length === 0);
+
+const showColorSubbar = computed(
+  () =>
+    activeTool.value === 'sticky' ||
+    activeTool.value === 'shape' ||
+    activeTool.value === 'pen' ||
+    activeTool.value === 'section'
+);
+
+const zoomPercent = computed(() => Math.round(board.viewport.zoom * 100));
+
+const gridStyle = computed(() => {
+  const step = Math.max(10, 24 * board.viewport.zoom);
+  const offsetX = ((board.viewport.x % step) + step) % step;
+  const offsetY = ((board.viewport.y % step) + step) % step;
+  return {
+    backgroundSize: `${step}px ${step}px`,
+    backgroundPosition: `${offsetX}px ${offsetY}px`,
+  };
+});
+
+const worldTransformStyle = computed(() => ({
+  transform: `translate(${board.viewport.x}px, ${board.viewport.y}px) scale(${board.viewport.zoom})`,
+}));
+
+// ---- Coordinate Helpers ----
+function clientToWorld(clientX: number, clientY: number): { x: number; y: number } {
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return { x: 0, y: 0 };
+  return {
+    x: (clientX - rect.left - board.viewport.x) / board.viewport.zoom,
+    y: (clientY - rect.top - board.viewport.y) / board.viewport.zoom,
+  };
+}
+
+function clearSelection() {
+  selectedNodeIds.value = new Set();
+  selectedConnectorIds.value = new Set();
+  selectedStrokeIds.value = new Set();
+}
+
+function selectSingleNode(id: string) {
+  selectedNodeIds.value = new Set([id]);
+  selectedConnectorIds.value = new Set();
+  selectedStrokeIds.value = new Set();
+}
+
+function toggleNodeSelection(id: string) {
+  const next = new Set(selectedNodeIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  selectedNodeIds.value = next;
+}
+
+function nodeById(id: string): BoardNode | undefined {
+  return board.nodes.find((n) => n.id === id);
+}
+
+// ---- Pointer Interaction State ----
+type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se';
+
+const interaction = reactive<{
+  mode: 'none' | 'pan' | 'drag-nodes' | 'marquee' | 'resize' | 'draw' | 'create-drag';
+  startClientX: number;
+  startClientY: number;
+  startVpX: number;
+  startVpY: number;
+  startWorldX: number;
+  startWorldY: number;
+  dragMoved: boolean;
+  dragOrigins: Record<string, { x: number; y: number }>;
+  clickedStickyId: string | null;
+  resizeNodeId: string | null;
+  resizeHandle: ResizeHandle | null;
+  resizeOrig: { x: number; y: number; w: number; h: number };
+  marquee: { x: number; y: number; w: number; h: number } | null;
+  activeStroke: BoardStroke | null;
+  draftNodeId: string | null;
+}>({
+  mode: 'none',
+  startClientX: 0,
+  startClientY: 0,
+  startVpX: 0,
+  startVpY: 0,
+  startWorldX: 0,
+  startWorldY: 0,
+  dragMoved: false,
+  dragOrigins: {},
+  clickedStickyId: null,
+  resizeNodeId: null,
+  resizeHandle: null,
+  resizeOrig: { x: 0, y: 0, w: 0, h: 0 },
+  marquee: null,
+  activeStroke: null,
+  draftNodeId: null,
+});
+
+let spaceUsedForPan = false;
+let spaceDownHadSelection = false;
+
+function isNodeInsideSection(node: BoardNode, section: BoardNode): boolean {
+  if (node.id === section.id || node.type === 'section') return false;
+  const cx = node.x + node.w / 2;
+  const cy = node.y + node.h / 2;
+  return cx >= section.x && cx <= section.x + section.w && cy >= section.y && cy <= section.y + section.h;
+}
+
+function startPan(e: PointerEvent) {
+  closeContextMenu();
+  if (spacePressed.value) {
+    spaceUsedForPan = true;
+  }
+  interaction.mode = 'pan';
+  interaction.startClientX = e.clientX;
+  interaction.startClientY = e.clientY;
+  interaction.startVpX = board.viewport.x;
+  interaction.startVpY = board.viewport.y;
+  (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+}
+
+function focusNodeEditor(nodeId: string, selectAll = true) {
+  if (editingNodeId.value === nodeId) return;
+  editingNodeId.value = nodeId;
+  editingConnectorId.value = null;
+  void nextTick(() => {
+    const el = stageRef.value?.querySelector(`[data-edit-node="${nodeId}"]`) as
+      | HTMLTextAreaElement
+      | HTMLInputElement
+      | null;
+    if (el) {
+      el.focus();
+      if (selectAll) {
+        el.select();
+      } else {
+        const len = el.value.length;
+        el.setSelectionRange?.(len, len);
+      }
+    }
+  });
+}
+
+function focusConnectorEditor(connId: string) {
+  if (editingConnectorId.value === connId) return;
+  editingConnectorId.value = connId;
+  editingNodeId.value = null;
+  void nextTick(() => {
+    const el = stageRef.value?.querySelector(`[data-edit-conn="${connId}"]`) as HTMLInputElement | null;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  });
+}
+
+function createNodeAt(
+  type: BoardNode['type'],
+  worldX: number,
+  worldY: number,
+  autoEdit = true,
+  shapeOverride?: ShapeVariant
+): BoardNode {
+  const shapeVariant = shapeOverride ?? activeShapeVariant.value;
+  const defaults: Record<BoardNode['type'], { w: number; h: number; text: string; color: BoardColor }> = {
+    sticky: { w: 204, h: 168, text: '', color: activeColor.value },
+    shape: {
+      w: shapeVariant === 'circle' || shapeVariant === 'diamond' ? 144 : 186,
+      h: shapeVariant === 'circle' || shapeVariant === 'diamond' ? 144 : 92,
+      text: 'Node',
+      color: activeColor.value,
+    },
+    text: { w: 240, h: 48, text: 'Heading', color: 'slate' },
+    section: { w: 420, h: 280, text: 'Section', color: activeColor.value },
+  };
+  const cfg = defaults[type];
+  const node: BoardNode = {
+    id: makeId(type),
+    type,
+    x: Math.round(worldX - cfg.w / 2),
+    y: Math.round(worldY - cfg.h / 2),
+    w: cfg.w,
+    h: cfg.h,
+    text: cfg.text,
+    color: cfg.color,
+    shape: type === 'shape' ? shapeVariant : undefined,
+  };
+  board.nodes.push(node);
+  selectSingleNode(node.id);
+  emitBoardState();
+  if (autoEdit) {
+    focusNodeEditor(node.id);
+  }
+  return node;
+}
+
+function onStagePointerDown(e: PointerEvent) {
+  if (e.button === 1 || spacePressed.value || activeTool.value === 'hand') {
+    e.preventDefault();
+    startPan(e);
+    return;
+  }
+  if (e.button !== 0) return;
+
+  if (contextMenu.open) {
+    closeContextMenu();
+  }
+
+  // Clicking blank canvas ends any active inline edit
+  editingNodeId.value = null;
+  editingConnectorId.value = null;
+
+  const world = clientToWorld(e.clientX, e.clientY);
+  cursorWorld.x = world.x;
+  cursorWorld.y = world.y;
+
+  if (activeTool.value === 'connector') {
+    pendingConnectorFromId.value = null;
+    return;
+  }
+
+  if (activeTool.value === 'sticky') {
+    createNodeAt('sticky', world.x, world.y, true);
+    activeTool.value = 'select';
+    return;
+  }
+
+  if (activeTool.value === 'text') {
+    createNodeAt('text', world.x, world.y, true);
+    activeTool.value = 'select';
+    return;
+  }
+
+  if (activeTool.value === 'shape' || activeTool.value === 'section') {
+    const node = createNodeAt(activeTool.value, world.x, world.y, false);
+    node.x = Math.round(world.x);
+    node.y = Math.round(world.y);
+    interaction.mode = 'create-drag';
+    interaction.startWorldX = world.x;
+    interaction.startWorldY = world.y;
+    interaction.draftNodeId = node.id;
+    interaction.dragMoved = false;
+    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+    return;
+  }
+
+  if (activeTool.value === 'pen') {
+    const stroke: BoardStroke = {
+      id: makeId('stroke'),
+      color: activeColor.value,
+      width: activePenWidth.value,
+      points: [[world.x, world.y]],
+    };
+    board.strokes.push(stroke);
+    interaction.mode = 'draw';
+    interaction.activeStroke = stroke;
+    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+    return;
+  }
+
+  // Select tool on empty canvas: check world-space connector/stroke proximity first (100% browser-proof),
+  // otherwise begin marquee selection!
+  if (activeTool.value === 'select') {
+    const hitConn = hitTestConnectorAtWorld(world.x, world.y);
+    if (hitConn) {
+      onConnectorPointerDown(hitConn, e);
+      return;
+    }
+    const hitStroke = hitTestStrokeAtWorld(world.x, world.y);
+    if (hitStroke) {
+      onStrokePointerDown(hitStroke, e);
+      return;
+    }
+  }
+
+  if (!e.shiftKey) {
+    clearSelection();
+  }
+  interaction.mode = 'marquee';
+  interaction.startWorldX = world.x;
+  interaction.startWorldY = world.y;
+  interaction.marquee = { x: world.x, y: world.y, w: 0, h: 0 };
+  (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+}
+
+function onStageDoubleClick(e: MouseEvent) {
+  if (activeTool.value !== 'select') return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target?.closest(
+      '.board-node, .board-dock, .board-subbar, .board-selection-bar, .board-zoom-pill, .board-context-menu'
+    )
+  ) {
+    return;
+  }
+  const world = clientToWorld(e.clientX, e.clientY);
+  createNodeAt('sticky', world.x, world.y, true);
+}
+
+function onNodePointerDown(node: BoardNode, e: PointerEvent) {
+  if (e.button === 1 || spacePressed.value || activeTool.value === 'hand') {
+    // Allow pan even when starting over a node
+    e.stopPropagation();
+    e.preventDefault();
+    startPan(e);
+    return;
+  }
+  if (e.button !== 0) return;
+
+  if (contextMenu.open) {
+    closeContextMenu();
+  }
+
+  // Allow pen drawing over sections/nodes
+  if (activeTool.value === 'pen') return;
+
+  e.stopPropagation();
+
+  // If currently editing this node, let browser handle text cursor/selection inside textarea/input
+  if (editingNodeId.value === node.id) return;
+
+  editingNodeId.value = null;
+  editingConnectorId.value = null;
+
+  if (activeTool.value === 'connector') {
+    if (!pendingConnectorFromId.value) {
+      pendingConnectorFromId.value = node.id;
+      const world = clientToWorld(e.clientX, e.clientY);
+      cursorWorld.x = world.x;
+      cursorWorld.y = world.y;
+    } else if (pendingConnectorFromId.value !== node.id) {
+      const conn: BoardConnector = {
+        id: makeId('conn'),
+        fromId: pendingConnectorFromId.value,
+        toId: node.id,
+        label: '',
+        color: 'slate',
+      };
+      board.connectors.push(conn);
+      pendingConnectorFromId.value = null;
+      selectedNodeIds.value = new Set();
+      selectedStrokeIds.value = new Set();
+      selectedConnectorIds.value = new Set([conn.id]);
+      emitBoardState();
+      activeTool.value = 'select';
+    } else {
+      pendingConnectorFromId.value = null;
+    }
+    return;
+  }
+
+  // If clicking a node while in placement tool (e.g., sticky/text/shape on top of a section), place on canvas instead!
+  if (
+    node.type === 'section' &&
+    (activeTool.value === 'sticky' || activeTool.value === 'text' || activeTool.value === 'shape')
+  ) {
+    const world = clientToWorld(e.clientX, e.clientY);
+    createNodeAt(activeTool.value, world.x, world.y, true);
+    activeTool.value = 'select';
+    return;
+  }
+
+  if (e.shiftKey) {
+    toggleNodeSelection(node.id);
+  } else if (!selectedNodeIds.value.has(node.id)) {
+    selectSingleNode(node.id);
+  }
+
+  // Begin drag move for all selected nodes (and children of selected sections!)
+  const origins: Record<string, { x: number; y: number }> = {};
+  for (const id of selectedNodeIds.value) {
+    const n = nodeById(id);
+    if (n) {
+      origins[n.id] = { x: n.x, y: n.y };
+      if (n.type === 'section') {
+        for (const child of board.nodes) {
+          if (isNodeInsideSection(child, n) && !origins[child.id]) {
+            origins[child.id] = { x: child.x, y: child.y };
+          }
+        }
+      }
+    }
+  }
+
+  const world = clientToWorld(e.clientX, e.clientY);
+  interaction.mode = 'drag-nodes';
+  interaction.startClientX = e.clientX;
+  interaction.startClientY = e.clientY;
+  interaction.startWorldX = world.x;
+  interaction.startWorldY = world.y;
+  interaction.dragOrigins = origins;
+  interaction.dragMoved = false;
+  interaction.clickedStickyId =
+    activeTool.value === 'select' && !e.shiftKey && node.type === 'sticky' ? node.id : null;
+  stageRef.value?.setPointerCapture?.(e.pointerId);
+}
+
+function onResizePointerDown(node: BoardNode, handle: ResizeHandle, e: PointerEvent) {
+  e.stopPropagation();
+  e.preventDefault();
+  closeContextMenu();
+  editingNodeId.value = null;
+  const world = clientToWorld(e.clientX, e.clientY);
+  interaction.mode = 'resize';
+  interaction.startWorldX = world.x;
+  interaction.startWorldY = world.y;
+  interaction.resizeNodeId = node.id;
+  interaction.resizeHandle = handle;
+  interaction.resizeOrig = { x: node.x, y: node.y, w: node.w, h: node.h };
+  interaction.dragMoved = false;
+  stageRef.value?.setPointerCapture?.(e.pointerId);
+}
+
+function onConnectorPointerDown(conn: BoardConnector, e: PointerEvent) {
+  if (e.button === 1 || spacePressed.value || activeTool.value === 'hand') {
+    return; // let stage pan
+  }
+  if (e.button !== 0) return;
+  if (activeTool.value !== 'select' && activeTool.value !== 'connector') return;
+  e.stopPropagation();
+  closeContextMenu();
+  editingNodeId.value = null;
+  if (e.shiftKey) {
+    const next = new Set(selectedConnectorIds.value);
+    if (next.has(conn.id)) next.delete(conn.id);
+    else next.add(conn.id);
+    selectedConnectorIds.value = next;
+  } else {
+    selectedNodeIds.value = new Set();
+    selectedStrokeIds.value = new Set();
+    selectedConnectorIds.value = new Set([conn.id]);
+  }
+}
+
+function onConnectorClick(conn: BoardConnector, e: MouseEvent) {
+  e.stopPropagation();
+  closeContextMenu();
+  editingNodeId.value = null;
+  if (e.shiftKey) {
+    const next = new Set(selectedConnectorIds.value);
+    if (next.has(conn.id)) next.delete(conn.id);
+    else next.add(conn.id);
+    selectedConnectorIds.value = next;
+  } else {
+    selectedNodeIds.value = new Set();
+    selectedStrokeIds.value = new Set();
+    selectedConnectorIds.value = new Set([conn.id]);
+  }
+}
+
+function onStrokePointerDown(stroke: BoardStroke, e: PointerEvent) {
+  if (e.button === 1 || spacePressed.value || activeTool.value === 'hand') {
+    return; // let stage pan
+  }
+  if (e.button !== 0 || activeTool.value !== 'select') return;
+  e.stopPropagation();
+  closeContextMenu();
+  editingNodeId.value = null;
+  if (e.shiftKey) {
+    const next = new Set(selectedStrokeIds.value);
+    if (next.has(stroke.id)) next.delete(stroke.id);
+    else next.add(stroke.id);
+    selectedStrokeIds.value = next;
+  } else {
+    selectedNodeIds.value = new Set();
+    selectedConnectorIds.value = new Set();
+    selectedStrokeIds.value = new Set([stroke.id]);
+  }
+}
+
+function onStagePointerMove(e: PointerEvent) {
+  const world = clientToWorld(e.clientX, e.clientY);
+  cursorWorld.x = world.x;
+  cursorWorld.y = world.y;
+
+  if (interaction.mode === 'pan') {
+    board.viewport.x = interaction.startVpX + (e.clientX - interaction.startClientX);
+    board.viewport.y = interaction.startVpY + (e.clientY - interaction.startClientY);
+    return;
+  }
+
+  if (interaction.mode === 'drag-nodes') {
+    if (!interaction.dragMoved) {
+      const moveDist = Math.hypot(e.clientX - interaction.startClientX, e.clientY - interaction.startClientY);
+      if (moveDist <= 4) return;
+      interaction.dragMoved = true;
+    }
+    const dx = world.x - interaction.startWorldX;
+    const dy = world.y - interaction.startWorldY;
+    for (const [id, orig] of Object.entries(interaction.dragOrigins)) {
+      const n = nodeById(id);
+      if (n) {
+        n.x = Math.round(orig.x + dx);
+        n.y = Math.round(orig.y + dy);
+      }
+    }
+    return;
+  }
+
+  if (interaction.mode === 'resize' && interaction.resizeNodeId && interaction.resizeHandle) {
+    const n = nodeById(interaction.resizeNodeId);
+    if (!n) return;
+    const dx = world.x - interaction.startWorldX;
+    const dy = world.y - interaction.startWorldY;
+    const orig = interaction.resizeOrig;
+    const minW = n.type === 'section' ? 180 : n.type === 'text' ? 80 : 90;
+    const minH = n.type === 'section' ? 120 : n.type === 'text' ? 32 : 56;
+    let nextX = orig.x;
+    let nextY = orig.y;
+    let nextW = orig.w;
+    let nextH = orig.h;
+
+    if (interaction.resizeHandle.includes('e')) {
+      nextW = Math.max(minW, orig.w + dx);
+    }
+    if (interaction.resizeHandle.includes('s')) {
+      nextH = Math.max(minH, orig.h + dy);
+    }
+    if (interaction.resizeHandle.includes('w')) {
+      const proposedW = Math.max(minW, orig.w - dx);
+      nextX = orig.x + (orig.w - proposedW);
+      nextW = proposedW;
+    }
+    if (interaction.resizeHandle.includes('n')) {
+      const proposedH = Math.max(minH, orig.h - dy);
+      nextY = orig.y + (orig.h - proposedH);
+      nextH = proposedH;
+    }
+    n.x = Math.round(nextX);
+    n.y = Math.round(nextY);
+    n.w = Math.round(nextW);
+    n.h = Math.round(nextH);
+    interaction.dragMoved = true;
+    return;
+  }
+
+  if (interaction.mode === 'create-drag' && interaction.draftNodeId) {
+    const n = nodeById(interaction.draftNodeId);
+    if (!n) return;
+    const dx = world.x - interaction.startWorldX;
+    const dy = world.y - interaction.startWorldY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      interaction.dragMoved = true;
+      n.x = Math.round(Math.min(interaction.startWorldX, world.x));
+      n.y = Math.round(Math.min(interaction.startWorldY, world.y));
+      n.w = Math.max(n.type === 'section' ? 160 : 80, Math.round(Math.abs(dx)));
+      n.h = Math.max(n.type === 'section' ? 100 : 56, Math.round(Math.abs(dy)));
+    }
+    return;
+  }
+
+  if (interaction.mode === 'marquee') {
+    const x = Math.min(interaction.startWorldX, world.x);
+    const y = Math.min(interaction.startWorldY, world.y);
+    const w = Math.abs(world.x - interaction.startWorldX);
+    const h = Math.abs(world.y - interaction.startWorldY);
+    interaction.marquee = { x, y, w, h };
+
+    const hitNodes = new Set<string>();
+    for (const n of board.nodes) {
+      const intersects = n.x < x + w && n.x + n.w > x && n.y < y + h && n.y + n.h > y;
+      if (intersects) hitNodes.add(n.id);
+    }
+    selectedNodeIds.value = hitNodes;
+
+    const hitStrokes = new Set<string>();
+    for (const s of board.strokes) {
+      if (s.points.some(([px, py]) => px >= x && px <= x + w && py >= y && py <= y + h)) {
+        hitStrokes.add(s.id);
+      }
+    }
+    selectedStrokeIds.value = hitStrokes;
+
+    const hitConnectors = new Set<string>();
+    for (const item of renderedConnectors.value) {
+      if (
+        (item.midX >= x && item.midX <= x + w && item.midY >= y && item.midY <= y + h) ||
+        (hitNodes.has(item.conn.fromId) && hitNodes.has(item.conn.toId))
+      ) {
+        hitConnectors.add(item.conn.id);
+      }
+    }
+    selectedConnectorIds.value = hitConnectors;
+    return;
+  }
+
+  if (interaction.mode === 'draw' && interaction.activeStroke) {
+    const pts = interaction.activeStroke.points;
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(world.x - prev[0], world.y - prev[1]) >= 2.5 / board.viewport.zoom) {
+      pts.push([world.x, world.y]);
+    }
+  }
+}
+
+function onStagePointerUp(e: PointerEvent) {
+  if (interaction.mode === 'none') return;
+  try {
+    stageRef.value?.releasePointerCapture?.(e.pointerId);
+  } catch {
+    // ignore
+  }
+
+  if (interaction.mode === 'drag-nodes') {
+    if (interaction.dragMoved) {
+      emitBoardState();
+    } else if (interaction.clickedStickyId) {
+      const stickyId = interaction.clickedStickyId;
+      selectSingleNode(stickyId);
+      focusNodeEditor(stickyId, false);
+    }
+  } else if (interaction.mode === 'resize') {
+    if (interaction.dragMoved) emitBoardState();
+  } else if (interaction.mode === 'create-drag') {
+    const draftId = interaction.draftNodeId;
+    if (draftId) {
+      const n = nodeById(draftId);
+      if (n && !interaction.dragMoved) {
+        // Click without dragging: center the default-sized shape/section on the click point
+        n.x = Math.round(interaction.startWorldX - n.w / 2);
+        n.y = Math.round(interaction.startWorldY - n.h / 2);
+      }
+      emitBoardState();
+      activeTool.value = 'select';
+      focusNodeEditor(draftId);
+    }
+  } else if (interaction.mode === 'draw' && interaction.activeStroke) {
+    if (interaction.activeStroke.points.length < 2) {
+      // Single click dot
+      const [px, py] = interaction.activeStroke.points[0];
+      interaction.activeStroke.points.push([px + 0.5, py + 0.5]);
+    }
+    emitBoardState();
+  }
+
+  interaction.mode = 'none';
+  interaction.marquee = null;
+  interaction.activeStroke = null;
+  interaction.resizeNodeId = null;
+  interaction.resizeHandle = null;
+  interaction.draftNodeId = null;
+  interaction.dragOrigins = {};
+  interaction.clickedStickyId = null;
+}
+
+// ---- Wheel Pan & Pinch/Ctrl+Wheel Zoom ----
+function onWheel(e: WheelEvent) {
+  e.preventDefault();
+  if (contextMenu.open) closeContextMenu();
+  if (e.ctrlKey || e.metaKey) {
+    const rect = stageRef.value?.getBoundingClientRect();
+    if (!rect) return;
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    const factor = Math.exp(-e.deltaY * 0.0045);
+    const nextZoom = Math.max(0.2, Math.min(3, board.viewport.zoom * factor));
+    const ratio = nextZoom / board.viewport.zoom;
+    board.viewport.x = mouseX - (mouseX - board.viewport.x) * ratio;
+    board.viewport.y = mouseY - (mouseY - board.viewport.y) * ratio;
+    board.viewport.zoom = nextZoom;
+  } else {
+    board.viewport.x -= e.deltaX;
+    board.viewport.y -= e.deltaY;
+  }
+}
+
+function zoomBy(factor: number) {
+  closeContextMenu();
+  const rect = stageRef.value?.getBoundingClientRect();
+  const cx = rect ? rect.width / 2 : 400;
+  const cy = rect ? rect.height / 2 : 300;
+  const nextZoom = Math.max(0.2, Math.min(3, board.viewport.zoom * factor));
+  const ratio = nextZoom / board.viewport.zoom;
+  board.viewport.x = cx - (cx - board.viewport.x) * ratio;
+  board.viewport.y = cy - (cy - board.viewport.y) * ratio;
+  board.viewport.zoom = nextZoom;
+}
+
+function resetZoom() {
+  closeContextMenu();
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) {
+    board.viewport.zoom = 1;
+    return;
+  }
+  const cx = rect.width / 2;
+  const cy = rect.height / 2;
+  const ratio = 1 / board.viewport.zoom;
+  board.viewport.x = cx - (cx - board.viewport.x) * ratio;
+  board.viewport.y = cy - (cy - board.viewport.y) * ratio;
+  board.viewport.zoom = 1;
+}
+
+function fitToView() {
+  closeContextMenu();
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return;
+  if (board.nodes.length === 0 && board.strokes.length === 0) {
+    board.viewport.x = 0;
+    board.viewport.y = 0;
+    board.viewport.zoom = 1;
+    return;
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const n of board.nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + n.w);
+    maxY = Math.max(maxY, n.y + n.h);
+  }
+  for (const s of board.strokes) {
+    for (const [px, py] of s.points) {
+      minX = Math.min(minX, px);
+      minY = Math.min(minY, py);
+      maxX = Math.max(maxX, px);
+      maxY = Math.max(maxY, py);
+    }
+  }
+
+  const pad = 80;
+  const bw = Math.max(120, maxX - minX);
+  const bh = Math.max(120, maxY - minY);
+  const scaleX = (rect.width - pad * 2) / bw;
+  const scaleY = (rect.height - pad * 2 - 56) / bh;
+  const zoom = Math.max(0.25, Math.min(1.5, Math.min(scaleX, scaleY)));
+  const contentCx = (minX + maxX) / 2;
+  const contentCy = (minY + maxY) / 2;
+
+  board.viewport.zoom = zoom;
+  board.viewport.x = rect.width / 2 - contentCx * zoom;
+  board.viewport.y = (rect.height - 40) / 2 - contentCy * zoom;
+}
+
+// ---- Actions: Color, Duplicate, Delete ----
+function applyColor(color: BoardColor) {
+  activeColor.value = color;
+  let changed = false;
+  if (selectedNodeIds.value.size > 0) {
+    for (const id of selectedNodeIds.value) {
+      const n = nodeById(id);
+      if (n && n.color !== color) {
+        n.color = color;
+        changed = true;
+      }
+    }
+  }
+  if (selectedStrokeIds.value.size > 0) {
+    for (const s of board.strokes) {
+      if (selectedStrokeIds.value.has(s.id) && s.color !== color) {
+        s.color = color;
+        changed = true;
+      }
+    }
+  }
+  if (changed) emitBoardState();
+}
+
+function duplicateSelected() {
+  if (selectedNodeIds.value.size === 0) return;
+  const idMap = new Map<string, string>();
+  const newSelected = new Set<string>();
+
+  for (const id of selectedNodeIds.value) {
+    const orig = nodeById(id);
+    if (!orig) continue;
+    const copy: BoardNode = {
+      ...orig,
+      id: makeId(orig.type),
+      x: orig.x + 28,
+      y: orig.y + 28,
+    };
+    board.nodes.push(copy);
+    idMap.set(orig.id, copy.id);
+    newSelected.add(copy.id);
+  }
+
+  // Clone connectors whose endpoints were both duplicated
+  const newConns: BoardConnector[] = [];
+  for (const c of board.connectors) {
+    const nf = idMap.get(c.fromId);
+    const nt = idMap.get(c.toId);
+    if (nf && nt) {
+      newConns.push({
+        ...c,
+        id: makeId('conn'),
+        fromId: nf,
+        toId: nt,
+      });
+    }
+  }
+  board.connectors.push(...newConns);
+  selectedNodeIds.value = newSelected;
+  selectedConnectorIds.value = new Set(newConns.map((c) => c.id));
+  selectedStrokeIds.value = new Set();
+  emitBoardState();
+}
+
+function deleteSelected() {
+  if (totalSelectedCount.value === 0) return;
+  const delNodes = selectedNodeIds.value;
+  const delConns = selectedConnectorIds.value;
+  const delStrokes = selectedStrokeIds.value;
+
+  if (delNodes.size > 0) {
+    board.nodes = board.nodes.filter((n) => !delNodes.has(n.id));
+    board.connectors = board.connectors.filter(
+      (c) => !delNodes.has(c.fromId) && !delNodes.has(c.toId) && !delConns.has(c.id)
+    );
+  } else if (delConns.size > 0) {
+    board.connectors = board.connectors.filter((c) => !delConns.has(c.id));
+  }
+
+  if (delStrokes.size > 0) {
+    board.strokes = board.strokes.filter((s) => !delStrokes.has(s.id));
+  }
+
+  clearSelection();
+  editingNodeId.value = null;
+  editingConnectorId.value = null;
+  emitBoardState();
+}
+
+function selectAll() {
+  selectedNodeIds.value = new Set(board.nodes.map((n) => n.id));
+  selectedConnectorIds.value = new Set(board.connectors.map((c) => c.id));
+  selectedStrokeIds.value = new Set(board.strokes.map((s) => s.id));
+}
+
+function copySelected() {
+  if (selectedNodeIds.value.size === 0) return;
+  const sel = selectedNodeIds.value;
+  const copiedNodes = board.nodes
+    .filter((n) => sel.has(n.id))
+    .map((n) => ({ ...n }));
+  if (copiedNodes.length === 0) return;
+  const copiedConnectors = board.connectors
+    .filter((c) => sel.has(c.fromId) && sel.has(c.toId))
+    .map((c) => ({ ...c }));
+  clipboard.nodes = copiedNodes;
+  clipboard.connectors = copiedConnectors;
+  clipboard.pasteCount = 0;
+}
+
+function pasteClipboard(targetWorld?: { x: number; y: number }) {
+  if (clipboard.nodes.length === 0) return;
+  let dx = 24;
+  let dy = 24;
+
+  if (targetWorld) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of clipboard.nodes) {
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.w);
+      maxY = Math.max(maxY, n.y + n.h);
+    }
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    dx = targetWorld.x - cx;
+    dy = targetWorld.y - cy;
+  } else {
+    clipboard.pasteCount += 1;
+    dx = 24 * clipboard.pasteCount;
+    dy = 24 * clipboard.pasteCount;
+  }
+
+  const idMap = new Map<string, string>();
+  const newSelectedNodes = new Set<string>();
+  for (const orig of clipboard.nodes) {
+    const copy: BoardNode = {
+      ...orig,
+      id: makeId(orig.type),
+      x: Math.round(orig.x + dx),
+      y: Math.round(orig.y + dy),
+    };
+    board.nodes.push(copy);
+    idMap.set(orig.id, copy.id);
+    newSelectedNodes.add(copy.id);
+  }
+
+  const newConns: BoardConnector[] = [];
+  for (const c of clipboard.connectors) {
+    const nf = idMap.get(c.fromId);
+    const nt = idMap.get(c.toId);
+    if (nf && nt) {
+      newConns.push({
+        ...c,
+        id: makeId('conn'),
+        fromId: nf,
+        toId: nt,
+      });
+    }
+  }
+  board.connectors.push(...newConns);
+  selectedNodeIds.value = newSelectedNodes;
+  selectedConnectorIds.value = new Set(newConns.map((c) => c.id));
+  selectedStrokeIds.value = new Set();
+  emitBoardState();
+}
+
+function bringSelectedToFront() {
+  if (selectedNodeIds.value.size === 0) return;
+  const sel = selectedNodeIds.value;
+  const rest: BoardNode[] = [];
+  const picked: BoardNode[] = [];
+  for (const n of board.nodes) {
+    if (sel.has(n.id)) picked.push(n);
+    else rest.push(n);
+  }
+  const next = [...rest, ...picked];
+  const changed = next.some((n, idx) => n.id !== board.nodes[idx]?.id);
+  if (!changed) return;
+  board.nodes = next;
+  emitBoardState();
+}
+
+function sendSelectedToBack() {
+  if (selectedNodeIds.value.size === 0) return;
+  const sel = selectedNodeIds.value;
+  const rest: BoardNode[] = [];
+  const picked: BoardNode[] = [];
+  for (const n of board.nodes) {
+    if (sel.has(n.id)) picked.push(n);
+    else rest.push(n);
+  }
+  const next = [...picked, ...rest];
+  const changed = next.some((n, idx) => n.id !== board.nodes[idx]?.id);
+  if (!changed) return;
+  board.nodes = next;
+  emitBoardState();
+}
+
+function reverseSelectedConnectors() {
+  if (selectedConnectorIds.value.size === 0) return;
+  let changed = false;
+  for (const c of board.connectors) {
+    if (selectedConnectorIds.value.has(c.id)) {
+      const prevFrom = c.fromId;
+      c.fromId = c.toId;
+      c.toId = prevFrom;
+      changed = true;
+    }
+  }
+  if (changed) emitBoardState();
+}
+
+function startConnectorFromNode(nodeId: string, worldX: number, worldY: number) {
+  activeTool.value = 'connector';
+  pendingConnectorFromId.value = nodeId;
+  cursorWorld.x = worldX;
+  cursorWorld.y = worldY;
+}
+
+// ---- Context Menu Event Handlers ----
+function onStageContextMenu(e: MouseEvent) {
+  if (isTypingElement(e.target)) {
+    closeContextMenu();
+    return;
+  }
+  const targetEl = e.target as HTMLElement | null;
+  if (targetEl?.closest('.board-context-menu')) {
+    e.preventDefault();
+    return;
+  }
+  if (targetEl?.closest('.board-dock, .board-subbar, .board-selection-bar, .board-zoom-pill')) {
+    e.preventDefault();
+    closeContextMenu();
+    return;
+  }
+  e.preventDefault();
+  editingNodeId.value = null;
+  editingConnectorId.value = null;
+  openContextMenuAt(e, 'canvas');
+}
+
+function onNodeContextMenu(node: BoardNode, e: MouseEvent) {
+  if (isTypingElement(e.target)) {
+    e.stopPropagation();
+    closeContextMenu();
+    return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+
+  if (editingNodeId.value && editingNodeId.value !== node.id) {
+    editingNodeId.value = null;
+    emitBoardState();
+  }
+  if (editingConnectorId.value) {
+    editingConnectorId.value = null;
+    emitBoardState();
+  }
+
+  if (!selectedNodeIds.value.has(node.id)) {
+    selectSingleNode(node.id);
+  }
+  openContextMenuAt(e, 'node', { nodeId: node.id });
+}
+
+function onConnectorContextMenu(conn: BoardConnector, e: MouseEvent) {
+  if (isTypingElement(e.target)) {
+    e.stopPropagation();
+    closeContextMenu();
+    return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+
+  if (editingNodeId.value) {
+    editingNodeId.value = null;
+    emitBoardState();
+  }
+  if (editingConnectorId.value && editingConnectorId.value !== conn.id) {
+    editingConnectorId.value = null;
+    emitBoardState();
+  }
+
+  if (!selectedConnectorIds.value.has(conn.id)) {
+    selectedNodeIds.value = new Set();
+    selectedStrokeIds.value = new Set();
+    selectedConnectorIds.value = new Set([conn.id]);
+  }
+  openContextMenuAt(e, 'connector', { connectorId: conn.id });
+}
+
+function runCtxAction(fn: () => void) {
+  closeContextMenu();
+  fn();
+}
+
+function onCtxEditNode() {
+  const id = contextMenu.nodeId;
+  closeContextMenu();
+  if (id) focusNodeEditor(id, false);
+}
+
+function onCtxEditConnector() {
+  const id = contextMenu.connectorId;
+  closeContextMenu();
+  if (id) focusConnectorEditor(id);
+}
+
+function onCtxStartConnector() {
+  const id = contextMenu.nodeId;
+  const wx = contextMenu.worldX;
+  const wy = contextMenu.worldY;
+  closeContextMenu();
+  if (id) startConnectorFromNode(id, wx, wy);
+}
+
+function onCtxAddNode(type: BoardNode['type'], shapeOverride?: ShapeVariant) {
+  const wx = contextMenu.worldX;
+  const wy = contextMenu.worldY;
+  closeContextMenu();
+  if (shapeOverride) {
+    activeShapeVariant.value = shapeOverride;
+  }
+  createNodeAt(type, wx, wy, true, shapeOverride);
+  activeTool.value = 'select';
+}
+
+function onCtxPasteHere() {
+  const wx = contextMenu.worldX;
+  const wy = contextMenu.worldY;
+  closeContextMenu();
+  pasteClipboard({ x: wx, y: wy });
+}
+
+// ---- SVG Geometry: Smooth Cubic-Bezier Connectors & Smooth Freehand Strokes ----
+interface AnchorPoint {
+  x: number;
+  y: number;
+  side: 'top' | 'right' | 'bottom' | 'left';
+}
+
+function bestAnchorPair(a: BoardNode, b: BoardNode): { from: AnchorPoint; to: AnchorPoint } {
+  const acx = a.x + a.w / 2;
+  const acy = a.y + a.h / 2;
+  const bcx = b.x + b.w / 2;
+  const bcy = b.y + b.h / 2;
+  const dx = bcx - acx;
+  const dy = bcy - acy;
+
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0
+      ? {
+          from: { x: a.x + a.w, y: acy, side: 'right' },
+          to: { x: b.x, y: bcy, side: 'left' },
+        }
+      : {
+          from: { x: a.x, y: acy, side: 'left' },
+          to: { x: b.x + b.w, y: bcy, side: 'right' },
+        };
+  }
+  return dy >= 0
+    ? {
+        from: { x: acx, y: a.y + a.h, side: 'bottom' },
+        to: { x: bcx, y: b.y, side: 'top' },
+      }
+    : {
+        from: { x: acx, y: a.y, side: 'top' },
+        to: { x: bcx, y: b.y + b.h, side: 'bottom' },
+      };
+}
+
+function bezierForAnchors(from: AnchorPoint, to: AnchorPoint): {
+  d: string;
+  midX: number;
+  midY: number;
+  p0: { x: number; y: number };
+  c1: { x: number; y: number };
+  c2: { x: number; y: number };
+  p3: { x: number; y: number };
+} {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  const offset = Math.max(44, Math.min(180, dist * 0.42));
+
+  const cp = (p: AnchorPoint) => {
+    switch (p.side) {
+      case 'right':
+        return { x: p.x + offset, y: p.y };
+      case 'left':
+        return { x: p.x - offset, y: p.y };
+      case 'bottom':
+        return { x: p.x, y: p.y + offset };
+      case 'top':
+        return { x: p.x, y: p.y - offset };
+    }
+  };
+  const c1 = cp(from);
+  const c2 = cp(to);
+  // Cubic bezier midpoint at t = 0.5
+  const midX = 0.125 * from.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * to.x;
+  const midY = 0.125 * from.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * to.y;
+  return {
+    d: `M ${from.x} ${from.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${to.x} ${to.y}`,
+    midX,
+    midY,
+    p0: { x: from.x, y: from.y },
+    c1,
+    c2,
+    p3: { x: to.x, y: to.y },
+  };
+}
+
+const renderedConnectors = computed(() => {
+  const list: Array<{
+    conn: BoardConnector;
+    d: string;
+    midX: number;
+    midY: number;
+    p0: { x: number; y: number };
+    c1: { x: number; y: number };
+    c2: { x: number; y: number };
+    p3: { x: number; y: number };
+    stroke: string;
+  }> = [];
+  for (const conn of board.connectors) {
+    const from = nodeById(conn.fromId);
+    const to = nodeById(conn.toId);
+    if (!from || !to) continue;
+    const anchors = bestAnchorPair(from, to);
+    const geo = bezierForAnchors(anchors.from, anchors.to);
+    const stroke = conn.color ? COLOR_MAP[conn.color].stroke : '#7E8BA3';
+    list.push({ conn, ...geo, stroke });
+  }
+  return list;
+});
+
+function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function hitTestConnectorAtWorld(wx: number, wy: number): BoardConnector | null {
+  const threshold = Math.max(10, 14 / Math.max(0.25, board.viewport.zoom));
+  let best: BoardConnector | null = null;
+  let bestDist = threshold;
+
+  for (const item of renderedConnectors.value) {
+    const { p0, c1, c2, p3 } = item;
+    let prevX = p0.x;
+    let prevY = p0.y;
+    const steps = 20;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const mt = 1 - t;
+      const x = mt * mt * mt * p0.x + 3 * mt * mt * t * c1.x + 3 * mt * t * t * c2.x + t * t * t * p3.x;
+      const y = mt * mt * mt * p0.y + 3 * mt * mt * t * c1.y + 3 * mt * t * t * c2.y + t * t * t * p3.y;
+      const d = distToSegment(wx, wy, prevX, prevY, x, y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = item.conn;
+      }
+      prevX = x;
+      prevY = y;
+    }
+  }
+  return best;
+}
+
+function hitTestStrokeAtWorld(wx: number, wy: number): BoardStroke | null {
+  const baseThresh = Math.max(10, 14 / Math.max(0.25, board.viewport.zoom));
+  let best: BoardStroke | null = null;
+  let bestDist = Infinity;
+
+  for (const s of board.strokes) {
+    const thresh = baseThresh + s.width / 2;
+    const pts = s.points;
+    if (pts.length === 1) {
+      const d = Math.hypot(wx - pts[0][0], wy - pts[0][1]);
+      if (d <= thresh && d < bestDist) {
+        bestDist = d;
+        best = s;
+      }
+      continue;
+    }
+    for (let i = 1; i < pts.length; i++) {
+      const d = distToSegment(wx, wy, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]);
+      if (d <= thresh && d < bestDist) {
+        bestDist = d;
+        best = s;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Dynamic bounding box for the SVG layer so Chromium/WebKit NEVER clips SVG hit-testing
+ * to a 1x1px box when connectors or freehand strokes lie anywhere on the infinite canvas!
+ */
+const svgBounds = computed(() => {
+  let minX = -1200;
+  let minY = -1200;
+  let maxX = 2400;
+  let maxY = 1800;
+
+  for (const n of board.nodes) {
+    minX = Math.min(minX, n.x - 400);
+    minY = Math.min(minY, n.y - 400);
+    maxX = Math.max(maxX, n.x + n.w + 400);
+    maxY = Math.max(maxY, n.y + n.h + 400);
+  }
+  for (const s of board.strokes) {
+    for (const [px, py] of s.points) {
+      minX = Math.min(minX, px - 200);
+      minY = Math.min(minY, py - 200);
+      maxX = Math.max(maxX, px + 200);
+      maxY = Math.max(maxY, py + 200);
+    }
+  }
+  const pad = 600;
+  const x = Math.floor(minX - pad);
+  const y = Math.floor(minY - pad);
+  const w = Math.ceil(maxX - minX + pad * 2);
+  const h = Math.ceil(maxY - minY + pad * 2);
+  return { x, y, w, h };
+});
+
+const pendingConnectorPreview = computed(() => {
+  if (activeTool.value !== 'connector' || !pendingConnectorFromId.value) return null;
+  const from = nodeById(pendingConnectorFromId.value);
+  if (!from) return null;
+  const fakeTarget: BoardNode = {
+    id: '__cursor',
+    type: 'text',
+    x: cursorWorld.x,
+    y: cursorWorld.y,
+    w: 2,
+    h: 2,
+    text: '',
+    color: 'slate',
+  };
+  const anchors = bestAnchorPair(from, fakeTarget);
+  return bezierForAnchors(anchors.from, anchors.to).d;
+});
+
+function strokePathD(points: Array<[number, number]>): string {
+  if (points.length === 0) return '';
+  if (points.length === 1) return `M ${points[0][0]} ${points[0][1]} L ${points[0][0] + 0.5} ${points[0][1] + 0.5}`;
+  let d = `M ${points[0][0]} ${points[0][1]}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const mx = (points[i][0] + points[i + 1][0]) / 2;
+    const my = (points[i][1] + points[i + 1][1]) / 2;
+    d += ` Q ${points[i][0]} ${points[i][1]}, ${mx} ${my}`;
+  }
+  const last = points[points.length - 1];
+  d += ` L ${last[0]} ${last[1]}`;
+  return d;
+}
+
+// ---- Selection-to-Session SDD Spec Formatter ----
+function labelForNode(n: BoardNode): string {
+  const clean = n.text.replace(/\s+/g, ' ').trim();
+  if (clean) return clean;
+  if (n.type === 'sticky') return `Sticky (${n.color})`;
+  if (n.type === 'shape') return `Shape (${n.shape ?? 'rect'})`;
+  if (n.type === 'section') return 'Untitled Section';
+  return 'Text';
+}
+
+function formatNodeLine(n: BoardNode): string {
+  const body = n.text.trim() || '(empty)';
+  const indented = body.replace(/\n/g, '\n  ');
+  if (n.type === 'sticky') return `- [Sticky · ${n.color}] ${indented}`;
+  if (n.type === 'shape') return `- [Shape · ${n.shape ?? 'rect'}] ${indented}`;
+  if (n.type === 'text') return `- ${indented}`;
+  return `- [Section] ${indented}`;
+}
+
+function buildSelectionSpecExcerpt(): string {
+  const includedNodeIds = new Set<string>(selectedNodeIds.value);
+
+  // When a section is selected, automatically include its contained nodes!
+  for (const id of selectedNodeIds.value) {
+    const n = nodeById(id);
+    if (n?.type === 'section') {
+      for (const child of board.nodes) {
+        if (isNodeInsideSection(child, n)) {
+          includedNodeIds.add(child.id);
+        }
+      }
+    }
+  }
+
+  // Also include endpoints of explicitly selected connectors
+  for (const cid of selectedConnectorIds.value) {
+    const c = board.connectors.find((x) => x.id === cid);
+    if (c) {
+      includedNodeIds.add(c.fromId);
+      includedNodeIds.add(c.toId);
+    }
+  }
+
+  const includedNodes = board.nodes.filter((n) => includedNodeIds.has(n.id));
+  const selectedSections = includedNodes
+    .filter((n) => n.type === 'section')
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  const contentNodes = includedNodes
+    .filter((n) => n.type !== 'section')
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+
+  const lines: string[] = [];
+  const placedNodeIds = new Set<string>();
+
+  for (const sec of selectedSections) {
+    lines.push(`## ${sec.text.trim() || 'Section'}`);
+    const children = contentNodes.filter((n) => isNodeInsideSection(n, sec));
+    if (children.length === 0) {
+      lines.push('- (empty section)');
+    } else {
+      for (const child of children) {
+        lines.push(formatNodeLine(child));
+        placedNodeIds.add(child.id);
+      }
+    }
+    lines.push('');
+  }
+
+  const remaining = contentNodes.filter((n) => !placedNodeIds.has(n.id));
+  if (remaining.length > 0) {
+    if (selectedSections.length > 0) {
+      lines.push('## Canvas Items');
+    }
+    for (const n of remaining) {
+      lines.push(formatNodeLine(n));
+    }
+    lines.push('');
+  }
+
+  // Connectors between any included nodes (or explicitly selected)
+  const relevantConns = board.connectors.filter(
+    (c) =>
+      selectedConnectorIds.value.has(c.id) ||
+      (includedNodeIds.has(c.fromId) && includedNodeIds.has(c.toId))
+  );
+
+  if (relevantConns.length > 0) {
+    lines.push('### Flows / Connections');
+    for (const c of relevantConns) {
+      const from = nodeById(c.fromId);
+      const to = nodeById(c.toId);
+      if (!from || !to) continue;
+      const arrow = c.label?.trim() ? `--(${c.label.trim()})-->` : '-->';
+      lines.push(`- "${labelForNode(from)}" ${arrow} "${labelForNode(to)}"`);
+    }
+    lines.push('');
+  }
+
+  if (lines.length === 0 && selectedStrokeIds.value.size > 0) {
+    lines.push(
+      `[Canvas Sketch] ${selectedStrokeIds.value.size} freehand marker stroke${selectedStrokeIds.value.size === 1 ? '' : 's'} selected.`
+    );
+  }
+
+  return lines.join('\n').trim();
+}
+
+function handleDispatchSelection(
+  preferredRuntime?: 'claude' | 'agy' | 'codex',
+  mode: DispatchSelectionMode = 'modal'
+) {
+  const excerpt = buildSelectionSpecExcerpt();
+  if (!excerpt) return;
+  emit('dispatch-selection', { excerpt, preferredRuntime, mode });
+}
+
+// ---- Keyboard Shortcuts ----
+function isTypingElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  const typing = isTypingElement(e.target);
+
+  if (e.key === 'Escape') {
+    if (contextMenu.open) {
+      closeContextMenu();
+      return;
+    }
+    if (editingNodeId.value || editingConnectorId.value) {
+      editingNodeId.value = null;
+      editingConnectorId.value = null;
+      emitBoardState();
+      return;
+    }
+    if (pendingConnectorFromId.value) {
+      pendingConnectorFromId.value = null;
+      return;
+    }
+    if (activeTool.value !== 'select') {
+      activeTool.value = 'select';
+      return;
+    }
+    clearSelection();
+    return;
+  }
+
+  if (typing) return;
+
+  const isMod = e.metaKey || e.ctrlKey;
+
+  if (isMod && e.key === 'Enter' && totalSelectedCount.value > 0) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeContextMenu();
+    handleDispatchSelection(undefined, 'modal');
+    return;
+  }
+
+  if (isMod && e.key.toLowerCase() === 'd' && selectedNodeIds.value.size > 0) {
+    e.preventDefault();
+    closeContextMenu();
+    duplicateSelected();
+    return;
+  }
+
+  if (isMod && e.key.toLowerCase() === 'c' && selectedNodeIds.value.size > 0) {
+    e.preventDefault();
+    copySelected();
+    return;
+  }
+
+  if (isMod && e.key.toLowerCase() === 'v' && hasClipboard.value) {
+    e.preventDefault();
+    closeContextMenu();
+    pasteClipboard();
+    return;
+  }
+
+  if (isMod && e.key.toLowerCase() === 'a') {
+    e.preventDefault();
+    closeContextMenu();
+    selectAll();
+    return;
+  }
+
+  if ((e.key === 'Backspace' || e.key === 'Delete') && totalSelectedCount.value > 0) {
+    e.preventDefault();
+    closeContextMenu();
+    deleteSelected();
+    return;
+  }
+
+  if (e.code === 'Space') {
+    if (e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (totalSelectedCount.value > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeContextMenu();
+        handleDispatchSelection(undefined, 'quick-send');
+      }
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      e.preventDefault();
+      if (!spacePressed.value) {
+        spacePressed.value = true;
+        spaceUsedForPan = false;
+        spaceDownHadSelection = totalSelectedCount.value > 0;
+      }
+      return;
+    }
+  }
+
+  if (isMod || e.altKey) return;
+
+  const k = e.key.toLowerCase();
+  if (k === 'v') activeTool.value = 'select';
+  else if (k === 'h') activeTool.value = 'hand';
+  else if (k === 's') activeTool.value = 'sticky';
+  else if (k === 'r') activeTool.value = 'shape';
+  else if (k === 't') activeTool.value = 'text';
+  else if (k === 'c') {
+    activeTool.value = 'connector';
+    pendingConnectorFromId.value = null;
+  } else if (k === 'p') activeTool.value = 'pen';
+  else if (k === 'f') activeTool.value = 'section';
+  else if (k === '0') fitToView();
+  else if (k === ']' && selectedNodeIds.value.size > 0) bringSelectedToFront();
+  else if (k === '[' && selectedNodeIds.value.size > 0) sendSelectedToBack();
+}
+
+function onKeyUp(e: KeyboardEvent) {
+  if (e.code === 'Space') {
+    const shouldQuickNote =
+      spacePressed.value &&
+      !spaceUsedForPan &&
+      spaceDownHadSelection &&
+      totalSelectedCount.value > 0 &&
+      !isTypingElement(e.target) &&
+      !contextMenu.open;
+    spacePressed.value = false;
+    spaceUsedForPan = false;
+    spaceDownHadSelection = false;
+    if (shouldQuickNote) {
+      handleDispatchSelection(undefined, 'quick-note');
+    }
+  }
+}
+
+function onWindowPointerDown(e: PointerEvent) {
+  if (!contextMenu.open) return;
+  const target = e.target as Node | null;
+  if (target && contextMenuRef.value?.contains(target)) return;
+  closeContextMenu();
+}
+
+function onWindowBlur() {
+  spacePressed.value = false;
+  spaceUsedForPan = false;
+  spaceDownHadSelection = false;
+  closeContextMenu();
+}
+
+function onWindowResize() {
+  if (contextMenu.open) closeContextMenu();
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('pointerdown', onWindowPointerDown, true);
+  window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('resize', onWindowResize);
+  if (board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
+    void nextTick(() => fitToView());
+  }
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeyDown);
+  window.removeEventListener('keyup', onKeyUp);
+  window.removeEventListener('pointerdown', onWindowPointerDown, true);
+  window.removeEventListener('blur', onWindowBlur);
+  window.removeEventListener('resize', onWindowResize);
+});
+
+const stageCursorClass = computed(() => {
+  if (interaction.mode === 'pan') return 'cursor-grabbing';
+  if (spacePressed.value || activeTool.value === 'hand') return 'cursor-grab';
+  if (activeTool.value === 'pen' || activeTool.value === 'connector' || activeTool.value === 'shape' || activeTool.value === 'section') {
+    return 'cursor-crosshair';
+  }
+  if (activeTool.value === 'text') return 'cursor-text';
+  if (activeTool.value === 'sticky') return 'cursor-copy';
+  return 'cursor-default';
+});
+
+const uid = Math.random().toString(36).slice(2, 7);
+</script>
+
+<template>
+  <div
+    ref="stageRef"
+    class="board-stage"
+    :class="stageCursorClass"
+    :style="gridStyle"
+    @pointerdown="onStagePointerDown"
+    @pointermove="onStagePointerMove"
+    @pointerup="onStagePointerUp"
+    @dblclick="onStageDoubleClick"
+    @contextmenu="onStageContextMenu"
+    @wheel.prevent="onWheel"
+  >
+    <!-- Infinite World Layer -->
+    <div class="board-world" :style="worldTransformStyle">
+      <!-- Layer 1: Section Frames (behind stickies & shapes) -->
+      <div
+        v-for="sec in sectionNodes"
+        :key="sec.id"
+        class="board-node board-section"
+        :class="{
+          'board-node--selected': selectedNodeIds.has(sec.id),
+          'board-node--connect-src': pendingConnectorFromId === sec.id,
+        }"
+        :style="{
+          left: `${sec.x}px`,
+          top: `${sec.y}px`,
+          width: `${sec.w}px`,
+          height: `${sec.h}px`,
+          background: COLOR_MAP[sec.color].sectionBg,
+          borderColor: selectedNodeIds.has(sec.id)
+            ? 'var(--ae-accent-primary)'
+            : COLOR_MAP[sec.color].sectionBorder,
+        }"
+        @pointerdown="onNodePointerDown(sec, $event)"
+        @dblclick.stop="focusNodeEditor(sec.id)"
+        @contextmenu="onNodeContextMenu(sec, $event)"
+      >
+        <div
+          class="section-pill"
+          :style="{
+            background: COLOR_MAP[sec.color].dot,
+          }"
+        >
+          <input
+            v-if="editingNodeId === sec.id"
+            :data-edit-node="sec.id"
+            v-model="sec.text"
+            type="text"
+            class="section-pill-input"
+            @pointerdown.stop
+            @blur="
+              editingNodeId = null;
+              emitBoardState();
+            "
+            @keydown.enter.prevent="
+              editingNodeId = null;
+              emitBoardState();
+            "
+          />
+          <span v-else>{{ sec.text || 'Section' }}</span>
+        </div>
+
+        <!-- Resize Handles when single selected -->
+        <template v-if="selectedNodeIds.size === 1 && selectedNodeIds.has(sec.id) && activeTool === 'select'">
+          <span
+            v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
+            :key="h"
+            class="resize-handle"
+            :class="`resize-handle--${h}`"
+            @pointerdown="onResizePointerDown(sec, h, $event)"
+          />
+        </template>
+      </div>
+
+      <!-- Layer 2: SVG Connectors & Freehand Marker Strokes (real world-space bounds so SVG hit-testing never clips!) -->
+      <svg
+        class="board-svg-layer"
+        :style="{
+          left: `${svgBounds.x}px`,
+          top: `${svgBounds.y}px`,
+          width: `${svgBounds.w}px`,
+          height: `${svgBounds.h}px`,
+        }"
+        :viewBox="`${svgBounds.x} ${svgBounds.y} ${svgBounds.w} ${svgBounds.h}`"
+        aria-hidden="true"
+      >
+        <defs>
+          <marker
+            :id="`arrow-${uid}`"
+            viewBox="0 0 10 10"
+            refX="8.5"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto-start-reverse"
+          >
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="currentColor" />
+          </marker>
+          <marker
+            :id="`arrow-active-${uid}`"
+            viewBox="0 0 10 10"
+            refX="8.5"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto-start-reverse"
+          >
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ae-accent-primary)" />
+          </marker>
+        </defs>
+
+        <!-- Freehand Marker Strokes -->
+        <g v-for="s in board.strokes" :key="s.id" class="stroke-group">
+          <!-- Wide invisible hit target -->
+          <path
+            :d="strokePathD(s.points)"
+            fill="none"
+            stroke="transparent"
+            :stroke-width="Math.max(20, s.width + 14)"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="svg-hit"
+            @pointerdown="onStrokePointerDown(s, $event)"
+            @click.stop
+          />
+          <path
+            v-if="selectedStrokeIds.has(s.id)"
+            :d="strokePathD(s.points)"
+            fill="none"
+            stroke="var(--ae-accent-primary)"
+            :stroke-width="s.width + 5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            opacity="0.35"
+          />
+          <path
+            :d="strokePathD(s.points)"
+            fill="none"
+            :stroke="COLOR_MAP[s.color].stroke"
+            :stroke-width="s.width"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </g>
+
+        <!-- Smooth Cubic-Bezier Connectors -->
+        <g
+          v-for="item in renderedConnectors"
+          :key="item.conn.id"
+          :style="{ color: selectedConnectorIds.has(item.conn.id) ? 'var(--ae-accent-primary)' : item.stroke }"
+        >
+          <path
+            :d="item.d"
+            fill="none"
+            stroke="transparent"
+            stroke-width="20"
+            class="svg-hit"
+            @pointerdown="onConnectorPointerDown(item.conn, $event)"
+            @click.stop
+            @dblclick.stop="focusConnectorEditor(item.conn.id)"
+            @contextmenu="onConnectorContextMenu(item.conn, $event)"
+          />
+          <path
+            :d="item.d"
+            fill="none"
+            :stroke="selectedConnectorIds.has(item.conn.id) ? 'var(--ae-accent-primary)' : item.stroke"
+            :stroke-width="selectedConnectorIds.has(item.conn.id) ? 2.8 : 2"
+            stroke-linecap="round"
+            :marker-end="
+              selectedConnectorIds.has(item.conn.id)
+                ? `url(#arrow-active-${uid})`
+                : `url(#arrow-${uid})`
+            "
+          />
+        </g>
+
+        <!-- Live Connector Creation Preview -->
+        <path
+          v-if="pendingConnectorPreview"
+          :d="pendingConnectorPreview"
+          fill="none"
+          stroke="var(--ae-accent-primary)"
+          stroke-width="2"
+          stroke-dasharray="6 5"
+          stroke-linecap="round"
+          :marker-end="`url(#arrow-active-${uid})`"
+        />
+      </svg>
+
+      <!-- Connector Labels (HTML overlay at Bezier midpoints for crisp editing) -->
+      <div
+        v-for="item in renderedConnectors"
+        :key="`lbl-${item.conn.id}`"
+        v-show="item.conn.label || editingConnectorId === item.conn.id || selectedConnectorIds.has(item.conn.id)"
+        class="connector-label-pill"
+        :class="{
+          'connector-label-pill--selected': selectedConnectorIds.has(item.conn.id),
+          'connector-label-pill--empty': !item.conn.label && editingConnectorId !== item.conn.id,
+        }"
+        :style="{ left: `${item.midX}px`, top: `${item.midY}px` }"
+        @pointerdown.stop
+        @click.stop="onConnectorClick(item.conn, $event)"
+        @dblclick.stop="focusConnectorEditor(item.conn.id)"
+        @contextmenu="onConnectorContextMenu(item.conn, $event)"
+      >
+        <input
+          v-if="editingConnectorId === item.conn.id"
+          :data-edit-conn="item.conn.id"
+          v-model="item.conn.label"
+          type="text"
+          class="connector-label-input"
+          placeholder="Label…"
+          @blur="
+            editingConnectorId = null;
+            emitBoardState();
+          "
+          @keydown.enter.prevent="
+            editingConnectorId = null;
+            emitBoardState();
+          "
+        />
+        <span v-else>{{ item.conn.label || '+ label' }}</span>
+      </div>
+
+      <!-- Layer 3: Stickies, Shapes & Text Nodes -->
+      <div
+        v-for="node in regularNodes"
+        :key="node.id"
+        class="board-node"
+        :class="[
+          `board-node--${node.type}`,
+          node.shape ? `board-shape--${node.shape}` : '',
+          {
+            'board-node--selected': selectedNodeIds.has(node.id),
+            'board-node--connect-src': pendingConnectorFromId === node.id,
+            'board-node--connect-target':
+              activeTool === 'connector' && pendingConnectorFromId && pendingConnectorFromId !== node.id,
+          },
+        ]"
+        :style="{
+          left: `${node.x}px`,
+          top: `${node.y}px`,
+          width: `${node.w}px`,
+          height: `${node.h}px`,
+        }"
+        @pointerdown="onNodePointerDown(node, $event)"
+        @dblclick.stop="focusNodeEditor(node.id)"
+        @contextmenu="onNodeContextMenu(node, $event)"
+      >
+        <!-- Sticky Note -->
+        <div
+          v-if="node.type === 'sticky'"
+          class="sticky-card"
+          :style="{
+            background: COLOR_MAP[node.color].stickyBg,
+            borderColor: COLOR_MAP[node.color].stickyBorder,
+            color: COLOR_MAP[node.color].stickyText,
+          }"
+        >
+          <div class="sticky-card__bar" :style="{ background: COLOR_MAP[node.color].stickyBorder }" />
+          <textarea
+            v-if="editingNodeId === node.id"
+            :data-edit-node="node.id"
+            v-model="node.text"
+            class="node-textarea sticky-textarea"
+            placeholder="Write a note…"
+            @pointerdown.stop
+            @blur="
+              editingNodeId = null;
+              emitBoardState();
+            "
+          />
+          <div v-else class="sticky-text" :class="{ 'node-placeholder': !node.text.trim() }">
+            {{ node.text || 'Click to type…' }}
+          </div>
+        </div>
+
+        <!-- Shape Node (rect, pill, diamond, circle) -->
+        <div v-else-if="node.type === 'shape'" class="shape-shell">
+          <svg class="shape-svg" :viewBox="`0 0 ${node.w} ${node.h}`" preserveAspectRatio="none" aria-hidden="true">
+            <polygon
+              v-if="node.shape === 'diamond'"
+              :points="`${node.w / 2},2 ${node.w - 2},${node.h / 2} ${node.w / 2},${node.h - 2} 2,${node.h / 2}`"
+              :fill="COLOR_MAP[node.color].shapeBg"
+              :stroke="COLOR_MAP[node.color].shapeBorder"
+              stroke-width="2"
+              stroke-linejoin="round"
+            />
+            <ellipse
+              v-else-if="node.shape === 'circle'"
+              :cx="node.w / 2"
+              :cy="node.h / 2"
+              :rx="Math.max(2, node.w / 2 - 2)"
+              :ry="Math.max(2, node.h / 2 - 2)"
+              :fill="COLOR_MAP[node.color].shapeBg"
+              :stroke="COLOR_MAP[node.color].shapeBorder"
+              stroke-width="2"
+            />
+            <rect
+              v-else
+              x="2"
+              y="2"
+              :width="Math.max(4, node.w - 4)"
+              :height="Math.max(4, node.h - 4)"
+              :rx="node.shape === 'pill' ? Math.min(node.w, node.h) / 2 : 12"
+              :fill="COLOR_MAP[node.color].shapeBg"
+              :stroke="COLOR_MAP[node.color].shapeBorder"
+              stroke-width="2"
+            />
+          </svg>
+          <div class="shape-content">
+            <textarea
+              v-if="editingNodeId === node.id"
+              :data-edit-node="node.id"
+              v-model="node.text"
+              class="node-textarea shape-textarea"
+              placeholder="Label…"
+              @pointerdown.stop
+              @blur="
+                editingNodeId = null;
+                emitBoardState();
+              "
+            />
+            <div v-else class="shape-label">{{ node.text || 'Label' }}</div>
+          </div>
+        </div>
+
+        <!-- Clean Canvas Text Node -->
+        <div v-else-if="node.type === 'text'" class="text-node-shell">
+          <textarea
+            v-if="editingNodeId === node.id"
+            :data-edit-node="node.id"
+            v-model="node.text"
+            class="node-textarea text-node-textarea"
+            placeholder="Heading or note…"
+            @pointerdown.stop
+            @blur="
+              editingNodeId = null;
+              emitBoardState();
+            "
+          />
+          <div v-else class="text-node-display" :class="{ 'node-placeholder': !node.text.trim() }">
+            {{ node.text || 'Text' }}
+          </div>
+        </div>
+
+        <!-- Selection Resize Handles -->
+        <template v-if="selectedNodeIds.size === 1 && selectedNodeIds.has(node.id) && activeTool === 'select'">
+          <span
+            v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
+            :key="h"
+            class="resize-handle"
+            :class="`resize-handle--${h}`"
+            @pointerdown="onResizePointerDown(node, h, $event)"
+          />
+        </template>
+      </div>
+
+      <!-- Marquee Selection Box -->
+      <div
+        v-if="interaction.marquee"
+        class="marquee-box"
+        :style="{
+          left: `${interaction.marquee.x}px`,
+          top: `${interaction.marquee.y}px`,
+          width: `${interaction.marquee.w}px`,
+          height: `${interaction.marquee.h}px`,
+        }"
+      />
+    </div>
+
+    <!-- Subtle Empty Canvas Guide -->
+    <div v-if="isBoardEmpty" class="board-empty-hint">
+      <div class="board-empty-hint__title">Infinite Scratchpad Canvas</div>
+      <div class="board-empty-hint__sub">
+        Double-click anywhere to drop a sticky note, or pick a tool below ·
+        <span class="mono">S</span> Sticky · <span class="mono">R</span> Shape ·
+        <span class="mono">C</span> Connect · <span class="mono">P</span> Marker ·
+        <span class="mono">F</span> Section
+      </div>
+    </div>
+
+    <!-- Connector Mode Helper Banner -->
+    <Transition name="ae-modal">
+      <div v-if="activeTool === 'connector'" class="connector-hint-pill">
+        <span class="ae-beacon" style="background: var(--ae-accent-primary); width: 7px; height: 7px" />
+        <span>
+          {{
+            pendingConnectorFromId
+              ? 'Click a target node to complete the arrow (Esc to cancel)'
+              : 'Click a source node to start drawing a connector'
+          }}
+        </span>
+      </div>
+    </Transition>
+
+    <!-- Floating Selection-to-Session SDD Action Bar -->
+    <Transition name="ae-modal">
+      <div
+        v-if="totalSelectedCount > 0"
+        class="board-selection-bar"
+        @pointerdown.stop
+        @dblclick.stop
+      >
+        <span class="sel-count mono">{{ totalSelectedCount }} selected</span>
+
+        <!-- Inline Quick Recolor Swatches -->
+        <div v-if="selectedNodeIds.size > 0 || selectedStrokeIds.size > 0" class="sel-swatches">
+          <button
+            v-for="sw in COLOR_SWATCHES"
+            :key="sw.id"
+            type="button"
+            class="swatch-dot"
+            :title="`Color: ${sw.label}`"
+            :style="{ background: sw.dot }"
+            @click="applyColor(sw.id)"
+          />
+        </div>
+
+        <span class="sel-divider" />
+
+        <button
+          v-if="selectedNodeIds.size > 0"
+          type="button"
+          class="dock-mini-action"
+          title="Duplicate (⌘D)"
+          @click="duplicateSelected"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+            <rect x="5" y="5" width="8.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+            <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.35" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="dock-mini-action dock-mini-action--danger"
+          title="Delete (Backspace)"
+          @click="deleteSelected"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+            <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .9h2.8a1 1 0 0 0 1-.9L11 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <span class="sel-divider" />
+
+        <!-- Quick-Note & Quick-Send Buttons -->
+        <button
+          type="button"
+          class="sel-secondary-btn"
+          title="Add an extra note & send to default session (Space)"
+          @click="handleDispatchSelection(undefined, 'quick-note')"
+        >
+          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+            <path
+              d="M3 11.2 10.6 3.6a1.4 1.4 0 0 1 2 2L5 13.2 2.5 13.7l.5-2.5Z"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>Note</span>
+          <span class="sel-kbd sel-kbd--subtle mono">Space</span>
+        </button>
+
+        <button
+          type="button"
+          class="sel-secondary-btn"
+          title="Immediately send selection to default session (⌃Space)"
+          @click="handleDispatchSelection(undefined, 'quick-send')"
+        >
+          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+            <path
+              d="M2.5 8h10.5m0 0L9.2 4.2M13 8l-3.8 3.8"
+              stroke="currentColor"
+              stroke-width="1.45"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>Send</span>
+          <span class="sel-kbd sel-kbd--subtle mono">⌃Space</span>
+        </button>
+
+        <!-- Primary SDD Dispatch Button -->
+        <button
+          type="button"
+          class="sel-primary-btn"
+          title="Open session dispatch modal (⌘↵)"
+          @click="handleDispatchSelection(undefined, 'modal')"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <path
+              d="M8 1.5l1.5 4.2 4.2 1.5-4.2 1.5L8 13l-1.5-4.3-4.2-1.5 4.2-1.5L8 1.5Z"
+              fill="currentColor"
+            />
+          </svg>
+          <span>Work on selection</span>
+          <span class="sel-kbd mono">⌘↵</span>
+        </button>
+
+        <span class="sel-divider" />
+
+        <!-- Quick Provider Buttons -->
+        <div class="sel-quick-providers">
+          <button
+            v-for="rt in RUNTIME_CHOICES"
+            :key="rt.id"
+            type="button"
+            class="sel-provider-btn"
+            :title="`Send selection to ${rt.label}`"
+            @click="handleDispatchSelection(rt.id, 'modal')"
+          >
+            <AeProviderLogo :provider="rt.provider" :name="rt.label" size="sm" :framed="false" />
+          </button>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Top-Right Zoom & Fit-to-View Controls -->
+    <div class="board-zoom-pill" @pointerdown.stop @dblclick.stop>
+      <button type="button" class="zoom-btn" title="Zoom out" aria-label="Zoom out" @click="zoomBy(1 / 1.2)">
+        −
+      </button>
+      <button type="button" class="zoom-readout mono" title="Reset zoom to 100%" @click="resetZoom">
+        {{ zoomPercent }}%
+      </button>
+      <button type="button" class="zoom-btn" title="Zoom in" aria-label="Zoom in" @click="zoomBy(1.2)">
+        +
+      </button>
+      <span class="zoom-sep" />
+      <button type="button" class="zoom-fit-btn" title="Fit board to view (0)" @click="fitToView">
+        Fit
+      </button>
+    </div>
+
+    <!-- Bottom Contextual Sub-Bar (Swatches, Shape Variants, Marker Width) -->
+    <Transition name="ae-modal">
+      <div v-if="showColorSubbar" class="board-subbar" @pointerdown.stop @dblclick.stop>
+        <!-- Shape Picker when Shape tool active -->
+        <template v-if="activeTool === 'shape'">
+          <div class="subbar-group">
+            <button
+              v-for="sv in SHAPE_VARIANTS"
+              :key="sv.id"
+              type="button"
+              class="subbar-shape-btn"
+              :class="{ 'subbar-shape-btn--active': activeShapeVariant === sv.id }"
+              :title="sv.label"
+              @click="activeShapeVariant = sv.id"
+            >
+              <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
+                <rect
+                  v-if="sv.id === 'rect'"
+                  x="2.5"
+                  y="4"
+                  width="13"
+                  height="10"
+                  rx="2.2"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                />
+                <rect
+                  v-else-if="sv.id === 'pill'"
+                  x="2"
+                  y="5"
+                  width="14"
+                  height="8"
+                  rx="4"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                />
+                <polygon
+                  v-else-if="sv.id === 'diamond'"
+                  points="9,2 16,9 9,16 2,9"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linejoin="round"
+                />
+                <circle
+                  v-else
+                  cx="9"
+                  cy="9"
+                  r="6"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                />
+              </svg>
+            </button>
+          </div>
+          <span class="sel-divider" />
+        </template>
+
+        <!-- Pen Width Picker when Marker tool active -->
+        <template v-if="activeTool === 'pen'">
+          <div class="subbar-group">
+            <button
+              v-for="pw in PEN_WIDTHS"
+              :key="pw.size"
+              type="button"
+              class="subbar-shape-btn"
+              :class="{ 'subbar-shape-btn--active': activePenWidth === pw.size }"
+              :title="`${pw.label} stroke`"
+              @click="activePenWidth = pw.size"
+            >
+              <span
+                class="pen-width-dot"
+                :style="{
+                  width: `${Math.min(11, pw.size + 2.5)}px`,
+                  height: `${Math.min(11, pw.size + 2.5)}px`,
+                  background: COLOR_MAP[activeColor].dot,
+                }"
+              />
+            </button>
+          </div>
+          <span class="sel-divider" />
+        </template>
+
+        <!-- 6 FigJam Color Swatches -->
+        <div class="subbar-group">
+          <button
+            v-for="sw in COLOR_SWATCHES"
+            :key="sw.id"
+            type="button"
+            class="swatch-dot swatch-dot--lg"
+            :class="{ 'swatch-dot--active': activeColor === sw.id }"
+            :title="sw.label"
+            :style="{ background: sw.dot }"
+            @click="applyColor(sw.id)"
+          />
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Floating Bottom FigJam-Style Glassmorphic Tool Dock -->
+    <div class="board-dock" role="toolbar" aria-label="Canvas tools" @pointerdown.stop @dblclick.stop>
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'select' }"
+        title="Select / Move (V)"
+        @click="activeTool = 'select'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <path d="M4 2.8l10.2 6.3-4.6 1.2-2.2 4.4L4 2.8Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+        </svg>
+        <span class="dock-kbd mono">V</span>
+      </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'hand' }"
+        title="Hand / Pan (H or Space+drag)"
+        @click="activeTool = 'hand'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <path
+            d="M6.8 9.2V4.4a1 1 0 1 1 2 0v3.6m0-4.4a1 1 0 1 1 2 0v4.4m0-3.4a1 1 0 1 1 2 0v4.2m0-2.5a1 1 0 1 1 2 0v4.6a4.2 4.2 0 0 1-4.2 4.2h-.9a4.2 4.2 0 0 1-3.5-1.9L4 10.6a1 1 0 0 1 1.6-1.2l1.2 1.1"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span class="dock-kbd mono">H</span>
+      </button>
+
+      <span class="dock-sep" />
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'sticky' }"
+        title="Sticky Note (S)"
+        @click="activeTool = 'sticky'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <path
+            d="M3.5 3.5h11v7.8L11.3 14.5H3.5v-11Z"
+            :fill="activeTool === 'sticky' ? COLOR_MAP[activeColor].dot : 'none'"
+            :fill-opacity="activeTool === 'sticky' ? 0.25 : 0"
+            stroke="currentColor"
+            stroke-width="1.45"
+            stroke-linejoin="round"
+          />
+          <path d="M11 14.5v-3.5h3.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+        </svg>
+        <span class="dock-kbd mono">S</span>
+      </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'shape' }"
+        title="Shape (R)"
+        @click="activeTool = 'shape'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <rect x="3" y="4" width="12" height="10" rx="2.5" stroke="currentColor" stroke-width="1.45" />
+        </svg>
+        <span class="dock-kbd mono">R</span>
+      </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'text' }"
+        title="Text (T)"
+        @click="activeTool = 'text'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <path d="M4 4.5h10M9 4.5v9.5M6.8 14h4.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" />
+        </svg>
+        <span class="dock-kbd mono">T</span>
+      </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'connector' }"
+        title="Connector Arrow (C)"
+        @click="
+          activeTool = 'connector';
+          pendingConnectorFromId = null;
+        "
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <path
+            d="M3.5 13.5c3.5 0 4.5-9 8.5-9h2.2m0 0L11.8 2.4m2.4 2.1-2.4 2.2"
+            stroke="currentColor"
+            stroke-width="1.45"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <circle cx="3.5" cy="13.5" r="1.5" fill="currentColor" />
+        </svg>
+        <span class="dock-kbd mono">C</span>
+      </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'pen' }"
+        title="Freehand Marker (P)"
+        @click="activeTool = 'pen'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <path
+            d="M12.6 3.2l2.2 2.2-7.8 7.8-3 .8.8-3 7.8-7.8Z"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span class="dock-kbd mono">P</span>
+      </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'section' }"
+        title="Section Frame (F)"
+        @click="activeTool = 'section'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <rect x="2.8" y="4.5" width="12.4" height="10.2" rx="2" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.5 2" />
+          <rect x="2.8" y="2.8" width="5.5" height="2.6" rx="1" fill="currentColor" />
+        </svg>
+        <span class="dock-kbd mono">F</span>
+      </button>
+    </div>
+
+    <!-- FigJam-Style Context-Sensitive Right-Click Menu -->
+    <Transition name="ctx-menu">
+      <div
+        v-if="contextMenu.open"
+        ref="contextMenuRef"
+        class="board-context-menu"
+        role="menu"
+        :aria-label="
+          contextMenu.target === 'node'
+            ? 'Node actions'
+            : contextMenu.target === 'connector'
+              ? 'Connector actions'
+              : 'Canvas actions'
+        "
+        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+        @pointerdown.stop
+        @dblclick.stop
+        @contextmenu.prevent.stop
+      >
+        <!-- NODE CONTEXT MENU -->
+        <template v-if="contextMenu.target === 'node'">
+          <div v-if="selectedNodeIds.size > 1" class="ctx-header mono">
+            {{ selectedNodeIds.size }} items selected
+          </div>
+
+          <button
+            v-if="selectedNodeIds.size === 1 && contextMenu.nodeId"
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="onCtxEditNode"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 11.2 10.6 3.6a1.4 1.4 0 0 1 2 2L5 13.2 2.5 13.7l.5-2.5Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Edit text</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item ctx-item--accent"
+            @click="runCtxAction(() => handleDispatchSelection(undefined, 'modal'))"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M8 1.5l1.5 4.2 4.2 1.5-4.2 1.5L8 13l-1.5-4.3-4.2-1.5 4.2-1.5L8 1.5Z"
+                fill="currentColor"
+              />
+            </svg>
+            <span class="ctx-label">Send to agent…</span>
+            <span class="ctx-kbd mono">⌘↵</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <div class="ctx-color-row" role="group" aria-label="Quick color">
+            <span class="ctx-color-label">Color</span>
+            <div class="ctx-swatches">
+              <button
+                v-for="sw in COLOR_SWATCHES"
+                :key="sw.id"
+                type="button"
+                class="swatch-dot"
+                :class="{ 'swatch-dot--active': activeContextNodeColor === sw.id }"
+                :title="sw.label"
+                :aria-label="`Color: ${sw.label}`"
+                :style="{ background: sw.dot }"
+                @click="runCtxAction(() => applyColor(sw.id))"
+              />
+            </div>
+          </div>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(duplicateSelected)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="5" y="5" width="8.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+              <path
+                d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"
+                stroke="currentColor"
+                stroke-width="1.35"
+              />
+            </svg>
+            <span class="ctx-label">Duplicate</span>
+            <span class="ctx-kbd mono">⌘D</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(copySelected)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="5.5" y="4.5" width="7.5" height="9" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+              <path
+                d="M10.5 4.5V3.5A1.5 1.5 0 0 0 9 2H4.5A1.5 1.5 0 0 0 3 3.5V10a1.5 1.5 0 0 0 1.5 1.5h1"
+                stroke="currentColor"
+                stroke-width="1.35"
+              />
+            </svg>
+            <span class="ctx-label">Copy</span>
+            <span class="ctx-kbd mono">⌘C</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            :disabled="!hasClipboard"
+            @click="runCtxAction(() => pasteClipboard())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6 2.5h4a1 1 0 0 1 1 1v1H5v-1a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M5 3.5H4A1.5 1.5 0 0 0 2.5 5v7.5A1.5 1.5 0 0 0 4 14h8a1.5 1.5 0 0 0 1.5-1.5V5A1.5 1.5 0 0 0 12 3.5h-1"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span class="ctx-label">Paste</span>
+            <span class="ctx-kbd mono">⌘V</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(bringSelectedToFront)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.5" y="2.5" width="7" height="7" rx="1.4" stroke="currentColor" stroke-width="1.35" />
+              <path
+                d="M9.5 6.5h2.5A1.5 1.5 0 0 1 13.5 8v4a1.5 1.5 0 0 1-1.5 1.5H8A1.5 1.5 0 0 1 6.5 12V9.5"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-dasharray="2 1.5"
+              />
+            </svg>
+            <span class="ctx-label">Bring to front</span>
+            <span class="ctx-kbd mono">]</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(sendSelectedToBack)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="6.5" y="6.5" width="7" height="7" rx="1.4" stroke="currentColor" stroke-width="1.35" />
+              <path
+                d="M6.5 9.5H4A1.5 1.5 0 0 1 2.5 8V4A1.5 1.5 0 0 1 4 2.5h4A1.5 1.5 0 0 1 9.5 4v2.5"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-dasharray="2 1.5"
+              />
+            </svg>
+            <span class="ctx-label">Send to back</span>
+            <span class="ctx-kbd mono">[</span>
+          </button>
+
+          <template v-if="contextMenu.nodeId">
+            <div class="ctx-sep" role="separator" />
+
+            <button
+              type="button"
+              role="menuitem"
+              class="ctx-item"
+              @click="onCtxStartConnector"
+            >
+              <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M3 12c3.2 0 4-8 7.6-8h2m0 0-2.1-1.9M12.6 4l-2.1 2"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <circle cx="3" cy="12" r="1.4" fill="currentColor" />
+              </svg>
+              <span class="ctx-label">Start connector from here</span>
+            </button>
+          </template>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item ctx-item--danger"
+            @click="runCtxAction(deleteSelected)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .9h2.8a1 1 0 0 0 1-.9L11 4.5"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Delete</span>
+            <span class="ctx-kbd mono">⌫</span>
+          </button>
+        </template>
+
+        <!-- CONNECTOR CONTEXT MENU -->
+        <template v-else-if="contextMenu.target === 'connector'">
+          <button
+            v-if="contextMenu.connectorId"
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="onCtxEditConnector"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 11.2 10.6 3.6a1.4 1.4 0 0 1 2 2L5 13.2 2.5 13.7l.5-2.5Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Edit label</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(reverseSelectedConnectors)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 5.5h10m0 0L10.5 3M13 5.5 10.5 8M13 10.5H3m0 0L5.5 8M3 10.5 5.5 13"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Reverse direction</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item ctx-item--accent"
+            @click="runCtxAction(() => handleDispatchSelection(undefined, 'modal'))"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M8 1.5l1.5 4.2 4.2 1.5-4.2 1.5L8 13l-1.5-4.3-4.2-1.5 4.2-1.5L8 1.5Z"
+                fill="currentColor"
+              />
+            </svg>
+            <span class="ctx-label">Send flow to agent…</span>
+            <span class="ctx-kbd mono">⌘↵</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item ctx-item--danger"
+            @click="runCtxAction(deleteSelected)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .9h2.8a1 1 0 0 0 1-.9L11 4.5"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Delete connector</span>
+            <span class="ctx-kbd mono">⌫</span>
+          </button>
+        </template>
+
+        <!-- BLANK CANVAS CONTEXT MENU -->
+        <template v-else>
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="onCtxAddNode('sticky')"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M3 3h10v7l-3 3H3V3Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+              <path d="M9.8 13v-3.2H13" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+            <span class="ctx-label">Add sticky note here</span>
+            <span class="ctx-kbd mono">S</span>
+          </button>
+
+          <div class="ctx-item-split">
+            <button
+              type="button"
+              role="menuitem"
+              class="ctx-item ctx-item--split-main"
+              @click="onCtxAddNode('shape', 'rect')"
+            >
+              <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="2.5" y="3.5" width="11" height="9" rx="2.2" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+              <span class="ctx-label">Add shape here</span>
+            </button>
+            <div class="ctx-shape-pills" role="group" aria-label="Shape variants">
+              <button
+                v-for="sv in SHAPE_VARIANTS"
+                :key="sv.id"
+                type="button"
+                class="ctx-shape-pill"
+                :title="`Add ${sv.label.toLowerCase()} here`"
+                :aria-label="`Add ${sv.label.toLowerCase()} here`"
+                @click.stop="onCtxAddNode('shape', sv.id)"
+              >
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <rect
+                    v-if="sv.id === 'rect'"
+                    x="2.2"
+                    y="3.8"
+                    width="11.6"
+                    height="8.4"
+                    rx="1.8"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  />
+                  <rect
+                    v-else-if="sv.id === 'pill'"
+                    x="1.8"
+                    y="4.5"
+                    width="12.4"
+                    height="7"
+                    rx="3.5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  />
+                  <polygon
+                    v-else-if="sv.id === 'diamond'"
+                    points="8,1.8 14.2,8 8,14.2 1.8,8"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linejoin="round"
+                  />
+                  <circle
+                    v-else
+                    cx="8"
+                    cy="8"
+                    r="5.4"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="onCtxAddNode('text')"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3.5 4h9M8 4v8.5M6 12.5h4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+            </svg>
+            <span class="ctx-label">Add text here</span>
+            <span class="ctx-kbd mono">T</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="onCtxAddNode('section')"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect
+                x="2.5"
+                y="4"
+                width="11"
+                height="9"
+                rx="1.8"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-dasharray="2.4 1.8"
+              />
+              <rect x="2.5" y="2.4" width="5" height="2.4" rx="0.9" fill="currentColor" />
+            </svg>
+            <span class="ctx-label">Add section here</span>
+            <span class="ctx-kbd mono">F</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            :disabled="!hasClipboard"
+            @click="onCtxPasteHere"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6 2.5h4a1 1 0 0 1 1 1v1H5v-1a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M5 3.5H4A1.5 1.5 0 0 0 2.5 5v7.5A1.5 1.5 0 0 0 4 14h8a1.5 1.5 0 0 0 1.5-1.5V5A1.5 1.5 0 0 0 12 3.5h-1"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span class="ctx-label">Paste here</span>
+            <span class="ctx-kbd mono">⌘V</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(selectAll)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4.5 2.5h-1a1 1 0 0 0-1 1v1m9-2h1a1 1 0 0 1 1 1v1m0 7v1a1 1 0 0 1-1 1h-1m-7 0h-1a1 1 0 0 1-1-1v-1M7 2.5h2M7 13.5h2M2.5 7v2M13.5 7v2"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span class="ctx-label">Select all</span>
+            <span class="ctx-kbd mono">⌘A</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(fitToView)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M2.5 5.5v-2a1 1 0 0 1 1-1h2m5 0h2a1 1 0 0 1 1 1v2m0 5v2a1 1 0 0 1-1 1h-2m-5 0h-2a1 1 0 0 1-1-1v-2"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Fit to view</span>
+            <span class="ctx-kbd mono">0</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(resetZoom)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.2" cy="7.2" r="4.4" stroke="currentColor" stroke-width="1.35" />
+              <path d="m10.6 10.6 2.8 2.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+            </svg>
+            <span class="ctx-label">Reset zoom (100%)</span>
+          </button>
+        </template>
+      </div>
+    </Transition>
+  </div>
+</template>
+
+<style scoped>
+.board-stage {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  background-color: var(--ae-bg-canvas);
+  background-image: radial-gradient(circle, var(--ae-border-strong) 1.15px, transparent 1.15px);
+}
+
+.cursor-default { cursor: default; }
+.cursor-grab { cursor: grab; }
+.cursor-grabbing { cursor: grabbing; }
+.cursor-crosshair { cursor: crosshair; }
+.cursor-text { cursor: text; }
+.cursor-copy { cursor: copy; }
+
+.board-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+
+.board-svg-layer {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.svg-hit {
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+/* Section Frame */
+.board-section {
+  position: absolute;
+  border-radius: 16px;
+  border: 1.5px dashed;
+  z-index: 1;
+  transition: box-shadow 120ms ease;
+}
+
+.section-pill {
+  position: absolute;
+  top: -13px;
+  left: 14px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  color: #0b0f17;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.section-pill-input {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+  min-width: 72px;
+  width: 140px;
+}
+
+/* Regular Nodes */
+.board-node {
+  position: absolute;
+  z-index: 8;
+}
+
+.board-node--selected {
+  outline: 2px solid var(--ae-accent-primary);
+  outline-offset: 2px;
+  border-radius: 12px;
+}
+
+.board-section.board-node--selected {
+  border-radius: 16px;
+}
+
+.board-node--connect-src {
+  outline: 2px dashed var(--ae-accent-primary);
+  outline-offset: 4px;
+  border-radius: 12px;
+}
+
+.board-node--connect-target:hover {
+  outline: 2px solid var(--ae-emerald-fg);
+  outline-offset: 4px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+/* Sticky Note */
+.sticky-card {
+  width: 100%;
+  height: 100%;
+  border-radius: 12px;
+  border: 1px solid;
+  box-shadow:
+    0 12px 26px -10px rgba(0, 0, 0, 0.42),
+    0 2px 5px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: box-shadow 140ms ease;
+}
+
+.sticky-card__bar {
+  height: 5px;
+  width: 100%;
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.sticky-text,
+.sticky-textarea {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  padding: 12px 14px;
+  font-family: var(--ae-font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+}
+
+/* Shapes */
+.shape-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.shape-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.22));
+}
+
+.shape-content {
+  position: relative;
+  z-index: 2;
+  width: 78%;
+  max-height: 80%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.shape-label,
+.shape-textarea {
+  width: 100%;
+  color: var(--ae-text-primary);
+  font-family: var(--ae-font-sans);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Clean Canvas Text */
+.text-node-shell {
+  width: 100%;
+  height: 100%;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.board-node--text:hover .text-node-shell {
+  border-color: var(--ae-border-subtle);
+  background: var(--ae-bg-hover);
+}
+
+.text-node-display,
+.text-node-textarea {
+  width: 100%;
+  height: 100%;
+  color: var(--ae-text-primary);
+  font-family: var(--ae-font-sans);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.3;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.node-textarea {
+  border: none;
+  background: transparent;
+  color: inherit;
+  resize: none;
+  outline: none;
+  user-select: text;
+}
+
+.node-placeholder {
+  opacity: 0.45;
+}
+
+/* Connector Midpoint Label Pill */
+.connector-label-pill {
+  position: absolute;
+  z-index: 9;
+  transform: translate(-50%, -50%);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  color: var(--ae-text-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
+}
+
+.connector-label-pill--selected {
+  border-color: var(--ae-accent-primary);
+}
+
+.connector-label-pill--empty {
+  color: var(--ae-text-muted);
+  border-style: dashed;
+}
+
+.connector-label-input {
+  border: none;
+  background: transparent;
+  color: var(--ae-text-primary);
+  font: inherit;
+  outline: none;
+  width: 96px;
+  text-align: center;
+}
+
+/* Corner Resize Handles */
+.resize-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: #ffffff;
+  border: 2px solid var(--ae-accent-primary);
+  z-index: 15;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.resize-handle--nw { top: -6px; left: -6px; cursor: nwse-resize; }
+.resize-handle--ne { top: -6px; right: -6px; cursor: nesw-resize; }
+.resize-handle--sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
+.resize-handle--se { bottom: -6px; right: -6px; cursor: nwse-resize; }
+
+/* Marquee Box */
+.marquee-box {
+  position: absolute;
+  z-index: 20;
+  border: 1.5px solid var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+/* Empty State */
+.board-empty-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+  text-align: center;
+  padding: 24px;
+}
+
+.board-empty-hint__title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ae-text-secondary);
+}
+
+.board-empty-hint__sub {
+  font-size: 12.5px;
+  color: var(--ae-text-muted);
+  max-width: 520px;
+  line-height: 1.55;
+}
+
+.connector-hint-pill {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border: 1px solid var(--ae-accent-border);
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--ae-shadow-popover);
+  pointer-events: none;
+}
+
+/* Floating Selection-to-Session Action Bar */
+.board-selection-bar {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 12px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--ae-accent-border);
+  box-shadow: var(--ae-shadow-popover), 0 0 24px -6px rgba(46, 139, 255, 0.35);
+  max-width: calc(100% - 24px);
+}
+
+.sel-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+}
+
+.sel-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+
+.swatch-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 110ms var(--ae-ease-spring), box-shadow 110ms ease;
+}
+
+.swatch-dot:hover {
+  transform: scale(1.18);
+}
+
+.swatch-dot--lg {
+  width: 18px;
+  height: 18px;
+}
+
+.swatch-dot--active {
+  box-shadow: 0 0 0 2px var(--ae-bg-surface), 0 0 0 4px var(--ae-accent-primary);
+  transform: scale(1.08);
+}
+
+.dock-mini-action {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.dock-mini-action:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.dock-mini-action--danger:hover {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.sel-secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--ae-border-default);
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--ae-duration-fast) ease,
+    border-color var(--ae-duration-fast) ease;
+}
+
+.sel-secondary-btn:hover {
+  background: var(--ae-bg-hover);
+  border-color: var(--ae-border-strong);
+}
+
+.sel-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-accent-primary);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sel-primary-btn:hover {
+  background: var(--ae-accent-primary-hover);
+}
+
+.sel-kbd {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.sel-kbd--subtle {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-muted);
+}
+
+.sel-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--ae-border-default);
+  flex-shrink: 0;
+}
+
+.sel-quick-providers {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sel-provider-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 99px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform var(--ae-duration-instant) var(--ae-ease-spring);
+}
+
+.sel-provider-btn:hover {
+  background: var(--ae-bg-hover);
+  transform: scale(1.1);
+}
+
+/* Top-Right Zoom Pill */
+.board-zoom-pill {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-card);
+}
+
+.zoom-btn,
+.zoom-readout,
+.zoom-fit-btn {
+  border: none;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  height: 26px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.zoom-btn {
+  width: 26px;
+  font-size: 14px;
+}
+
+.zoom-readout {
+  min-width: 44px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+
+.zoom-fit-btn {
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.zoom-btn:hover,
+.zoom-readout:hover,
+.zoom-fit-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.zoom-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--ae-border-default);
+  margin: 0 2px;
+}
+
+/* Bottom Sub-bar (Swatches / Shape / Stroke Width) */
+.board-subbar {
+  position: absolute;
+  bottom: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 31;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
+  padding: 6px 12px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+}
+
+.subbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subbar-shape-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.subbar-shape-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.subbar-shape-btn--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.pen-width-dot {
+  border-radius: 999px;
+  display: inline-block;
+}
+
+/* Bottom FigJam-Style Glassmorphic Tool Dock */
+.board-dock {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
+  padding: 6px 8px;
+  border-radius: 18px;
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+}
+
+.dock-tool {
+  position: relative;
+  width: 40px;
+  height: 38px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color var(--ae-duration-fast) ease,
+    color var(--ae-duration-fast) ease,
+    transform var(--ae-duration-instant) var(--ae-ease-spring);
+}
+
+.dock-tool:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+  transform: translateY(-1px);
+}
+
+.dock-tool--active {
+  background: var(--ae-accent-primary);
+  color: #ffffff;
+  box-shadow: var(--ae-accent-glow);
+}
+
+.dock-tool--active:hover {
+  background: var(--ae-accent-primary-hover);
+  color: #ffffff;
+}
+
+.dock-kbd {
+  position: absolute;
+  right: 4px;
+  bottom: 2px;
+  font-size: 8.5px;
+  font-weight: 700;
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.dock-sep {
+  width: 1px;
+  height: 22px;
+  background: var(--ae-border-default);
+  margin: 0 3px;
+}
+
+/* FigJam-Style Glassmorphic Context Menu */
+.board-context-menu {
+  position: absolute;
+  z-index: 60;
+  min-width: 228px;
+  max-width: 274px;
+  max-height: calc(100% - 20px);
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 14px;
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(20px) saturate(185%);
+  -webkit-backdrop-filter: blur(20px) saturate(185%);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: var(--ae-text-primary);
+  transform-origin: top left;
+}
+
+.ctx-header {
+  padding: 4px 9px 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ae-text-muted);
+}
+
+.ctx-item {
+  width: 100%;
+  height: 31px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ae-text-primary);
+  font-family: var(--ae-font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background-color var(--ae-duration-fast) ease,
+    color var(--ae-duration-fast) ease;
+}
+
+.ctx-item:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+}
+
+.ctx-item:focus-visible {
+  outline: 1.5px solid var(--ae-accent-primary);
+  outline-offset: -1.5px;
+}
+
+.ctx-item:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.ctx-item--accent {
+  color: var(--ae-accent-primary);
+  font-weight: 600;
+}
+
+.ctx-item--accent:hover:not(:disabled) {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.ctx-item--accent .ctx-kbd {
+  color: var(--ae-accent-primary);
+  opacity: 0.82;
+}
+
+.ctx-item--danger {
+  color: var(--ae-rose-fg);
+}
+
+.ctx-item--danger:hover:not(:disabled) {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.ctx-item--danger .ctx-kbd {
+  color: var(--ae-rose-fg);
+  opacity: 0.78;
+}
+
+.ctx-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.88;
+}
+
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-kbd {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ae-text-muted);
+  margin-left: 10px;
+  flex-shrink: 0;
+}
+
+.ctx-sep {
+  height: 1px;
+  background: var(--ae-border-subtle);
+  margin: 4px 6px;
+}
+
+.ctx-color-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 9px;
+}
+
+.ctx-color-label {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--ae-text-secondary);
+}
+
+.ctx-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctx-item-split {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+}
+
+.ctx-item--split-main {
+  flex: 1;
+  min-width: 0;
+  padding-right: 4px;
+}
+
+.ctx-shape-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+}
+
+.ctx-shape-pill {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background-color var(--ae-duration-fast) ease,
+    color var(--ae-duration-fast) ease;
+}
+
+.ctx-shape-pill:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.ctx-menu-enter-active,
+.ctx-menu-leave-active {
+  transition:
+    opacity 110ms ease,
+    transform 120ms var(--ae-ease-spring);
+}
+
+.ctx-menu-enter-from,
+.ctx-menu-leave-to {
+  opacity: 0;
+  transform: scale(0.96);
+}
+</style>

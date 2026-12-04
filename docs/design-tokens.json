@@ -1,0 +1,539 @@
+{
+  "$schema": "https://tr.designtokens.org/format/",
+  "$metadata": {
+    "name": "auto-entity Design Tokens",
+    "version": "1.0.0",
+    "ecosystem": "auto-entity-dashboards (Tauri v2 Desktop, Tauri v2 Android, Internal Web)",
+    "protocolVersion": "ae-protocol v0.1",
+    "description": "W3C Design Tokens manifest supporting Telemetry Dark (default) and Commuter Daylight (high-contrast light) themes, mapped 1:1 to ae-protocol Rust enums and NYC Subway offline sync states."
+  },
+  "color": {
+    "primitive": {
+      "slate": {
+        "50": { "$value": "#F8FAFC", "$type": "color" },
+        "100": { "$value": "#F1F5F9", "$type": "color" },
+        "200": { "$value": "#E2E8F0", "$type": "color" },
+        "300": { "$value": "#CBD5E1", "$type": "color" },
+        "400": { "$value": "#94A3B8", "$type": "color" },
+        "500": { "$value": "#64748B", "$type": "color" },
+        "600": { "$value": "#475569", "$type": "color" },
+        "700": { "$value": "#334155", "$type": "color" },
+        "800": { "$value": "#1E293B", "$type": "color" },
+        "850": { "$value": "#18212E", "$type": "color" },
+        "900": { "$value": "#121821", "$type": "color" },
+        "950": { "$value": "#0B0F14", "$type": "color" }
+      },
+      "cyan": {
+        "50": { "$value": "#ECFEFF", "$type": "color" },
+        "100": { "$value": "#CFFAFE", "$type": "color" },
+        "200": { "$value": "#A5F3FC", "$type": "color" },
+        "300": { "$value": "#67E8F9", "$type": "color" },
+        "400": { "$value": "#38BDF8", "$type": "color" },
+        "500": { "$value": "#0EA5E9", "$type": "color" },
+        "600": { "$value": "#0284C7", "$type": "color" },
+        "700": { "$value": "#0369A1", "$type": "color" },
+        "900": { "$value": "#0C4A6E", "$type": "color" },
+        "950": { "$value": "#082F49", "$type": "color" }
+      },
+      "indigo": {
+        "50": { "$value": "#EEF2FF", "$type": "color" },
+        "100": { "$value": "#E0E7FF", "$type": "color" },
+        "300": { "$value": "#A5B4FC", "$type": "color" },
+        "400": { "$value": "#818CF8", "$type": "color" },
+        "500": { "$value": "#6366F1", "$type": "color" },
+        "600": { "$value": "#4F46E5", "$type": "color" },
+        "700": { "$value": "#4338CA", "$type": "color" },
+        "950": { "$value": "#1E1B4B", "$type": "color" }
+      },
+      "violet": {
+        "100": { "$value": "#EDE9FE", "$type": "color" },
+        "400": { "$value": "#A78BFA", "$type": "color" },
+        "500": { "$value": "#8B5CF6", "$type": "color" },
+        "600": { "$value": "#7C3AED", "$type": "color" },
+        "700": { "$value": "#6D28D9", "$type": "color" },
+        "950": { "$value": "#2E1065", "$type": "color" }
+      },
+      "emerald": {
+        "50": { "$value": "#ECFDF5", "$type": "color" },
+        "100": { "$value": "#D1FAE5", "$type": "color" },
+        "400": { "$value": "#34D399", "$type": "color" },
+        "500": { "$value": "#10B981", "$type": "color" },
+        "600": { "$value": "#059669", "$type": "color" },
+        "700": { "$value": "#047857", "$type": "color" },
+        "950": { "$value": "#022C22", "$type": "color" }
+      },
+      "amber": {
+        "50": { "$value": "#FFFBEB", "$type": "color" },
+        "100": { "$value": "#FEF3C7", "$type": "color" },
+        "400": { "$value": "#FBBF24", "$type": "color" },
+        "500": { "$value": "#F59E0B", "$type": "color" },
+        "600": { "$value": "#D97706", "$type": "color" },
+        "700": { "$value": "#B45309", "$type": "color" },
+        "950": { "$value": "#451A03", "$type": "color" }
+      },
+      "rose": {
+        "50": { "$value": "#FFF1F2", "$type": "color" },
+        "100": { "$value": "#FFE4E6", "$type": "color" },
+        "400": { "$value": "#FB7185", "$type": "color" },
+        "500": { "$value": "#F43F5E", "$type": "color" },
+        "600": { "$value": "#E11D48", "$type": "color" },
+        "700": { "$value": "#BE123C", "$type": "color" },
+        "950": { "$value": "#4C0519", "$type": "color" }
+      }
+    },
+    "theme": {
+      "dark": {
+        "$description": "Telemetry Dark — default command-center theme engineered for low-glare homelab monitoring and evening commuting.",
+        "bg": {
+          "canvas": { "$value": "#0B0F14", "$type": "color", "$description": "Root viewport background" },
+          "surface": { "$value": "#121821", "$type": "color", "$description": "Primary card, sidebar, and rail surface" },
+          "elevated": { "$value": "#18212E", "$type": "color", "$description": "Modals, drawers, popovers, command palette" },
+          "sunken": { "$value": "#080B0F", "$type": "color", "$description": "PTY console wells, code blocks, input tracks" },
+          "hover": { "$value": "#1E2A3B", "$type": "color", "$description": "Interactive row/card hover state" },
+          "active": { "$value": "#243449", "$type": "color", "$description": "Pressed or selected list item background" },
+          "overlay": { "$value": "rgba(6, 9, 13, 0.72)", "$type": "color", "$description": "Modal/drawer scrim" }
+        },
+        "text": {
+          "primary": { "$value": "#E6EDF5", "$type": "color", "$description": "Primary body, headings, metric numerals (contrast >= 13.5:1 on surface)" },
+          "secondary": { "$value": "#94A3B8", "$type": "color", "$description": "Labels, timestamps, metadata (contrast >= 6.4:1 on surface)" },
+          "muted": { "$value": "#64748B", "$type": "color", "$description": "Disabled copy, placeholders, subtle dividers" },
+          "inverse": { "$value": "#0B0F14", "$type": "color", "$description": "Text placed atop bright solid primary buttons" }
+        },
+        "border": {
+          "subtle": { "$value": "#1E293B", "$type": "color", "$description": "Default card hairline borders and table rows" },
+          "default": { "$value": "#2A384D", "$type": "color", "$description": "Inputs, secondary buttons, segmented controls" },
+          "strong": { "$value": "#3E516B", "$type": "color", "$description": "Hover borders and active panel dividers" },
+          "focus": { "$value": "#38BDF8", "$type": "color", "$description": "Keyboard focus ring (2px solid + 2px offset)" }
+        },
+        "accent": {
+          "primary": { "$value": "#38BDF8", "$type": "color", "$description": "Primary interactive actions, links, active nav" },
+          "primaryHover": { "$value": "#7DD3FC", "$type": "color" },
+          "primarySoft": { "$value": "rgba(56, 189, 248, 0.14)", "$type": "color" },
+          "agent": { "$value": "#818CF8", "$type": "color", "$description": "Autonomous AI agent activity & Clawtree highlights" },
+          "agentSoft": { "$value": "rgba(129, 140, 248, 0.16)", "$type": "color" },
+          "voice": { "$value": "#A78BFA", "$type": "color", "$description": "STT microphone active recording ring" }
+        },
+        "terminal": {
+          "bg": { "$value": "#070A0E", "$type": "color" },
+          "fg": { "$value": "#DDE6F0", "$type": "color" },
+          "cursor": { "$value": "#38BDF8", "$type": "color" },
+          "selection": { "$value": "rgba(56, 189, 248, 0.28)", "$type": "color" },
+          "ansiGreen": { "$value": "#34D399", "$type": "color" },
+          "ansiYellow": { "$value": "#FBBF24", "$type": "color" },
+          "ansiRed": { "$value": "#FB7185", "$type": "color" },
+          "ansiBlue": { "$value": "#60A5FA", "$type": "color" },
+          "ansiMagenta": { "$value": "#C084FC", "$type": "color" },
+          "ansiCyan": { "$value": "#22D3EE", "$type": "color" }
+        }
+      },
+      "light": {
+        "$description": "Commuter Daylight — high-contrast light theme optimized for sunlit subway platforms, glare, and WCAG AAA readability.",
+        "bg": {
+          "canvas": { "$value": "#F1F5F9", "$type": "color", "$description": "Slightly cool-tinted canvas so white cards pop cleanly" },
+          "surface": { "$value": "#FFFFFF", "$type": "color", "$description": "Primary cards, sheets, and navigation rails" },
+          "elevated": { "$value": "#FFFFFF", "$type": "color", "$description": "Modals, drawers, command palette with crisp shadow" },
+          "sunken": { "$value": "#E2E8F0", "$type": "color", "$description": "Inset filter tracks and segmented control wells" },
+          "hover": { "$value": "#F8FAFC", "$type": "color" },
+          "active": { "$value": "#E0F2FE", "$type": "color" },
+          "overlay": { "$value": "rgba(15, 23, 42, 0.56)", "$type": "color" }
+        },
+        "text": {
+          "primary": { "$value": "#0F172A", "$type": "color", "$description": "WCAG AAA >= 15.8:1 on white" },
+          "secondary": { "$value": "#334155", "$type": "color", "$description": "WCAG AAA >= 9.4:1 on white" },
+          "muted": { "$value": "#64748B", "$type": "color", "$description": "WCAG AA >= 4.6:1 on white" },
+          "inverse": { "$value": "#FFFFFF", "$type": "color" }
+        },
+        "border": {
+          "subtle": { "$value": "#CBD5E1", "$type": "color" },
+          "default": { "$value": "#94A3B8", "$type": "color" },
+          "strong": { "$value": "#475569", "$type": "color" },
+          "focus": { "$value": "#0284C7", "$type": "color" }
+        },
+        "accent": {
+          "primary": { "$value": "#0284C7", "$type": "color" },
+          "primaryHover": { "$value": "#0369A1", "$type": "color" },
+          "primarySoft": { "$value": "#E0F2FE", "$type": "color" },
+          "agent": { "$value": "#4F46E5", "$type": "color" },
+          "agentSoft": { "$value": "#EEF2FF", "$type": "color" },
+          "voice": { "$value": "#7C3AED", "$type": "color" }
+        },
+        "terminal": {
+          "bg": { "$value": "#0F172A", "$type": "color", "$description": "PTY stays dark-surface by default for ANSI legibility; optional paper-term toggle available" },
+          "fg": { "$value": "#F1F5F9", "$type": "color" },
+          "cursor": { "$value": "#38BDF8", "$type": "color" },
+          "selection": { "$value": "rgba(56, 189, 248, 0.32)", "$type": "color" },
+          "ansiGreen": { "$value": "#34D399", "$type": "color" },
+          "ansiYellow": { "$value": "#FBBF24", "$type": "color" },
+          "ansiRed": { "$value": "#FB7185", "$type": "color" },
+          "ansiBlue": { "$value": "#60A5FA", "$type": "color" },
+          "ansiMagenta": { "$value": "#C084FC", "$type": "color" },
+          "ansiCyan": { "$value": "#22D3EE", "$type": "color" }
+        }
+      }
+    },
+    "semantic": {
+      "entityStatus": {
+        "$description": "1:1 mapping for ae_protocol::entity::EntityStatus (snake_case wire values)",
+        "unknown": {
+          "dark": { "fg": { "$value": "#94A3B8", "$type": "color" }, "bg": { "$value": "rgba(148, 163, 184, 0.14)", "$type": "color" }, "border": { "$value": "#475569", "$type": "color" } },
+          "light": { "fg": { "$value": "#475569", "$type": "color" }, "bg": { "$value": "#F1F5F9", "$type": "color" }, "border": { "$value": "#CBD5E1", "$type": "color" } }
+        },
+        "provisioning": {
+          "dark": { "fg": { "$value": "#A78BFA", "$type": "color" }, "bg": { "$value": "rgba(167, 139, 250, 0.16)", "$type": "color" }, "border": { "$value": "#7C3AED", "$type": "color" } },
+          "light": { "fg": { "$value": "#6D28D9", "$type": "color" }, "bg": { "$value": "#EDE9FE", "$type": "color" }, "border": { "$value": "#C4B5FD", "$type": "color" } }
+        },
+        "active": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(52, 211, 153, 0.14)", "$type": "color" }, "border": { "$value": "#059669", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#D1FAE5", "$type": "color" }, "border": { "$value": "#6EE7B7", "$type": "color" } }
+        },
+        "idle": {
+          "dark": { "fg": { "$value": "#38BDF8", "$type": "color" }, "bg": { "$value": "rgba(56, 189, 248, 0.14)", "$type": "color" }, "border": { "$value": "#0284C7", "$type": "color" } },
+          "light": { "fg": { "$value": "#0369A1", "$type": "color" }, "bg": { "$value": "#E0F2FE", "$type": "color" }, "border": { "$value": "#7DD3FC", "$type": "color" } }
+        },
+        "working": {
+          "dark": { "fg": { "$value": "#818CF8", "$type": "color" }, "bg": { "$value": "rgba(129, 140, 248, 0.18)", "$type": "color" }, "border": { "$value": "#6366F1", "$type": "color" } },
+          "light": { "fg": { "$value": "#4338CA", "$type": "color" }, "bg": { "$value": "#E0E7FF", "$type": "color" }, "border": { "$value": "#A5B4FC", "$type": "color" } }
+        },
+        "needs_input": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(251, 191, 36, 0.18)", "$type": "color" }, "border": { "$value": "#D97706", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" }, "border": { "$value": "#FCD34D", "$type": "color" } }
+        },
+        "degraded": {
+          "dark": { "fg": { "$value": "#F59E0B", "$type": "color" }, "bg": { "$value": "rgba(245, 158, 11, 0.16)", "$type": "color" }, "border": { "$value": "#B45309", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" }, "border": { "$value": "#F59E0B", "$type": "color" } }
+        },
+        "stopped": {
+          "dark": { "fg": { "$value": "#64748B", "$type": "color" }, "bg": { "$value": "rgba(100, 116, 139, 0.16)", "$type": "color" }, "border": { "$value": "#334155", "$type": "color" } },
+          "light": { "fg": { "$value": "#475569", "$type": "color" }, "bg": { "$value": "#E2E8F0", "$type": "color" }, "border": { "$value": "#94A3B8", "$type": "color" } }
+        },
+        "error": {
+          "dark": { "fg": { "$value": "#FB7185", "$type": "color" }, "bg": { "$value": "rgba(244, 63, 94, 0.18)", "$type": "color" }, "border": { "$value": "#E11D48", "$type": "color" } },
+          "light": { "fg": { "$value": "#BE123C", "$type": "color" }, "bg": { "$value": "#FFE4E6", "$type": "color" }, "border": { "$value": "#FDA4AF", "$type": "color" } }
+        }
+      },
+      "healthState": {
+        "$description": "1:1 mapping for ae_protocol::infra::HealthState",
+        "healthy": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(16, 185, 129, 0.14)", "$type": "color" }, "dot": { "$value": "#10B981", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#D1FAE5", "$type": "color" }, "dot": { "$value": "#059669", "$type": "color" } }
+        },
+        "warning": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(245, 158, 11, 0.16)", "$type": "color" }, "dot": { "$value": "#F59E0B", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" }, "dot": { "$value": "#D97706", "$type": "color" } }
+        },
+        "critical": {
+          "dark": { "fg": { "$value": "#FB7185", "$type": "color" }, "bg": { "$value": "rgba(244, 63, 94, 0.20)", "$type": "color" }, "dot": { "$value": "#F43F5E", "$type": "color" } },
+          "light": { "fg": { "$value": "#BE123C", "$type": "color" }, "bg": { "$value": "#FFE4E6", "$type": "color" }, "dot": { "$value": "#E11D48", "$type": "color" } }
+        },
+        "offline": {
+          "dark": { "fg": { "$value": "#94A3B8", "$type": "color" }, "bg": { "$value": "rgba(100, 116, 139, 0.18)", "$type": "color" }, "dot": { "$value": "#64748B", "$type": "color" } },
+          "light": { "fg": { "$value": "#475569", "$type": "color" }, "bg": { "$value": "#E2E8F0", "$type": "color" }, "dot": { "$value": "#64748B", "$type": "color" } }
+        },
+        "unknown": {
+          "dark": { "fg": { "$value": "#94A3B8", "$type": "color" }, "bg": { "$value": "rgba(148, 163, 184, 0.12)", "$type": "color" }, "dot": { "$value": "#475569", "$type": "color" } },
+          "light": { "fg": { "$value": "#64748B", "$type": "color" }, "bg": { "$value": "#F1F5F9", "$type": "color" }, "dot": { "$value": "#94A3B8", "$type": "color" } }
+        }
+      },
+      "upsStatus": {
+        "$description": "NUT/apcupsd status string tokens for UpsTelemetry.status",
+        "ol": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(16, 185, 129, 0.14)", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#D1FAE5", "$type": "color" } }
+        },
+        "chrg": {
+          "dark": { "fg": { "$value": "#38BDF8", "$type": "color" }, "bg": { "$value": "rgba(56, 189, 248, 0.16)", "$type": "color" } },
+          "light": { "fg": { "$value": "#0369A1", "$type": "color" }, "bg": { "$value": "#E0F2FE", "$type": "color" } }
+        },
+        "ob": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(245, 158, 11, 0.22)", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" } }
+        },
+        "ob_lb": {
+          "dark": { "fg": { "$value": "#FFFFFF", "$type": "color" }, "bg": { "$value": "#E11D48", "$type": "color" } },
+          "light": { "fg": { "$value": "#FFFFFF", "$type": "color" }, "bg": { "$value": "#BE123C", "$type": "color" } }
+        }
+      },
+      "clawtreeStatus": {
+        "$description": "1:1 mapping for ae_protocol::clawtree::ClawtreeStatus",
+        "idle": {
+          "dark": { "fg": { "$value": "#38BDF8", "$type": "color" }, "bg": { "$value": "rgba(56, 189, 248, 0.14)", "$type": "color" } },
+          "light": { "fg": { "$value": "#0369A1", "$type": "color" }, "bg": { "$value": "#E0F2FE", "$type": "color" } }
+        },
+        "working": {
+          "dark": { "fg": { "$value": "#818CF8", "$type": "color" }, "bg": { "$value": "rgba(129, 140, 248, 0.18)", "$type": "color" } },
+          "light": { "fg": { "$value": "#4338CA", "$type": "color" }, "bg": { "$value": "#E0E7FF", "$type": "color" } }
+        },
+        "needs_input": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(251, 191, 36, 0.20)", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" } }
+        },
+        "waiting_on_subagents": {
+          "dark": { "fg": { "$value": "#A78BFA", "$type": "color" }, "bg": { "$value": "rgba(167, 139, 250, 0.18)", "$type": "color" } },
+          "light": { "fg": { "$value": "#6D28D9", "$type": "color" }, "bg": { "$value": "#EDE9FE", "$type": "color" } }
+        }
+      },
+      "policyEffect": {
+        "$description": "1:1 mapping for ae_protocol::policy::PolicyEffect (least-permissible Deny default)",
+        "deny": {
+          "dark": { "fg": { "$value": "#FB7185", "$type": "color" }, "bg": { "$value": "rgba(244, 63, 94, 0.16)", "$type": "color" }, "border": { "$value": "#BE123C", "$type": "color" } },
+          "light": { "fg": { "$value": "#BE123C", "$type": "color" }, "bg": { "$value": "#FFE4E6", "$type": "color" }, "border": { "$value": "#FDA4AF", "$type": "color" } }
+        },
+        "require_approval": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(245, 158, 11, 0.16)", "$type": "color" }, "border": { "$value": "#B45309", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" }, "border": { "$value": "#FCD34D", "$type": "color" } }
+        },
+        "allow": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(16, 185, 129, 0.14)", "$type": "color" }, "border": { "$value": "#047857", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#D1FAE5", "$type": "color" }, "border": { "$value": "#6EE7B7", "$type": "color" } }
+        }
+      },
+      "approvalStatus": {
+        "$description": "1:1 mapping for ae_protocol::policy::ApprovalStatus",
+        "pending": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(251, 191, 36, 0.18)", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" } }
+        },
+        "approved": {
+          "dark": { "fg": { "$value": "#38BDF8", "$type": "color" }, "bg": { "$value": "rgba(56, 189, 248, 0.16)", "$type": "color" } },
+          "light": { "fg": { "$value": "#0369A1", "$type": "color" }, "bg": { "$value": "#E0F2FE", "$type": "color" } }
+        },
+        "fulfilled": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(16, 185, 129, 0.16)", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#D1FAE5", "$type": "color" } }
+        },
+        "denied": {
+          "dark": { "fg": { "$value": "#FB7185", "$type": "color" }, "bg": { "$value": "rgba(244, 63, 94, 0.16)", "$type": "color" } },
+          "light": { "fg": { "$value": "#BE123C", "$type": "color" }, "bg": { "$value": "#FFE4E6", "$type": "color" } }
+        },
+        "expired": {
+          "dark": { "fg": { "$value": "#94A3B8", "$type": "color" }, "bg": { "$value": "rgba(148, 163, 184, 0.14)", "$type": "color" } },
+          "light": { "fg": { "$value": "#475569", "$type": "color" }, "bg": { "$value": "#E2E8F0", "$type": "color" } }
+        }
+      },
+      "taskStatus": {
+        "$description": "1:1 mapping for ae_protocol::project::TaskStatus",
+        "todo": { "dark": { "$value": "#94A3B8", "$type": "color" }, "light": { "$value": "#475569", "$type": "color" } },
+        "queued": { "dark": { "$value": "#38BDF8", "$type": "color" }, "light": { "$value": "#0284C7", "$type": "color" } },
+        "in_progress": { "dark": { "$value": "#818CF8", "$type": "color" }, "light": { "$value": "#4F46E5", "$type": "color" } },
+        "waiting_approval": { "dark": { "$value": "#FBBF24", "$type": "color" }, "light": { "$value": "#B45309", "$type": "color" } },
+        "blocked": { "dark": { "$value": "#FB7185", "$type": "color" }, "light": { "$value": "#BE123C", "$type": "color" } },
+        "done": { "dark": { "$value": "#34D399", "$type": "color" }, "bgDark": { "$value": "rgba(16, 185, 129, 0.14)", "$type": "color" }, "light": { "$value": "#047857", "$type": "color" } },
+        "cancelled": { "dark": { "$value": "#64748B", "$type": "color" }, "light": { "$value": "#64748B", "$type": "color" } }
+      },
+      "taskPriority": {
+        "$description": "1:1 mapping for ae_protocol::project::TaskPriority",
+        "low": { "dark": { "$value": "#64748B", "$type": "color" }, "light": { "$value": "#64748B", "$type": "color" } },
+        "normal": { "dark": { "$value": "#38BDF8", "$type": "color" }, "light": { "$value": "#0284C7", "$type": "color" } },
+        "high": { "dark": { "$value": "#F59E0B", "$type": "color" }, "light": { "$value": "#B45309", "$type": "color" } },
+        "urgent": { "dark": { "$value": "#F43F5E", "$type": "color" }, "light": { "$value": "#BE123C", "$type": "color" } }
+      },
+      "syncState": {
+        "$description": "NYC Subway Mode connectivity, SSE stream, and ClientCommand outbox state tokens",
+        "live_sse": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(16, 185, 129, 0.12)", "$type": "color" }, "border": { "$value": "rgba(16, 185, 129, 0.35)", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#ECFDF5", "$type": "color" }, "border": { "$value": "#6EE7B7", "$type": "color" } }
+        },
+        "syncing": {
+          "dark": { "fg": { "$value": "#38BDF8", "$type": "color" }, "bg": { "$value": "rgba(56, 189, 248, 0.14)", "$type": "color" }, "border": { "$value": "rgba(56, 189, 248, 0.40)", "$type": "color" } },
+          "light": { "fg": { "$value": "#0369A1", "$type": "color" }, "bg": { "$value": "#E0F2FE", "$type": "color" }, "border": { "$value": "#7DD3FC", "$type": "color" } }
+        },
+        "reconnecting": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(251, 191, 36, 0.14)", "$type": "color" }, "border": { "$value": "rgba(251, 191, 36, 0.40)", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" }, "border": { "$value": "#FCD34D", "$type": "color" } }
+        },
+        "ambiguous_retry": {
+          "dark": { "fg": { "$value": "#A78BFA", "$type": "color" }, "bg": { "$value": "rgba(167, 139, 250, 0.16)", "$type": "color" }, "border": { "$value": "rgba(167, 139, 250, 0.45)", "$type": "color" } },
+          "light": { "fg": { "$value": "#6D28D9", "$type": "color" }, "bg": { "$value": "#EDE9FE", "$type": "color" }, "border": { "$value": "#C4B5FD", "$type": "color" } }
+        },
+        "offline": {
+          "dark": { "fg": { "$value": "#E2E8F0", "$type": "color" }, "bg": { "$value": "#1E293B", "$type": "color" }, "border": { "$value": "#475569", "$type": "color" } },
+          "light": { "fg": { "$value": "#1E293B", "$type": "color" }, "bg": { "$value": "#E2E8F0", "$type": "color" }, "border": { "$value": "#64748B", "$type": "color" } }
+        },
+        "outbox_pending": {
+          "dark": { "fg": { "$value": "#FBBF24", "$type": "color" }, "bg": { "$value": "rgba(245, 158, 11, 0.16)", "$type": "color" } },
+          "light": { "fg": { "$value": "#B45309", "$type": "color" }, "bg": { "$value": "#FEF3C7", "$type": "color" } }
+        },
+        "deduplicated_ack": {
+          "dark": { "fg": { "$value": "#34D399", "$type": "color" }, "bg": { "$value": "rgba(52, 211, 153, 0.14)", "$type": "color" } },
+          "light": { "fg": { "$value": "#047857", "$type": "color" }, "bg": { "$value": "#D1FAE5", "$type": "color" } }
+        }
+      }
+    }
+  },
+  "typography": {
+    "fontFamily": {
+      "sans": {
+        "$value": ["Inter", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
+        "$type": "fontFamily"
+      },
+      "mono": {
+        "$value": ["JetBrains Mono", "ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "monospace"],
+        "$type": "fontFamily"
+      }
+    },
+    "fontSize": {
+      "2xs": { "$value": "0.6875rem", "$type": "dimension", "$description": "11px — micro badges, status pills, seq chips" },
+      "xs": { "$value": "0.75rem", "$type": "dimension", "$description": "12px — timestamps, table headers, helper text" },
+      "sm": { "$value": "0.875rem", "$type": "dimension", "$description": "14px — default dense desktop body & terminal text" },
+      "base": { "$value": "1rem", "$type": "dimension", "$description": "16px — mobile body & input minimum (prevents iOS/Android auto-zoom)" },
+      "lg": { "$value": "1.125rem", "$type": "dimension", "$description": "18px — card section titles" },
+      "xl": { "$value": "1.25rem", "$type": "dimension", "$description": "20px — page titles (mobile)" },
+      "2xl": { "$value": "1.5rem", "$type": "dimension", "$description": "24px — page titles (desktop), KPI numerals" },
+      "3xl": { "$value": "1.875rem", "$type": "dimension", "$description": "30px — hero UPS battery / invoice total numerals" }
+    },
+    "fontWeight": {
+      "regular": { "$value": 400, "$type": "fontWeight" },
+      "medium": { "$value": 500, "$type": "fontWeight" },
+      "semibold": { "$value": 600, "$type": "fontWeight" },
+      "bold": { "$value": 700, "$type": "fontWeight" }
+    },
+    "lineHeight": {
+      "tight": { "$value": 1.15, "$type": "number" },
+      "snug": { "$value": 1.3, "$type": "number" },
+      "normal": { "$value": 1.5, "$type": "number" },
+      "code": { "$value": 1.45, "$type": "number" }
+    },
+    "letterSpacing": {
+      "tight": { "$value": "-0.02em", "$type": "dimension" },
+      "normal": { "$value": "0em", "$type": "dimension" },
+      "wide": { "$value": "0.04em", "$type": "dimension" },
+      "caps": { "$value": "0.08em", "$type": "dimension" }
+    },
+    "textStyle": {
+      "kpiMetric": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": "{typography.fontFamily.mono}",
+          "fontSize": "{typography.fontSize.2xl}",
+          "fontWeight": "{typography.fontWeight.semibold}",
+          "lineHeight": "{typography.lineHeight.tight}",
+          "letterSpacing": "{typography.letterSpacing.tight}"
+        },
+        "$extensions": { "fontVariantNumeric": "tabular-nums" }
+      },
+      "sectionOverline": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": "{typography.fontFamily.sans}",
+          "fontSize": "{typography.fontSize.2xs}",
+          "fontWeight": "{typography.fontWeight.semibold}",
+          "lineHeight": "{typography.lineHeight.tight}",
+          "letterSpacing": "{typography.letterSpacing.caps}"
+        },
+        "$extensions": { "textTransform": "uppercase" }
+      },
+      "terminalStream": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": "{typography.fontFamily.mono}",
+          "fontSize": "{typography.fontSize.sm}",
+          "fontWeight": "{typography.fontWeight.regular}",
+          "lineHeight": "{typography.lineHeight.code}",
+          "letterSpacing": "{typography.letterSpacing.normal}"
+        }
+      },
+      "idempotencyTag": {
+        "$type": "typography",
+        "$value": {
+          "fontFamily": "{typography.fontFamily.mono}",
+          "fontSize": "{typography.fontSize.2xs}",
+          "fontWeight": "{typography.fontWeight.medium}",
+          "lineHeight": "{typography.lineHeight.tight}",
+          "letterSpacing": "{typography.letterSpacing.wide}"
+        },
+        "$extensions": { "fontVariantNumeric": "tabular-nums" }
+      }
+    }
+  },
+  "spacing": {
+    "0": { "$value": "0px", "$type": "dimension" },
+    "0.5": { "$value": "2px", "$type": "dimension" },
+    "1": { "$value": "4px", "$type": "dimension" },
+    "1.5": { "$value": "6px", "$type": "dimension" },
+    "2": { "$value": "8px", "$type": "dimension" },
+    "3": { "$value": "12px", "$type": "dimension" },
+    "4": { "$value": "16px", "$type": "dimension" },
+    "5": { "$value": "20px", "$type": "dimension" },
+    "6": { "$value": "24px", "$type": "dimension" },
+    "8": { "$value": "32px", "$type": "dimension" },
+    "10": { "$value": "40px", "$type": "dimension" },
+    "11": { "$value": "44px", "$type": "dimension", "$description": "Minimum WCAG/Android touch target" },
+    "12": { "$value": "48px", "$type": "dimension", "$description": "Comfortable commuter thumb target" },
+    "14": { "$value": "56px", "$type": "dimension", "$description": "Primary FAB / STT Mic button diameter" },
+    "16": { "$value": "64px", "$type": "dimension" }
+  },
+  "radii": {
+    "none": { "$value": "0px", "$type": "dimension" },
+    "xs": { "$value": "4px", "$type": "dimension", "$description": "Inline code tags, keyboard shortcut keys" },
+    "sm": { "$value": "6px", "$type": "dimension", "$description": "Buttons, inputs, dense list rows" },
+    "md": { "$value": "10px", "$type": "dimension", "$description": "Standard cards, gauges, terminal frames" },
+    "lg": { "$value": "14px", "$type": "dimension", "$description": "Modals, approval review cards, wizard panels" },
+    "xl": { "$value": "20px", "$type": "dimension", "$description": "Android bottom sheets" },
+    "full": { "$value": "9999px", "$type": "dimension", "$description": "Status pills, avatars, circular FAB" }
+  },
+  "borderWidth": {
+    "hairline": { "$value": "1px", "$type": "dimension" },
+    "emphasis": { "$value": "1.5px", "$type": "dimension", "$description": "Recommended on Commuter Daylight mobile cards" },
+    "focus": { "$value": "2px", "$type": "dimension" },
+    "accentRail": { "$value": "3px", "$type": "dimension", "$description": "Left severity rail on alert & approval cards" }
+  },
+  "elevation": {
+    "dark": {
+      "flat": { "$value": "none", "$type": "shadow" },
+      "card": { "$value": "0 1px 2px 0 rgba(0, 0, 0, 0.45), inset 0 1px 0 0 rgba(255, 255, 255, 0.03)", "$type": "shadow" },
+      "popover": { "$value": "0 10px 28px -6px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(56, 189, 248, 0.08)", "$type": "shadow" },
+      "fab": { "$value": "0 8px 24px rgba(14, 165, 233, 0.35), 0 2px 6px rgba(0, 0, 0, 0.60)", "$type": "shadow" }
+    },
+    "light": {
+      "flat": { "$value": "none", "$type": "shadow" },
+      "card": { "$value": "0 1px 3px 0 rgba(15, 23, 42, 0.08), 0 1px 2px -1px rgba(15, 23, 42, 0.06)", "$type": "shadow" },
+      "popover": { "$value": "0 14px 32px -8px rgba(15, 23, 42, 0.22), 0 4px 10px -2px rgba(15, 23, 42, 0.08)", "$type": "shadow" },
+      "fab": { "$value": "0 8px 20px rgba(2, 132, 199, 0.32), 0 2px 6px rgba(15, 23, 42, 0.18)", "$type": "shadow" }
+    },
+    "zIndex": {
+      "base": { "$value": 0, "$type": "number" },
+      "stickyHeader": { "$value": 20, "$type": "number" },
+      "syncBanner": { "$value": 30, "$type": "number" },
+      "bottomNav": { "$value": 35, "$type": "number" },
+      "fab": { "$value": 40, "$type": "number" },
+      "drawer": { "$value": 50, "$type": "number" },
+      "modal": { "$value": 60, "$type": "number" },
+      "commandPalette": { "$value": 70, "$type": "number" },
+      "toast": { "$value": 80, "$type": "number" }
+    }
+  },
+  "motion": {
+    "duration": {
+      "instant": { "$value": "80ms", "$type": "duration", "$description": "Button press, toggle tick" },
+      "fast": { "$value": "150ms", "$type": "duration", "$description": "Status pill swap, hover transitions, toast enter" },
+      "normal": { "$value": "240ms", "$type": "duration", "$description": "Drawer slide, bottom sheet snap, view swap" },
+      "slow": { "$value": "360ms", "$type": "duration", "$description": "Wizard step progression, approval card dismiss" },
+      "pulse": { "$value": "1800ms", "$type": "duration", "$description": "Calm breathing pulse for Working agents & Live SSE dot" }
+    },
+    "easing": {
+      "standard": { "$value": [0.2, 0.0, 0.0, 1.0], "$type": "cubicBezier" },
+      "enter": { "$value": [0.0, 0.0, 0.2, 1.0], "$type": "cubicBezier" },
+      "exit": { "$value": [0.4, 0.0, 1.0, 1.0], "$type": "cubicBezier" },
+      "springTactile": { "$value": [0.22, 1.0, 0.36, 1.0], "$type": "cubicBezier" }
+    }
+  },
+  "breakpoints": {
+    "mobileSm": { "$value": "360px", "$type": "dimension", "$description": "Compact Android portrait minimum" },
+    "mobile": { "$value": "390px", "$type": "dimension", "$description": "Standard Android portrait (Pixel / Galaxy)" },
+    "mobileLg": { "$value": "430px", "$type": "dimension", "$description": "Large Android portrait" },
+    "tablet": { "$value": "768px", "$type": "dimension", "$description": "Tablet / foldable unfolded / split-screen" },
+    "desktop": { "$value": "1024px", "$type": "dimension", "$description": "Compact desktop Tauri window; sidebar collapses to icon rail" },
+    "desktopLg": { "$value": "1280px", "$type": "dimension", "$description": "Full desktop sidebar + 2-pane Mission Control" },
+    "desktopXl": { "$value": "1536px", "$type": "dimension", "$description": "Wide workstation: 3-column Mission Control & side-by-side PTY + Clawtree" },
+    "ultrawide": { "$value": "1920px", "$type": "dimension", "$description": "Ultrawide homelab NOC display; max content container 1760px or full-bleed NOC mode" }
+  },
+  "layout": {
+    "sidebarExpanded": { "$value": "248px", "$type": "dimension" },
+    "sidebarCollapsed": { "$value": "68px", "$type": "dimension" },
+    "topBarHeight": { "$value": "52px", "$type": "dimension" },
+    "syncBannerHeight": { "$value": "36px", "$type": "dimension" },
+    "bottomNavHeight": { "$value": "64px", "$type": "dimension" },
+    "contentMaxWidth": { "$value": "1680px", "$type": "dimension" },
+    "wizardMaxWidth": { "$value": "880px", "$type": "dimension" }
+  }
+}

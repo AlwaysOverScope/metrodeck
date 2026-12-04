@@ -1,0 +1,827 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { useAppStore } from '@/stores/app';
+import { APP_BUILD_TIME, APP_GIT_SHA, APP_VERSION, formatShortVersion } from '@/services/version';
+import { isTauriRuntime, restartLocalDaemon } from '@/services/tauriBridge';
+import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import type { UpdateChannel } from '@/types/protocol';
+
+const app = useAppStore();
+const isAndroid = isAndroidNativeApp();
+const inTauri = isTauriRuntime() && !isAndroid;
+
+function openReleaseNotes(url?: string | null, ev?: Event) {
+  if (!url) return;
+  if (isAndroid) {
+    ev?.preventDefault();
+    openAuthBrowser(url);
+  }
+}
+
+const savingConfig = ref(false);
+const applyingUpdate = ref(false);
+const rollingBack = ref(false);
+const restarting = ref(false);
+const rebuildDashboard = ref(true);
+const autoRestartAfterUpdate = ref(false);
+
+const configForm = reactive({
+  channel: 'git' as UpdateChannel | string,
+  auto_check: true,
+  auto_apply: false,
+  release_repo: 'AlwaysOverScope/metrodeck',
+  dashboard_repo: 'AlwaysOverScope/metrodeck',
+  custom_manifest_url: '',
+});
+
+const status = computed(() => app.systemUpdateStatus);
+const info = computed(() => status.value?.version_info ?? null);
+const check = computed(() => status.value?.last_check ?? null);
+const job = computed(() => status.value?.job ?? null);
+const backups = computed(() => status.value?.rollback_backups ?? []);
+
+const jobInProgress = computed(() =>
+  ['checking', 'downloading', 'pulling', 'building', 'installing'].includes(job.value?.state ?? '')
+);
+
+const isGitChannel = computed(() => configForm.channel === 'git');
+
+function syncConfigForm() {
+  const cfg = status.value?.config;
+  if (!cfg) return;
+  configForm.channel = cfg.channel;
+  configForm.auto_check = cfg.auto_check;
+  configForm.auto_apply = cfg.auto_apply;
+  configForm.release_repo = cfg.release_repo;
+  configForm.dashboard_repo = cfg.dashboard_repo;
+  configForm.custom_manifest_url = cfg.custom_manifest_url ?? '';
+}
+
+watch(
+  () => status.value?.config,
+  () => syncConfigForm(),
+  { immediate: true }
+);
+
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+function ensurePolling() {
+  if (jobInProgress.value && !pollTimer) {
+    pollTimer = setInterval(() => {
+      void app.refreshUpdateStatus(true);
+    }, 1200);
+  } else if (!jobInProgress.value && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+watch(jobInProgress, () => ensurePolling(), { immediate: true });
+
+onMounted(async () => {
+  await app.refreshUpdateStatus(true);
+  syncConfigForm();
+  ensurePolling();
+});
+
+onUnmounted(() => {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+});
+
+async function handleCheckNow() {
+  await app.checkForUpdates(false);
+}
+
+async function handleSaveConfig() {
+  savingConfig.value = true;
+  try {
+    await app.saveUpdateConfig({
+      channel: configForm.channel,
+      auto_check: configForm.auto_check,
+      auto_apply: configForm.auto_apply,
+      release_repo: configForm.release_repo.trim(),
+      dashboard_repo: configForm.dashboard_repo.trim(),
+      custom_manifest_url: configForm.custom_manifest_url.trim(),
+    });
+  } catch (err) {
+    app.addToast('danger', 'Failed to save update config', String(err));
+  } finally {
+    savingConfig.value = false;
+  }
+}
+
+async function handleApplyUpdate() {
+  applyingUpdate.value = true;
+  try {
+    await app.applySystemUpdate({
+      strategy: configForm.channel === 'git' ? 'git' : 'auto',
+      rebuild_dashboard: isGitChannel.value && rebuildDashboard.value,
+      auto_restart: autoRestartAfterUpdate.value,
+    });
+    ensurePolling();
+  } catch (err) {
+    app.addToast('danger', 'Could not start update', String(err));
+  } finally {
+    applyingUpdate.value = false;
+  }
+}
+
+async function handleRollback() {
+  rollingBack.value = true;
+  try {
+    await app.rollbackSystemUpdate();
+  } catch (err) {
+    app.addToast('danger', 'Rollback failed', String(err));
+  } finally {
+    rollingBack.value = false;
+  }
+}
+
+async function handleRestartDaemon() {
+  restarting.value = true;
+  try {
+    if (inTauri) {
+      const st = await restartLocalDaemon();
+      if (st?.running) {
+        app.addToast('success', 'Restarted local ae-daemon', st.detail);
+        await app.refreshAll(true);
+        await app.refreshUpdateStatus(true);
+        return;
+      }
+    }
+    await app.restartSystemDaemon();
+  } catch (err) {
+    app.addToast('danger', 'Daemon restart failed', String(err));
+  } finally {
+    setTimeout(() => {
+      restarting.value = false;
+    }, 1800);
+  }
+}
+
+function formatUptime(secs?: number): string {
+  if (secs === undefined || secs === null) return '—';
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ${mins % 60}m`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h`;
+}
+
+function formatDate(iso?: string | null): string {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function copyText(text: string) {
+  void navigator.clipboard?.writeText(text);
+  app.addToast('info', 'Copied to clipboard', text);
+}
+</script>
+
+<template>
+  <div class="updates-view">
+    <header class="ae-page-header">
+      <div class="header-title-group">
+        <h1 class="ae-page-title">Versioning &amp; Updates</h1>
+        <span class="ae-pill ae-pill--muted mono">
+          {{ formatShortVersion(info?.version ?? APP_VERSION) }}
+        </span>
+        <span v-if="status?.config.channel" class="ae-pill ae-pill--info mono">
+          channel: {{ status.config.channel }}
+        </span>
+      </div>
+      <div class="header-actions">
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost"
+          :disabled="app.checkingUpdates"
+          @click="handleCheckNow"
+        >
+          {{ app.checkingUpdates ? 'Checking…' : 'Check for Updates' }}
+        </button>
+        <button
+          type="button"
+          class="ae-btn"
+          :class="app.daemonRestartRequired ? 'ae-btn--primary' : 'ae-btn--ghost'"
+          :disabled="restarting"
+          @click="handleRestartDaemon"
+        >
+          {{ restarting ? 'Restarting…' : 'Restart Daemon' }}
+        </button>
+      </div>
+    </header>
+
+    <!-- Hero Status Banner -->
+    <section
+      class="ae-card hero-card"
+      :class="{
+        'hero-card--restart': app.daemonRestartRequired,
+        'hero-card--update': !app.daemonRestartRequired && app.updateAvailable,
+        'hero-card--ok': !app.daemonRestartRequired && !app.updateAvailable,
+      }"
+    >
+      <div class="hero-main">
+        <div class="hero-copy">
+          <div class="hero-eyebrow mono">
+            <template v-if="app.daemonRestartRequired">RESTART REQUIRED</template>
+            <template v-else-if="app.updateAvailable">UPDATE AVAILABLE</template>
+            <template v-else>SYSTEM STATUS</template>
+          </div>
+          <h2 class="hero-title">
+            <template v-if="app.daemonRestartRequired">
+              Newer <code class="mono">ae-daemon</code> build ready on disk
+            </template>
+            <template v-else-if="app.updateAvailable">
+              {{ formatShortVersion(info?.version) }} →
+              {{ formatShortVersion(check?.available_version ?? info?.version) }} available
+            </template>
+            <template v-else>
+              Auto-Entity {{ formatShortVersion(info?.version ?? APP_VERSION) }} is up to date
+            </template>
+          </h2>
+          <p class="hero-sub">
+            {{
+              check?.status_message ??
+              'Click "Check for Updates" to inspect GitHub releases, custom manifests, or your local git workspace.'
+            }}
+          </p>
+          <div v-if="check?.checked_at" class="muted mono" style="font-size: 11px; margin-top: 6px">
+            Last checked: {{ formatDate(check.checked_at) }} • source: {{ check.source }}
+          </div>
+        </div>
+
+        <div class="hero-actions">
+          <button
+            v-if="app.daemonRestartRequired"
+            type="button"
+            class="ae-btn ae-btn--primary"
+            :disabled="restarting"
+            @click="handleRestartDaemon"
+          >
+            {{ restarting ? 'Restarting…' : 'Restart to Activate' }}
+          </button>
+          <button
+            type="button"
+            class="ae-btn"
+            :class="app.updateAvailable && !app.daemonRestartRequired ? 'ae-btn--primary' : ''"
+            :disabled="applyingUpdate || jobInProgress"
+            @click="handleApplyUpdate"
+          >
+            {{
+              jobInProgress
+                ? `Updating (${job?.state})…`
+                : isGitChannel
+                  ? 'Pull & Rebuild Daemon'
+                  : 'Download & Install Update'
+            }}
+          </button>
+          <a
+            v-if="check?.release_url"
+            :href="check.release_url"
+            target="_blank"
+            rel="noopener"
+            class="ae-btn ae-btn--ghost"
+            @click="openReleaseNotes(check.release_url, $event)"
+          >
+            Release Notes ↗
+          </a>
+        </div>
+      </div>
+
+      <!-- Optional build flags for git channel -->
+      <div v-if="isGitChannel" class="hero-options">
+        <label class="inline-check">
+          <input v-model="rebuildDashboard" type="checkbox" />
+          <span>Also rebuild UI (<code class="mono">ui/</code>)</span>
+        </label>
+        <label class="inline-check">
+          <input v-model="autoRestartAfterUpdate" type="checkbox" />
+          <span>Auto-restart daemon on completion</span>
+        </label>
+      </div>
+
+      <!-- Incoming Commits or Release Notes -->
+      <div v-if="check?.incoming_commits?.length" class="notes-panel">
+        <div class="overline" style="margin-bottom: 6px">
+          Incoming Commits ({{ check.incoming_commits.length }})
+        </div>
+        <div v-for="c in check.incoming_commits" :key="c.sha" class="commit-item mono">
+          <span class="commit-sha">{{ c.sha }}</span>
+          <span class="commit-subj">{{ c.subject }}</span>
+          <span class="muted">{{ c.author }} · {{ c.date }}</span>
+        </div>
+      </div>
+      <div v-else-if="check?.release_notes" class="notes-panel">
+        <div class="overline" style="margin-bottom: 6px">Release Notes</div>
+        <pre class="notes-pre">{{ check.release_notes }}</pre>
+      </div>
+    </section>
+
+    <!-- Live Update Job Output Console -->
+    <section v-if="job && (job.state !== 'idle' || job.logs.length > 0)" class="ae-card job-card">
+      <div class="card-head">
+        <div style="display: flex; align-items: center; gap: 8px">
+          <h3 class="card-title">Update Activity</h3>
+          <span
+            class="ae-pill mono"
+            :class="
+              job.state === 'completed'
+                ? 'ae-pill--success'
+                : job.state === 'failed'
+                  ? 'ae-pill--danger'
+                  : 'ae-pill--info'
+            "
+          >
+            {{ job.state }}
+          </span>
+          <span v-if="job.strategy" class="muted mono" style="font-size: 11px">
+            strategy: {{ job.strategy }}
+          </span>
+        </div>
+        <span v-if="job.message" class="muted" style="font-size: 12px">{{ job.message }}</span>
+      </div>
+      <div v-if="job.error" class="job-error mono">{{ job.error }}</div>
+      <pre v-if="job.logs.length" class="job-logs mono">{{ job.logs.join('\n') }}</pre>
+    </section>
+
+    <!-- Component Version Matrix -->
+    <section class="version-grid">
+      <!-- Core Daemon -->
+      <article class="ae-card ver-card">
+        <div class="card-head">
+          <h3 class="card-title">Core Daemon</h3>
+          <span class="ae-pill ae-pill--success mono">
+            {{ formatShortVersion(info?.version) }}
+          </span>
+        </div>
+        <dl class="kv-list mono">
+          <div>
+            <dt>Git Commit</dt>
+            <dd>
+              {{ info?.git_sha ?? '—' }}
+              <span v-if="info?.git_branch">({{ info.git_branch }})</span>
+              <span v-if="info?.git_dirty" class="dirty-tag">dirty</span>
+            </dd>
+          </div>
+          <div>
+            <dt>Profile / Target</dt>
+            <dd>{{ info?.build_profile ?? '—' }} · {{ info?.target_triple ?? '—' }}</dd>
+          </div>
+          <div>
+            <dt>Built At</dt>
+            <dd>{{ formatDate(info?.build_time) }}</dd>
+          </div>
+          <div>
+            <dt>Uptime</dt>
+            <dd>{{ formatUptime(info?.uptime_secs) }}</dd>
+          </div>
+          <div>
+            <dt>Protocol</dt>
+            <dd>v{{ info?.protocol_version ?? 1 }}</dd>
+          </div>
+          <div v-if="info?.executable_path">
+            <dt>Binary</dt>
+            <dd class="path-val" :title="info.executable_path">{{ info.executable_path }}</dd>
+          </div>
+        </dl>
+      </article>
+
+      <!-- Dashboard App -->
+      <article class="ae-card ver-card">
+        <div class="card-head">
+          <h3 class="card-title">Dashboard UI</h3>
+          <span
+            class="ae-pill mono"
+            :class="app.versionMismatch ? 'ae-pill--warning' : 'ae-pill--success'"
+          >
+            {{ formatShortVersion(APP_VERSION) }}
+          </span>
+        </div>
+        <dl class="kv-list mono">
+          <div>
+            <dt>Git Commit</dt>
+            <dd>{{ APP_GIT_SHA }}</dd>
+          </div>
+          <div>
+            <dt>Runtime</dt>
+            <dd>{{ app.platform?.runtime ?? 'web-spa' }} ({{ app.platform?.os ?? 'web' }})</dd>
+          </div>
+          <div>
+            <dt>Built At</dt>
+            <dd>{{ formatDate(APP_BUILD_TIME) }}</dd>
+          </div>
+          <div>
+            <dt>Compatibility</dt>
+            <dd :class="app.versionMismatch ? 'warn-text' : 'ok-text'">
+              {{
+                app.versionMismatch
+                  ? `Mismatch with daemon ${formatShortVersion(app.daemonVersion)}`
+                  : 'Aligned with Core Daemon'
+              }}
+            </dd>
+          </div>
+          <div v-if="info?.dashboard_repo">
+            <dt>Workspace Repo</dt>
+            <dd>
+              {{ info.dashboard_repo.branch }} @ {{ info.dashboard_repo.head_sha }}
+              <span v-if="info.dashboard_repo.dirty" class="dirty-tag">dirty</span>
+            </dd>
+          </div>
+        </dl>
+      </article>
+    </section>
+
+    <!-- Update Preferences & Rollback -->
+    <section class="settings-grid">
+      <article class="ae-card">
+        <div class="card-head">
+          <h3 class="card-title">Update Channel &amp; Sources</h3>
+        </div>
+
+        <div class="form-stack">
+          <div class="ae-field">
+            <label class="ae-label">Release Channel</label>
+            <div class="ae-segmented">
+              <button
+                v-for="ch in (['stable', 'beta', 'nightly', 'git'] as const)"
+                :key="ch"
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': configForm.channel === ch }"
+                @click="configForm.channel = ch"
+              >
+                {{ ch === 'git' ? 'Git Source' : ch.charAt(0).toUpperCase() + ch.slice(1) }}
+              </button>
+            </div>
+          </div>
+
+          <div class="ae-field">
+            <label class="ae-label">GitHub Release Repository</label>
+            <input
+              v-model="configForm.release_repo"
+              type="text"
+              class="ae-input mono"
+              placeholder="owner/auto-entity"
+            />
+          </div>
+
+          <div class="ae-field">
+            <label class="ae-label">Custom Manifest URL (Optional — Private / Homelab LAN)</label>
+            <input
+              v-model="configForm.custom_manifest_url"
+              type="text"
+              class="ae-input mono"
+              placeholder="https://updates.homelab.local/auto-entity/releases.json"
+            />
+          </div>
+
+          <label class="inline-check">
+            <input v-model="configForm.auto_check" type="checkbox" />
+            <span>Automatically check for updates on launch</span>
+          </label>
+
+          <div style="display: flex; justify-content: flex-end; gap: 8px">
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary"
+              :disabled="savingConfig"
+              @click="handleSaveConfig"
+            >
+              {{ savingConfig ? 'Saving…' : 'Save Update Settings' }}
+            </button>
+          </div>
+        </div>
+      </article>
+
+      <article class="ae-card">
+        <div class="card-head">
+          <h3 class="card-title">Release Bump &amp; Rollback</h3>
+        </div>
+
+        <div class="form-stack">
+          <div>
+            <div class="overline">Unified SemVer Bump (Syncs Rust + Dashboard + Tauri)</div>
+            <div class="cmd-row mono">
+              <code>./scripts/bump-version.sh minor --tag</code>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="copyText('./scripts/bump-version.sh minor --tag')"
+              >
+                Copy
+              </button>
+            </div>
+            <div class="cmd-row mono" style="margin-top: 6px">
+              <code>ae update --check</code>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="copyText('ae update --check')"
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+
+          <div class="rollback-box">
+            <div class="overline">Binary Rollback Backups ({{ backups.length }})</div>
+            <p v-if="backups.length === 0" class="muted" style="font-size: 12px; margin: 6px 0 0">
+              Automatic backups are created before every release binary swap so you can roll back
+              with one click.
+            </p>
+            <div v-else class="backup-list">
+              <div v-for="b in backups" :key="b.path" class="backup-row mono">
+                <span>v{{ b.version_label }}</span>
+                <span class="muted">{{ formatDate(b.modified_at) }}</span>
+              </div>
+              <button
+                type="button"
+                class="ae-btn ae-btn--danger ae-btn--sm"
+                :disabled="rollingBack"
+                style="margin-top: 8px"
+                @click="handleRollback"
+              >
+                {{ rollingBack ? 'Restoring…' : `Rollback to v${backups[0].version_label}` }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Local Changelog Excerpt -->
+    <section v-if="info?.changelog_excerpt" class="ae-card">
+      <div class="card-head">
+        <h3 class="card-title">Changelog</h3>
+      </div>
+      <pre class="changelog-pre mono">{{ info.changelog_excerpt }}</pre>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.updates-view {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 1040px;
+}
+
+.header-title-group,
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hero-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  border-left: 3px solid var(--ae-border);
+}
+
+.hero-card--ok {
+  border-left-color: #10b981;
+}
+
+.hero-card--update {
+  border-left-color: #3b82f6;
+}
+
+.hero-card--restart {
+  border-left-color: #f59e0b;
+}
+
+.hero-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.hero-eyebrow {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+}
+
+.hero-title {
+  margin: 4px 0 0;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.hero-sub {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--ae-text-secondary);
+}
+
+.hero-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hero-options {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ae-text-secondary);
+  cursor: pointer;
+}
+
+.notes-panel {
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.commit-item {
+  display: flex;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 3px 0;
+  flex-wrap: wrap;
+}
+
+.commit-sha {
+  color: #60a5fa;
+}
+
+.commit-subj {
+  flex: 1;
+}
+
+.notes-pre,
+.changelog-pre,
+.job-logs {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.job-logs {
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm);
+  background: #0b0f17;
+  color: #cbd5e1;
+}
+
+.job-error {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.version-grid,
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.kv-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.kv-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.kv-list dt {
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.kv-list dd {
+  margin: 0;
+  text-align: right;
+  word-break: break-all;
+}
+
+.path-val {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dirty-tag {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  font-size: 10.5px;
+}
+
+.ok-text {
+  color: #34d399;
+}
+
+.warn-text {
+  color: #fbbf24;
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 11.5px;
+}
+
+.rollback-box {
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.backup-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.backup-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+}
+
+@media (max-width: 820px) {
+  .version-grid,
+  .settings-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
