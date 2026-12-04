@@ -20,7 +20,8 @@ const loading = ref(false);
 const errorMsg = ref<string | null>(null);
 const families = ref<InfraTokenFamilyInfo[]>([]);
 const auditEvents = ref<InfraLeaseAuditEvent[]>([]);
-const showIssuer = ref(false);
+const showCustomIssuer = ref(false);
+const showCliSnippet = ref(false);
 const showLeaseAudit = ref(false);
 const issuing = ref(false);
 const revokingId = ref<string | null>(null);
@@ -35,8 +36,12 @@ const form = reactive({
   allowed_secret_ids: [] as string[],
 });
 
-const activeCount = computed(
-  () => families.value.filter((f) => f.status === 'active').length
+const activeFamilies = computed(() =>
+  families.value.filter((f) => f.status === 'active')
+);
+const activeCount = computed(() => activeFamilies.value.length);
+const totalRotations = computed(() =>
+  activeFamilies.value.reduce((acc, f) => acc + (f.rotation_count || 0), 0)
 );
 const compromisedCount = computed(
   () => families.value.filter((f) => f.status === 'compromised_reuse_detected').length
@@ -69,7 +74,8 @@ watch(
   () => props.infraId,
   () => {
     newlyIssued.value = null;
-    showIssuer.value = false;
+    showCustomIssuer.value = false;
+    showCliSnippet.value = false;
     void refreshLeases();
   },
   { immediate: true }
@@ -84,25 +90,28 @@ function toggleSelection(list: string[], id: string) {
   }
 }
 
-async function submitIssueLease() {
+async function mintLease(useCustom: boolean) {
   if (issuing.value) return;
   issuing.value = true;
   errorMsg.value = null;
   try {
     const res = await app.issueInfraLease(props.infraId, {
-      label: form.label.trim() || `${props.infraName} rotating lease`,
-      access_ttl_secs: form.access_ttl_secs,
-      refresh_ttl_secs: form.refresh_ttl_secs,
-      allowed_project_ids: [...form.allowed_project_ids],
-      allowed_secret_ids: [...form.allowed_secret_ids],
+      label:
+        (useCustom && form.label.trim()) ||
+        `${props.infraName} rotating lease`,
+      access_ttl_secs: useCustom ? form.access_ttl_secs : 900,
+      refresh_ttl_secs: useCustom ? form.refresh_ttl_secs : 604800,
+      allowed_project_ids: useCustom ? [...form.allowed_project_ids] : [],
+      allowed_secret_ids: useCustom ? [...form.allowed_secret_ids] : [],
       allowed_scopes: ['secrets:read'],
     });
     newlyIssued.value = res;
-    showIssuer.value = false;
+    showCustomIssuer.value = false;
+    showCliSnippet.value = false;
     form.label = '';
     form.allowed_project_ids = [];
     form.allowed_secret_ids = [];
-    app.addToast('success', 'Issued rotating secret lease for infra');
+    app.addToast('success', 'Issued rotating secret lease');
     await refreshLeases();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
@@ -121,8 +130,8 @@ async function revokeFamily(familyId?: string) {
     const res = await app.revokeInfraLeases(props.infraId, {
       family_id: familyId ?? null,
       reason: familyId
-        ? 'Revoked individually from Stations drawer'
-        : 'All leases revoked from Stations drawer',
+        ? 'Revoked from Machine drawer'
+        : 'All leases revoked from Machine drawer',
     });
     families.value = res.families ?? [];
     if (
@@ -161,16 +170,14 @@ const cliSnippet = computed(() => {
   if (!newlyIssued.value) return '';
   const base = controlPlaneBaseUrl.value;
   return [
-    `# 1. Resolve a scoped secret JIT from any configured vault (Bitwarden, 1Password, OpenBao, Local E2EE)`,
+    `# Auto-enroll a remote daemon (rotates automatically & survives reboots)`,
+    `MDT_HUB_URL="${base}" MDT_HUB_REFRESH_TOKEN="${newlyIssued.value.refresh_token}" metrodeck-daemon`,
+    ``,
+    `# Or resolve a scoped secret directly via HTTP`,
     `curl -sS -X POST "${base}/api/v1/infra-leases/secrets/resolve" \\`,
     `  -H "Authorization: Bearer ${newlyIssued.value.access_token}" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"secret_name":"MY_SECRET"}'`,
-    ``,
-    `# 2. Rotate single-use refresh token (replaying an old refresh token auto-locks this family)`,
-    `curl -sS -X POST "${base}/api/v1/infra-leases/rotate" \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  -d '{"refresh_token":"${newlyIssued.value.refresh_token}"}'`,
   ].join('\n');
 });
 
@@ -197,7 +204,7 @@ function statusPillClass(status: InfraTokenFamilyInfo['status']): string {
 
 function statusLabel(status: InfraTokenFamilyInfo['status']): string {
   if (status === 'active') return 'Active';
-  if (status === 'compromised_reuse_detected') return 'Reuse Detected (Locked)';
+  if (status === 'compromised_reuse_detected') return 'Reuse Locked';
   return 'Revoked';
 }
 
@@ -221,16 +228,24 @@ function secretNameById(id: string): string {
         </svg>
         <div>
           <div class="leases-card__title-row">
-            <strong>Rotating Secret Leases</strong>
-            <span class="ae-pill mono" :class="activeCount > 0 ? 'ae-pill--emerald' : ''">
-              {{ activeCount }} active
+            <strong>Rotating Secret Lease</strong>
+            <span
+              class="ae-pill mono"
+              :class="activeCount > 0 ? 'ae-pill--emerald' : ''"
+              style="font-size: 10px"
+            >
+              {{
+                activeCount > 0
+                  ? `Active · ${totalRotations} rot`
+                  : 'Not enrolled'
+              }}
             </span>
-            <span v-if="compromisedCount > 0" class="ae-pill ae-pill--rose">
-              {{ compromisedCount }} reuse alert
+            <span v-if="compromisedCount > 0" class="ae-pill ae-pill--rose" style="font-size: 10px">
+              Reuse Alert
             </span>
           </div>
           <div class="muted leases-card__sub">
-            Per-infra short-lived tokens brokered by this host across Bitwarden, Vaultwarden, 1Password, OpenBao, Infisical, and Local E2EE vaults.
+            Short-lived tokens auto-rotated by this control plane across your configured vault.
           </div>
         </div>
       </div>
@@ -239,9 +254,17 @@ function secretNameById(id: string): string {
         <button
           type="button"
           class="ae-btn ae-btn--primary ae-btn--sm"
-          @click="showIssuer = !showIssuer"
+          :disabled="issuing"
+          @click="mintLease(false)"
         >
-          {{ showIssuer ? 'Cancel' : 'Issue Lease' }}
+          {{ issuing ? 'Issuing…' : activeCount > 0 ? 'Re-issue' : 'Issue Lease' }}
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="showCustomIssuer = !showCustomIssuer"
+        >
+          {{ showCustomIssuer ? 'Close' : 'Scope' }}
         </button>
         <button
           v-if="activeCount > 0"
@@ -262,62 +285,66 @@ function secretNameById(id: string): string {
         <line x1="12" y1="17" x2="12.01" y2="17" />
       </svg>
       <span>
-        Refresh token reuse was detected on this infra. The compromised token family was automatically revoked. Rotate host access and issue a fresh lease.
+        Refresh token reuse was detected on this machine. The compromised family was automatically locked.
       </span>
     </div>
 
     <div v-if="errorMsg" class="leases-error mono">{{ errorMsg }}</div>
 
-    <!-- One-time newly issued credentials handoff -->
+    <!-- Compact one-time credential handoff -->
     <div v-if="newlyIssued" class="leases-handoff">
       <div class="leases-handoff__top">
-        <strong>One-Time Rotating Credentials (shown once)</strong>
-        <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="newlyIssued = null">
-          Dismiss
-        </button>
-      </div>
-      <div class="muted" style="font-size: 11px">
-        Only SHA-256 hashes are stored on Homelab. Replaying a spent refresh token immediately revokes this entire family.
+        <strong>Lease Ready (shown once)</strong>
+        <div style="display: flex; gap: 6px">
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            @click="copyText('refresh', newlyIssued.refresh_token)"
+          >
+            {{ copiedField === 'refresh' ? 'Copied Refresh' : 'Copy Refresh Token' }}
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--sm"
+            @click="copyText('access', newlyIssued.access_token)"
+          >
+            {{ copiedField === 'access' ? 'Copied Access' : 'Copy Access' }}
+          </button>
+          <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="newlyIssued = null">
+            Done
+          </button>
+        </div>
       </div>
 
-      <div class="leases-token-row">
-        <span class="leases-token-label mono">Access ({{ formatTtl(newlyIssued.family.access_ttl_secs) }})</span>
-        <code class="leases-token-val mono">{{ newlyIssued.access_token }}</code>
+      <div class="leases-handoff__foot">
+        <span class="muted" style="font-size: 11px">
+          15m RAM access · 7d single-use refresh · reuse auto-locks family.
+        </span>
         <button
           type="button"
-          class="ae-btn ae-btn--sm"
-          @click="copyText('access', newlyIssued.access_token)"
+          class="leases-inline-link"
+          @click="showCliSnippet = !showCliSnippet"
         >
-          {{ copiedField === 'access' ? 'Copied' : 'Copy' }}
+          {{ showCliSnippet ? 'Hide CLI' : 'Manual CLI' }}
         </button>
       </div>
 
-      <div class="leases-token-row">
-        <span class="leases-token-label mono">Refresh ({{ formatTtl(newlyIssued.family.refresh_ttl_secs) }})</span>
-        <code class="leases-token-val mono">{{ newlyIssued.refresh_token }}</code>
-        <button
-          type="button"
-          class="ae-btn ae-btn--sm"
-          @click="copyText('refresh', newlyIssued.refresh_token)"
-        >
-          {{ copiedField === 'refresh' ? 'Copied' : 'Copy' }}
-        </button>
-      </div>
-
-      <div class="leases-snippet-head">
-        <span class="muted" style="font-size: 11px">Quick resolve &amp; rotate commands</span>
-        <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="copyText('cli', cliSnippet)">
-          {{ copiedField === 'cli' ? 'Copied' : 'Copy Snippet' }}
-        </button>
-      </div>
-      <pre class="leases-snippet mono">{{ cliSnippet }}</pre>
+      <template v-if="showCliSnippet">
+        <div class="leases-snippet-head">
+          <span class="muted" style="font-size: 11px">Enroll or resolve manually</span>
+          <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="copyText('cli', cliSnippet)">
+            {{ copiedField === 'cli' ? 'Copied' : 'Copy' }}
+          </button>
+        </div>
+        <pre class="leases-snippet mono">{{ cliSnippet }}</pre>
+      </template>
     </div>
 
-    <!-- Issue new rotating lease form -->
-    <form v-if="showIssuer" class="leases-form" @submit.prevent="submitIssueLease">
+    <!-- Collapsible custom scope & TTL builder -->
+    <form v-if="showCustomIssuer" class="leases-form" @submit.prevent="mintLease(true)">
       <div class="leases-form__grid">
         <label class="leases-field">
-          <span>Lease Label</span>
+          <span>Label</span>
           <input
             v-model="form.label"
             type="text"
@@ -329,11 +356,10 @@ function secretNameById(id: string): string {
         <label class="leases-field">
           <span>Access TTL</span>
           <select v-model.number="form.access_ttl_secs" class="ae-select">
-            <option :value="300">5 minutes</option>
-            <option :value="900">15 minutes (Recommended)</option>
-            <option :value="1800">30 minutes</option>
+            <option :value="300">5 min</option>
+            <option :value="900">15 min (Default)</option>
+            <option :value="1800">30 min</option>
             <option :value="3600">1 hour</option>
-            <option :value="14400">4 hours</option>
           </select>
         </label>
 
@@ -341,16 +367,15 @@ function secretNameById(id: string): string {
           <span>Refresh TTL</span>
           <select v-model.number="form.refresh_ttl_secs" class="ae-select">
             <option :value="86400">1 day</option>
-            <option :value="604800">7 days (Recommended)</option>
+            <option :value="604800">7 days (Default)</option>
             <option :value="2592000">30 days</option>
-            <option :value="7776000">90 days</option>
           </select>
         </label>
       </div>
 
       <div v-if="app.projects.length > 0" class="leases-scope-group">
         <div class="leases-scope-label">
-          Project Scope <span class="muted">(optional — leave empty for all projects)</span>
+          Project Scope <span class="muted">(optional)</span>
         </div>
         <div class="leases-chip-wrap">
           <button
@@ -368,7 +393,7 @@ function secretNameById(id: string): string {
 
       <div v-if="availableSecrets.length > 0" class="leases-scope-group">
         <div class="leases-scope-label">
-          Pin Specific Secrets <span class="muted">(optional least-privilege allowlist)</span>
+          Pin Secrets <span class="muted">(optional allowlist)</span>
         </div>
         <div class="leases-chip-wrap">
           <button
@@ -385,23 +410,20 @@ function secretNameById(id: string): string {
       </div>
 
       <div style="display: flex; justify-content: flex-end; gap: 6px">
-        <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="showIssuer = false">
+        <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="showCustomIssuer = false">
           Cancel
         </button>
         <button type="submit" class="ae-btn ae-btn--primary ae-btn--sm" :disabled="issuing">
-          {{ issuing ? 'Minting…' : 'Mint Rotating Lease' }}
+          {{ issuing ? 'Issuing…' : 'Mint Scoped Lease' }}
         </button>
       </div>
     </form>
 
-    <!-- Existing per-infra token families -->
+    <!-- Existing per-infra token families (compact line items) -->
     <div v-if="loading && families.length === 0" class="muted" style="font-size: 11.5px">
-      Loading rotating leases…
+      Loading leases…
     </div>
-    <div v-else-if="families.length === 0" class="muted" style="font-size: 11.5px">
-      No rotating leases issued for this infra yet. Mint one to broker secrets without placing static vault tokens on this machine.
-    </div>
-    <div v-else class="leases-list">
+    <div v-else-if="families.length > 0" class="leases-list">
       <div v-for="fam in families" :key="fam.family_id" class="lease-row">
         <div class="lease-row__main">
           <div class="lease-row__top">
@@ -409,15 +431,9 @@ function secretNameById(id: string): string {
             <span class="ae-pill" :class="statusPillClass(fam.status)" style="font-size: 10px">
               {{ statusLabel(fam.status) }}
             </span>
-            <span class="ae-pill mono" style="font-size: 10px">
-              rotations: {{ fam.rotation_count }}
+            <span class="muted mono" style="font-size: 10.5px">
+              {{ formatTtl(fam.access_ttl_secs) }}/{{ formatTtl(fam.refresh_ttl_secs) }} · {{ fam.rotation_count }} rot · {{ formatRelative(fam.last_used_at) }}
             </span>
-          </div>
-
-          <div class="lease-row__meta mono muted">
-            <span>TTL {{ formatTtl(fam.access_ttl_secs) }} / {{ formatTtl(fam.refresh_ttl_secs) }}</span>
-            <span>used {{ formatRelative(fam.last_used_at) }}</span>
-            <span v-if="fam.last_rotated_at">rotated {{ formatRelative(fam.last_rotated_at) }}</span>
           </div>
 
           <div
@@ -430,7 +446,7 @@ function secretNameById(id: string): string {
               class="ae-pill"
               style="font-size: 10px"
             >
-              project: {{ projectNameById(pid) }}
+              {{ projectNameById(pid) }}
             </span>
             <span
               v-for="sid in fam.allowed_secret_ids"
@@ -438,7 +454,7 @@ function secretNameById(id: string): string {
               class="ae-pill mono"
               style="font-size: 10px"
             >
-              secret: {{ secretNameById(sid) }}
+              {{ secretNameById(sid) }}
             </span>
           </div>
 
@@ -447,21 +463,19 @@ function secretNameById(id: string): string {
           </div>
         </div>
 
-        <div class="lease-row__right">
-          <button
-            v-if="fam.status === 'active'"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm leases-danger-btn"
-            :disabled="revokingId !== null"
-            @click="revokeFamily(fam.family_id)"
-          >
-            {{ revokingId === fam.family_id ? 'Revoking…' : 'Revoke' }}
-          </button>
-        </div>
+        <button
+          v-if="fam.status === 'active'"
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm leases-danger-btn"
+          :disabled="revokingId !== null"
+          @click="revokeFamily(fam.family_id)"
+        >
+          {{ revokingId === fam.family_id ? 'Revoking…' : 'Revoke' }}
+        </button>
       </div>
     </div>
 
-    <!-- Collapsible lease security audit -->
+    <!-- Collapsible security trail -->
     <div v-if="auditEvents.length > 0" class="leases-audit-wrap">
       <button
         type="button"
@@ -502,8 +516,8 @@ function secretNameById(id: string): string {
 .leases-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
+  gap: 8px;
+  padding: 11px 12px;
   border-radius: 10px;
   border: 1px solid var(--ae-border);
   background: var(--ae-surface-2, rgba(255, 255, 255, 0.02));
@@ -522,12 +536,12 @@ function secretNameById(id: string): string {
   align-items: flex-start;
   gap: 8px;
   flex: 1;
-  min-width: 200px;
+  min-width: 190px;
 }
 
 .leases-icon {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
   margin-top: 2px;
   flex-shrink: 0;
   color: var(--ae-accent);
@@ -544,13 +558,13 @@ function secretNameById(id: string): string {
 .leases-card__sub {
   font-size: 11px;
   margin-top: 2px;
-  line-height: 1.4;
+  line-height: 1.35;
 }
 
 .leases-card__actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -558,11 +572,20 @@ function secretNameById(id: string): string {
   color: var(--ae-rose, #f43f5e);
 }
 
+.leases-inline-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--ae-accent, #8b7dff);
+  font-size: 11px;
+  cursor: pointer;
+}
+
 .leases-alert {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid rgba(244, 63, 94, 0.35);
   background: rgba(244, 63, 94, 0.08);
@@ -586,8 +609,8 @@ function secretNameById(id: string): string {
 .leases-handoff {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px;
+  gap: 7px;
+  padding: 9px 10px;
   border-radius: 8px;
   border: 1px solid rgba(16, 185, 129, 0.32);
   background: rgba(16, 185, 129, 0.05);
@@ -598,39 +621,22 @@ function secretNameById(id: string): string {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px;
 }
 
-.leases-token-row {
+.leases-handoff__foot {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
-}
-
-.leases-token-label {
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
-  min-width: 96px;
-}
-
-.leases-token-val {
-  flex: 1;
-  min-width: 160px;
-  font-size: 11px;
-  padding: 4px 7px;
-  border-radius: 6px;
-  background: var(--ae-surface-1, rgba(0, 0, 0, 0.35));
-  border: 1px solid var(--ae-border);
-  overflow-x: auto;
-  white-space: nowrap;
 }
 
 .leases-snippet-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 2px;
 }
 
 .leases-snippet {
@@ -648,7 +654,7 @@ function secretNameById(id: string): string {
 .leases-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
   padding: 10px;
   border-radius: 8px;
   border: 1px solid var(--ae-border);
@@ -657,7 +663,7 @@ function secretNameById(id: string): string {
 
 .leases-form__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 8px;
 }
 
@@ -693,27 +699,26 @@ function secretNameById(id: string): string {
   background: transparent;
   color: var(--ae-text-muted);
   cursor: pointer;
-  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
 }
 
 .leases-chip--selected {
   border-color: var(--ae-accent);
-  background: rgba(99, 102, 241, 0.14);
+  background: rgba(139, 125, 255, 0.14);
   color: var(--ae-text);
 }
 
 .leases-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .lease-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 7px 9px;
   border-radius: 8px;
   border: 1px solid var(--ae-border);
   background: var(--ae-surface-1, rgba(0, 0, 0, 0.2));
@@ -722,7 +727,7 @@ function secretNameById(id: string): string {
 .lease-row__main {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   flex: 1;
 }
@@ -734,18 +739,10 @@ function secretNameById(id: string): string {
   flex-wrap: wrap;
 }
 
-.lease-row__meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 10.5px;
-}
-
 .lease-row__scopes {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-wrap: wrap;
 }
 
@@ -754,13 +751,9 @@ function secretNameById(id: string): string {
   color: var(--ae-rose, #fda4af);
 }
 
-.lease-row__right {
-  flex-shrink: 0;
-}
-
 .leases-audit-wrap {
   border-top: 1px solid var(--ae-border);
-  padding-top: 8px;
+  padding-top: 7px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -783,7 +776,7 @@ function secretNameById(id: string): string {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 180px;
+  max-height: 170px;
   overflow-y: auto;
 }
 

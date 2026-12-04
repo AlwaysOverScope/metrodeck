@@ -89,6 +89,7 @@ function isUnopenedPcStation(inf: ManagedInfraSpec): boolean {
 
 // Add Station Modal Mode: Simple Setup (default) vs Detailed Setup
 const addStationMode = ref<'simple' | 'detailed'>('simple');
+const simpleOptionsOpen = ref(false);
 const simpleForm = reactive({
   name: '',
   method: 'ssh' as 'ssh' | 'manual',
@@ -101,7 +102,7 @@ const simpleForm = reactive({
 });
 
 const simpleManualInstallCmd = computed(() => {
-  const hostName = simpleForm.name.trim() || 'my-station';
+  const hostName = simpleForm.name.trim() || 'my-machine';
   const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
   const netFlag =
     simpleForm.network === 'netbird'
@@ -109,7 +110,7 @@ const simpleManualInstallCmd = computed(() => {
       : simpleForm.network === 'tailscale'
         ? '--connectivity tailscale'
         : '--connectivity public-port';
-  return `curl -fsSL https://get.auto-entity.dev/station.sh | sh -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
+  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
 });
 
 // Host This Station Step 2: Workspace & Local VM Paths
@@ -730,7 +731,7 @@ function ensureOidcConfig(cfg: Record<string, any>): Record<string, any> {
   if (!cfg.auth.oidc) {
     cfg.auth.oidc = {
       issuer_url: 'https://accounts.google.com',
-      client_id: 'auto-entity-client',
+      client_id: 'metrodeck-client',
       admin_groups: [],
       admin_subjects: [],
       admin_emails: [],
@@ -1161,7 +1162,7 @@ function externalRefPlaceholder(src: SecretSource): string {
     case 'one_password':
       return 'op://Private/Server SSH Key/private_key';
     case 'hashicorp_vault':
-      return 'vault://secret/auto-entity/prod#ssh_key';
+      return 'vault://secret/metrodeck/prod#ssh_key';
     case 'infisical':
       return 'infisical://prod/SSH_PRIVATE_KEY';
     case 'host_env':
@@ -2598,7 +2599,7 @@ onUnmounted(() => {
                 v-model="localWorkspacePath"
                 type="text"
                 class="ae-input ae-input--sm mono"
-                placeholder="~/auto-entity/workspaces"
+                placeholder="~/metrodeck/workspaces"
               />
             </div>
             <div class="ae-field">
@@ -2607,7 +2608,7 @@ onUnmounted(() => {
                 v-model="localVmStoragePath"
                 type="text"
                 class="ae-input ae-input--sm mono"
-                placeholder="~/auto-entity/vms"
+                placeholder="~/metrodeck/vms"
               />
             </div>
           </div>
@@ -2693,7 +2694,7 @@ onUnmounted(() => {
             v-if="isUnopenedPcStation(inf)"
             class="unopened-station-hint"
           >
-            Open Auto-Entity on this PC and click <strong>Host This Machine</strong> to make it reachable.
+            Open MetroDeck on this PC and click <strong>Host This Machine</strong> to make it reachable.
           </div>
           <div
             v-else-if="getStationSetupState(inf) === 'failed' && getStationSetupError(inf)"
@@ -3075,7 +3076,7 @@ onUnmounted(() => {
 
             <!-- Unopened PC Station Guidance -->
             <div v-if="isUnopenedPcStation(inspectingInfra)" class="unopened-station-hint">
-              This PC is synced in your workspace but isn't actively hosted. Open Auto-Entity on that machine and click <strong>Host This Machine</strong> to connect.
+              This PC is synced in your workspace but isn't actively hosted. Open MetroDeck on that machine and click <strong>Host This Machine</strong> to connect.
             </div>
 
             <!-- Persistent Setup State Log (Installing / Failed) -->
@@ -3877,7 +3878,7 @@ onUnmounted(() => {
               <h2 style="margin: 0; font-size: 16px">Add Machine</h2>
               <span class="muted" style="font-size: 11.5px">
                 <template v-if="addStationMode === 'simple'">
-                  3 quick questions — sensible security &amp; network defaults applied
+                  Auto-provisions a rotating secret lease with sensible network defaults
                 </template>
                 <template v-else>
                   Step {{ addInfraStep }} of {{ wizardLastStep }} —
@@ -3920,13 +3921,11 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- ==================== SIMPLE SETUP (DEFAULT, 3 PLAIN-ENGLISH QUESTIONS) ==================== -->
+          <!-- ==================== SIMPLE SETUP (STREAMLINED 1-STEP FLOW) ==================== -->
           <div v-if="addStationMode === 'simple' && !addInfraOutput" class="simple-setup-pane">
-            <!-- Q1: Station Identity & Connection -->
             <div class="simple-question-card">
               <div class="simple-q-head">
-                <span class="host-step-num">1</span>
-                <strong>Machine name &amp; connection</strong>
+                <strong>Connection</strong>
                 <div class="ae-segmented" style="margin-left: auto">
                   <button
                     type="button"
@@ -3980,31 +3979,48 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div v-if="simpleForm.method === 'ssh'" class="ae-field">
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                  <label class="ae-label" style="margin: 0">SSH Key from Secrets Vault</label>
+              <div class="ae-field">
+                <label class="ae-label">Network</label>
+                <div class="ae-segmented" style="width: 100%">
                   <button
                     type="button"
-                    class="cred-link-btn"
-                    @click="
-                      addStationMode = 'detailed';
-                      addInfraTab = 'ssh';
-                      addInfraStep = 3;
-                      openCreateSshCredential();
-                    "
+                    class="ae-segmented__btn"
+                    style="flex: 1"
+                    :class="{ 'ae-segmented__btn--active': simpleForm.network === 'tailscale' }"
+                    @click="simpleForm.network = 'tailscale'"
                   >
-                    + Add or link SSH key
+                    Tailscale
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    style="flex: 1"
+                    :class="{ 'ae-segmented__btn--active': simpleForm.network === 'netbird' }"
+                    @click="simpleForm.network = 'netbird'"
+                  >
+                    NetBird
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    style="flex: 1"
+                    :class="{ 'ae-segmented__btn--active': simpleForm.network === 'open_port' }"
+                    @click="simpleForm.network = 'open_port'"
+                  >
+                    Direct / Open Port
                   </button>
                 </div>
-                <select v-model="simpleForm.ssh_secret_id" class="ae-select">
-                  <option value="">Host default (~/.ssh agent)</option>
-                  <option v-for="k in vaultSshKeys" :key="k.id" :value="k.id">
-                    {{ k.name }} ({{ vaultSourceBadge(k.source) }})
-                  </option>
-                </select>
               </div>
 
-              <div v-else class="manual-cmd-box">
+              <input
+                v-if="simpleForm.network === 'open_port'"
+                v-model="simpleForm.public_url"
+                type="url"
+                class="ae-input ae-input--sm mono"
+                placeholder="Optional HTTPS Public URL (e.g. https://machine.yourdomain.com)"
+              />
+
+              <div v-if="simpleForm.method === 'manual'" class="manual-cmd-box">
                 <div class="muted" style="font-size: 11px">
                   Run on your target Linux host, then click Register Machine:
                 </div>
@@ -4019,94 +4035,79 @@ onUnmounted(() => {
                   </button>
                 </div>
               </div>
-            </div>
 
-            <!-- Q2: Usage Style -->
-            <div class="simple-question-card">
-              <div class="simple-q-head">
-                <span class="host-step-num">2</span>
-                <strong>How will agents run on this Machine?</strong>
-              </div>
-              <div class="simple-choice-grid">
-                <button
-                  type="button"
-                  class="simple-choice-btn"
-                  :class="{ 'simple-choice-btn--active': simpleForm.usage_style === 'solo_shared' }"
-                  @click="simpleForm.usage_style = 'solo_shared'"
-                >
-                  <span class="simple-choice-btn__title">Solo / YOLO Shared Host</span>
-                  <span class="simple-choice-btn__desc">
-                    One user, agents have direct access to host &amp; tools
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="simple-choice-btn"
-                  :class="{ 'simple-choice-btn--active': simpleForm.usage_style === 'isolated_vms' }"
-                  @click="simpleForm.usage_style = 'isolated_vms'"
-                >
-                  <span class="simple-choice-btn__title">Isolated VMs</span>
-                  <span class="simple-choice-btn__desc">
-                    Docker / Proxmox isolated environments per session or tenant
-                  </span>
-                </button>
+              <div class="muted" style="font-size: 11px">
+                Uses your matching Vault SSH key (or host agent) and auto-provisions a per-machine rotating secret lease.
               </div>
             </div>
 
-            <!-- Q3: Network -->
-            <div class="simple-question-card">
-              <div class="simple-q-head">
-                <span class="host-step-num">3</span>
-                <strong>How should your devices reach this Machine?</strong>
-              </div>
-              <div class="simple-choice-grid">
-                <button
-                  type="button"
-                  class="simple-choice-btn"
-                  :class="{ 'simple-choice-btn--active': simpleForm.network === 'tailscale' }"
-                  @click="simpleForm.network = 'tailscale'"
-                >
-                  <span class="simple-choice-btn__head">
-                    <span class="simple-choice-btn__title">Tailscale VPN</span>
-                    <span class="ae-pill ae-pill--emerald" style="font-size: 10px">Recommended</span>
-                  </span>
-                  <span class="simple-choice-btn__desc">
-                    Encrypted private mesh with zero open firewall ports
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="simple-choice-btn"
-                  :class="{ 'simple-choice-btn--active': simpleForm.network === 'netbird' }"
-                  @click="simpleForm.network = 'netbird'"
-                >
-                  <span class="simple-choice-btn__head">
-                    <span class="simple-choice-btn__title">NetBird VPN</span>
-                    <span class="ae-pill ae-pill--cyan" style="font-size: 10px">WireGuard Mesh</span>
-                  </span>
-                  <span class="simple-choice-btn__desc">
-                    Open-source WireGuard mesh (NetBird Cloud or self-hosted), zero open ports
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="simple-choice-btn"
-                  :class="{ 'simple-choice-btn--active': simpleForm.network === 'open_port' }"
-                  @click="simpleForm.network = 'open_port'"
-                >
-                  <span class="simple-choice-btn__title">Open Port (Owner-only OIDC)</span>
-                  <span class="simple-choice-btn__desc">
-                    Direct port or HTTPS reverse proxy locked strictly to your account
-                  </span>
-                </button>
-              </div>
-              <input
-                v-if="simpleForm.network === 'open_port'"
-                v-model="simpleForm.public_url"
-                type="url"
-                class="ae-input ae-input--sm mono"
-                placeholder="Optional HTTPS Public URL (e.g. https://station.yourdomain.com)"
-              />
+            <!-- Collapsible Options (SSH key override + Agent Isolation) -->
+            <div class="simple-question-card" style="gap: 8px">
+              <button
+                type="button"
+                class="audit-toggle-btn"
+                style="justify-content: space-between; width: 100%"
+                @click="simpleOptionsOpen = !simpleOptionsOpen"
+              >
+                <span style="display: inline-flex; align-items: center; gap: 6px">
+                  <span class="audit-toggle-arrow">{{ simpleOptionsOpen ? '▾' : '▸' }}</span>
+                  <strong style="font-size: 12px">Options</strong>
+                </span>
+                <span class="muted" style="font-size: 11px">
+                  {{ simpleForm.usage_style === 'isolated_vms' ? 'Isolated VMs' : 'Shared Host' }}
+                  <template v-if="simpleForm.ssh_secret_id"> · Custom SSH Key</template>
+                </span>
+              </button>
+
+              <template v-if="simpleOptionsOpen">
+                <div v-if="simpleForm.method === 'ssh'" class="ae-field">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                    <label class="ae-label" style="margin: 0">SSH Key Override</label>
+                    <button
+                      type="button"
+                      class="cred-link-btn"
+                      @click="
+                        addStationMode = 'detailed';
+                        addInfraTab = 'ssh';
+                        addInfraStep = 3;
+                        openCreateSshCredential();
+                      "
+                    >
+                      + Add or link SSH key
+                    </button>
+                  </div>
+                  <select v-model="simpleForm.ssh_secret_id" class="ae-select">
+                    <option value="">Auto-match Vault key or ~/.ssh agent</option>
+                    <option v-for="k in vaultSshKeys" :key="k.id" :value="k.id">
+                      {{ k.name }} ({{ vaultSourceBadge(k.source) }})
+                    </option>
+                  </select>
+                </div>
+
+                <div class="ae-field">
+                  <label class="ae-label">Agent Runtime Isolation</label>
+                  <div class="ae-segmented" style="width: 100%">
+                    <button
+                      type="button"
+                      class="ae-segmented__btn"
+                      style="flex: 1"
+                      :class="{ 'ae-segmented__btn--active': simpleForm.usage_style === 'solo_shared' }"
+                      @click="simpleForm.usage_style = 'solo_shared'"
+                    >
+                      Shared Host
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-segmented__btn"
+                      style="flex: 1"
+                      :class="{ 'ae-segmented__btn--active': simpleForm.usage_style === 'isolated_vms' }"
+                      @click="simpleForm.usage_style = 'isolated_vms'"
+                    >
+                      Isolated VMs
+                    </button>
+                  </div>
+                </div>
+              </template>
             </div>
           </div>
 
@@ -4149,7 +4150,7 @@ onUnmounted(() => {
                 </div>
                 <p class="conn-type-desc">
                   Connect to any Linux server or VM over SSH using a key from your Secrets Vault to automatically install, configure, and pair
-                  <code class="mono">auto-entity-infra</code> with multi-network connectivity (Tailscale + LAN).
+                  <code class="mono">metrodeck-infra</code> with multi-network connectivity (Tailscale + LAN).
                 </p>
               </button>
 
@@ -4164,7 +4165,7 @@ onUnmounted(() => {
                   <span class="ae-pill">Manual URL</span>
                 </div>
                 <p class="conn-type-desc">
-                  Register a machine that is already running <code class="mono">auto-entity-infra</code> by entering its endpoint URL and auth credentials.
+                  Register a machine that is already running <code class="mono">metrodeck-infra</code> by entering its endpoint URL and auth credentials.
                 </p>
               </button>
 
@@ -4362,7 +4363,7 @@ onUnmounted(() => {
                     v-model="sshInstallForm.ssh_key_vault_target"
                     type="text"
                     class="ae-input mono"
-                    placeholder="secret/auto-entity/<name>#ssh_key"
+                    placeholder="secret/metrodeck/<name>#ssh_key"
                   />
                 </div>
                 <div v-else-if="sshInstallForm.ssh_key_vault_source === 'infisical'" class="ae-field">
@@ -4676,7 +4677,7 @@ onUnmounted(() => {
                       v-model="sshInstallForm.oidc_client_id"
                       type="text"
                       class="ae-input mono"
-                      placeholder="auto-entity-station"
+                      placeholder="metrodeck-machine"
                     />
                   </div>
                   <div class="ae-field">
@@ -4721,7 +4722,7 @@ onUnmounted(() => {
           <!-- SSH Step 5: Connectivity (Multi-Select + Preferred Method) -->
           <div v-else-if="addInfraTab === 'ssh' && addInfraStep === 5" class="wizard-pane">
             <p class="muted" style="margin: 0; font-size: 12px">
-              Select all ways Auto-Entity should reach this Machine (Tailscale VPN recommended, or Open Port), then choose your preferred primary path.
+              Select all ways MetroDeck should reach this Machine (Tailscale VPN recommended, or Open Port), then choose your preferred primary path.
             </p>
 
             <div class="conn-methods-list">
@@ -5048,7 +5049,7 @@ onUnmounted(() => {
                   v-model="connectForm.oidc_client_id"
                   type="text"
                   class="ae-input mono"
-                  placeholder="auto-entity-infra"
+                  placeholder="metrodeck-infra"
                 />
               </div>
             </div>
