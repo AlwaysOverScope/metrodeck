@@ -268,6 +268,9 @@ async function submitRenameSession() {
 }
 
 function selectSession(key: string) {
+  if (editingQueuedTarget.value) {
+    cancelEditingQueued();
+  }
   if (selectedKey.value && selectedKey.value !== key) {
     flushDraftSync(selectedKey.value, promptText.value);
   }
@@ -676,14 +679,27 @@ function parseUserMessageParts(
 }
 
 function onComposerKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && editingQueuedTarget.value) {
+    e.preventDefault();
+    cancelEditingQueued();
+    return;
+  }
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
-    void sendPrompt(true);
+    if (editingQueuedTarget.value) {
+      void saveActiveQueuedEdit();
+    } else {
+      void sendPrompt(true);
+    }
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    void sendPrompt(false);
+    if (editingQueuedTarget.value) {
+      void saveActiveQueuedEdit();
+    } else {
+      void sendPrompt(false);
+    }
   }
 }
 
@@ -2309,6 +2325,11 @@ function onWindowBeforeUnload() {
 }
 
 function onAndroidBackClearPrompt(ev: Event) {
+  if (editingQueuedTarget.value) {
+    cancelEditingQueued();
+    ev.preventDefault();
+    return;
+  }
   if (promptText.value.trim().length > 0) {
     promptText.value = '';
     if (selectedKey.value) {
@@ -2407,12 +2428,14 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
 watch(selectedKey, async (nextKey, prevKey) => {
   // Synchronously flush previous session's draft BEFORE switching
   if (prevKey && prevKey !== nextKey) {
-    flushDraftSync(prevKey, promptText.value);
+    const draftToSave = editingQueuedTarget.value
+      ? editingQueuedTarget.value.savedComposerDraft
+      : promptText.value;
+    flushDraftSync(prevKey, draftToSave);
   }
   showDetails.value = false;
   pastedImages.value = [];
-  editingQueueId.value = null;
-  editingPendingId.value = null;
+  editingQueuedTarget.value = null;
 
   const seq = ++draftLoadSeq;
   if (!nextKey) {
@@ -3166,14 +3189,63 @@ function onSessionSwipeEnd(e: TouchEvent) {
   }, 125);
 }
 
-// --- Queued Prompts (Server Queue + Offline Pending Bubbles) Inline Edit & Revoke ---
+// --- Queued Prompts (Server Queue + Offline Pending Bubbles) Composer-Reused Edit & Revoke ---
 const sendingQueueId = ref<string | null>(null);
-const editingQueueId = ref<string | null>(null);
-const editingQueueDraft = ref('');
 const savingQueueEdit = ref(false);
+const editingQueuedTarget = ref<{
+  kind: 'server' | 'pending';
+  id: string;
+  originalText: string;
+  savedComposerDraft: string;
+} | null>(null);
 
-const editingPendingId = ref<string | null>(null);
-const editingPendingDraft = ref('');
+const editingQueueId = computed(() =>
+  editingQueuedTarget.value?.kind === 'server' ? editingQueuedTarget.value.id : null
+);
+const editingPendingId = computed(() =>
+  editingQueuedTarget.value?.kind === 'pending' ? editingQueuedTarget.value.id : null
+);
+
+function focusComposerAtEnd() {
+  void nextTick(() => {
+    autoResizeComposer();
+    const el = composerEl.value;
+    if (!el) return;
+    el.focus();
+    const len = el.value.length;
+    try {
+      el.setSelectionRange(len, len);
+    } catch {
+      // ignore selection errors on detached elements
+    }
+  });
+}
+
+function beginComposerQueuedEdit(kind: 'server' | 'pending', id: string, text: string) {
+  const savedComposerDraft = editingQueuedTarget.value
+    ? editingQueuedTarget.value.savedComposerDraft
+    : promptText.value;
+  editingQueuedTarget.value = {
+    kind,
+    id,
+    originalText: text,
+    savedComposerDraft,
+  };
+  suppressDraftWatch = true;
+  promptText.value = text;
+  suppressDraftWatch = false;
+  focusComposerAtEnd();
+}
+
+function cancelEditingQueued() {
+  const target = editingQueuedTarget.value;
+  if (!target) return;
+  editingQueuedTarget.value = null;
+  suppressDraftWatch = true;
+  promptText.value = target.savedComposerDraft;
+  suppressDraftWatch = false;
+  void nextTick(() => autoResizeComposer());
+}
 
 const activeQueuedPrompts = computed<QueuedPromptItem[]>(() => {
   const entityId = activeSession.value?.entityId;
@@ -3226,18 +3298,12 @@ async function quickSendQueuedPrompt(item: QueuedPromptItem) {
 }
 
 function startEditQueuedPrompt(item: QueuedPromptItem) {
-  editingQueueId.value = item.id;
-  editingQueueDraft.value = item.prompt;
+  beginComposerQueuedEdit('server', item.id, item.prompt);
 }
 
-function cancelEditQueuedPrompt() {
-  editingQueueId.value = null;
-  editingQueueDraft.value = '';
-}
-
-async function saveEditQueuedPrompt(item: QueuedPromptItem) {
+async function saveEditQueuedPrompt(item: QueuedPromptItem, nextPromptRaw: string) {
   const entityId = activeSession.value?.entityId;
-  const nextPrompt = editingQueueDraft.value.trim();
+  const nextPrompt = nextPromptRaw.trim();
   if (!entityId || !nextPrompt || savingQueueEdit.value) return;
   savingQueueEdit.value = true;
   try {
@@ -3248,7 +3314,7 @@ async function saveEditQueuedPrompt(item: QueuedPromptItem) {
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
         )
       );
-      cancelEditQueuedPrompt();
+      cancelEditingQueued();
       return;
     }
     const { base, headers } = apiBaseAndHeaders(true);
@@ -3267,12 +3333,12 @@ async function saveEditQueuedPrompt(item: QueuedPromptItem) {
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
         )
       );
-      cancelEditQueuedPrompt();
+      cancelEditingQueued();
     } else if (resp.status === 404 || resp.status === 405) {
       // Fallback for daemons without PATCH: revoke + re-queue
       await app.deleteQueuedPrompt(entityId, item.id);
       await app.promptAgent(entityId, { prompt: nextPrompt, source: 'workspace' });
-      cancelEditQueuedPrompt();
+      cancelEditingQueued();
       void fetchLiveTranscript(entityId, false);
     } else {
       throw new Error(`Update queued prompt failed (${resp.status})`);
@@ -3288,7 +3354,7 @@ async function removeQueuedPrompt(item: QueuedPromptItem) {
   const entityId = activeSession.value?.entityId;
   if (!entityId) return;
   if (editingQueueId.value === item.id) {
-    cancelEditQueuedPrompt();
+    cancelEditingQueued();
   }
   try {
     if (item.id.startsWith('opt-q-')) {
@@ -3305,17 +3371,11 @@ async function removeQueuedPrompt(item: QueuedPromptItem) {
 }
 
 function startEditPendingBubble(id: string, text: string) {
-  editingPendingId.value = id;
-  editingPendingDraft.value = text;
+  beginComposerQueuedEdit('pending', id, text);
 }
 
-function cancelEditPendingBubble() {
-  editingPendingId.value = null;
-  editingPendingDraft.value = '';
-}
-
-async function saveEditPendingBubble(commandId: string) {
-  const nextText = editingPendingDraft.value.trim();
+async function saveEditPendingBubble(commandId: string, nextTextRaw: string, originalText: string) {
+  const nextText = nextTextRaw.trim();
   if (!nextText) return;
   const entry = app.outbox.find((e) => e.command.command_id === commandId);
   if (entry) {
@@ -3325,23 +3385,40 @@ async function saveEditPendingBubble(commandId: string) {
       entry.command.action.message = nextText;
     }
     await durableStorage.upsertOutboxEntry(entry);
-    cancelEditPendingBubble();
+    cancelEditingQueued();
     return;
   }
   // If it matched a server-queued bubble from transcript
   const matchQ = activeQueuedPrompts.value.find(
-    (q) => q.id === commandId || normalizePromptText(q.prompt) === normalizePromptText(editingPendingDraft.value)
+    (q) => q.id === commandId || normalizePromptText(q.prompt) === normalizePromptText(originalText)
   );
   if (matchQ) {
-    editingQueueDraft.value = nextText;
-    await saveEditQueuedPrompt(matchQ);
+    await saveEditQueuedPrompt(matchQ, nextText);
+    return;
   }
-  cancelEditPendingBubble();
+  cancelEditingQueued();
+}
+
+async function saveActiveQueuedEdit() {
+  const target = editingQueuedTarget.value;
+  if (!target) return;
+  const nextText = promptText.value.trim();
+  if (!nextText || savingQueueEdit.value) return;
+  if (target.kind === 'server') {
+    const item = activeQueuedPrompts.value.find((q) => q.id === target.id);
+    if (!item) {
+      cancelEditingQueued();
+      return;
+    }
+    await saveEditQueuedPrompt(item, nextText);
+  } else {
+    await saveEditPendingBubble(target.id, nextText, target.originalText);
+  }
 }
 
 async function revokePendingBubble(commandId: string) {
   if (editingPendingId.value === commandId) {
-    cancelEditPendingBubble();
+    cancelEditingQueued();
   }
   const inOutbox = app.outbox.some((e) => e.command.command_id === commandId);
   if (inOutbox) {
@@ -3355,6 +3432,10 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
 }
 
 async function sendPrompt(immediate = false) {
+  if (editingQueuedTarget.value) {
+    await saveActiveQueuedEdit();
+    return;
+  }
   const s = activeSession.value;
   const rawText = promptText.value.trim();
   const imagesToUpload = [...pastedImages.value];
@@ -5747,56 +5828,29 @@ async function quickApproveSessionReview(approvalId: string) {
               :key="pq.id"
               class="t3-turn t3-turn--user"
             >
-              <div class="t3-user-bubble t3-user-bubble--queued">
-                <form
-                  v-if="editingPendingId === pq.id"
-                  class="t3-queued-edit-form"
-                  @submit.prevent="saveEditPendingBubble(pq.id)"
+              <div
+                class="t3-user-bubble t3-user-bubble--queued"
+                :class="{ 't3-user-bubble--editing': editingPendingId === pq.id }"
+              >
+                <div
+                  v-if="parseUserMessageParts(pq.text).images.length > 0"
+                  class="t3-bubble-img-chips"
                 >
-                  <textarea
-                    v-model="editingPendingDraft"
-                    rows="2"
-                    class="ae-textarea t3-queued-edit-input"
-                    @keydown.escape.prevent="cancelEditPendingBubble"
-                  />
-                  <div class="t3-queued-edit-actions">
-                    <button
-                      type="button"
-                      class="ae-btn ae-btn--ghost ae-btn--xs"
-                      @click="cancelEditPendingBubble"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      class="ae-btn ae-btn--primary ae-btn--xs"
-                      :disabled="!editingPendingDraft.trim()"
-                    >
-                      Save
-                    </button>
-                  </div>
-                </form>
-                <template v-else>
-                  <div
-                    v-if="parseUserMessageParts(pq.text).images.length > 0"
-                    class="t3-bubble-img-chips"
+                  <span
+                    v-for="img in parseUserMessageParts(pq.text).images"
+                    :key="`${img.path}:${img.name}`"
+                    class="t3-img-chip mono"
+                    :title="img.path"
                   >
-                    <span
-                      v-for="img in parseUserMessageParts(pq.text).images"
-                      :key="`${img.path}:${img.name}`"
-                      class="t3-img-chip mono"
-                      :title="img.path"
-                    >
-                      [image: {{ img.name }}]
-                    </span>
-                  </div>
-                  <div v-if="parseUserMessageParts(pq.text).text" class="msg-line__body">
-                    {{ parseUserMessageParts(pq.text).text }}
-                  </div>
-                </template>
+                    [image: {{ img.name }}]
+                  </span>
+                </div>
+                <div v-if="parseUserMessageParts(pq.text).text" class="msg-line__body">
+                  {{ parseUserMessageParts(pq.text).text }}
+                </div>
               </div>
               <div class="t3-turn-meta t3-turn-meta--right t3-turn-meta--queued mono">
-                <span>queued</span>
+                <span>{{ editingPendingId === pq.id ? 'editing' : 'queued' }}</span>
                 <button
                   v-if="editingPendingId !== pq.id"
                   type="button"
@@ -5804,6 +5858,14 @@ async function quickApproveSessionReview(approvalId: string) {
                   @click="startEditPendingBubble(pq.id, pq.text)"
                 >
                   Edit
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="t3-queued-inline-btn"
+                  @click="cancelEditingQueued"
+                >
+                  Cancel
                 </button>
                 <button
                   type="button"
@@ -6124,91 +6186,99 @@ async function quickApproveSessionReview(approvalId: string) {
               >
                 <span class="t3-queue-idx mono">{{ qIdx + 1 }}</span>
 
-                <form
+                <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                <span
                   v-if="editingQueueId === qItem.id"
-                  class="t3-queue-edit-form"
-                  @submit.prevent="saveEditQueuedPrompt(qItem)"
+                  class="ae-pill ae-pill--cyan"
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                 >
-                  <input
-                    v-model="editingQueueDraft"
-                    type="text"
-                    class="ae-input t3-queue-edit-input"
-                    @keydown.escape.prevent="cancelEditQueuedPrompt"
-                  />
+                  editing
+                </span>
+                <span
+                  v-else-if="qItem.waiting_for_infra"
+                  class="ae-pill ae-pill--amber"
+                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                >
+                  waiting for station
+                </span>
+                <div class="t3-queue-actions">
                   <button
-                    type="submit"
-                    class="ae-btn ae-btn--primary ae-btn--xs"
-                    :disabled="savingQueueEdit || !editingQueueDraft.trim()"
+                    v-if="editingQueueId !== qItem.id"
+                    type="button"
+                    class="t3-queue-send-btn"
+                    :disabled="sendingQueueId === qItem.id"
+                    title="Interrupt current turn & send immediately"
+                    @click="quickSendQueuedPrompt(qItem)"
                   >
-                    {{ savingQueueEdit ? 'Saving…' : 'Save' }}
+                    <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+                      <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                    </svg>
+                    <span>{{ sendingQueueId === qItem.id ? 'Sending…' : 'Send now' }}</span>
                   </button>
                   <button
                     type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--xs"
-                    @click="cancelEditQueuedPrompt"
+                    class="t3-queue-icon-btn"
+                    :class="{ 't3-queue-icon-btn--active': editingQueueId === qItem.id }"
+                    :title="editingQueueId === qItem.id ? 'Cancel edit' : 'Edit queued prompt'"
+                    :aria-label="editingQueueId === qItem.id ? 'Cancel edit' : 'Edit queued prompt'"
+                    @click="editingQueueId === qItem.id ? cancelEditingQueued() : startEditQueuedPrompt(qItem)"
                   >
-                    Cancel
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                    </svg>
                   </button>
-                </form>
-
-                <template v-else>
-                  <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
-                  <span
-                    v-if="qItem.waiting_for_infra"
-                    class="ae-pill ae-pill--amber"
-                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                  <button
+                    type="button"
+                    class="t3-queue-icon-btn t3-queue-icon-btn--danger"
+                    title="Revoke from queue"
+                    aria-label="Revoke queued prompt"
+                    @click="removeQueuedPrompt(qItem)"
                   >
-                    waiting for station
-                  </span>
-                  <div class="t3-queue-actions">
-                    <button
-                      type="button"
-                      class="t3-queue-send-btn"
-                      :disabled="sendingQueueId === qItem.id"
-                      title="Interrupt current turn & send immediately"
-                      @click="quickSendQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
-                        <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                      </svg>
-                      <span>{{ sendingQueueId === qItem.id ? 'Sending…' : 'Send now' }}</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="t3-queue-icon-btn"
-                      title="Edit queued prompt inline"
-                      aria-label="Edit queued prompt"
-                      @click="startEditQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                        <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      class="t3-queue-icon-btn t3-queue-icon-btn--danger"
-                      title="Revoke from queue"
-                      aria-label="Revoke queued prompt"
-                      @click="removeQueuedPrompt(qItem)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                      </svg>
-                    </button>
-                  </div>
-                </template>
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
 
           <form
             class="t3-composer-box"
-            :class="{ 't3-composer-box--drag': dragOverComposer }"
+            :class="{
+              't3-composer-box--drag': dragOverComposer,
+              't3-composer-box--editing': Boolean(editingQueuedTarget),
+            }"
             @submit.prevent="sendPrompt(false)"
             @dragover="onComposerDragOver"
             @dragleave="onComposerDragLeave"
             @drop="onComposerDrop"
           >
+            <!-- Messaging-App Style Edit Banner when Editing a Queued Message -->
+            <div v-if="editingQueuedTarget" class="t3-edit-banner" role="status" aria-live="polite">
+              <div class="t3-edit-banner__bar" aria-hidden="true" />
+              <div class="t3-edit-banner__body">
+                <div class="t3-edit-banner__label">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                    <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  </svg>
+                  <span>Editing queued message</span>
+                </div>
+                <div class="t3-edit-banner__preview">{{ editingQueuedTarget.originalText }}</div>
+              </div>
+              <button
+                type="button"
+                class="t3-edit-banner__close"
+                title="Cancel edit (Esc)"
+                aria-label="Cancel edit"
+                @click="cancelEditingQueued"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+
             <!-- Subtle /goal Command Hint Pill -->
             <div v-if="isTypingGoalCommand" class="t3-goal-hint-bar">
               <span class="t3-goal-hint-pill mono">/goal</span>
@@ -6400,6 +6470,33 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
 
               <div class="t3-composer-bar__right">
+                <template v-if="editingQueuedTarget">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="cancelEditingQueued"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    class="t3-send-btn t3-send-btn--save"
+                    :disabled="!promptText.trim() || savingQueueEdit"
+                    title="Save edited message (Enter)"
+                    aria-label="Save edited message"
+                  >
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                      <path
+                        d="M3.2 8.4l3.1 3.1 6.5-6.8"
+                        stroke="currentColor"
+                        stroke-width="1.9"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </button>
+                </template>
+                <template v-else>
                 <button
                   v-if="isSessionActivelyWorking && activeSession.entityId"
                   type="button"
@@ -6449,6 +6546,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     />
                   </svg>
                 </button>
+                </template>
               </div>
             </div>
           </form>
@@ -8875,6 +8973,92 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-composer-box--drag {
   border-color: var(--ae-accent-primary);
   box-shadow: 0 0 0 2px var(--ae-accent-primary-soft);
+}
+
+.t3-composer-box--editing {
+  border-color: var(--ae-accent-border);
+  box-shadow: 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 1px var(--ae-accent-primary-soft);
+}
+
+.t3-edit-banner {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px 7px 12px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: color-mix(in srgb, var(--ae-accent-primary-soft) 55%, transparent);
+  border-radius: 13px 13px 0 0;
+}
+
+.t3-edit-banner__bar {
+  width: 2.5px;
+  align-self: stretch;
+  border-radius: 99px;
+  background: var(--ae-accent-primary);
+  flex-shrink: 0;
+}
+
+.t3-edit-banner__body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.t3-edit-banner__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ae-accent-primary);
+}
+
+.t3-edit-banner__preview {
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.t3-edit-banner__close {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.t3-edit-banner__close:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.t3-queue-item--editing {
+  background: color-mix(in srgb, var(--ae-accent-primary-soft) 65%, transparent);
+}
+
+.t3-queue-icon-btn--active {
+  background: var(--ae-accent-primary-soft);
+  border-color: var(--ae-accent-border);
+  color: var(--ae-accent-primary);
+}
+
+.t3-user-bubble--editing {
+  box-shadow: 0 0 0 1.5px var(--ae-accent-primary);
+}
+
+.t3-send-btn--save {
+  background: var(--ae-accent-primary);
+  color: #ffffff;
 }
 
 .t3-attach-strip {
