@@ -247,7 +247,7 @@ pub struct StartOAuthLinkRequest {
 }
 
 /// Request to save a provider's OAuth Client ID (and optional Client Secret in host 0600 vault),
-/// OR configure a stateless MetroDeck OAuth Broker URL (e.g. `https://auth.metrodeck.dev`).
+/// OR configure a stateless MetroDeck OAuth Broker URL (e.g. `https://auth.metrodeck.app`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveOAuthClientConfigRequest {
     pub provider: SyncIdentityProvider,
