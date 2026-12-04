@@ -1,0 +1,744 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use metrodeck_clawtree::ClawtreeBridge;
+use metrodeck_host::HostManager;
+use metrodeck_protocol::{
+    DeclaredToolPermissions, GitFetchRequest, GitPullRequest, GitPushRequest, PolicyEffect,
+    ToolDefinition, ToolInvokeRequest, ToolTransport,
+};
+use metrodeck_store::Store;
+use metrodeck_tools_bridge::{BuiltinToolDelegate, ToolBridgeError, ToolsBridge};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::Value;
+use serde::{Deserialize, Serialize};
+
+use crate::integrations::IntegrationManager;
+use crate::vm_terminal::VmTerminalManager;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_bind")]
+    pub bind_addr: String,
+    #[serde(default = "default_db_path")]
+    pub db_path: PathBuf,
+    /// Isolated root directory for AI provider & Git forge login profiles & credentials.
+    /// Auto-Entity NEVER reads the host OS user's personal `~/.claude`, `~/.gemini`, `~/.codex`,
+    /// `~/.config/gh`, or `~/.git-credentials`.
+    #[serde(default = "default_credentials_dir")]
+    pub credentials_dir: PathBuf,
+    /// Root directory where newly created or cloned Git project workspaces are stored by default.
+    #[serde(default = "default_workspaces_dir")]
+    pub workspaces_dir: PathBuf,
+    /// Optional external push webhook for Android notifications (e.g., ntfy / Gotify / FCM gateway).
+    #[serde(default)]
+    pub push_webhook_url: Option<String>,
+    /// Optional external Clawtree HTTP bridge URL.
+    #[serde(default)]
+    pub clawtree_endpoint: Option<String>,
+    /// Public/LAN base URL that `lock-ai` daemons use to reach this server's `/spi/lockai` endpoints.
+    #[serde(default = "default_spi_base_url")]
+    pub spi_base_url: String,
+    /// Shared bearer token for `lock-ai` SPI calls (optional in local dev, recommended in prod).
+    #[serde(default)]
+    pub spi_auth_token: String,
+    /// When no remote `lock-ai` session is attached, execute local agent CLIs (`agy`, `claude`, `codex`)
+    /// using ONLY isolated credentials from Configuration -> Integrations (never host user creds).
+    #[serde(default = "default_enable_local_agent_exec")]
+    pub enable_local_agent_exec: bool,
+    /// Authentication mode for remote (non-loopback) requests to this daemon (`disabled`, `pairing_token`, `oidc`).
+    #[serde(default)]
+    pub auth_mode: metrodeck_protocol::InfraAuthMode,
+    /// OIDC issuer URL (e.g. `https://accounts.google.com`) when `auth_mode == Oidc`.
+    #[serde(default)]
+    pub oidc_issuer: Option<String>,
+    /// Allowed OIDC user emails (case-insensitive) when `auth_mode == Oidc`.
+    #[serde(default)]
+    pub oidc_allowed_emails: Vec<String>,
+    /// Allowed OIDC subject (`sub`) identifiers when `auth_mode == Oidc`.
+    #[serde(default)]
+    pub oidc_allowed_subs: Vec<String>,
+    /// Optional shared pairing bearer token when `auth_mode == PairingToken` (or machine override in OIDC mode).
+    #[serde(default)]
+    pub pairing_token: Option<String>,
+}
+
+fn default_enable_local_agent_exec() -> bool {
+    true
+}
+
+fn default_bind() -> String {
+    "127.0.0.1:8420".into()
+}
+
+fn default_db_path() -> PathBuf {
+    PathBuf::from("data/auto-entity.db")
+}
+
+fn default_credentials_dir() -> PathBuf {
+    PathBuf::from("data/credentials")
+}
+
+fn default_workspaces_dir() -> PathBuf {
+    PathBuf::from("data/workspaces")
+}
+
+fn default_spi_base_url() -> String {
+    "http://127.0.0.1:8420/spi/lockai".into()
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: default_bind(),
+            db_path: default_db_path(),
+            credentials_dir: default_credentials_dir(),
+            workspaces_dir: default_workspaces_dir(),
+            push_webhook_url: None,
+            clawtree_endpoint: None,
+            spi_base_url: default_spi_base_url(),
+            spi_auth_token: String::new(),
+            enable_local_agent_exec: default_enable_local_agent_exec(),
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc_issuer: None,
+            oidc_allowed_emails: Vec::new(),
+            oidc_allowed_subs: Vec::new(),
+            pairing_token: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub store: Store,
+    pub hosts: HostManager,
+    pub tools: ToolsBridge,
+    pub clawtree: ClawtreeBridge,
+    pub integrations: IntegrationManager,
+    pub vm_terminals: VmTerminalManager,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig, store: Store) -> Self {
+        let hosts = HostManager::new();
+        let daemon_url = {
+            let bind = config.bind_addr.trim();
+            if bind.starts_with("http://") || bind.starts_with("https://") {
+                bind.trim_end_matches('/').to_string()
+            } else if let Some(rest) = bind.strip_prefix("0.0.0.0:") {
+                format!("http://127.0.0.1:{rest}")
+            } else if bind.starts_with(":::") || bind.starts_with("[::]:") {
+                let port = bind.rsplit(':').next().unwrap_or("8420");
+                format!("http://127.0.0.1:{port}")
+            } else {
+                format!("http://{bind}")
+            }
+        };
+        let integrations = IntegrationManager::new(store.clone(), config.credentials_dir.clone())
+            .with_daemon_url(daemon_url);
+        let vm_terminals = VmTerminalManager::new();
+        let git_delegate = Arc::new(GitBuiltinToolDelegate {
+            config: config.clone(),
+            store: store.clone(),
+            hosts: hosts.clone(),
+            integrations: integrations.clone(),
+            vm_terminals: vm_terminals.clone(),
+        });
+        let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
+            .with_builtin_delegate(git_delegate);
+        let clawtree = ClawtreeBridge::new(store.clone(), config.clawtree_endpoint.clone());
+        seed_builtin_git_tools(&store);
+        seed_builtin_notes_tools(&store);
+        seed_builtin_orchestrator_tools(&store);
+        let app = Self {
+            config,
+            store,
+            hosts,
+            tools,
+            clawtree,
+            integrations,
+            vm_terminals,
+        };
+        crate::extensions::ensure_default_core_extensions(&app);
+        app
+    }
+}
+
+/// Host-side built-in executor for `git.status`, `git.fetch`, `git.pull`, and `git.push`
+/// so both `lock-ai` zero-internet sandboxed agents (via SPI) and direct API callers
+/// can run authenticated Git operations using isolated GitHub/GitLab credentials.
+struct GitBuiltinToolDelegate {
+    config: AppConfig,
+    store: Store,
+    hosts: HostManager,
+    integrations: IntegrationManager,
+    vm_terminals: VmTerminalManager,
+}
+
+#[async_trait]
+impl BuiltinToolDelegate for GitBuiltinToolDelegate {
+    async fn execute(
+        &self,
+        tool: &ToolDefinition,
+        req: &ToolInvokeRequest,
+    ) -> Option<Result<Value, ToolBridgeError>> {
+        if !matches!(
+            tool.name.as_str(),
+            "git.status"
+                | "git.fetch"
+                | "git.pull"
+                | "git.push"
+                | "git.list_resources"
+                | "git.link_resource"
+                | "git.add_repo"
+                | "git.unlink_resource"
+                | "git.list_remote_repos"
+                | "notes.list"
+                | "notes.read"
+                | "notes.write"
+                | "notes.check"
+                | "orchestrator.sessions"
+                | "orchestrator.send"
+                | "orchestrator.peek"
+                | "orchestrator.spawn_worker"
+        ) {
+            // Delegate any Extension-managed tool (Core or Custom) directly to Extensions v2 runner
+            // with host-side Vault secrets, Core context, MCP JSON-RPC, and optional Infra routing!
+            if let Some(ext_id) = tool.metadata.get("extension_id") {
+                if let Ok(ext) = self.store.get_extension(ext_id) {
+                    let temp_state = AppState {
+                        config: self.config.clone(),
+                        store: self.store.clone(),
+                        hosts: self.hosts.clone(),
+                        tools: ToolsBridge::new(
+                            self.store.clone(),
+                            self.config.push_webhook_url.clone(),
+                        ),
+                        clawtree: ClawtreeBridge::new(
+                            self.store.clone(),
+                            self.config.clawtree_endpoint.clone(),
+                        ),
+                        integrations: self.integrations.clone(),
+                        vm_terminals: self.vm_terminals.clone(),
+                    };
+                    return Some(
+                        crate::extensions::execute_extension_action(&temp_state, &ext, req)
+                            .await
+                            .map_err(ToolBridgeError::Transport),
+                    );
+                }
+            }
+            return None;
+        }
+
+        let project_id = req
+            .args
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| req.project_id.clone())
+            .filter(|s| !s.trim().is_empty());
+
+        let temp_state = AppState {
+            config: self.config.clone(),
+            store: self.store.clone(),
+            hosts: self.hosts.clone(),
+            tools: ToolsBridge::new(self.store.clone(), self.config.push_webhook_url.clone()),
+            clawtree: ClawtreeBridge::new(self.store.clone(), self.config.clawtree_endpoint.clone()),
+            integrations: self.integrations.clone(),
+            vm_terminals: self.vm_terminals.clone(),
+        };
+
+        if tool.name.starts_with("notes.") {
+            // Resolve session display name & runtime for automatic edit attribution
+            let actor_agent = req.requester_entity_id.as_deref().and_then(|eid| {
+                self.store
+                    .list_agent_sessions()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|a| a.entity_id == eid))
+            });
+            let author_label = actor_agent
+                .as_ref()
+                .and_then(|a| a.clawtree_session.clone())
+                .or_else(|| req.requester_entity_id.clone())
+                .unwrap_or_else(|| "Agent Session".into());
+            let runtime_str = actor_agent
+                .as_ref()
+                .map(|a| serde_json::to_value(&a.runtime).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "agent".into()));
+
+            let res = match tool.name.as_str() {
+                "notes.list" => crate::notes::list_notes(&temp_state, project_id.as_deref())
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null)),
+                "notes.read" => {
+                    let path = req
+                        .args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Scratchpad.md");
+                    crate::notes::read_note(&temp_state, project_id.as_deref(), path)
+                        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                }
+                "notes.write" => {
+                    let path = req
+                        .args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Scratchpad.md")
+                        .to_string();
+                    let content = req
+                        .args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    crate::notes::write_note_with_meta(
+                        &temp_state,
+                        &crate::notes::WriteNoteRequest {
+                            project_id: project_id.clone(),
+                            path,
+                            content,
+                            author_kind: Some("session".into()),
+                            author_label: Some(author_label),
+                            session_id: req.requester_entity_id.clone(),
+                            runtime: runtime_str,
+                            summary: req.args.get("summary").and_then(|v| v.as_str()).map(String::from),
+                        },
+                    )
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                }
+                "notes.check" => {
+                    let path = req
+                        .args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Scratchpad.md")
+                        .to_string();
+                    let needle = req
+                        .args
+                        .get("needle")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let checked = req
+                        .args
+                        .get("checked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    crate::notes::check_note_item(
+                        &temp_state,
+                        &crate::notes::CheckNoteItemRequest {
+                            project_id: project_id.clone(),
+                            path,
+                            needle,
+                            checked,
+                            author_label: Some(author_label),
+                            session_id: req.requester_entity_id.clone(),
+                            runtime: runtime_str,
+                        },
+                    )
+                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                }
+                _ => return None,
+            };
+            return Some(res.map_err(ToolBridgeError::Transport));
+        }
+
+        if tool.name.starts_with("orchestrator.") {
+            let Some(pid) = project_id.clone() else {
+                return Some(Err(ToolBridgeError::Transport(
+                    "project_id is required in args or request context for orchestrator tools"
+                        .into(),
+                )));
+            };
+            let res = match tool.name.as_str() {
+                "orchestrator.sessions" => {
+                    crate::orchestrator::list_project_orchestrator_sessions(&temp_state, &pid)
+                        .await
+                        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                }
+                "orchestrator.peek" => {
+                    let target = req.args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                    let lines = req
+                        .args
+                        .get("lines")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(40);
+                    crate::orchestrator::orchestrator_peek_session(&temp_state, &pid, target, lines)
+                        .await
+                }
+                "orchestrator.send" => {
+                    let target = req
+                        .args
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let prompt = req
+                        .args
+                        .get("prompt")
+                        .or_else(|| req.args.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let note_path = req
+                        .args
+                        .get("note_path")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let allow_orch = req
+                        .args
+                        .get("allow_orchestrator_target")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    crate::orchestrator::orchestrator_send_to_session(
+                        &temp_state,
+                        &pid,
+                        crate::orchestrator::OrchestratorSendRequest {
+                            target,
+                            prompt,
+                            from_orchestrator_id: req.requester_entity_id.clone(),
+                            note_path,
+                            allow_orchestrator_target: allow_orch,
+                        },
+                    )
+                    .await
+                    .map(|(v, _)| v)
+                }
+                "orchestrator.spawn_worker" => {
+                    let name = req
+                        .args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let runtime = req
+                        .args
+                        .get("runtime")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let role = req.args.get("role").and_then(|v| v.as_str()).map(String::from);
+                    let initial_prompt = req
+                        .args
+                        .get("initial_prompt")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    crate::orchestrator::orchestrator_spawn_worker(
+                        &temp_state,
+                        &pid,
+                        crate::orchestrator::OrchestratorSpawnWorkerRequest {
+                            name,
+                            runtime,
+                            role,
+                            initial_prompt,
+                            integration_id: req
+                                .args
+                                .get("integration_id")
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
+                            from_orchestrator_id: req.requester_entity_id.clone(),
+                        },
+                    )
+                    .await
+                    .map(|(spec, _)| serde_json::to_value(spec).unwrap_or(Value::Null))
+                }
+                _ => return None,
+            };
+            return Some(res.map_err(ToolBridgeError::Transport));
+        }
+
+        if tool.name == "git.list_remote_repos" {
+            let int_id = req
+                .args
+                .get("integration_id")
+                .and_then(|v| v.as_str());
+            let res = crate::git::list_connected_remote_repos(&temp_state, int_id).await;
+            return Some(res.map_err(ToolBridgeError::Transport));
+        }
+
+        let Some(project_id) = project_id else {
+            return Some(Err(ToolBridgeError::Transport(
+                "project_id is required in args or request context for git tools".into(),
+            )));
+        };
+
+        let res = match tool.name.as_str() {
+            "git.status" => crate::git::project_git_status(&temp_state, &project_id)
+                .await
+                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null)),
+            "git.fetch" => {
+                let fetch_req: GitFetchRequest =
+                    serde_json::from_value(req.args.clone()).unwrap_or_default();
+                crate::git::project_git_fetch(&temp_state, &project_id, fetch_req)
+                    .await
+                    .map(|(r, _)| serde_json::to_value(r).unwrap_or(Value::Null))
+            }
+            "git.pull" => {
+                let pull_req: GitPullRequest =
+                    serde_json::from_value(req.args.clone()).unwrap_or_default();
+                crate::git::project_git_pull(&temp_state, &project_id, pull_req)
+                    .await
+                    .map(|(r, _)| serde_json::to_value(r).unwrap_or(Value::Null))
+            }
+            "git.push" => {
+                let push_req: GitPushRequest =
+                    serde_json::from_value(req.args.clone()).unwrap_or_default();
+                crate::git::project_git_push(&temp_state, &project_id, push_req)
+                    .await
+                    .map(|(r, _)| serde_json::to_value(r).unwrap_or(Value::Null))
+            }
+            "git.list_resources" => {
+                let include_all = req
+                    .args
+                    .get("include_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                crate::git::project_list_git_resources(&temp_state, &project_id, include_all)
+            }
+            "git.link_resource" => {
+                let link_req: crate::git::LinkGitResourceRequest =
+                    serde_json::from_value(req.args.clone())
+                        .map_err(|e| format!("invalid git.link_resource args: {e}"))
+                        .unwrap_or_default();
+                crate::git::project_link_git_resource(&temp_state, &project_id, link_req)
+                    .await
+                    .map(|(project, resource, op, seq)| {
+                        serde_json::json!({
+                            "ok": true,
+                            "project_id": project.id,
+                            "resource": resource,
+                            "operation": op,
+                            "seq": seq,
+                        })
+                    })
+            }
+            "git.add_repo" => {
+                let add_req: crate::git::AddGitRepoRequest =
+                    serde_json::from_value(req.args.clone())
+                        .map_err(|e| format!("invalid git.add_repo args: {e}"))
+                        .unwrap_or_default();
+                crate::git::project_add_git_repo(&temp_state, &project_id, add_req)
+                    .await
+                    .map(|(project, resource, op, seq)| {
+                        serde_json::json!({
+                            "ok": true,
+                            "project_id": project.id,
+                            "resource": resource,
+                            "operation": op,
+                            "seq": seq,
+                        })
+                    })
+            }
+            "git.unlink_resource" => {
+                let needle = req
+                    .args
+                    .get("resource_id")
+                    .or_else(|| req.args.get("target"))
+                    .or_else(|| req.args.get("url"))
+                    .or_else(|| req.args.get("label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                crate::git::project_unlink_git_resource(&temp_state, &project_id, needle)
+                    .map(|(project, removed_id, seq)| {
+                        serde_json::json!({
+                            "ok": true,
+                            "project_id": project.id,
+                            "removed_resource_id": removed_id,
+                            "seq": seq,
+                        })
+                    })
+            }
+            _ => return None,
+        };
+
+        Some(res.map_err(ToolBridgeError::Transport))
+    }
+}
+
+fn seed_builtin_git_tools(store: &Store) {
+    let now = Utc::now();
+    let specs = [
+        (
+            "git.status",
+            "Inspect branch, ahead/behind counts, remote URL, and working tree status for a project.",
+            r#"{"project_id":"<project_id>"}"#,
+        ),
+        (
+            "git.fetch",
+            "Fetch latest refs from remote GitHub/GitLab repositories using isolated credentials.",
+            r#"{"project_id":"<project_id>","remote":"origin","prune":true}"#,
+        ),
+        (
+            "git.pull",
+            "Pull latest commits from remote GitHub/GitLab repositories using isolated credentials.",
+            r#"{"project_id":"<project_id>","remote":"origin","branch":"main","rebase":false}"#,
+        ),
+        (
+            "git.push",
+            "Push commits to remote GitHub/GitLab repositories using isolated credentials.",
+            r#"{"project_id":"<project_id>","remote":"origin","branch":"main","set_upstream":true}"#,
+        ),
+        (
+            "git.list_resources",
+            "List all linked Git repositories and resources on a project (including local .bare worktree paths and connected GitHub/GitLab integrations).",
+            r#"{"project_id":"<project_id>","include_all":false}"#,
+        ),
+        (
+            "git.link_resource",
+            "Link another GitHub, GitLab, or generic Git repository (or local repo path) to a project, optionally cloning it into a Clawtree .bare worktree.",
+            r#"{"project_id":"<project_id>","url":"https://github.com/org/repo.git","label":"org/repo","clone":false}"#,
+        ),
+        (
+            "git.add_repo",
+            "Add another Git repository to a project: clone an existing repo into a Clawtree .bare worktree, create a new remote GitHub/GitLab repo, or link-only.",
+            r#"{"project_id":"<project_id>","mode":"clone","remote_url":"https://github.com/org/repo.git"}"#,
+        ),
+        (
+            "git.unlink_resource",
+            "Unlink a Git repository or resource from a project by resource_id, target URL, or label (non-destructive on disk).",
+            r#"{"project_id":"<project_id>","resource_id":"<resource_id_or_url>"}"#,
+        ),
+        (
+            "git.list_remote_repos",
+            "List repositories accessible via connected GitHub and GitLab integrations so agents can discover repo URLs before linking or cloning them.",
+            r#"{"integration_id":"<optional_integration_id>"}"#,
+        ),
+    ];
+
+    for (name, description, args_hint) in specs {
+        let def = ToolDefinition {
+            name: name.into(),
+            provider_id: "auto-entity-git".into(),
+            category: "git".into(),
+            description: description.into(),
+            args_hint: args_hint.into(),
+            transport: ToolTransport::Builtin,
+            endpoint: String::new(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 120_000,
+            default_effect: PolicyEffect::Allow,
+            expose_to_lockai: true,
+            declared_permissions: DeclaredToolPermissions {
+                lockai_capabilities: vec![name.into()],
+                required_domains: vec!["github.com".into(), "gitlab.com".into()],
+                required_secrets: Vec::new(),
+                requires_operator_opt_in: false,
+            },
+            review_workflow: None,
+            enabled: true,
+            metadata: Default::default(),
+            registered_at: now,
+        };
+        let _ = store.seed_tool_quiet(def);
+    }
+}
+
+fn seed_builtin_notes_tools(store: &Store) {
+    let now = Utc::now();
+    let specs = [
+        (
+            "notes.list",
+            "List all Markdown spec notes and folders in a project's SDD notes vault, returning their disk paths.",
+            r#"{"project_id":"<optional_project_id>"}"#,
+        ),
+        (
+            "notes.read",
+            "Read a Markdown spec/scratchpad note's full content and absolute file path for broader context.",
+            r#"{"project_id":"<optional_project_id>","path":"Scratchpad.md"}"#,
+        ),
+        (
+            "notes.write",
+            "Create or update a Markdown spec/scratchpad note on disk.",
+            r##"{"project_id":"<optional_project_id>","path":"Scratchpad.md","content":"# Spec..."}"##,
+        ),
+        (
+            "notes.check",
+            "Check or uncheck a Markdown task item (- [ ] -> - [x]) inside a spec note.",
+            r#"{"project_id":"<optional_project_id>","path":"Scratchpad.md","needle":"test","checked":true}"#,
+        ),
+    ];
+
+    for (name, description, args_hint) in specs {
+        let def = ToolDefinition {
+            name: name.into(),
+            provider_id: "auto-entity-notes".into(),
+            category: "notes".into(),
+            description: description.into(),
+            args_hint: args_hint.into(),
+            transport: ToolTransport::Builtin,
+            endpoint: String::new(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 15_000,
+            default_effect: PolicyEffect::Allow,
+            expose_to_lockai: true,
+            declared_permissions: DeclaredToolPermissions {
+                lockai_capabilities: vec![name.into()],
+                required_domains: Vec::new(),
+                required_secrets: Vec::new(),
+                requires_operator_opt_in: false,
+            },
+            review_workflow: None,
+            enabled: true,
+            metadata: Default::default(),
+            registered_at: now,
+        };
+        let _ = store.seed_tool_quiet(def);
+    }
+}
+
+fn seed_builtin_orchestrator_tools(store: &Store) {
+    let now = Utc::now();
+    let specs = [
+        (
+            "orchestrator.sessions",
+            "List all agent sessions in a project with roles, live status, tmux session names, and recent terminal previews.",
+            r#"{"project_id":"<project_id>"}"#,
+        ),
+        (
+            "orchestrator.send",
+            "Feed/type a prompt directly into a target project session's live Clawtree/tmux terminal.",
+            r#"{"project_id":"<project_id>","target":"<name_or_entity_id>","prompt":"Implement X"}"#,
+        ),
+        (
+            "orchestrator.peek",
+            "Capture the recent terminal output lines from another session in the project.",
+            r#"{"project_id":"<project_id>","target":"<name_or_entity_id>","lines":40}"#,
+        ),
+        (
+            "orchestrator.spawn_worker",
+            "Spawn a new worker agent session scoped to the project with an optional initial prompt.",
+            r#"{"project_id":"<project_id>","name":"backend-api","runtime":"claude","initial_prompt":"..."}"#,
+        ),
+    ];
+
+    for (name, description, args_hint) in specs {
+        let def = ToolDefinition {
+            name: name.into(),
+            provider_id: "auto-entity-orchestrator".into(),
+            category: "orchestrator".into(),
+            description: description.into(),
+            args_hint: args_hint.into(),
+            transport: ToolTransport::Builtin,
+            endpoint: String::new(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 30_000,
+            default_effect: PolicyEffect::Allow,
+            expose_to_lockai: true,
+            declared_permissions: DeclaredToolPermissions {
+                lockai_capabilities: vec![name.into()],
+                required_domains: Vec::new(),
+                required_secrets: Vec::new(),
+                requires_operator_opt_in: false,
+            },
+            review_workflow: None,
+            enabled: true,
+            metadata: Default::default(),
+            registered_at: now,
+        };
+        let _ = store.seed_tool_quiet(def);
+    }
+}
