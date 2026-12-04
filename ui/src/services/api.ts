@@ -1985,4 +1985,42 @@ export class AeApiClient {
       body: JSON.stringify(req),
     });
   }
+
+  // Per-Infra Rotating Auth & Secret Broker Leases
+  async listInfraLeases(
+    infraId: string
+  ): Promise<import('@/types/protocol').ListInfraLeasesResponse> {
+    return this.request(`/api/v1/infras/${encodeURIComponent(infraId)}/leases`);
+  }
+
+  async issueInfraLease(
+    infraId: string,
+    req: import('@/types/protocol').IssueInfraLeaseRequest
+  ): Promise<import('@/types/protocol').IssueInfraLeaseResponse> {
+    return this.request(`/api/v1/infras/${encodeURIComponent(infraId)}/leases`, {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async revokeInfraLeases(
+    infraId: string,
+    req?: import('@/types/protocol').RevokeInfraLeaseRequest
+  ): Promise<import('@/types/protocol').RevokeInfraLeaseResponse> {
+    return this.request(`/api/v1/infras/${encodeURIComponent(infraId)}/leases/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(req ?? {}),
+    });
+  }
+
+  async listGlobalInfraLeaseAudit(params?: {
+    infra_id?: string;
+    limit?: number;
+  }): Promise<{ ok: boolean; audit: import('@/types/protocol').InfraLeaseAuditEvent[] }> {
+    const qs = new URLSearchParams();
+    if (params?.infra_id) qs.set('infra_id', params.infra_id);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v1/infra-leases/audit${suffix}`);
+  }
 }

@@ -184,6 +184,52 @@ pub fn run_migrations(conn: &Connection) -> StoreResult<()> {
             payload_json TEXT NOT NULL,
             updated_at   TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS infra_token_families (
+            family_id                TEXT PRIMARY KEY,
+            infra_id                 TEXT NOT NULL,
+            label                    TEXT NOT NULL,
+            status                   TEXT NOT NULL DEFAULT 'active',
+            current_access_hash      TEXT,
+            access_expires_at        TEXT,
+            current_refresh_hash     TEXT,
+            refresh_expires_at       TEXT,
+            allowed_project_ids_json TEXT NOT NULL DEFAULT '[]',
+            allowed_secret_ids_json  TEXT NOT NULL DEFAULT '[]',
+            allowed_scopes_json      TEXT NOT NULL DEFAULT '[]',
+            access_ttl_secs          INTEGER NOT NULL DEFAULT 900,
+            refresh_ttl_secs         INTEGER NOT NULL DEFAULT 604800,
+            rotation_count           INTEGER NOT NULL DEFAULT 0,
+            created_at               TEXT NOT NULL,
+            last_rotated_at          TEXT,
+            last_used_at             TEXT,
+            revoked_at               TEXT,
+            revoked_reason           TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_infra_token_families_infra ON infra_token_families(infra_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_infra_token_families_access_hash ON infra_token_families(current_access_hash);
+
+        CREATE TABLE IF NOT EXISTS infra_refresh_tokens (
+            token_hash TEXT PRIMARY KEY,
+            family_id  TEXT NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 0,
+            used_at    TEXT,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_infra_refresh_tokens_family ON infra_refresh_tokens(family_id);
+
+        CREATE TABLE IF NOT EXISTS infra_lease_audit_log (
+            id         TEXT PRIMARY KEY,
+            infra_id   TEXT NOT NULL,
+            family_id  TEXT NOT NULL,
+            action     TEXT NOT NULL,
+            detail     TEXT NOT NULL,
+            secret_id  TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_infra_lease_audit_infra ON infra_lease_audit_log(infra_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_infra_lease_audit_time ON infra_lease_audit_log(created_at DESC);
         ",
     )?;
     // Idempotent additive migrations for existing SQLite databases.

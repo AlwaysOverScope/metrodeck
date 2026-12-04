@@ -400,6 +400,36 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/tiers/capabilities",
             get(crate::secrets::api_tiers_capabilities),
         )
+        // Per-Infra Rotating Auth & Multi-Vault Secret Broker
+        .route(
+            "/api/v1/infras/{id}/leases",
+            get(crate::infra_leases::api_list_infra_leases)
+                .post(crate::infra_leases::api_issue_infra_lease),
+        )
+        .route(
+            "/api/v1/infras/{id}/leases/revoke",
+            post(crate::infra_leases::api_revoke_infra_leases),
+        )
+        .route(
+            "/api/v1/infra-leases/audit",
+            get(crate::infra_leases::api_list_global_lease_audit),
+        )
+        .route(
+            "/api/v1/infra-leases/rotate",
+            post(crate::infra_leases::api_rotate_infra_lease),
+        )
+        .route(
+            "/api/v1/infra-leases/whoami",
+            get(crate::infra_leases::api_infra_lease_whoami),
+        )
+        .route(
+            "/api/v1/infra-leases/secrets",
+            get(crate::infra_leases::api_infra_lease_list_secrets),
+        )
+        .route(
+            "/api/v1/infra-leases/secrets/resolve",
+            post(crate::infra_leases::api_infra_lease_resolve_secret),
+        )
         .route(
             "/api/v1/secrets/bitwarden/status",
             get(crate::secrets::api_bitwarden_status),
