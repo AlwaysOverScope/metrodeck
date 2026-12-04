@@ -1,114 +1,88 @@
 # MetroDeck
 
-**MetroDeck** *(by [AlwaysOverScope](https://github.com/AlwaysOverScope))* is your subway-proof flight deck for AI agents, homelabs, and sandboxed tools—combining the **Rust core control plane & CLI** (`crates/metrodeck-*`), **extensible host-side tool SDK & built-in providers** (`crates/mdt-*` + `custom-tools/`), the **cross-platform Desktop / Android / Web UI** (`ui/`), and the **landing & docs site** (`site/`).
+**Your subway-proof flight deck for AI agents, homelabs, and sandboxed tools.**
 
-Every major component lives in one monorepo with shared contracts and a single CI/CD pipeline, while remaining **individually buildable and deployable** (with `ui/src-tauri` excluded from the root Cargo workspace so headless Linux servers never need WebKit/GTK dependencies).
-
----
-
-## Repository Structure & Deployable Units
-
-| Component | Path | Independent Build / Deploy |
-|---|---|---|
-| **Core Control Plane & CLI** | [`crates/metrodeck-*`](crates) | `cargo build --release -p metrodeck-server -p metrodeck-cli` → `metrodeck-daemon`, `metrodeck` |
-| **Tools SDK, Providers & CLI** | [`crates/mdt-*`](crates) + [`custom-tools/`](custom-tools) | `cargo build --release -p mdt-cli -p mdt-invoice -p mdt-stt -p mdt-ups-collector` → `mdt`, `mdt-invoice`, `mdt-stt`, `mdt-ups-collector` |
-| **MetroDeck UI** *(Desktop, Web & Android)* | [`ui/`](ui) | Web: `npm --prefix ui run build` · Desktop: `npm --prefix ui run tauri:build` · Android: `./ui/scripts/android-build.sh` |
-| **Landing & Docs Site** | [`site/`](site) | `npm --prefix site run build` → `site/dist/` |
-
-### Companion Repositories under `AlwaysOverScope`
-
-- [**`AlwaysOverScope/lock-ai`**](https://github.com/AlwaysOverScope/lock-ai) — Zero-trust sandbox & microVM runtime (Bubblewrap, Firecracker, QEMU) hosting isolated agent shells (`agy`, `claude`, `codex`) with zero direct internet and host-mediated capability brokering.
-- [**`AlwaysOverScope/metrodeck-infra`**](https://github.com/AlwaysOverScope/metrodeck-infra) — Multi-node homelab fleet orchestrator (`metrodeck-infra`).
-- [**`AlwaysOverScope/metrodeck-auth`**](https://github.com/AlwaysOverScope/metrodeck-auth) — Private cloud OAuth relay / device-code proxy service.
+Run Claude Code, Codex, and Antigravity across your local machine, WSL, Docker, or Proxmox homelab—all from one fast Desktop, Web, or Android app. Queue prompts underground with zero signal, approve sensitive actions from your phone, keep every secret in your own vault, and never lose track of a session again.
 
 ---
 
-## Workspace Crates
+## Why MetroDeck?
 
-### Core (`crates/metrodeck-*`)
-- [`crates/metrodeck-protocol`](crates/metrodeck-protocol) — Shared domain & wire contracts (entities, projects/todos, approvals, durable sync, infra/UPS telemetry, tools, `lock-ai` SPI, Clawtree).
-- [`crates/metrodeck-store`](crates/metrodeck-store) — Durable SQLite (WAL) engine, monotonic `seq` event log, and idempotency ledger.
-- [`crates/metrodeck-policy`](crates/metrodeck-policy) — Fail-closed least-privilege Policy Prover (explicit deny precedence, scoped TTL grants).
-- [`crates/metrodeck-host`](crates/metrodeck-host) — Generic `HostProvider` abstraction (`Local`, `Docker`, `Proxmox`, `SSH`) + `LockAiClient`.
-- [`crates/metrodeck-tools-bridge`](crates/metrodeck-tools-bridge) — External & custom tool registry, multi-transport dispatcher (`http`, `exec`), and 2-phase human review workflows.
-- [`crates/metrodeck-clawtree`](crates/metrodeck-clawtree) — Clawtree alternative view and session messaging bridge.
-- [`crates/metrodeck-server`](crates/metrodeck-server) — `metrodeck-daemon` Axum HTTP + resumable SSE control plane.
-- [`crates/metrodeck-cli`](crates/metrodeck-cli) — `metrodeck` operator CLI with local SQLite offline outbox.
-
-### Extensible Tools (`crates/mdt-*` & `custom-tools/`)
-- [`crates/mdt-sdk`](crates/mdt-sdk) — Standalone wire-compatible Rust SDK for building third-party or in-house external tool providers without depending on `metrodeck-server`.
-- [`crates/mdt-invoice`](crates/mdt-invoice) — SQLite WAL invoice ledger with 2-phase phone approval (`invoice.create_draft` → `invoice.send`).
-- [`crates/mdt-stt`](crates/mdt-stt) — Speech-to-Text provider (`mock`, `whisper_cli`, `openai_compat`).
-- [`crates/mdt-ups-collector`](crates/mdt-ups-collector) — Linux homelab & NUT UPS telemetry collector.
-- [`crates/mdt-cli`](crates/mdt-cli) — `mdt` CLI for registering built-in or external custom tool manifests and checking provider health.
+- **One flight deck for every AI agent:** Launch, chat with, and monitor live Claude, Codex, and Antigravity sessions side by side—whether they're running on your laptop, WSL, or a remote homelab box.
+- **Built for the commute (NYC-subway-proof):** Lose cell service? Keep writing prompts, checking off tasks, and approving reviews. Everything queues durably on your device and syncs cleanly the moment you're back online.
+- **Zero-trust by default, human in the loop:** Sandboxed agents can't touch your credentials or run high-impact actions silently. MetroDeck brokers access on the host and sends crisp approval cards straight to your phone.
+- **Your secrets stay in your vault:** Plug in Bitwarden, 1Password, or Vault once—MetroDeck injects short-lived credentials just-in-time without writing plaintext tokens to disk.
+- **Homelab & multi-machine ready:** Track CPU, RAM, GPU, and UPS battery telemetry across your fleet, open live VM terminals, and spin up isolated [`lock-ai`](https://github.com/AlwaysOverScope/lock-ai) sandboxes in one click.
+- **Extensible without forking:** Bring your own tools in any language via simple JSON/TOML manifests or our lightweight Rust SDK—no core changes required.
 
 ---
 
-## Bringing In External / Third-Party Tools
+## Download MetroDeck
 
-Folding the built-in providers into this monorepo does **not** couple tools to core. Anyone can build and plug in external tools in **any language** without touching MetroDeck core:
+Releases are split by component so you only grab what you need:
 
-1. **Declarative drop-in manifest (`http` or `exec` transport):**
-   Drop a `.json` or `.toml` manifest (see [`custom-tools/example-custom-tool.json`](custom-tools/example-custom-tool.json)) in any directory and register it with:
+| What You Need | Download |
+|---|---|
+| **Desktop & Web App** *(Windows `.exe`/`.msi`, macOS `.dmg`, Linux `.deb`/`.AppImage`, Web)* | [**MetroDeck App Releases**](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
+| **Core Server & CLI** *(`metrodeck-daemon` + `metrodeck` for Linux / macOS / Windows)* | [**MetroDeck Core Releases**](https://github.com/AlwaysOverScope/metrodeck/releases/latest) |
+| **Tools Bundle** *(Invoice drafting, Speech-to-Text, UPS telemetry, `mdt` CLI)* | [**MetroDeck Tools Releases**](https://github.com/AlwaysOverScope/metrodeck/releases/tag/tools-v0.1.0) |
+| **Homelab / Remote Node Agent** *(`metrodeck-infra` 1-line Linux installer)* | [**MetroDeck Infra Releases**](https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest) |
+
+---
+
+## Get Started in 60 Seconds
+
+1. **Install the Desktop App** from [MetroDeck App Releases](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) (Windows, macOS, or Linux).
+2. **Start the Core Server** locally (or connect to your homelab):
    ```bash
-   mdt register-dir /path/to/my-tools --core http://127.0.0.1:8420
+   # Linux x86_64 example (grab your platform binary from Core Releases)
+   curl -fsSL https://github.com/AlwaysOverScope/metrodeck/releases/latest/download/metrodeck-daemon-linux-x86_64 \
+     -o ~/.local/bin/metrodeck-daemon && chmod +x ~/.local/bin/metrodeck-daemon
+   metrodeck-daemon
    ```
-   - `transport: "http"` — `metrodeck-daemon` sends `POST <endpoint>/invoke` and expects `{ "ok": true, "result": ... }`.
-   - `transport: "exec"` — `metrodeck-daemon` spawns a host command, pipes JSON on `stdin`, and reads `{ "ok": true, "result": ... }` from `stdout`.
-2. **Rust external provider via `mdt-sdk`:**
-   Depend directly on [`crates/mdt-sdk`](crates/mdt-sdk) to get `ToolManifest`, `InvokeRequest`, `InvokeResponse`, `/health`, and `register_tools(...)`.
-3. **Least-privilege by default:**
-   External tools register with `default_effect: "deny"` and `requires_operator_opt_in: true`, and can declare `review_workflow` for 2-phase human phone approval before executing sensitive actions.
+3. **Open MetroDeck** — the guided setup connects your vault, AI providers, and projects in under a minute.
 
-See [`docs/TOOLS.md`](docs/TOOLS.md) and [`docs/TOOLS_AND_PERMISSIONS.md`](docs/TOOLS_AND_PERMISSIONS.md) for the full protocol and examples.
-
----
-
-## Quickstart
-
+Want to add a remote Linux / Proxmox homelab machine? Run the 1-line node installer on that host:
 ```bash
-# Run all core + tool unit and end-to-end tests
-cargo test --workspace
-
-# Start the core daemon (binds 127.0.0.1:8420)
-cargo run --bin metrodeck-daemon -- --config configs/auto-entity.example.toml
-
-# Run MetroDeck UI in dev mode (http://127.0.0.1:1420)
-npm --prefix ui install
-npm --prefix ui run dev
-
-# Or run a built-in tool provider independently and hot-register with core
-cargo run -p mdt-invoice -- --register
-cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
-
-# Queue commands offline (NYC subway mode) and flush idempotently
-cargo run --bin metrodeck -- --offline project-create "Contract A" --category contract
-cargo run --bin metrodeck -- sync
+curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh \
+  | sudo bash -s -- --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
 ```
 
 ---
 
-## CI/CD & Releases
+## Build Your Own Tools
 
-The GitHub Actions pipeline in [`.github/workflows/ci-release.yml`](.github/workflows/ci-release.yml) runs automatically on every pull request, push to `main`, `v*` tag, or manual dispatch:
-
-- **PRs & `main` pushes:** Detects which components changed (`core`, `tools`, `ui`, `site`) and runs their respective test/typecheck/build suites.
-- **Automated deploys on `main` & `v*` tags:** Builds and publishes only the changed deployable artifacts (or all components on a `v*` tag / manual dispatch) to GitHub Releases with SHA-256 checksums and a unified `releases.json` manifest compatible with `metrodeck-daemon`'s self-updater.
-
-Bump the monorepo version cleanly across Cargo, UI, Tauri, and Site with:
+Want MetroDeck agents to trigger your own scripts, APIs, or homelab workflows? Drop a manifest into a folder (see [`custom-tools/example-custom-tool.json`](custom-tools/example-custom-tool.json)) and register it with `mdt`:
 
 ```bash
-./scripts/bump-version.sh patch --tag
+mdt register-dir /path/to/my-tools --core http://127.0.0.1:8420
 ```
+
+Every custom tool starts locked down (`deny` by default) and can opt into 2-phase phone approvals before executing anything sensitive.
 
 ---
 
-## Documentation
+## Companion Projects
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Complete system blueprint & diagrams
-- [`docs/DURABLE_SYNC.md`](docs/DURABLE_SYNC.md) — NYC-subway-proof offline outbox, idempotency & resumable SSE spec
-- [`docs/TOOLS.md`](docs/TOOLS.md) — Running built-in tool providers & authoring external tools
-- [`docs/TOOLS_AND_PERMISSIONS.md`](docs/TOOLS_AND_PERMISSIONS.md) — Least-permissible model, tool contract, and 2-phase review workflows
-- [`docs/HOSTING_PROVIDERS.md`](docs/HOSTING_PROVIDERS.md) — Spinning up `lock-ai` on Local homelabs, Docker, Proxmox VE, and SSH
-- [`docs/UI_DESIGN_BOOK.md`](docs/UI_DESIGN_BOOK.md) — Full Tauri v2 + Vue 3 UI Design Book
-- [`docs/design-tokens.json`](docs/design-tokens.json) — Machine-readable UI design tokens
+- [**`AlwaysOverScope/lock-ai`**](https://github.com/AlwaysOverScope/lock-ai) — Zero-trust MicroVM and locked sandbox runtime (Bubblewrap, Firecracker, QEMU) for running AI agents with zero direct internet.
+- [**`AlwaysOverScope/metrodeck-infra`**](https://github.com/AlwaysOverScope/metrodeck-infra) — Standalone multi-node homelab & compute fleet daemon.
+
+---
+
+## Building from Source & Deep-Dive Docs
+
+```bash
+cargo test --workspace                 # Test core + tools
+cargo run --bin metrodeck-daemon       # Run core server on 127.0.0.1:8420
+npm --prefix ui install && npm --prefix ui run dev   # Run MetroDeck UI
+```
+
+- [Architecture Overview](docs/ARCHITECTURE.md)
+- [Offline-First Durable Sync](docs/DURABLE_SYNC.md)
+- [Building & Registering Custom Tools](docs/TOOLS.md) · [Permissions Model](docs/TOOLS_AND_PERMISSIONS.md)
+- [Hosting Providers (`lock-ai`, Docker, Proxmox, SSH)](docs/HOSTING_PROVIDERS.md)
+- [UI Design Book](docs/UI_DESIGN_BOOK.md)
+
+---
+
+*Built by [AlwaysOverScope](https://github.com/AlwaysOverScope) · Dual-licensed under MIT OR Apache-2.0.*
