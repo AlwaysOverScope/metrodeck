@@ -522,7 +522,7 @@ pub fn resolve_account_oidc_settings(state: &AppState) -> Option<InfraOidcSettin
             SyncIdentityProvider::Gitlab => std::env::var("AE_GITLAB_CLIENT_ID").ok(),
             _ => std::env::var("AE_OIDC_CLIENT_ID").ok(),
         })
-        .unwrap_or_else(|| "auto-entity-client".into());
+        .unwrap_or_else(|| "metrodeck-client".into());
 
     let mut allowed_subjects = Vec::new();
     let mut allowed_emails = Vec::new();
@@ -593,7 +593,7 @@ fn format_oidc_cli_args(oidc: Option<&InfraOidcSettings>) -> String {
 fn firewall_port_commands(port: &str) -> Value {
     json!({
         "port": port,
-        "windows_powershell": format!("New-NetFirewallRule -DisplayName 'Auto-Entity Infra ({port})' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow"),
+        "windows_powershell": format!("New-NetFirewallRule -DisplayName 'MetroDeck Machine ({port})' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow"),
         "linux_ufw": format!("sudo ufw allow {port}/tcp"),
         "linux_firewalld": format!("sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload"),
     })
@@ -959,7 +959,7 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "id": "local-pc",
-        "name": "Local PC (Auto-Entity Hosted Infra)",
+        "name": "Local PC (MetroDeck Hosted Machine)",
         "mode": "local_hosted",
         "enabled": cfg.enabled,
         "auth_mode": cfg.auth_mode,
@@ -1874,7 +1874,7 @@ async fn bootstrap_remote_ssh_key(
     let base = tmp_dir.join(format!("gen_{}", uuid::Uuid::now_v7().simple()));
     let pub_path = PathBuf::from(format!("{}.pub", base.display()));
 
-    let comment = format!("auto-entity@{}", infra_name.trim().replace(' ', "-"));
+    let comment = format!("metrodeck@{}", infra_name.trim().replace(' ', "-"));
     let keygen_out = Command::new("ssh-keygen")
         .args([
             "-t",
@@ -1946,6 +1946,104 @@ pub async fn api_install_infra_ssh(
     Json(req): Json<InstallInfraSshRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     run_install_infra_ssh(state, req, None).await
+}
+
+async fn resolve_control_plane_hub_url(state: &AppState) -> String {
+    if let Ok(local_spec) = state.store.get_managed_infra("local-pc") {
+        let mut candidates = local_spec.endpoints.clone();
+        candidates.sort_by_key(|e| e.priority);
+        for ep in candidates {
+            let u = ep.url.trim().trim_end_matches('/');
+            if !u.is_empty()
+                && !u.contains("127.0.0.1")
+                && !u.contains("localhost")
+                && !u.contains("[::1]")
+            {
+                return u.to_string();
+            }
+        }
+        let ep = local_spec.endpoint.trim().trim_end_matches('/');
+        if !ep.is_empty()
+            && !ep.contains("127.0.0.1")
+            && !ep.contains("localhost")
+        {
+            return ep.to_string();
+        }
+    }
+    let spi = state.config.spi_base_url.trim().trim_end_matches('/');
+    if let Some(stripped) = spi.strip_suffix("/spi/lockai") {
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    "http://127.0.0.1:8420".to_string()
+}
+
+/// Mint a per-infra rotating lease on the control plane and write `~/.config/metrodeck/hub-lease.json`
+/// (`0600`) onto the remote machine over SSH stdin (never exposing the token in CLI args or `ps`).
+async fn provision_remote_rotating_lease(
+    state: &AppState,
+    ssh_auth: &SshInstallAuth,
+    infra_id: &str,
+    infra_name: &str,
+    ssh_target: &str,
+    ssh_port: u16,
+) -> Result<(String, String), String> {
+    let hub_url = resolve_control_plane_hub_url(state).await;
+    let issued = crate::infra_leases::issue_infra_lease_internal(
+        state,
+        infra_id,
+        metrodeck_protocol::IssueInfraLeaseRequest {
+            label: Some(format!("{infra_name} auto-provisioned lease")),
+            allowed_project_ids: vec![],
+            allowed_secret_ids: vec![],
+            allowed_scopes: vec!["secrets:read".to_string()],
+            access_ttl_secs: None,
+            refresh_ttl_secs: None,
+        },
+    )?;
+
+    let payload = crate::infra_leases::StoredHubLeaseFile {
+        hub_url: hub_url.clone(),
+        infra_id: Some(infra_id.to_string()),
+        family_id: Some(issued.family.family_id.clone()),
+        refresh_token: issued.refresh_token,
+        updated_at: Some(Utc::now()),
+    };
+    let json_bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("serialize hub-lease.json: {e}"))?;
+
+    let mut ssh = Command::new("ssh");
+    ssh_auth.apply_common(&mut ssh, "-p", ssh_port);
+    ssh.arg(ssh_target)
+        .arg("umask 077 && mkdir -p ~/.config/metrodeck && cat > ~/.config/metrodeck/hub-lease.json && chmod 600 ~/.config/metrodeck/hub-lease.json")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = ssh
+        .spawn()
+        .map_err(|e| format!("spawn ssh for hub-lease provisioning: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin
+            .write_all(&json_bytes)
+            .await
+            .map_err(|e| format!("write hub-lease.json to remote stdin: {e}"))?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("wait ssh hub-lease provisioning: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "remote hub-lease write exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok((issued.family.family_id, hub_url))
 }
 
 async fn run_install_infra_ssh(
@@ -2149,6 +2247,7 @@ async fn run_install_infra_ssh(
     let mut steps: Vec<String> = Vec::new();
     let mut ssh_ok = false;
     let mut setup_error_msg: Option<String> = None;
+    let mut provisioned_lease_family_id: Option<String> = None;
 
     // Resolve SSH authentication:
     // 1. Explicit password mode (`ssh_auth_mode == "password"` or `ssh_password` provided)
@@ -2395,7 +2494,7 @@ async fn run_install_infra_ssh(
     }
 
     if setup_error_msg.is_none() {
-        let remote_cmd = "mkdir -p ~/.local/bin ~/.config/auto-entity-infra && uname -sm && (command -v ae-infra >/dev/null 2>&1 && echo AE_INFRA_PRESENT || echo AE_INFRA_NEEDS_INSTALL)";
+        let remote_cmd = "mkdir -p ~/.local/bin ~/.config/metrodeck-infra && uname -sm && (command -v metrodeck-infra >/dev/null 2>&1 && echo METRODECK_INFRA_PRESENT || echo METRODECK_INFRA_NEEDS_INSTALL)";
         let mut ssh = Command::new("ssh");
         ssh_auth.apply_common(&mut ssh, "-p", req.ssh_port);
         ssh.arg(&target).arg(remote_cmd);
@@ -2406,7 +2505,7 @@ async fn run_install_infra_ssh(
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 steps.push(format!("SSH reachable ({stdout})"));
 
-                // If authenticated by password and operator opted in, install a dedicated Auto-Entity
+                // If authenticated by password and operator opted in, install a dedicated MetroDeck
                 // Ed25519 key in remote `~/.ssh/authorized_keys` and save it to the isolated Vault.
                 if ssh_auth.password_mode && req.bootstrap_ssh_key {
                     match bootstrap_remote_ssh_key(
@@ -2440,16 +2539,15 @@ async fn run_install_infra_ssh(
                     }
                 }
 
-                // If a local compiled `ae-infra` binary exists alongside this repo, push it directly!
-                let local_bin = Path::new("/mnt/m/Development/home/auto-entity-infra/main/target/debug/ae-infra");
-                if local_bin.is_file() {
+                // If a local compiled `metrodeck-infra` binary exists alongside this repo, push it directly!
+                if let Some(local_bin) = find_local_ae_infra_binary() {
                     let mut scp = Command::new("scp");
                     ssh_auth.apply_common(&mut scp, "-P", req.ssh_port);
-                    scp.arg(local_bin)
-                        .arg(format!("{target}:~/.local/bin/ae-infra"));
+                    scp.arg(&local_bin)
+                        .arg(format!("{target}:~/.local/bin/metrodeck-infra"));
                     if let Ok(scp_out) = scp.output().await {
                         if scp_out.status.success() {
-                            steps.push("Uploaded ae-infra binary via SCP".into());
+                            steps.push("Uploaded metrodeck-infra binary via SCP".into());
                         }
                     }
                 }
@@ -2477,6 +2575,30 @@ async fn run_install_infra_ssh(
                 if let Ok(so) = start_ssh.output().await {
                     if so.status.success() {
                         steps.push(format!("Started ae-infra on :{port} ({mode_str}, auth={auth_str})", port = req.infra_port));
+                    }
+                }
+
+                // Auto-provision a per-infra rotating secret lease (`~/.config/metrodeck/hub-lease.json`, 0600)
+                // via SSH stdin (never visible in remote argv/ps) so this machine automatically rotates
+                // short-lived tokens and brokers secrets from this control plane without static vault keys.
+                match provision_remote_rotating_lease(
+                    &state,
+                    &ssh_auth,
+                    &id,
+                    req.name.trim(),
+                    &target,
+                    req.ssh_port,
+                )
+                .await
+                {
+                    Ok((fam_id, hub_url)) => {
+                        provisioned_lease_family_id = Some(fam_id.clone());
+                        steps.push(format!(
+                            "Provisioned per-infra rotating lease ({fam_id}) pointing to {hub_url} (auto-rotates with reuse-detection)"
+                        ));
+                    }
+                    Err(e) => {
+                        steps.push(format!("Skipped automatic rotating lease provisioning: {e}"));
                     }
                 }
             }
@@ -2606,6 +2728,9 @@ async fn run_install_infra_ssh(
     metadata.insert("ssh_port".into(), req.ssh_port.to_string());
     if let Some(ref sid) = linked_secret_id_for_meta {
         metadata.insert("ssh_secret_id".into(), sid.clone());
+    }
+    if let Some(ref fid) = provisioned_lease_family_id {
+        metadata.insert("hub_lease_family_id".into(), fid.clone());
     }
 
     let priority_for = |kind_key: &str, default_prio: u8| -> u8 {
@@ -3583,7 +3708,7 @@ pub async fn api_install_infra_provider(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| req.endpoint.clone().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| format!("https://{}.pending.auto-entity.local:8430", sanitize_id(&id)));
+        .unwrap_or_else(|| format!("https://{}.pending.metrodeck.local:8430", sanitize_id(&id)));
 
     let mut endpoints = vec![InfraEndpointCandidate {
         kind: if use_netbird && !use_tailscale {
@@ -3807,16 +3932,10 @@ fn default_true_flag_local() -> bool {
 
 fn find_local_ae_infra_binary() -> Option<PathBuf> {
     let candidates = [
-        PathBuf::from("../auto-entity-infra/main/target/release/metrodeck-infra"),
-        PathBuf::from("../auto-entity-infra/main/target/debug/metrodeck-infra"),
-        PathBuf::from("../../auto-entity-infra/main/target/release/metrodeck-infra"),
-        PathBuf::from("../../auto-entity-infra/main/target/debug/metrodeck-infra"),
         PathBuf::from("../metrodeck-infra/main/target/release/metrodeck-infra"),
         PathBuf::from("../metrodeck-infra/main/target/debug/metrodeck-infra"),
-        PathBuf::from("../auto-entity-infra/main/target/release/ae-infra"),
-        PathBuf::from("../auto-entity-infra/main/target/debug/ae-infra"),
-        PathBuf::from("../../auto-entity-infra/main/target/release/ae-infra"),
-        PathBuf::from("../../auto-entity-infra/main/target/debug/ae-infra"),
+        PathBuf::from("../../metrodeck-infra/main/target/release/metrodeck-infra"),
+        PathBuf::from("../../metrodeck-infra/main/target/debug/metrodeck-infra"),
     ];
     candidates.into_iter().find(|p| p.exists() && p.is_file())
 }
@@ -3838,7 +3957,7 @@ pub async fn api_trigger_infra_update(
         return Ok(Json(json!({
             "ok": true,
             "status": "local_daemon",
-            "message": "Local PC Infra updates automatically with Auto-Entity Desktop / ae-daemon (use Settings → Updates).",
+            "message": "Local Machine updates automatically with MetroDeck Desktop / metrodeck-daemon (use Settings → Updates).",
         })));
     }
 

@@ -211,7 +211,7 @@ async fn ensure_bws_installed(state: &AppState) -> Result<PathBuf, String> {
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
-        .user_agent("auto-entity")
+        .user_agent("metrodeck")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -683,7 +683,9 @@ pub async fn resolve_external_ref_for_state(
     ))
 }
 
-pub async fn resolve_secret_value(
+/// Resolve a secret strictly using this host's own configured vault backends
+/// (without falling back to a remote parent Control Plane Hub).
+pub async fn resolve_secret_value_local(
     state: &AppState,
     spec: &ProjectSecretSpec,
 ) -> Result<String, String> {
@@ -755,6 +757,39 @@ pub async fn resolve_secret_value(
                 &["secrets", "get", secret_name.trim(), &env_arg, "--plain"],
             )
             .await
+        }
+    }
+}
+
+/// Resolve a secret value for local agents/SSH/tools.
+/// Tries this host's local/configured vault backends first; on remote Stations enrolled with a
+/// Control Plane Hub (`hub-lease.json`), automatically falls back to JIT hub brokering using
+/// the station's short-lived RAM-only rotating access token (`mdk_iat_...`).
+pub async fn resolve_secret_value(
+    state: &AppState,
+    spec: &ProjectSecretSpec,
+) -> Result<String, String> {
+    match resolve_secret_value_local(state, spec).await {
+        Ok(val) => Ok(val),
+        Err(local_err) => {
+            if state.hub_lease.is_configured().await {
+                match state
+                    .hub_lease
+                    .resolve_secret_from_hub(
+                        Some(&spec.id),
+                        Some(&spec.name),
+                        spec.owner_project_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(brokered) => Ok(brokered.value),
+                    Err(hub_err) => Err(format!(
+                        "{local_err} (hub broker fallback also failed: {hub_err})"
+                    )),
+                }
+            } else {
+                Err(local_err)
+            }
         }
     }
 }
@@ -977,7 +1012,7 @@ pub fn write_ephemeral_ssh_askpass(state: &AppState) -> Result<PathBuf, String> 
     Ok(path)
 }
 
-/// Persist an SSH private key into Auto-Entity's isolated `HostBrokerOnly` `0600` Vault
+/// Persist an SSH private key into MetroDeck's isolated `HostBrokerOnly` `0600` Vault
 /// (accessible to host-brokered SSH/VM terminals and 1-click Infra installs, never to AI agents).
 pub fn save_host_broker_ssh_key(
     state: &AppState,
@@ -1031,7 +1066,7 @@ fn slug_for_vault_key(raw: &str) -> String {
         .collect();
     let trimmed = s.trim_matches('_');
     if trimmed.is_empty() {
-        "auto_entity_key".to_string()
+        "metrodeck_key".to_string()
     } else {
         trimmed.to_string()
     }
@@ -1193,7 +1228,7 @@ pub async fn save_secret_to_external_vault(
         }
         SecretSource::HashicorpVault => {
             let default_path = format!(
-                "secret/auto-entity/{}#ssh_key",
+                "secret/metrodeck/{}#ssh_key",
                 slug_for_vault_key(clean_name).to_ascii_lowercase()
             );
             let spec = target_opt
@@ -1225,7 +1260,7 @@ pub async fn save_secret_to_external_vault(
     }
 }
 
-/// Save a Host-Brokered SSH private key either into Auto-Entity's local `0600` Vault OR directly
+/// Save a Host-Brokered SSH private key either into MetroDeck's local `0600` Vault OR directly
 /// into an external secret manager (Bitwarden, 1Password, HashiCorp Vault, Infisical) and store
 /// only the secret-free reference pointer locally.
 pub async fn save_host_broker_ssh_key_to_vault(
@@ -1250,7 +1285,7 @@ pub async fn save_host_broker_ssh_key_to_vault(
     if !normalized.ends_with('\n') {
         normalized.push('\n');
     }
-    let note = format!("Auto-Entity host-brokered SSH key for {ssh_target}");
+    let note = format!("MetroDeck host-brokered SSH key for {ssh_target}");
     let ext_ref = save_secret_to_external_vault(
         state,
         destination,
@@ -1314,7 +1349,7 @@ pub struct PushExternalSecretRequest {
 }
 
 /// `POST /api/v1/secrets/push-external` — Write a secret/SSH key directly into Bitwarden,
-/// 1Password, HashiCorp Vault, Infisical, or Local Vault and link it in Auto-Entity.
+/// 1Password, HashiCorp Vault, Infisical, or Local Vault and link it in MetroDeck.
 pub async fn api_push_external_secret(
     State(state): State<AppState>,
     Json(req): Json<PushExternalSecretRequest>,
@@ -2955,7 +2990,7 @@ pub async fn api_migrate_integrations_to_vault(
         };
 
         let key_name = crate::integrations::canonical_integration_vault_key(&intg);
-        let note = format!("Auto-Entity {} ({})", intg.name, intg.id);
+        let note = format!("MetroDeck {} ({})", intg.name, intg.id);
         match save_secret_to_external_vault(
             &state,
             target_source.clone(),
@@ -3009,7 +3044,7 @@ pub async fn api_migrate_integrations_to_vault(
             }
             let key_name = slug_for_vault_key(&sec.name);
             let note = if sec.description.trim().is_empty() {
-                format!("Auto-Entity secret {}", sec.name)
+                format!("MetroDeck secret {}", sec.name)
             } else {
                 sec.description.clone()
             };
