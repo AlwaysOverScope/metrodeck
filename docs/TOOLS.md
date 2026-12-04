@@ -1,6 +1,6 @@
 # MetroDeck Tools (`crates/aet-*` & `custom-tools/`)
 
-External tool providers, telemetry collectors, and custom tool manifest utilities for [**MetroDeck**](https://github.com/AlwaysOverScope/metrodeck) *(formerly `auto-entity`)*.
+External tool providers, telemetry collectors, and custom tool manifest utilities for [**MetroDeck**](https://github.com/AlwaysOverScope/metrodeck).
 
 All providers in this repository run on the **trusted host side** and register with `auto-entity` (`http://127.0.0.1:8420` by default) using strict **least-privilege defaults** (`default_effect: "deny"`, `requires_operator_opt_in: true`). Secrets such as invoicing webhooks or STT API keys stay exclusively in host environment variables and are **never** injected into `lock-ai` agent sandboxes.
 

@@ -1,6 +1,6 @@
 # MetroDeck UI (`ui/`)
 
-Unified **Tauri v2 + Vue 3 + TypeScript** UI for **MetroDeck** (formerly Auto-Entity):
+Unified **Tauri v2 + Vue 3 + TypeScript** UI for **MetroDeck**:
 
 - **Windows / macOS / Linux Desktop** via Tauri v2 (`src-tauri/`)
 - **Android Mobile** via Tauri v2 Mobile (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`, thumb-zone bottom nav & commuter-safe review cards)
