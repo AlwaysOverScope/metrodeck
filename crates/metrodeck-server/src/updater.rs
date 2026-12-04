@@ -317,6 +317,23 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
     let path = updater_config_path(state);
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<UpdateConfig>(&raw) {
+            let mut migrated = false;
+            if matches!(
+                cfg.release_repo.trim(),
+                "" | "auto-entity/auto-entity" | "AOS-Alex/auto-entity"
+            ) {
+                cfg.release_repo = default_release_repo();
+                migrated = true;
+            }
+            if matches!(
+                cfg.dashboard_repo.trim(),
+                "" | "auto-entity/auto-entity"
+                    | "auto-entity/auto-entity-dashboards"
+                    | "AOS-Alex/auto-entity-dashboards"
+            ) {
+                cfg.dashboard_repo = default_dashboard_repo();
+                migrated = true;
+            }
             if cfg.source_repo_dir.is_none() {
                 cfg.source_repo_dir =
                     detect_source_repo_dir().map(|p| p.to_string_lossy().into_owned());
@@ -324,6 +341,9 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
             if cfg.dashboard_repo_dir.is_none() {
                 cfg.dashboard_repo_dir =
                     detect_dashboard_repo_dir().map(|p| p.to_string_lossy().into_owned());
+            }
+            if migrated {
+                let _ = save_update_config(state, &cfg);
             }
             return cfg;
         }
@@ -637,28 +657,36 @@ fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
         "linux"
     };
 
-    for a in assets {
-        let name = a
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let url = a
-            .get("browser_download_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if url.is_empty() || name.ends_with(".sha256") || name.ends_with(".sig") {
-            continue;
-        }
-        if name.contains(&target)
-            || ((name.contains("metrodeck-daemon") || name.contains("ae-daemon"))
-                && name.contains(os_hint)
-                && name.contains(arch_hint))
-        {
-            return (
-                Some(url.to_string()),
-                a.get("name").and_then(|v| v.as_str()).map(String::from),
-            );
+    // Pass 1: Prefer MetroDeck daemon assets (`metrodeck-daemon-*` or exact target triple)
+    // Pass 2: Fall back to legacy `ae-daemon-*` assets for older releases
+    for prefer_metrodeck in [true, false] {
+        for a in assets {
+            let name = a
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let url = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if url.is_empty() || name.ends_with(".sha256") || name.ends_with(".sig") {
+                continue;
+            }
+            let matched = if prefer_metrodeck {
+                (name.contains("metrodeck-daemon")
+                    && (name.contains(&target)
+                        || (name.contains(os_hint) && name.contains(arch_hint))))
+                    || (name.contains(&target) && !name.contains("ae-daemon"))
+            } else {
+                name.contains("ae-daemon") && name.contains(os_hint) && name.contains(arch_hint)
+            };
+            if matched {
+                return (
+                    Some(url.to_string()),
+                    a.get("name").and_then(|v| v.as_str()).map(String::from),
+                );
+            }
         }
     }
     (None, None)
