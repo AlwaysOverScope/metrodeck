@@ -188,6 +188,7 @@ async fn per_infra_secret_scoping_and_independent_revocation() {
     cfg.enable_local_agent_exec = false;
     cfg.db_path = tmp_dir.join("test.db");
     cfg.credentials_dir = tmp_dir.join("credentials");
+    cfg.workspaces_dir = tmp_dir.join("workspaces");
     let app = build_router(AppState::new(cfg, store));
 
     // Create 3 secrets: proj-a secret, proj-b secret pinned to station-b, and an approval-gated secret
@@ -380,4 +381,160 @@ fn ephemeral_ssh_dir_uses_ram_backed_dev_shm_when_available() {
             dir.display()
         );
     }
+}
+
+#[tokio::test]
+async fn remote_station_auto_rotates_brokers_secrets_and_survives_unattended_reboot() {
+    let hub_dir = std::env::temp_dir().join(format!("mdt-hub-{}", uuid::Uuid::now_v7()));
+    let station_dir = std::env::temp_dir().join(format!("mdt-station-{}", uuid::Uuid::now_v7()));
+    let _ = std::fs::create_dir_all(&hub_dir);
+    let _ = std::fs::create_dir_all(&station_dir);
+
+    // 1. Start a real TCP Control Plane Hub with PairingToken operator auth enabled
+    let hub_store = Store::open_in_memory().unwrap();
+    let mut hub_cfg = AppConfig::default();
+    hub_cfg.enable_local_agent_exec = false;
+    hub_cfg.db_path = hub_dir.join("hub.db");
+    hub_cfg.credentials_dir = hub_dir.join("credentials");
+    hub_cfg.workspaces_dir = hub_dir.join("workspaces");
+    hub_cfg.auth_mode = InfraAuthMode::PairingToken;
+    hub_cfg.pairing_token = Some("hub-operator-secret".into());
+    let hub_state = AppState::new(hub_cfg, hub_store);
+    let hub_router = build_router(hub_state.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = listener.local_addr().unwrap();
+    let hub_url = format!("http://{hub_addr}");
+    let hub_server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            hub_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Create a secret strictly on the Hub (never stored on the remote Station!)
+    let client = reqwest::Client::new();
+    let create_resp: Value = client
+        .post(format!("{hub_url}/api/v1/secrets"))
+        .bearer_auth("hub-operator-secret")
+        .json(&CreateProjectSecretRequest {
+            name: "DEPLOY_KEY".into(),
+            description: "Hub-only deploy token".into(),
+            kind: SecretKind::ApiToken,
+            source: SecretSource::LocalVault,
+            external_ref: None,
+            value: Some("hub-secret-value-99".into()),
+            injection_mode: SecretInjectionMode::HostBrokerOnly,
+            env_var_name: Some("DEPLOY_KEY".into()),
+            owner_project_id: Some("proj-metro".into()),
+            shared_with_projects: vec![],
+            target_infra_id: None,
+            ssh_host_hint: None,
+            require_approval: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret_spec: metrodeck_protocol::ProjectSecretSpec =
+        serde_json::from_value(create_resp["secret"].clone()).unwrap();
+
+    // Mint initial rotating lease for remote station on the Hub
+    let issued = metrodeck_server::infra_leases::issue_infra_lease_internal(
+        &hub_state,
+        "station-remote-1",
+        metrodeck_protocol::IssueInfraLeaseRequest {
+            label: Some("station-remote-1 auto lease".into()),
+            allowed_project_ids: vec!["proj-metro".into()],
+            allowed_secret_ids: vec![],
+            allowed_scopes: vec!["secrets:read".into()],
+            access_ttl_secs: Some(900),
+            refresh_ttl_secs: Some(86400),
+        },
+    )
+    .unwrap();
+
+    // 2. Boot Remote Station #1 with ONLY (hub_url, refresh_token) — zero local secrets, zero operator token!
+    {
+        let st_store = Store::open_in_memory().unwrap();
+        let mut st_cfg = AppConfig::default();
+        st_cfg.enable_local_agent_exec = false;
+        st_cfg.db_path = station_dir.join("station.db");
+        st_cfg.credentials_dir = station_dir.join("credentials");
+        st_cfg.workspaces_dir = station_dir.join("workspaces");
+        st_cfg.hub_url = Some(hub_url.clone());
+        st_cfg.hub_refresh_token = Some(issued.refresh_token.clone());
+        let remote_state = AppState::new(st_cfg, st_store);
+
+        // Initial rotation burns bootstrap token -> rotation_count == 1
+        let _next_sleep = remote_state.hub_lease.rotate_now().await.unwrap();
+        let st_status = remote_state.hub_lease.status().await;
+        assert_eq!(
+            st_status.state,
+            metrodeck_server::infra_leases::HubLeaseClientState::Active
+        );
+        assert_eq!(st_status.rotation_count, 1);
+
+        // Verify hub-lease.json on disk contains NO access token (`mdk_iat_`)
+        let raw_file =
+            std::fs::read_to_string(station_dir.join("vault").join("hub-lease.json")).unwrap();
+        assert!(!raw_file.contains("mdk_iat_"), "access token must stay strictly in RAM!");
+        assert!(raw_file.contains("mdk_irt_"));
+        assert!(!raw_file.contains(&issued.refresh_token), "bootstrap refresh token must be replaced!");
+
+        // Remote Station transparently resolves Hub secret via resolve_secret_value fallback!
+        let resolved = metrodeck_server::secrets::resolve_secret_value(&remote_state, &secret_spec)
+            .await
+            .unwrap();
+        assert_eq!(resolved, "hub-secret-value-99");
+    }
+
+    // 3. Simulate unattended 3 AM reboot: fresh AppState with NO env/CLI tokens, loading ONLY hub-lease.json!
+    let reboot_store = Store::open_in_memory().unwrap();
+    let mut reboot_cfg = AppConfig::default();
+    reboot_cfg.enable_local_agent_exec = false;
+    reboot_cfg.db_path = station_dir.join("station.db");
+    reboot_cfg.credentials_dir = station_dir.join("credentials");
+    reboot_cfg.workspaces_dir = station_dir.join("workspaces");
+    let rebooted_state = AppState::new(reboot_cfg, reboot_store);
+
+    assert!(rebooted_state.hub_lease.is_configured().await);
+    let _next_sleep2 = rebooted_state.hub_lease.rotate_now().await.unwrap();
+    let st2 = rebooted_state.hub_lease.status().await;
+    assert_eq!(
+        st2.state,
+        metrodeck_server::infra_leases::HubLeaseClientState::Active
+    );
+    assert_eq!(st2.rotation_count, 2);
+
+    let resolved2 = metrodeck_server::secrets::resolve_secret_value(&rebooted_state, &secret_spec)
+        .await
+        .unwrap();
+    assert_eq!(resolved2, "hub-secret-value-99");
+
+    // 4. Operator revokes station-remote-1 on Hub -> remote station loses access immediately!
+    let (revoked_n, _) = hub_state
+        .store
+        .revoke_infra_leases("station-remote-1", None, "operator revoked remote station")
+        .unwrap();
+    assert_eq!(revoked_n, 1);
+
+    let rot_err = rebooted_state.hub_lease.rotate_now().await;
+    assert!(rot_err.is_err());
+    let st3 = rebooted_state.hub_lease.status().await;
+    assert_eq!(
+        st3.state,
+        metrodeck_server::infra_leases::HubLeaseClientState::Revoked
+    );
+
+    let resolve_after_revoke =
+        metrodeck_server::secrets::resolve_secret_value(&rebooted_state, &secret_spec).await;
+    assert!(resolve_after_revoke.is_err());
+
+    hub_server.abort();
+    let _ = std::fs::remove_dir_all(&hub_dir);
+    let _ = std::fs::remove_dir_all(&station_dir);
 }

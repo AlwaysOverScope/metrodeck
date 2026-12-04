@@ -265,7 +265,7 @@ pub fn router(state: AppState) -> Router {
         // Infrastructure & UPS Monitoring
         .route("/api/v1/infra", get(api::list_infra))
         .route("/api/v1/infra/telemetry", post(api::ingest_infra))
-        // Managed Infras (auto-entity-infra Registry, 1-Click Installers, Embedded Local Infra Mode)
+        // Managed Infras (metrodeck-infra Registry, 1-Click Installers, Embedded Local Infra Mode)
         .route(
             "/api/v1/local-infra",
             get(crate::infra_registry::api_get_local_infra)
@@ -429,6 +429,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/infra-leases/secrets/resolve",
             post(crate::infra_leases::api_infra_lease_resolve_secret),
+        )
+        .route(
+            "/api/v1/hub-lease/status",
+            get(crate::infra_leases::api_hub_lease_status),
+        )
+        .route(
+            "/api/v1/hub-lease/enroll",
+            post(crate::infra_leases::api_hub_lease_enroll),
         )
         .route(
             "/api/v1/secrets/bitwarden/status",
