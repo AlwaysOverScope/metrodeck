@@ -1,0 +1,1687 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import AeWindowTitlebar, { type FocusArea } from '@/components/AeWindowTitlebar.vue';
+import AeProjectTabsBar from '@/components/AeProjectTabsBar.vue';
+import AeOutboxDrawer from '@/components/AeOutboxDrawer.vue';
+import AeMobileTopBar from '@/components/AeMobileTopBar.vue';
+import AeMobileBottomNav from '@/components/AeMobileBottomNav.vue';
+import AeMobileQuickFab from '@/components/AeMobileQuickFab.vue';
+import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
+import AeBootScreen from '@/components/AeBootScreen.vue';
+import MobileConnectView from '@/views/MobileConnectView.vue';
+import {
+  isAndroidNativeApp,
+  registerAndroidBackHandler,
+  sendMobileNotification,
+  subscribeDeepLinks,
+  syncAndroidStatusBar,
+  triggerHaptic,
+  updateAndroidLiveStatus,
+} from '@/services/androidBridge';
+import { parsePairingPayload, saveInfraProfile } from '@/services/pairing';
+import {
+  bootstrapFromGoogleDrive,
+  collectInfraCandidates,
+  DesktopNotSetUpError,
+  isLocalhostUrl,
+  raceInfraEndpoints,
+} from '@/services/endpointRace';
+import { exchangeBrokerOAuthCode } from '@/services/authBroker';
+import {
+  createInitialCloudBundle,
+  fetchGoogleUserInfo,
+  getFreshCloudSession,
+  pullDriveBundleDirect,
+  pushDriveBundleDirect,
+} from '@/services/driveSync';
+
+const app = useAppStore();
+const settings = useSettingsStore();
+const route = useRoute();
+const router = useRouter();
+
+const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const isMobileShell = computed(
+  () =>
+    isAndroidNativeApp() ||
+    Boolean(app.platform?.is_mobile) ||
+    viewportWidth.value <= 959
+);
+
+// Synchronous gate on Android: never flash the main UI before signing in / pairing
+const needsMobileLogin = computed(
+  () => isAndroidNativeApp() && !settings.setupComplete
+);
+
+function handleResize() {
+  viewportWidth.value = window.innerWidth;
+}
+
+const mobileKeyboardOpen = ref(false);
+let nativeImeVisible = false;
+let keyboardBlurTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target instanceof HTMLTextAreaElement) {
+    return !target.disabled && !target.readOnly;
+  }
+  if (target instanceof HTMLInputElement) {
+    if (target.disabled || target.readOnly) return false;
+    const nonTextTypes = new Set([
+      'button',
+      'submit',
+      'reset',
+      'checkbox',
+      'radio',
+      'range',
+      'file',
+      'color',
+      'image',
+      'hidden',
+    ]);
+    return !nonTextTypes.has((target.type || 'text').toLowerCase());
+  }
+  return false;
+}
+
+function handleNativeImeVisibility(ev: Event) {
+  const visible = Boolean((ev as CustomEvent<boolean>).detail);
+  nativeImeVisible = visible;
+  if (keyboardBlurTimer) {
+    clearTimeout(keyboardBlurTimer);
+    keyboardBlurTimer = null;
+  }
+  if (!isMobileShell.value) {
+    mobileKeyboardOpen.value = false;
+    return;
+  }
+  mobileKeyboardOpen.value = visible;
+}
+
+function handleEditableFocusIn(ev: FocusEvent) {
+  if (!isMobileShell.value) return;
+  if (!isEditableTarget(ev.target)) return;
+  if (keyboardBlurTimer) {
+    clearTimeout(keyboardBlurTimer);
+    keyboardBlurTimer = null;
+  }
+  mobileKeyboardOpen.value = true;
+}
+
+function handleEditableFocusOut() {
+  if (!isMobileShell.value) {
+    mobileKeyboardOpen.value = false;
+    return;
+  }
+  if (keyboardBlurTimer) clearTimeout(keyboardBlurTimer);
+  keyboardBlurTimer = setTimeout(() => {
+    keyboardBlurTimer = null;
+    if (nativeImeVisible) return;
+    if (!isEditableTarget(document.activeElement)) {
+      mobileKeyboardOpen.value = false;
+    }
+  }, 90);
+}
+
+watch(isMobileShell, (mobile) => {
+  if (!mobile) {
+    mobileKeyboardOpen.value = false;
+  }
+});
+
+watch(
+  () => route.path,
+  () => {
+    if (!nativeImeVisible && !isEditableTarget(document.activeElement)) {
+      mobileKeyboardOpen.value = false;
+    }
+  }
+);
+
+let unsubDeepLinks: (() => void) | null = null;
+let unsubBackHandler: (() => void) | null = null;
+let driveAutoSyncTimer: ReturnType<typeof setInterval> | null = null;
+const notifiedApprovalIds = new Set<string>();
+const lastInfraHealth = new Map<string, string>();
+let lastUpsEmergency = false;
+
+async function handleVisibilityOrOnlineSync() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (needsMobileLogin.value || !app.initialSyncDone) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (app.isCloudSyncMode && !app.cloudSyncing) {
+    app.handleForegroundResume();
+    void app.syncFromGoogleDrive(true);
+  } else {
+    if (app.cloudSession) {
+      await getFreshCloudSession(false).catch(() => null);
+    }
+    if (!settings.simulatedOffline) {
+      app.handleForegroundResume();
+      void app.refreshAll(true);
+    }
+  }
+}
+const firstRunDismissed = ref<boolean>(
+  typeof sessionStorage !== 'undefined' && sessionStorage.getItem('ae_first_run_dismissed') === '1'
+);
+
+const showBootScreen = computed(
+  () => !app.initialSyncDone && route.path !== '/connect'
+);
+
+const showFirstRunModal = computed(
+  () =>
+    app.initialSyncDone &&
+    !isMobileShell.value &&
+    !firstRunDismissed.value &&
+    Boolean(app.accountProfile) &&
+    app.accountProfile?.onboarding_completed === false
+);
+
+// Keep the first-run modal mounted through its post-sign-in "Connect Secrets" step
+// even after OAuth flips `onboarding_completed` to true.
+const firstRunLatched = ref(false);
+watch(
+  showFirstRunModal,
+  (isOpen) => {
+    if (isOpen) firstRunLatched.value = true;
+  },
+  { immediate: true }
+);
+
+const manualLoginModalOpen = ref(false);
+
+function handleOpenAccountFromTitlebar() {
+  manualLoginModalOpen.value = true;
+}
+
+function dismissFirstRunModal() {
+  firstRunLatched.value = false;
+  manualLoginModalOpen.value = false;
+  firstRunDismissed.value = true;
+  if (typeof sessionStorage !== 'undefined') {
+    sessionStorage.setItem('ae_first_run_dismissed', '1');
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('resize', handleResize);
+  window.addEventListener('online', handleVisibilityOrOnlineSync);
+  window.addEventListener('ae-ime-visibility', handleNativeImeVisibility);
+  document.addEventListener('visibilitychange', handleVisibilityOrOnlineSync);
+  document.addEventListener('focusin', handleEditableFocusIn, true);
+  document.addEventListener('focusout', handleEditableFocusOut, true);
+  if (isMobileShell.value && (window as unknown as { __aeImeVisible?: boolean }).__aeImeVisible) {
+    nativeImeVisible = true;
+    mobileKeyboardOpen.value = true;
+  }
+  driveAutoSyncTimer = setInterval(() => {
+    if (needsMobileLogin.value) return;
+    if (app.isCloudSyncMode && !app.cloudSyncing) {
+      void app.syncFromGoogleDrive(true);
+    } else if (app.cloudSession) {
+      void getFreshCloudSession(false).catch(() => null);
+    }
+  }, 60_000);
+  syncAndroidStatusBar(settings.theme);
+
+  if (isAndroidNativeApp()) {
+    unsubBackHandler = registerAndroidBackHandler(() => {
+      // Allow active prompt composers to clear drafted text before closing modals/navigating
+      const clearEv = new CustomEvent('ae-android-back-clear-prompt', { cancelable: true });
+      window.dispatchEvent(clearEv);
+      if (clearEv.defaultPrevented) {
+        return true;
+      }
+      if (app.outboxDrawerOpen) {
+        app.outboxDrawerOpen = false;
+        return true;
+      }
+      if (manualLoginModalOpen.value) {
+        manualLoginModalOpen.value = false;
+        return true;
+      }
+      // Let active views close open modals/sheets/popovers via synthetic Escape first
+      const modalOpen = Boolean(
+        document.querySelector(
+          '.ae-modal-backdrop, .modal-backdrop, .fab-backdrop, .drawer-scrim, .ctx-backdrop, .sheet-backdrop, .t3-lightbox, .ae-scrim, .more-backdrop, .plist-popover, .mobile-rail-scrim, .mobile-project-modal-backdrop'
+        )
+      );
+      if (modalOpen) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        return true;
+      }
+      if (route.path !== '/' && route.path !== '/work' && route.path !== '/connect') {
+        if (window.history.length > 1) {
+          router.back();
+        } else {
+          void router.replace('/');
+        }
+        return true;
+      }
+      return false;
+    });
+  }
+
+  unsubDeepLinks = subscribeDeepLinks((link) => {
+    // Handle standard browser OAuth callback:
+    // 1) Direct stateless broker PKCE callback: autoentity://auth/callback?code=...&state=...
+    // 2) Daemon-mediated callback: autoentity://auth/callback?status=ok&provider=...&url=...
+    if (/^autoentity:\/\/auth\/callback/i.test(link)) {
+      try {
+        const u = new URL(link);
+        const err = u.searchParams.get('error');
+        const status = u.searchParams.get('status');
+        if (err || (status && status !== 'ok')) {
+          triggerHaptic('deny');
+          app.addToast('danger', 'Sign-In Failed', err || 'OAuth authentication was cancelled.');
+          return;
+        }
+
+        // Case 1: Direct stateless PKCE broker callback (`?code=...&state=...`)
+        if (u.searchParams.get('code')) {
+          app.addToast('info', 'Completing sign-in…', 'Exchanging token & finding fastest Infra route.');
+          void (async () => {
+            try {
+              const tokens = await exchangeBrokerOAuthCode(link);
+              const authBearer = tokens.idToken || tokens.accessToken;
+
+              // If a specific host was targeted (e.g., scanned QR requiring login), connect directly
+              if (tokens.targetServerUrl) {
+                settings.setServerUrl(tokens.targetServerUrl);
+                settings.authToken = authBearer;
+                settings.setupComplete = true;
+                settings.setSimulatedOffline(false);
+                saveInfraProfile({
+                  name: new URL(tokens.targetServerUrl).host,
+                  url: tokens.targetServerUrl,
+                  token: authBearer,
+                  authMode: 'oidc',
+                  lastConnectedAt: new Date().toISOString(),
+                });
+                triggerHaptic('success');
+                app.addToast('success', `Signed in with ${tokens.provider}`, tokens.targetServerUrl);
+                await app.refreshAll();
+                await app.refreshAccountProfile();
+                await app.syncSetupBundleNow(true).catch(() => {});
+                void router.replace('/');
+                return;
+              }
+
+              // Serverless-first Google Drive appDataFolder sync + optional LAN -> Tailscale -> Public Infra attach
+              if (tokens.provider === 'google') {
+                const userInfo = await fetchGoogleUserInfo(tokens.accessToken);
+                app.setCloudSession({
+                  provider: 'google',
+                  accessToken: tokens.accessToken,
+                  refreshToken: tokens.refreshToken,
+                  idToken: tokens.idToken,
+                  expiresAt: Date.now() + (tokens.expiresIn ?? 3500) * 1000,
+                  email: userInfo?.email,
+                  displayName: userInfo?.name,
+                });
+
+                let bundle;
+                try {
+                  const pulled = await pullDriveBundleDirect();
+                  bundle = pulled.bundle;
+                  app.desktopSetupMissing = false;
+                } catch (pullErr) {
+                  if (pullErr instanceof DesktopNotSetUpError) {
+                    app.desktopSetupMissing = true;
+                    bundle = createInitialCloudBundle({
+                      email: userInfo?.email,
+                      displayName: userInfo?.name,
+                      clientId: settings.clientId,
+                      deviceName: 'Android Device',
+                      theme: settings.theme,
+                    });
+                    void pushDriveBundleDirect(bundle).catch(() => {});
+                  } else {
+                    throw pullErr;
+                  }
+                }
+
+                app.hydrateFromCloudBundle(bundle);
+                settings.authToken = authBearer;
+                settings.setupComplete = true;
+                settings.setSimulatedOffline(false);
+
+                // Race any synced Infras in parallel without blocking entry if PC is off / no port-forward
+                let attachedDaemonName: string | null = null;
+                let attachedInfraName: string | null = null;
+                let attachedKind: string | null = null;
+                let attachedMs: number | null = null;
+                const infras = bundle.managed_infras ?? [];
+                const preferTailscale = isAndroidNativeApp();
+                for (const infra of infras) {
+                  const candidates = collectInfraCandidates(infra).filter(
+                    (c) => c.kind !== 'localhost'
+                  );
+                  if (candidates.length === 0) continue;
+                  const race = await raceInfraEndpoints(candidates, authBearer, 2200, {
+                    preferTailscale,
+                  });
+                  if (race.reachable) {
+                    app.infraLiveEndpoints[infra.id] = {
+                      url: race.url,
+                      kind: race.kind,
+                      latencyMs: race.latencyMs,
+                      online: true,
+                      isDaemon: race.isDaemon,
+                      version: typeof race.info?.version === 'string' ? race.info.version : undefined,
+                    };
+                    if (!attachedInfraName) {
+                      attachedInfraName = infra.name;
+                      attachedKind = race.kind;
+                      attachedMs = race.latencyMs;
+                    }
+                    // Only point settings.serverUrl at a core ae-daemon (/api/v1/*), never standalone ae-infra (:8430)
+                    if (race.isDaemon && !attachedDaemonName) {
+                      settings.setServerUrl(race.url);
+                      attachedDaemonName = infra.name;
+                      saveInfraProfile({
+                        name: infra.name,
+                        url: race.url,
+                        endpoints: candidates,
+                        token: authBearer,
+                        authMode: infra.auth_mode,
+                        lastConnectedAt: new Date().toISOString(),
+                        lastLatencyMs: race.latencyMs,
+                      });
+                    }
+                  }
+                }
+
+                triggerHaptic('success');
+                if (attachedDaemonName) {
+                  app.addToast(
+                    'success',
+                    `Connected via ${attachedKind?.toUpperCase() ?? 'Infra'}`,
+                    `${attachedDaemonName}${attachedMs !== null ? ` (${attachedMs}ms)` : ''}`
+                  );
+                  await app.refreshAll();
+                  await app.refreshAccountProfile();
+                  await app.syncSetupBundleNow(true).catch(() => {});
+                } else if (attachedInfraName) {
+                  app.addToast(
+                    'success',
+                    `Signed in · ${attachedInfraName} online`,
+                    `Reachable via ${attachedKind?.toUpperCase() ?? 'Tailscale'}${attachedMs !== null ? ` (${attachedMs}ms)` : ''}`
+                  );
+                } else if (app.desktopSetupMissing) {
+                  app.addToast(
+                    'info',
+                    'Signed in with Google Drive',
+                    'Workspace ready · Pair a desktop or homelab anytime'
+                  );
+                } else {
+                  app.addToast(
+                    'success',
+                    'Signed in via Google Drive',
+                    `${bundle.projects.length} projects synced · No PC/Infra online right now.`
+                  );
+                }
+
+                void router.replace('/');
+                return;
+              }
+
+              app.addToast(
+                'info',
+                `Signed in with ${tokens.provider}`,
+                'Scan a QR code or enter your Infra URL to attach your workspace.'
+              );
+            } catch (brokerErr) {
+              if (brokerErr instanceof DesktopNotSetUpError) {
+                triggerHaptic('success');
+                app.addToast(
+                  'info',
+                  'Signed in with Google Drive',
+                  'Workspace ready · Pair a desktop or homelab anytime'
+                );
+                return;
+              }
+              triggerHaptic('deny');
+              app.addToast(
+                'danger',
+                'Sign-In Failed',
+                brokerErr instanceof Error ? brokerErr.message : String(brokerErr)
+              );
+            }
+          })();
+          return;
+        }
+
+        // Case 2: Daemon-mediated callback (`?status=ok&provider=...&url=...`)
+        const hostUrl = u.searchParams.get('url')?.trim();
+        const token = u.searchParams.get('token')?.trim();
+        const googleAccessToken =
+          u.searchParams.get('google_access_token')?.trim() ||
+          u.searchParams.get('access_token')?.trim();
+        const oidcIdToken =
+          u.searchParams.get('oidc_id_token')?.trim() ||
+          u.searchParams.get('id_token')?.trim();
+        const email = u.searchParams.get('email')?.trim();
+        const provider = u.searchParams.get('provider')?.trim() || 'OAuth';
+
+        // Zero-config Google Drive appDataFolder bootstrap + Multi-Endpoint Race (LAN -> Tailscale -> Public)
+        if (!hostUrl && googleAccessToken && provider.toLowerCase() === 'google') {
+          void (async () => {
+            try {
+              const boot = await bootstrapFromGoogleDrive(googleAccessToken, oidcIdToken);
+              const winnerUrl = boot.race?.reachable
+                ? boot.race.url
+                : boot.winningInfra?.endpoint;
+              if (!winnerUrl) {
+                app.addToast(
+                  'warning',
+                  'Signed in, no reachable Infra yet',
+                  'Enable Host as Infra on your desktop or add an Infra.'
+                );
+                return;
+              }
+              settings.setServerUrl(winnerUrl);
+              settings.authToken = oidcIdToken || token || '';
+              settings.setupComplete = true;
+              settings.setSimulatedOffline(false);
+              if (boot.winningInfra) {
+                saveInfraProfile({
+                  name: boot.winningInfra.name,
+                  url: winnerUrl,
+                  endpoints: collectInfraCandidates(boot.winningInfra),
+                  token: settings.authToken,
+                  authMode: boot.winningInfra.auth_mode,
+                  lastConnectedAt: new Date().toISOString(),
+                  lastLatencyMs: boot.race?.latencyMs,
+                });
+              }
+              triggerHaptic('success');
+              app.addToast(
+                'success',
+                `Signed in via Google (${boot.race?.kind ?? 'cloud'})`,
+                boot.winningInfra?.name || email || winnerUrl
+              );
+              await app.refreshAll();
+              await app.refreshAccountProfile();
+              await app.syncSetupBundleNow(true).catch(() => {});
+              void router.replace('/');
+            } catch (bootErr) {
+              if (bootErr instanceof DesktopNotSetUpError) {
+                triggerHaptic('success');
+                app.addToast(
+                  'info',
+                  'Signed in with Google Drive',
+                  'Workspace ready · Pair a desktop or homelab anytime'
+                );
+                return;
+              }
+              triggerHaptic('deny');
+              app.addToast(
+                'danger',
+                'Google Drive Bootstrap Failed',
+                bootErr instanceof Error ? bootErr.message : String(bootErr)
+              );
+            }
+          })();
+          return;
+        }
+
+        if (hostUrl) settings.setServerUrl(hostUrl);
+        if (oidcIdToken || token) settings.authToken = oidcIdToken || token || '';
+        settings.setupComplete = true;
+        settings.setSimulatedOffline(false);
+        if (settings.serverUrl && !settings.serverUrl.includes('127.0.0.1')) {
+          saveInfraProfile({
+            name: email || new URL(settings.serverUrl).host,
+            url: settings.serverUrl,
+            token: settings.authToken,
+            authMode: settings.authToken ? 'pairing_token' : 'oidc',
+            lastConnectedAt: new Date().toISOString(),
+          });
+        }
+        triggerHaptic('success');
+        app.addToast('success', `Signed in with ${provider}`, email || settings.serverUrl);
+        void (async () => {
+          await app.refreshAll();
+          await app.refreshAccountProfile();
+          await app.syncSetupBundleNow(true).catch(() => {});
+        })();
+        void router.replace('/');
+      } catch {
+        // ignore malformed callback URI
+      }
+      return;
+    }
+
+    const parsed = parsePairingPayload(link);
+    if (!parsed) return;
+    // Never bypass login when a scanned pairing deep link targets an OIDC / login-required host
+    if (parsed.authMode === 'oidc' || (!parsed.token && parsed.authMode === 'pairing_token')) {
+      settings.setServerUrl(parsed.url);
+      triggerHaptic('warning');
+      app.addToast(
+        'info',
+        'Sign-In Required',
+        'Complete browser sign-in to authorize this Android device.'
+      );
+      void router.replace('/connect');
+      return;
+    }
+    settings.setServerUrl(parsed.url);
+    if (parsed.token) settings.authToken = parsed.token;
+    settings.setupComplete = true;
+    settings.setSimulatedOffline(false);
+    saveInfraProfile({
+      name: parsed.name || new URL(parsed.url).host,
+      url: parsed.url,
+      token: parsed.token || '',
+      authMode: parsed.authMode ?? (parsed.token ? 'pairing_token' : 'disabled'),
+      lastConnectedAt: new Date().toISOString(),
+    });
+    triggerHaptic('success');
+    app.addToast('success', 'Paired via Deep Link', parsed.email || parsed.name || parsed.url);
+    void (async () => {
+      await app.refreshAll();
+      await app.refreshAccountProfile();
+      await app.syncSetupBundleNow(true).catch(() => {});
+    })();
+    void router.replace('/');
+  });
+
+  if (!needsMobileLogin.value) {
+    await app.init();
+  }
+});
+
+watch(needsMobileLogin, (needs, prev) => {
+  if (prev && !needs) {
+    void app.init();
+  }
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleResize);
+  window.removeEventListener('online', handleVisibilityOrOnlineSync);
+  window.removeEventListener('ae-ime-visibility', handleNativeImeVisibility);
+  document.removeEventListener('visibilitychange', handleVisibilityOrOnlineSync);
+  document.removeEventListener('focusin', handleEditableFocusIn, true);
+  document.removeEventListener('focusout', handleEditableFocusOut, true);
+  if (keyboardBlurTimer) clearTimeout(keyboardBlurTimer);
+  if (driveAutoSyncTimer) clearInterval(driveAutoSyncTimer);
+  if (unsubDeepLinks) unsubDeepLinks();
+  if (unsubBackHandler) unsubBackHandler();
+});
+
+watch(
+  () => app.pendingApprovals,
+  (list) => {
+    if (!isMobileShell.value) return;
+    for (const item of list) {
+      if (!notifiedApprovalIds.has(item.id)) {
+        notifiedApprovalIds.add(item.id);
+        if (notifiedApprovalIds.size > 0 && app.lastSyncedAt) {
+          sendMobileNotification(
+            'Approval Required',
+            item.title || 'An agent action is waiting for your review.',
+            'approvals',
+            `approval-${item.id}`
+          );
+          triggerHaptic('warning');
+        }
+      }
+    }
+  },
+  { deep: true }
+);
+
+watch(
+  () => app.managedInfras,
+  (infras) => {
+    // Keep lastInfraHealth map updated silently without noisy disconnect/queue popups
+    for (const inf of infras) {
+      const effectiveHealth = app.isInfraReachableLocally(inf) ? 'healthy' : inf.health;
+      lastInfraHealth.set(inf.id, effectiveHealth);
+    }
+  },
+  { deep: true }
+);
+
+watch(
+  () => app.criticalUpsNodes,
+  (nodes) => {
+    const isLb = nodes.some((n) => (n.ups?.status ?? '').toUpperCase().includes('LB'));
+    if (isLb && !lastUpsEmergency && isMobileShell.value) {
+      sendMobileNotification(
+        'UPS LOW BATTERY (OB LB)',
+        'Graceful homelab shutdown imminent. Tap to inspect Stations.',
+        'ups_alerts',
+        'ups-ob-lb'
+      );
+      triggerHaptic('heavy');
+    }
+    lastUpsEmergency = isLb;
+  },
+  { deep: true }
+);
+
+// Always-on Android live status foreground notification watcher
+const liveRunningCount = computed(
+  () =>
+    app.agents.filter(
+      (a) => a.status === 'working' || a.status === 'waiting_on_subagents'
+    ).length
+);
+
+const liveUnreadCount = computed(
+  () =>
+    app.pendingApprovals.length +
+    app.agents.filter((a) => a.status === 'needs_input').length
+);
+
+const liveActiveGoalText = computed(() => {
+  const goalAgent = app.agents.find((a) => a.active_goal?.status === 'active');
+  const g = goalAgent?.active_goal;
+  if (!g) return '';
+  return `Goal (${g.iteration}/${g.max_iterations}): ${g.objective}`;
+});
+
+watch(
+  [liveRunningCount, liveUnreadCount, liveActiveGoalText],
+  ([running, unread, goalText]) => {
+    if (!isAndroidNativeApp()) return;
+    const active = running > 0 || unread > 0 || goalText.length > 0;
+    updateAndroidLiveStatus({
+      running,
+      unread,
+      goalText,
+      active,
+    });
+  },
+  { immediate: true }
+);
+
+const lastWorkPath = ref('/');
+const lastConfigPath = ref('/overview');
+const lastMainArea = ref<'work' | 'dashboard'>('work');
+
+const activeArea = computed<FocusArea>(() => {
+  if (route.meta.area === 'dashboard') return 'dashboard';
+  if (route.meta.area === 'config') return 'config';
+  return 'work';
+});
+
+const isFullBleedWork = computed(
+  () =>
+    route.name === 'work' ||
+    route.name === 'projects' ||
+    route.name === 'terminals' ||
+    route.name === 'code'
+);
+
+function switchArea(target: FocusArea) {
+  if (activeArea.value === 'work') {
+    lastWorkPath.value = route.path;
+    lastMainArea.value = 'work';
+  } else if (activeArea.value === 'dashboard') {
+    lastMainArea.value = 'dashboard';
+  } else if (activeArea.value === 'config') {
+    lastConfigPath.value = route.path;
+  }
+
+  if (target === 'dashboard') {
+    lastMainArea.value = 'dashboard';
+    void router.push('/dashboard');
+  } else if (target === 'work') {
+    lastMainArea.value = 'work';
+    void router.push(lastWorkPath.value || '/');
+  } else {
+    void router.push(lastConfigPath.value || '/overview');
+  }
+}
+
+function toggleBrandMode() {
+  if (activeArea.value === 'config') {
+    switchArea(lastMainArea.value);
+  } else {
+    switchArea(activeArea.value === 'dashboard' ? 'work' : 'dashboard');
+  }
+}
+
+function toggleSettings() {
+  if (activeArea.value === 'config') {
+    switchArea(lastMainArea.value);
+  } else {
+    switchArea('config');
+  }
+}
+
+const workNavItems = computed(() => [
+  {
+    path: '/',
+    label: 'Workspace',
+    key: 'work',
+    badge: app.agentsNeedingInput,
+    alert: app.agentsNeedingInput > 0,
+  },
+  {
+    path: '/code',
+    label: 'Code & PRs',
+    key: 'code',
+    badge: app.pendingCodeReviews.length,
+    alert: app.pendingCodeReviews.length > 0,
+  },
+  {
+    path: '/projects',
+    label: 'Spec Notepad',
+    key: 'projects',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/git',
+    label: 'Git & Resources',
+    key: 'git',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/terminals',
+    label: 'VM Terminals',
+    key: 'terminals',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/project-info',
+    label: 'Project Info',
+    key: 'project-info',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/approvals',
+    label: 'Inbox',
+    key: 'approvals',
+    badge: app.pendingApprovals.length,
+    alert: app.pendingApprovals.length > 0,
+  },
+]);
+
+const expiredIntegrationsCount = computed(
+  () =>
+    app.integrations.filter(
+      (i) => i.status === 'expired' || i.metadata?.auth_expired === 'true'
+    ).length
+);
+
+const offlineInfrasCount = computed(
+  () =>
+    app.managedInfras.filter(
+      (m) => m.mode !== 'local_hosted' && m.health === 'offline'
+    ).length
+);
+
+const configNavItems = computed(() => [
+  {
+    path: '/overview',
+    label: 'Overview',
+    key: 'overview',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/usage',
+    label: 'Limits & Spend',
+    key: 'usage',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/infra',
+    label: 'Stations',
+    key: 'infra',
+    badge: app.criticalUpsNodes.length + offlineInfrasCount.value,
+    alert: app.criticalUpsNodes.length > 0 || offlineInfrasCount.value > 0,
+  },
+  {
+    path: '/config/agents',
+    label: 'Agents',
+    key: 'agents',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/integrations',
+    label: 'Integrations',
+    key: 'integrations',
+    badge:
+      expiredIntegrationsCount.value > 0
+        ? expiredIntegrationsCount.value
+        : app.connectedIntegrations.length === 0
+          ? 1
+          : 0,
+    alert:
+      expiredIntegrationsCount.value > 0 ||
+      (app.connectedIntegrations.length === 0 && app.integrations.length > 0),
+  },
+  {
+    path: '/tools',
+    label: 'Tools & Policy',
+    key: 'tools',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/setup',
+    label: 'Setup',
+    key: 'setup',
+    badge: 0,
+    alert: false,
+  },
+  {
+    path: '/updates',
+    label: 'Updates',
+    key: 'updates',
+    badge: app.updateAvailable || app.daemonRestartRequired ? 1 : 0,
+    alert: app.updateAvailable || app.daemonRestartRequired,
+  },
+]);
+
+const activeMobileTabs = computed(() =>
+  activeArea.value === 'work' ? workNavItems.value : configNavItems.value
+);
+
+const dashboardHasAlert = computed(
+  () =>
+    app.pendingApprovals.length > 0 ||
+    app.agentsNeedingInput > 0 ||
+    app.criticalUpsNodes.length > 0
+);
+
+const workHasAlert = computed(
+  () => app.pendingApprovals.length > 0 || app.agentsNeedingInput > 0
+);
+
+const configHasAlert = computed(
+  () =>
+    app.criticalUpsNodes.length > 0 ||
+    offlineInfrasCount.value > 0 ||
+    expiredIntegrationsCount.value > 0 ||
+    app.updateAvailable ||
+    app.daemonRestartRequired
+);
+
+const hasLowBatteryEmergency = computed(() =>
+  app.criticalUpsNodes.some((n) => (n.ups?.status ?? '').toUpperCase().includes('LB'))
+);
+</script>
+
+<template>
+  <!-- Dedicated Chrome-Free Android Login / Pairing Gate (Zero UI Flash on Cold Start or Resume) -->
+  <div v-if="needsMobileLogin" class="unifi-frame ae-mobile-shell mobile-auth-gate">
+    <main class="mobile-auth-gate__scroll">
+      <MobileConnectView />
+    </main>
+
+    <div class="toast-stack" aria-live="polite">
+      <div
+        v-for="t in app.toasts"
+        :key="t.id"
+        class="toast"
+        :class="`toast--${t.tone}`"
+        @click="app.dismissToast(t.id)"
+      >
+        <div class="toast__title">{{ t.title }}</div>
+        <div v-if="t.detail" class="toast__detail">{{ t.detail }}</div>
+      </div>
+    </div>
+  </div>
+
+  <div
+    v-else
+    class="unifi-frame"
+    :class="{
+      'ae-mobile-shell': isMobileShell,
+      'ae-keyboard-open': isMobileShell && mobileKeyboardOpen,
+    }"
+  >
+    <!-- Mobile Native Top Bar (Android & Narrow Viewports, hidden on /connect and during boot) -->
+    <AeMobileTopBar
+      v-if="!showBootScreen && isMobileShell && route.path !== '/connect'"
+      :area="activeArea"
+      @toggle-brand-mode="toggleBrandMode"
+    />
+
+    <!-- Custom Frameless Ubiquiti Window Titlebar (Desktop) -->
+    <AeWindowTitlebar
+      v-else-if="!isMobileShell"
+      :area="activeArea"
+      :dashboard-alert="dashboardHasAlert"
+      :work-alert="workHasAlert"
+      :config-alert="configHasAlert"
+      @switch-area="switchArea"
+      @toggle-brand-mode="toggleBrandMode"
+      @toggle-settings="toggleSettings"
+      @open-account="handleOpenAccountFromTitlebar"
+    />
+
+    <!-- Critical UPS Low Battery Sticky Emergency Strip -->
+    <div v-if="hasLowBatteryEmergency" class="emergency-banner" role="alert">
+      <span>
+        <strong>UPS LOW BATTERY (OB LB)</strong> — Graceful homelab shutdown imminent.
+      </span>
+      <button
+        type="button"
+        class="ae-btn ae-btn--sm"
+        style="background: #fff; color: #b42318; border-color: #fff"
+        @click="router.push('/infra')"
+      >
+        Inspect Stations →
+      </button>
+    </div>
+
+    <div class="app-viewport">
+      <!-- Quick Boot / Initial Sync Screen (prevents empty-state flash while hydrating) -->
+      <Transition name="boot-fade">
+        <AeBootScreen
+          v-if="showBootScreen"
+          :status="app.bootStatus"
+          :progress="app.bootProgress"
+          :server-url="
+            isMobileShell && isLocalhostUrl(settings.serverUrl) ? '' : settings.serverUrl
+          "
+          @skip="app.skipBootScreen()"
+        />
+      </Transition>
+
+      <template v-if="!showBootScreen">
+        <!-- DASHBOARD MODE: Standalone full-width IoT Wall-Panel Dashboard -->
+        <main v-if="activeArea === 'dashboard'" class="ae-content ae-content--flush dashboard-shell">
+          <div class="flush-inner">
+            <RouterView />
+          </div>
+        </main>
+
+        <!-- WORK MODE: Persistent Project Tab List across project screens + slim 52px icon rail -->
+        <div v-else-if="activeArea === 'work'" class="work-area-wrap">
+      <AeProjectTabsBar v-if="!isMobileShell" />
+      <div class="work-shell">
+      <aside class="work-icon-rail" aria-label="Work Navigation">
+        <RouterLink
+          v-for="item in workNavItems"
+          :key="item.path"
+          :to="item.path"
+          class="icon-rail-link"
+          :class="{ 'icon-rail-link--active': route.path === item.path }"
+          :title="item.label"
+          :aria-label="item.label"
+        >
+          <!-- Workspace / Terminal -->
+          <svg v-if="item.key === 'work'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <!-- Integrated VS Code & PR Reviews -->
+          <svg v-else-if="item.key === 'code'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <path d="M7.2 6.2 3.4 10l3.8 3.8M12.8 6.2 16.6 10l-3.8 3.8M11.2 4.5 8.8 15.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <!-- Git & Resources (Dedicated Sidebar Section) -->
+          <svg v-else-if="item.key === 'git'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <circle cx="6" cy="4.5" r="2" stroke="currentColor" stroke-width="1.5" />
+            <circle cx="6" cy="15.5" r="2" stroke="currentColor" stroke-width="1.5" />
+            <circle cx="14" cy="7.5" r="2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M6 6.5v7M14 9.5v1a3 3 0 0 1-3 3H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <!-- VM Terminals (Dedicated Interactive VM Shell View) -->
+          <svg v-else-if="item.key === 'terminals'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M6 7.5l2.2 1.75L6 11M10 11h3.5M7 16.5h6M10 14v2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <!-- Spec Notepad -->
+          <svg v-else-if="item.key === 'projects'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <path
+              d="M4.5 3h7.5L15.5 6.5V16a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+            <path d="M12 3v3.5h3.5M7 10h6M7 13.2h4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <!-- Project Info / Local Folder & Repos -->
+          <svg v-else-if="item.key === 'project-info'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <path
+              d="M2.8 5.2c0-.9.7-1.6 1.6-1.6h3.8l1.6 1.7h5.8c.9 0 1.6.7 1.6 1.6v7.9c0 .9-.7 1.6-1.6 1.6H4.4c-.9 0-1.6-.7-1.6-1.6V5.2Z"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <!-- Inbox / Approvals -->
+          <svg v-else viewBox="0 0 20 20" width="18" height="18" fill="none">
+            <path d="M4.5 10.5l3.5 3.5 7.5-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            <rect x="2.5" y="2.5" width="15" height="15" rx="3" stroke="currentColor" stroke-width="1.4" opacity="0.5" />
+          </svg>
+
+          <span v-if="item.alert && item.badge > 0" class="icon-rail-badge mono">
+            {{ item.badge }}
+          </span>
+        </RouterLink>
+      </aside>
+
+      <main class="ae-content" :class="{ 'ae-content--flush': isFullBleedWork }">
+        <div :class="isFullBleedWork ? 'flush-inner' : 'ae-content-inner'">
+          <RouterView />
+        </div>
+      </main>
+      </div>
+    </div>
+
+    <!-- CONFIGURATION MODE: Clean UniFi Console Sidebar (System / Infra / Tools / Setup) -->
+    <div
+      v-else
+      class="config-shell"
+      :class="{ 'config-shell--collapsed': settings.sidebarCollapsed }"
+    >
+      <aside class="ae-sidebar" aria-label="Configuration Navigation">
+        <div class="sidebar-top-row">
+          <span v-if="!settings.sidebarCollapsed" class="overline" style="padding-left: 8px">
+            Configuration
+          </span>
+          <button
+            type="button"
+            class="rail-toggle-btn"
+            @click="settings.sidebarCollapsed = !settings.sidebarCollapsed"
+            :title="settings.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
+            aria-label="Toggle sidebar"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+              <path
+                :d="settings.sidebarCollapsed ? 'M6 3.5L10.5 8 6 12.5' : 'M10 3.5L5.5 8 10 12.5'"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <nav class="sidebar-nav">
+          <RouterLink
+            v-for="item in configNavItems"
+            :key="item.path"
+            :to="item.path"
+            class="nav-link"
+            :class="{ 'nav-link--active': route.path === item.path }"
+            :title="settings.sidebarCollapsed ? item.label : undefined"
+          >
+            <span class="nav-icon" aria-hidden="true">
+              <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <rect x="3" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                <rect x="11" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                <rect x="3" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                <rect x="11" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+              </svg>
+              <svg v-else-if="item.key === 'usage'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <rect x="2.5" y="4" width="15" height="4" rx="2" stroke="currentColor" stroke-width="1.5" />
+                <path d="M8 4v4M13 4v4" stroke="currentColor" stroke-width="1.4" />
+                <path d="M3.5 13.5h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.45" />
+                <path d="M3.5 13.5h8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                <path d="M3.5 16.5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.7" />
+              </svg>
+              <svg v-else-if="item.key === 'infra'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <rect x="3" y="3.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
+                <rect x="3" y="11.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
+                <circle cx="6.2" cy="6" r="1" fill="currentColor" />
+                <circle cx="6.2" cy="14" r="1" fill="currentColor" />
+              </svg>
+              <svg v-else-if="item.key === 'agents'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
+                <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <svg v-else-if="item.key === 'integrations'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <circle cx="7" cy="10" r="3.2" stroke="currentColor" stroke-width="1.5" />
+                <path d="M10.2 10H17M14.5 10v2.5M17 10v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <svg v-else-if="item.key === 'tools'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <path
+                  d="M10 2.8l6 2.4v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2l6-2.4Z"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <path
+                  d="M15.6 10a5.6 5.6 0 1 1-1.65-3.95L16 8M16 4.2V8h-3.8"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <svg v-else viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.5" />
+                <path
+                  d="M10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M14.9 5.1l-1.4 1.4M6.5 13.5l-1.4 1.4"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+
+            <span v-if="!settings.sidebarCollapsed" class="nav-label">{{ item.label }}</span>
+            <span
+              v-if="!settings.sidebarCollapsed && item.alert && item.badge > 0"
+              class="nav-badge nav-badge--alert mono"
+            >
+              {{ item.badge }}
+            </span>
+          </RouterLink>
+        </nav>
+      </aside>
+
+      <main class="ae-content">
+        <div class="ae-content-inner">
+          <RouterView />
+        </div>
+      </main>
+    </div>
+      </template>
+    </div>
+
+    <!-- Mobile Thumb-Zone Bottom Navigation & Quick Voice/Task FAB (hidden while typing to maximize text space) -->
+    <AeMobileBottomNav
+      v-if="!showBootScreen && isMobileShell && !mobileKeyboardOpen && route.path !== '/connect'"
+    />
+    <AeMobileQuickFab
+      v-if="
+        !showBootScreen &&
+        isMobileShell &&
+        !mobileKeyboardOpen &&
+        route.path !== '/connect' &&
+        route.path !== '/dashboard' &&
+        route.path !== '/' &&
+        route.path !== '/work' &&
+        route.path !== '/terminals'
+      "
+    />
+
+    <!-- Outbox Slide-Over Drawer -->
+    <AeOutboxDrawer />
+
+    <!-- First-Launch Setup Sync Picker (Local vs Google/GitHub/GitLab/OIDC Account Sync) -->
+    <AeFirstRunSyncModal
+      :open="showFirstRunModal || firstRunLatched || manualLoginModalOpen"
+      :dismissible="manualLoginModalOpen && !showFirstRunModal && !firstRunLatched"
+      @close="dismissFirstRunModal"
+    />
+
+    <!-- Toast Notifications Stack -->
+    <div class="toast-stack" aria-live="polite">
+      <div
+        v-for="t in app.toasts"
+        :key="t.id"
+        class="toast"
+        :class="`toast--${t.tone}`"
+        @click="app.dismissToast(t.id)"
+      >
+        <div class="toast__title">{{ t.title }}</div>
+        <div v-if="t.detail" class="toast__detail">{{ t.detail }}</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.unifi-frame {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ae-bg-canvas);
+  border: 1px solid var(--ae-border-subtle);
+  overflow: hidden;
+}
+
+.app-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.boot-fade-leave-active {
+  transition:
+    opacity 200ms var(--ae-ease-out-expo),
+    transform 200ms var(--ae-ease-out-expo);
+  pointer-events: none;
+}
+
+.boot-fade-leave-to {
+  opacity: 0;
+  transform: scale(1.012);
+}
+
+.ae-mobile-shell {
+  border: none;
+}
+
+.mobile-auth-gate__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 16px 16px 32px;
+}
+
+.cloud-notice-banner {
+  background: var(--ae-accent-primary-soft);
+  border-bottom: 1px solid var(--ae-accent-border);
+  color: var(--ae-accent-primary);
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 550;
+  flex-shrink: 0;
+}
+
+.cloud-notice-banner__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.emergency-banner {
+  background: var(--ae-rose-solid);
+  color: #ffffff;
+  padding: 7px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+/* ---- DASHBOARD SHELL ---- */
+.dashboard-shell {
+  flex: 1;
+  min-height: 0;
+}
+
+/* ---- WORK SHELL (Persistent Project Tabs + Maximum FOV slim 52px icon rail) ---- */
+.work-area-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.work-shell {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.work-icon-rail {
+  background: var(--ae-bg-chrome);
+  border-right: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 6px;
+  gap: 6px;
+}
+
+.icon-rail-link {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ae-text-muted);
+  transition: all var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.icon-rail-link:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.icon-rail-link--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.icon-rail-link--active::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--ae-accent-primary);
+}
+
+.icon-rail-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  font-size: 9px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 99px;
+  background: var(--ae-amber-fg);
+  color: #0b0d11;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ---- CONFIGURATION SHELL ---- */
+.config-shell {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+}
+
+.config-shell--collapsed {
+  grid-template-columns: var(--ae-sidebar-collapsed) minmax(0, 1fr);
+}
+
+.ae-sidebar {
+  background: var(--ae-bg-rail);
+  border-right: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 8px;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.sidebar-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px 6px;
+}
+
+.rail-toggle-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  margin-left: auto;
+}
+
+.rail-toggle-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.nav-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: var(--ae-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: all var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.nav-link:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.nav-link--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-weight: 600;
+}
+
+.nav-link--active::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--ae-accent-primary);
+}
+
+.nav-icon {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.nav-label {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nav-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.nav-badge--alert {
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+  border: 1px solid var(--ae-amber-border);
+}
+
+/* Main Content */
+.ae-content {
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.ae-content--flush {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.flush-inner {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ae-content-inner {
+  max-width: var(--ae-content-max);
+  margin: 0 auto;
+}
+
+/* Mobile Bottom Nav */
+.ae-bottom-nav {
+  display: none;
+}
+
+@media (max-width: 959px) {
+  .work-shell,
+  .config-shell,
+  .config-shell--collapsed {
+    grid-template-columns: 1fr;
+  }
+
+  .work-icon-rail,
+  .ae-sidebar {
+    display: none;
+  }
+
+  .ae-content:not(.ae-content--flush) {
+    padding: 14px 14px calc(var(--ae-bottom-nav-height) + var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px)) + 24px);
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .ae-content--flush {
+    padding-bottom: calc(var(--ae-bottom-nav-height) + var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+
+  .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: calc(var(--ae-bottom-nav-height) + var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px)) + 12px);
+    max-width: none;
+  }
+
+  .ae-keyboard-open {
+    --ae-bottom-nav-height: 0px;
+  }
+
+  .ae-keyboard-open .ae-content:not(.ae-content--flush) {
+    padding-bottom: 14px;
+  }
+
+  .ae-keyboard-open .ae-content--flush {
+    padding-bottom: 0;
+  }
+
+  .ae-keyboard-open .toast-stack {
+    bottom: 12px;
+  }
+
+  .ae-bottom-nav {
+    display: grid;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    min-height: var(--ae-bottom-nav-height);
+    background: var(--ae-bg-chrome);
+    border-top: 1px solid var(--ae-border-subtle);
+    z-index: 45;
+  }
+
+  .bottom-tab {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 52px;
+    color: var(--ae-text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .bottom-tab--active {
+    color: var(--ae-accent-primary);
+    box-shadow: inset 0 2px 0 var(--ae-accent-primary);
+  }
+
+  .bottom-tab__badge {
+    position: absolute;
+    top: 6px;
+    right: 16px;
+    font-size: 9.5px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 9999px;
+    background: var(--ae-amber-fg);
+    color: #0b0d11;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+/* Toasts */
+.toast-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+}
+
+.toast {
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  border-left-width: 3px;
+  border-radius: var(--ae-radius-md);
+  padding: 10px 13px;
+  box-shadow: var(--ae-shadow-popover);
+  cursor: pointer;
+}
+
+.toast--info { border-left-color: var(--ae-accent-primary); }
+.toast--success { border-left-color: var(--ae-emerald-fg); }
+.toast--warning { border-left-color: var(--ae-amber-fg); }
+.toast--danger { border-left-color: var(--ae-rose-fg); }
+
+.toast__title {
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.toast__detail {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ae-text-secondary);
+}
+</style>

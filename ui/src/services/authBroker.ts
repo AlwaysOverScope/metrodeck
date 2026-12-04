@@ -1,0 +1,197 @@
+export const DEFAULT_AUTH_BROKER_URL = 'https://auto-entity-auth.alwaysoverscope.com';
+export const MOBILE_OAUTH_CALLBACK_URI = 'autoentity://auth/callback';
+
+export type BrokerProvider = 'google' | 'github' | 'gitlab';
+
+interface PendingPkceSession {
+  provider: BrokerProvider;
+  codeVerifier: string;
+  state: string;
+  targetServerUrl?: string;
+  startedAt: number;
+}
+
+export interface BrokerExchangeResult {
+  provider: BrokerProvider;
+  accessToken: string;
+  refreshToken?: string;
+  idToken?: string;
+  expiresIn?: number;
+  scope?: string;
+  targetServerUrl?: string;
+}
+
+export interface BrokerProvidersStatus {
+  google: boolean;
+  github: boolean;
+  gitlab: boolean;
+}
+
+const PKCE_STORAGE_KEY = 'ae_mobile_broker_pkce_v1';
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function randomUrlSafeString(byteLen: number): string {
+  const arr = new Uint8Array(byteLen);
+  crypto.getRandomValues(arr);
+  return toBase64Url(arr);
+}
+
+async function computeS256Challenge(verifier: string): Promise<string> {
+  const data = new TextEncoder().encode(verifier);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return toBase64Url(new Uint8Array(digest));
+}
+
+export async function fetchBrokerProviders(
+  brokerUrl = DEFAULT_AUTH_BROKER_URL
+): Promise<BrokerProvidersStatus | null> {
+  try {
+    const resp = await fetch(`${brokerUrl.replace(/\/+$/, '')}/v1/providers`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { providers?: Partial<BrokerProvidersStatus> };
+    return {
+      google: Boolean(data.providers?.google),
+      github: Boolean(data.providers?.github),
+      gitlab: Boolean(data.providers?.gitlab),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function createBrokerOAuthStartUrl(
+  provider: BrokerProvider,
+  options?: {
+    brokerUrl?: string;
+    targetServerUrl?: string;
+  }
+): Promise<{ authUrl: string; state: string }> {
+  const broker = (options?.brokerUrl || DEFAULT_AUTH_BROKER_URL).replace(/\/+$/, '');
+  const codeVerifier = randomUrlSafeString(48);
+  const codeChallenge = await computeS256Challenge(codeVerifier);
+  const state = randomUrlSafeString(24);
+
+  const pending: PendingPkceSession = {
+    provider,
+    codeVerifier,
+    state,
+    targetServerUrl: options?.targetServerUrl?.trim() || undefined,
+    startedAt: Date.now(),
+  };
+  try {
+    localStorage.setItem(PKCE_STORAGE_KEY, JSON.stringify(pending));
+  } catch {
+    // ignore storage failure
+  }
+
+  const params = new URLSearchParams({
+    redirect_to: MOBILE_OAUTH_CALLBACK_URI,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+    state,
+  });
+
+  return {
+    authUrl: `${broker}/v1/oauth/${encodeURIComponent(provider)}/start?${params.toString()}`,
+    state,
+  };
+}
+
+export function loadPendingPkce(): PendingPkceSession | null {
+  try {
+    const raw = localStorage.getItem(PKCE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingPkceSession;
+    // Expire pending PKCE sessions after 15 minutes
+    if (!parsed.codeVerifier || !parsed.state || Date.now() - parsed.startedAt > 15 * 60 * 1000) {
+      localStorage.removeItem(PKCE_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingPkce(): void {
+  try {
+    localStorage.removeItem(PKCE_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function exchangeBrokerOAuthCode(
+  callbackUrl: string,
+  brokerUrl = DEFAULT_AUTH_BROKER_URL
+): Promise<BrokerExchangeResult> {
+  const u = new URL(callbackUrl);
+  const err = u.searchParams.get('error');
+  if (err) {
+    clearPendingPkce();
+    throw new Error(u.searchParams.get('error_description') || err);
+  }
+
+  const code = u.searchParams.get('code')?.trim();
+  const state = u.searchParams.get('state')?.trim();
+  if (!code) {
+    throw new Error('Missing authorization code in OAuth callback.');
+  }
+
+  const pending = loadPendingPkce();
+  if (!pending) {
+    throw new Error('Sign-in session expired. Please try signing in again.');
+  }
+  if (!state || pending.state !== state) {
+    clearPendingPkce();
+    throw new Error('OAuth state verification failed. Please retry sign-in.');
+  }
+
+  clearPendingPkce();
+  const broker = brokerUrl.replace(/\/+$/, '');
+  const resp = await fetch(`${broker}/v1/oauth/${encodeURIComponent(pending.provider)}/exchange`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      code,
+      code_verifier: pending.codeVerifier,
+    }),
+  });
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean;
+    access_token?: string;
+    refresh_token?: string;
+    id_token?: string;
+    expires_in?: number;
+    scope?: string;
+    error?: string;
+    message?: string;
+  };
+
+  if (!resp.ok || !data.access_token) {
+    throw new Error(data.error || data.message || `OAuth exchange failed (HTTP ${resp.status})`);
+  }
+
+  return {
+    provider: pending.provider,
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    idToken: data.id_token,
+    expiresIn: data.expires_in,
+    scope: data.scope,
+    targetServerUrl: pending.targetServerUrl,
+  };
+}

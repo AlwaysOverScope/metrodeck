@@ -1,0 +1,390 @@
+<script setup lang="ts">
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import { isAndroidNativeApp } from '@/services/androidBridge';
+import { isLocalhostUrl } from '@/services/endpointRace';
+import AeDrawer from './AeDrawer.vue';
+
+const app = useAppStore();
+const settings = useSettingsStore();
+const isAndroid = isAndroidNativeApp();
+
+function formatTime(iso: string) {
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function statusPillClass(status: string) {
+  if (status === 'queued') return 'ae-pill--amber';
+  if (status === 'in_flight') return 'ae-pill--cyan';
+  if (status === 'ambiguous_retry') return 'ae-pill--violet';
+  if (status === 'failed') return 'ae-pill--rose';
+  return '';
+}
+</script>
+
+<template>
+  <AeDrawer
+    :open="app.outboxDrawerOpen"
+    title="Sync & Outbox"
+    subtitle="Local mutations queue safely offline with UUIDv7 deduplication."
+    width="460px"
+    @close="app.outboxDrawerOpen = false"
+  >
+    <template #subheader>
+      <div class="sync-meta-strip">
+        <div class="meta-cell">
+          <span class="meta-label">Endpoint</span>
+          <span class="mono meta-val">
+            {{
+              isAndroid && isLocalhostUrl(settings.serverUrl)
+                ? 'Google Drive Sync'
+                : settings.serverUrl.replace(/^https?:\/\//, '')
+            }}
+          </span>
+        </div>
+        <div class="meta-cell">
+          <span class="meta-label">Cursor</span>
+          <span class="mono meta-val">#{{ app.lastSeenSeq }}</span>
+        </div>
+        <div class="meta-cell">
+          <span class="meta-label">Link</span>
+          <span class="mono meta-val">{{ app.syncState.replace('_', ' ') }}</span>
+        </div>
+      </div>
+
+      <div class="sync-controls">
+        <button
+          type="button"
+          class="ae-btn ae-btn--primary ae-btn--sm"
+          :disabled="app.syncState === 'syncing' || settings.simulatedOffline"
+          @click="app.syncNow()"
+        >
+          {{ app.syncState === 'syncing' ? 'Syncing…' : 'Sync Now' }}
+        </button>
+
+        <button
+          type="button"
+          class="toggle-pill"
+          :class="{ 'toggle-pill--active': settings.simulatedOffline }"
+          @click="settings.toggleSimulatedOffline()"
+        >
+          <span class="toggle-track"><span class="toggle-thumb" /></span>
+          <span>Subway Offline Mode</span>
+        </button>
+      </div>
+    </template>
+
+    <section class="drawer-section">
+      <div class="section-row">
+        <span class="overline">Pending Queue</span>
+        <span class="mono muted" style="font-size: 11px">{{ app.outbox.length }}</span>
+      </div>
+
+      <div v-if="app.outbox.length === 0" class="quiet-empty">
+        All local changes have been acknowledged by the core daemon.
+      </div>
+
+      <TransitionGroup v-else name="ae-list" tag="div" class="outbox-list">
+        <article
+          v-for="entry in app.outbox"
+          :key="entry.command.command_id"
+          class="outbox-item"
+          :class="{ 'outbox-item--failed': entry.status === 'failed' }"
+        >
+          <div class="outbox-item__top">
+            <span class="ae-pill" :class="statusPillClass(entry.status)">
+              {{ entry.status.replace('_', ' ') }}
+            </span>
+            <span class="mono outbox-uuid" :title="entry.command.command_id">
+              {{ entry.command.command_id.slice(0, 12) }}
+            </span>
+            <span class="muted outbox-time">{{ formatTime(entry.command.queued_at) }}</span>
+          </div>
+
+          <div class="outbox-item__summary">{{ entry.summary }}</div>
+          <div class="outbox-item__sub mono">
+            {{ entry.command.action.type }} · attempts: {{ entry.attempts }}
+          </div>
+
+          <div v-if="entry.status === 'ambiguous_retry'" class="outbox-note">
+            Idempotency key active — retrying safely without duplicate side effects.
+          </div>
+
+          <div v-if="entry.lastError" class="outbox-error">
+            {{ entry.lastError }}
+          </div>
+
+          <div class="outbox-item__actions">
+            <button
+              v-if="entry.status === 'queued'"
+              type="button"
+              class="ae-btn ae-btn--sm ae-btn--ghost"
+              @click="app.cancelQueuedCommand(entry.command.command_id)"
+            >
+              Cancel
+            </button>
+            <span v-else-if="entry.status !== 'failed'" class="muted" style="font-size: 11px">
+              Transmitted — verifying server outcome
+            </span>
+            <template v-else>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                @click="app.retryFailedWithNewId(entry.command.command_id)"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm ae-btn--ghost"
+                @click="app.dismissFailedCommand(entry.command.command_id)"
+              >
+                Dismiss
+              </button>
+            </template>
+          </div>
+        </article>
+      </TransitionGroup>
+    </section>
+
+    <section class="drawer-section">
+      <div class="section-row">
+        <span class="overline">Recent Acknowledgements</span>
+        <span class="mono muted" style="font-size: 11px">{{ app.recentAcks.length }}</span>
+      </div>
+
+      <div v-if="app.recentAcks.length === 0" class="quiet-empty">
+        No command acknowledgements yet in this session.
+      </div>
+
+      <div v-else class="ack-list">
+        <div v-for="ack in app.recentAcks" :key="ack.command_id + ack.processed_at" class="ack-row">
+          <div class="ack-row__left">
+            <span class="ae-pill" :class="ack.ok ? 'ae-pill--emerald' : 'ae-pill--rose'">
+              {{ ack.ok ? 'OK' : 'ERR' }}
+            </span>
+            <span v-if="ack.deduplicated" class="ae-pill ae-pill--violet">Deduplicated</span>
+            <span class="mono" style="font-size: 11.5px">{{ ack.command_id.slice(0, 10) }}</span>
+          </div>
+          <div class="ack-row__right mono muted">
+            <span v-if="ack.event_seq">#{{ ack.event_seq }}</span>
+            <span>{{ formatTime(ack.processed_at) }}</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </AeDrawer>
+</template>
+
+<style scoped>
+.sync-meta-strip {
+  display: grid;
+  grid-template-columns: 1.5fr 0.7fr 1fr;
+  gap: 10px;
+  padding: 12px 20px;
+  background: var(--ae-bg-sunken);
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.meta-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.meta-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+}
+
+.meta-val {
+  font-size: 12px;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sync-controls {
+  padding: 12px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-secondary);
+  padding: 5px 10px 5px 7px;
+  border-radius: var(--ae-radius-full);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: all var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.toggle-pill--active {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.toggle-track {
+  width: 26px;
+  height: 15px;
+  border-radius: 99px;
+  background: var(--ae-border-default);
+  position: relative;
+  transition: background-color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.toggle-pill--active .toggle-track {
+  background: var(--ae-amber-fg);
+}
+
+.toggle-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 99px;
+  background: #ffffff;
+  transition: transform var(--ae-duration-fast) var(--ae-ease-spring);
+}
+
+.toggle-pill--active .toggle-thumb {
+  transform: translateX(11px);
+}
+
+.drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.quiet-empty {
+  padding: 16px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  font-size: 12.5px;
+}
+
+.outbox-list,
+.ack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.outbox-item {
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-sm);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.outbox-item--failed {
+  border-color: var(--ae-rose-border);
+}
+
+.outbox-item__top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.outbox-uuid {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+}
+
+.outbox-time {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.outbox-item__summary {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.outbox-item__sub {
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+}
+
+.outbox-note {
+  font-size: 11.5px;
+  color: var(--ae-violet-fg);
+  background: var(--ae-violet-bg);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+
+.outbox-error {
+  font-size: 11.5px;
+  color: var(--ae-rose-fg);
+  background: var(--ae-rose-bg);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+
+.outbox-item__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.ack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  font-size: 12px;
+}
+
+.ack-row:last-child {
+  border-bottom: none;
+}
+
+.ack-row__left,
+.ack-row__right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+</style>

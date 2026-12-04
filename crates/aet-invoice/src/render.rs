@@ -1,0 +1,102 @@
+use crate::store::{InvoiceRecord, InvoiceStatus};
+
+/// Render a clean human-readable plain-text preview (ideal for Android phone push cards).
+pub fn render_preview_text(inv: &InvoiceRecord) -> String {
+    let mut lines = Vec::new();
+    let header_status = match inv.status {
+        InvoiceStatus::Draft => "DRAFT INVOICE",
+        InvoiceStatus::Sent => "SENT INVOICE",
+    };
+    lines.push(format!("{header_status} {}", inv.draft_id));
+    lines.push(format!("Client: {}", inv.client));
+    if !inv.recipient_email.is_empty() {
+        lines.push(format!("To: {}", inv.recipient_email));
+    }
+    if !inv.memo.is_empty() {
+        lines.push(format!("Memo: {}", inv.memo));
+    }
+    lines.push("Items:".to_string());
+    for item in &inv.line_items {
+        lines.push(format!(
+            "  - {} ({} x {:.2} {}) = {:.2} {}",
+            item.description,
+            format_qty(item.quantity),
+            item.unit_price,
+            inv.currency,
+            item.line_total(),
+            inv.currency,
+        ));
+    }
+    lines.push(format!("Subtotal: {:.2} {}", inv.subtotal, inv.currency));
+    if inv.tax > 0.0 {
+        lines.push(format!("Tax: {:.2} {}", inv.tax, inv.currency));
+    }
+    lines.push(format!("Total: {:.2} {}", inv.total, inv.currency));
+    if let Some(by) = &inv.approved_by {
+        lines.push(format!("Approved by: {by}"));
+    }
+    lines.join("\n")
+}
+
+/// Render a structured Markdown invoice preview / receipt.
+pub fn render_receipt_markdown(inv: &InvoiceRecord) -> String {
+    let status_badge = match inv.status {
+        InvoiceStatus::Draft => "DRAFT (Awaiting Approval)",
+        InvoiceStatus::Sent => "SENT",
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!("# Invoice `{}`\n\n", inv.draft_id));
+    out.push_str(&format!("- **Status:** {status_badge}\n"));
+    out.push_str(&format!("- **Client:** {}\n", inv.client));
+    if !inv.recipient_email.is_empty() {
+        out.push_str(&format!("- **Recipient:** {}\n", inv.recipient_email));
+    }
+    if !inv.memo.is_empty() {
+        out.push_str(&format!("- **Memo:** {}\n", inv.memo));
+    }
+    out.push_str(&format!(
+        "- **Created:** {}\n",
+        inv.created_at.to_rfc3339()
+    ));
+    if let Some(sent_at) = inv.sent_at {
+        out.push_str(&format!("- **Sent:** {}\n", sent_at.to_rfc3339()));
+    }
+    if let Some(by) = &inv.approved_by {
+        out.push_str(&format!("- **Approved By:** {by}\n"));
+    }
+
+    out.push_str("\n| Description | Qty | Unit Price | Line Total |\n");
+    out.push_str("| --- | ---: | ---: | ---: |\n");
+    for item in &inv.line_items {
+        out.push_str(&format!(
+            "| {} | {} | {:.2} {} | {:.2} {} |\n",
+            item.description.replace('|', "\\|"),
+            format_qty(item.quantity),
+            item.unit_price,
+            inv.currency,
+            item.line_total(),
+            inv.currency,
+        ));
+    }
+
+    out.push_str(&format!(
+        "\n- **Subtotal:** {:.2} {}\n",
+        inv.subtotal, inv.currency
+    ));
+    out.push_str(&format!("- **Tax:** {:.2} {}\n", inv.tax, inv.currency));
+    out.push_str(&format!(
+        "- **Total Due:** **{:.2} {}**\n",
+        inv.total, inv.currency
+    ));
+
+    out
+}
+
+fn format_qty(qty: f64) -> String {
+    if (qty.fract()).abs() < 1e-9 {
+        format!("{qty:.0}")
+    } else {
+        format!("{qty:.2}")
+    }
+}

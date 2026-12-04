@@ -1,0 +1,828 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import { useSettingsStore } from '@/stores/settings';
+import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
+import { isLocalhostUrl } from '@/services/endpointRace';
+import { getFreshCloudSession } from '@/services/driveSync';
+import {
+  listenNativeSshData,
+  listenNativeSshExit,
+  sshNativeResize,
+  sshNativeScrollback,
+  sshNativeWrite,
+} from '@/services/tauriBridge';
+import type { VmTerminalSession } from '@/types/protocol';
+
+const props = withDefaults(
+  defineProps<{
+    terminal: VmTerminalSession;
+    active?: boolean;
+    showHeader?: boolean;
+  }>(),
+  {
+    active: true,
+    showHeader: true,
+  }
+);
+
+const emit = defineEmits<{
+  (e: 'focus', id: string): void;
+  (e: 'close', id: string): void;
+  (e: 'status', id: string, status: 'running' | 'exited'): void;
+}>();
+
+const settings = useSettingsStore();
+
+const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const isMobile = computed(() => isAndroidNativeApp() || viewportWidth.value <= 959);
+
+const hostEl = ref<HTMLElement | null>(null);
+const connState = ref<'connecting' | 'connected' | 'disconnected' | 'exited'>('connecting');
+const copiedSelection = ref(false);
+const ctrlArmed = ref(false);
+const fontSize = ref<number>(isMobile.value ? 12 : 13);
+
+let term: Terminal | null = null;
+let fitAddon: FitAddon | null = null;
+let ws: WebSocket | null = null;
+let unlistenSshData: (() => void) | null = null;
+let unlistenSshExit: (() => void) | null = null;
+let resizeObs: ResizeObserver | null = null;
+let resizeRaf: number | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSentCols = 0;
+let lastSentRows = 0;
+let disposed = false;
+
+const isNativeSsh = computed(() => props.terminal.id.startsWith('native-ssh-'));
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+const TERM_THEME = {
+  background: '#0A0C10',
+  foreground: '#E8EDF5',
+  cursor: '#006FFF',
+  cursorAccent: '#0A0C10',
+  selectionBackground: 'rgba(0, 111, 255, 0.30)',
+  black: '#151820',
+  red: '#F9685D',
+  green: '#1CC88A',
+  yellow: '#F5B025',
+  blue: '#3B9EFF',
+  magenta: '#9E8CFC',
+  cyan: '#38BDF8',
+  white: '#E8EDF5',
+  brightBlack: '#667085',
+  brightRed: '#FDA4AF',
+  brightGreen: '#6EE7B7',
+  brightYellow: '#FDE047',
+  brightBlue: '#669DFF',
+  brightMagenta: '#C4B5FD',
+  brightCyan: '#7DD3FC',
+  brightWhite: '#FFFFFF',
+};
+
+const transportBadge = computed(() => {
+  switch (props.terminal.transport) {
+    case 'ssh':
+      return 'SSH';
+    case 'docker_exec':
+      return 'Docker';
+    case 'proxmox_console':
+      return 'PVE';
+    case 'windows_host':
+      return 'Windows';
+    case 'wsl_distro':
+      return 'WSL';
+    default:
+      return 'Local';
+  }
+});
+
+function buildWsUrl(id: string, cols: number, rows: number): string {
+  const base = settings.serverUrl.replace(/\/+$/, '');
+  const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  const tokenParam = settings.authToken ? `&token=${encodeURIComponent(settings.authToken)}` : '';
+  return `${wsBase}/api/v1/terminals/${encodeURIComponent(id)}/ws?cols=${cols}&rows=${rows}${tokenParam}`;
+}
+
+function sendRawInput(data: string) {
+  if (isNativeSsh.value) {
+    if (connState.value === 'connected') {
+      void sshNativeWrite(props.terminal.id, data).catch(() => {});
+    }
+    return;
+  }
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'input', data }));
+  }
+}
+
+function applyCtrlModifier(data: string): string {
+  if (!ctrlArmed.value || data.length !== 1) return data;
+  const code = data.toUpperCase().charCodeAt(0);
+  if (code >= 64 && code <= 95) {
+    ctrlArmed.value = false;
+    return String.fromCharCode(code - 64);
+  }
+  ctrlArmed.value = false;
+  return data;
+}
+
+function toggleCtrlArmed() {
+  ctrlArmed.value = !ctrlArmed.value;
+  triggerHaptic('tick');
+  term?.focus();
+}
+
+function sendExtraKey(seq: string) {
+  triggerHaptic('tick');
+  sendRawInput(applyCtrlModifier(seq));
+  term?.focus();
+}
+
+function pasteClipboard() {
+  triggerHaptic('tick');
+  void navigator.clipboard
+    .readText()
+    .then((txt) => {
+      if (txt) sendRawInput(txt);
+    })
+    .catch(() => {});
+  term?.focus();
+}
+
+function adjustFontSize(delta: number) {
+  const next = Math.min(20, Math.max(9, fontSize.value + delta));
+  if (next === fontSize.value) return;
+  fontSize.value = next;
+  triggerHaptic('tick');
+  if (term) {
+    term.options.fontSize = next;
+    requestAnimationFrame(() => fitIfNeeded(true));
+  }
+}
+
+function handleViewportResize() {
+  viewportWidth.value = window.innerWidth;
+  if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = null;
+    fitIfNeeded(true);
+    if (isMobile.value) {
+      term?.scrollToBottom();
+    }
+  });
+}
+
+function hasUsableLayout(): boolean {
+  const el = hostEl.value;
+  return Boolean(el && el.clientWidth > 40 && el.clientHeight > 40);
+}
+
+function fitIfNeeded(sendOverWs = true) {
+  if (disposed || !term || !fitAddon || !hasUsableLayout()) return;
+  try {
+    const proposed = fitAddon.proposeDimensions();
+    if (
+      proposed &&
+      proposed.cols > 0 &&
+      proposed.rows > 0 &&
+      (proposed.cols !== term.cols || proposed.rows !== term.rows)
+    ) {
+      term.resize(proposed.cols, proposed.rows);
+    }
+  } catch {
+    return;
+  }
+  const cols = term.cols;
+  const rows = term.rows;
+  if (cols <= 0 || rows <= 0) return;
+  if (sendOverWs && (cols !== lastSentCols || rows !== lastSentRows)) {
+    if (isNativeSsh.value) {
+      if (connState.value === 'connected') {
+        lastSentCols = cols;
+        lastSentRows = rows;
+        void sshNativeResize(props.terminal.id, cols, rows).catch(() => {});
+      }
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
+      lastSentCols = cols;
+      lastSentRows = rows;
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
+  }
+}
+
+function closeSocket() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (unlistenSshData) {
+    unlistenSshData();
+    unlistenSshData = null;
+  }
+  if (unlistenSshExit) {
+    unlistenSshExit();
+    unlistenSshExit = null;
+  }
+  if (ws) {
+    ws.onopen = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    ws.onmessage = null;
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+    ws = null;
+  }
+}
+
+async function connectNativeSsh(resetTerm: boolean) {
+  if (disposed || !term) return;
+  if (resetTerm) {
+    term.reset();
+  }
+  connState.value = 'connecting';
+  fitIfNeeded(false);
+  const cols = term.cols || 80;
+  const rows = term.rows || 24;
+  lastSentCols = cols;
+  lastSentRows = rows;
+
+  try {
+    const id = props.terminal.id;
+    unlistenSshData = await listenNativeSshData((payload) => {
+      if (disposed || payload.id !== id || !term) return;
+      term.write(decodeBase64ToBytes(payload.data_b64));
+    });
+    unlistenSshExit = await listenNativeSshExit((payload) => {
+      if (disposed || payload.id !== id) return;
+      connState.value = 'exited';
+      emit('status', id, 'exited');
+      term?.write(`\r\n\x1b[90m[SSH session closed: ${payload.reason}]\x1b[0m\r\n`);
+    });
+
+    const scrollB64 = await sshNativeScrollback(id);
+    if (!disposed && scrollB64 && term) {
+      term.write(decodeBase64ToBytes(scrollB64));
+    }
+
+    if (disposed) return;
+    connState.value = props.terminal.status === 'exited' ? 'exited' : 'connected';
+    await sshNativeResize(id, cols, rows).catch(() => {});
+    fitIfNeeded(true);
+    if (props.active) {
+      term?.focus();
+    }
+  } catch {
+    if (!disposed) {
+      connState.value = 'disconnected';
+    }
+  }
+}
+
+function connect(resetTerm = false) {
+  closeSocket();
+  if (disposed || !term) return;
+
+  if (isNativeSsh.value) {
+    void connectNativeSsh(resetTerm);
+    return;
+  }
+
+  if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+    connState.value = 'disconnected';
+    return;
+  }
+
+  connState.value = 'connecting';
+  if (resetTerm) {
+    term.reset();
+  }
+
+  fitIfNeeded(false);
+  const cols = term.cols || 120;
+  const rows = term.rows || 36;
+  lastSentCols = cols;
+  lastSentRows = rows;
+
+  const openDaemonWs = () => {
+    if (disposed || !term) return;
+    const socket = new WebSocket(buildWsUrl(props.terminal.id, cols, rows));
+    socket.binaryType = 'arraybuffer';
+    ws = socket;
+
+    socket.onopen = () => {
+      if (disposed || ws !== socket) return;
+      connState.value = props.terminal.status === 'exited' ? 'exited' : 'connected';
+      fitIfNeeded(true);
+      if (props.active) {
+        term?.focus();
+      }
+    };
+
+    socket.onmessage = (ev) => {
+      if (disposed || ws !== socket || !term) return;
+      if (ev.data instanceof ArrayBuffer) {
+        term.write(new Uint8Array(ev.data));
+        return;
+      }
+      if (typeof ev.data === 'string') {
+        if (ev.data.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(ev.data) as {
+              type?: string;
+              terminal?: VmTerminalSession;
+            };
+            if (parsed.type === 'attached') {
+              if (parsed.terminal?.status === 'exited') {
+                connState.value = 'exited';
+                emit('status', props.terminal.id, 'exited');
+              }
+              return;
+            }
+          } catch {
+            // fall through
+          }
+        }
+        term.write(ev.data);
+      }
+    };
+
+    socket.onerror = () => {
+      if (disposed || ws !== socket) return;
+      connState.value = 'disconnected';
+    };
+
+    socket.onclose = () => {
+      if (disposed || ws !== socket) return;
+      ws = null;
+      if (connState.value !== 'exited') {
+        connState.value = 'disconnected';
+      }
+    };
+  };
+
+  if (isAndroidNativeApp()) {
+    void getFreshCloudSession(false)
+      .catch(() => null)
+      .finally(() => openDaemonWs());
+  } else {
+    openDaemonWs();
+  }
+}
+
+function copySelection() {
+  if (!term) return;
+  const sel = term.getSelection();
+  if (!sel) return;
+  void navigator.clipboard.writeText(sel).then(() => {
+    copiedSelection.value = true;
+    setTimeout(() => {
+      copiedSelection.value = false;
+    }, 1200);
+  });
+}
+
+function focusTerminal() {
+  emit('focus', props.terminal.id);
+  term?.focus();
+}
+
+defineExpose({
+  adjustFontSize,
+  reconnect: () => connect(true),
+  focusTerminal,
+});
+
+onMounted(() => {
+  if (!hostEl.value) return;
+
+  term = new Terminal({
+    theme: TERM_THEME,
+    fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, monospace",
+    fontSize: fontSize.value,
+    lineHeight: isMobile.value ? 1.2 : 1.24,
+    cursorBlink: true,
+    cursorStyle: 'block',
+    scrollback: 5000,
+    allowProposedApi: true,
+  });
+
+  fitAddon = new FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(hostEl.value);
+
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type !== 'keydown') return true;
+    const mod = ev.ctrlKey || ev.metaKey;
+    if (mod && ev.shiftKey && ev.code === 'KeyC') {
+      copySelection();
+      return false;
+    }
+    if (mod && ev.shiftKey && ev.code === 'KeyV') {
+      void navigator.clipboard.readText().then((txt) => {
+        if (txt) {
+          sendRawInput(txt);
+        }
+      });
+      return false;
+    }
+    return true;
+  });
+
+  term.onData((data) => {
+    sendRawInput(applyCtrlModifier(data));
+  });
+
+  resizeObs = new ResizeObserver(() => {
+    if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = null;
+      fitIfNeeded(true);
+    });
+  });
+  resizeObs.observe(hostEl.value);
+  window.addEventListener('resize', handleViewportResize);
+  window.visualViewport?.addEventListener('resize', handleViewportResize);
+
+  connect(false);
+});
+
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive) {
+      requestAnimationFrame(() => {
+        fitIfNeeded(true);
+        term?.focus();
+      });
+    }
+  }
+);
+
+watch(
+  () => settings.serverUrl,
+  () => {
+    connect(true);
+  }
+);
+
+onUnmounted(() => {
+  disposed = true;
+  if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
+  resizeObs?.disconnect();
+  window.removeEventListener('resize', handleViewportResize);
+  window.visualViewport?.removeEventListener('resize', handleViewportResize);
+  closeSocket();
+  try {
+    term?.dispose();
+  } catch {
+    // ignore
+  }
+  term = null;
+  fitAddon = null;
+});
+</script>
+
+<template>
+  <div
+    class="vm-term-pane"
+    :class="{
+      'vm-term-pane--active': active,
+      'vm-term-pane--mobile': isMobile,
+    }"
+    @mousedown="focusTerminal"
+  >
+    <div v-if="showHeader" class="vm-term-bar">
+      <div class="vm-term-bar__left">
+        <span
+          class="vm-term-dot"
+          :class="{
+            'vm-term-dot--live': connState === 'connected',
+            'vm-term-dot--warn': connState === 'connecting',
+            'vm-term-dot--dead': connState === 'disconnected' || connState === 'exited',
+          }"
+        />
+        <span class="vm-term-label">{{ terminal.label }}</span>
+        <span class="ae-pill ae-pill--neutral vm-term-pill">{{ transportBadge }}</span>
+        <span v-if="!isMobile" class="vm-term-target mono" :title="terminal.target_summary">
+          {{ terminal.target_summary }}
+        </span>
+      </div>
+      <div class="vm-term-bar__right" @mousedown.stop>
+        <template v-if="isMobile">
+          <button
+            type="button"
+            class="vm-term-mini-btn mono"
+            aria-label="Decrease terminal font size"
+            @pointerdown.prevent
+            @click="adjustFontSize(-1)"
+          >
+            A-
+          </button>
+          <button
+            type="button"
+            class="vm-term-mini-btn mono"
+            aria-label="Increase terminal font size"
+            @pointerdown.prevent
+            @click="adjustFontSize(1)"
+          >
+            A+
+          </button>
+          <button
+            type="button"
+            class="vm-term-mini-btn"
+            aria-label="Reconnect terminal stream"
+            @pointerdown.prevent
+            @click="connect(true)"
+          >
+            ↻
+          </button>
+          <button
+            type="button"
+            class="vm-term-mini-btn vm-term-mini-btn--close"
+            aria-label="Close & terminate session"
+            @click="emit('close', terminal.id)"
+          >
+            ×
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--xs"
+            title="Copy selected text (Ctrl+Shift+C)"
+            @click="copySelection"
+          >
+            {{ copiedSelection ? 'Copied' : 'Copy' }}
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--xs"
+            title="Reconnect terminal stream"
+            @click="connect(true)"
+          >
+            Reconnect
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--xs vm-term-close"
+            title="Close & terminate session"
+            @click="emit('close', terminal.id)"
+          >
+            ×
+          </button>
+        </template>
+      </div>
+    </div>
+    <div ref="hostEl" class="vm-term-canvas" @click="focusTerminal" />
+
+    <!-- Touch / Mobile SSH Extra-Keys Bar -->
+    <div v-if="isMobile" class="vm-term-keys" role="toolbar" aria-label="Terminal extra keys">
+      <button
+        type="button"
+        class="vm-key vm-key--mod"
+        :class="{ 'vm-key--armed': ctrlArmed }"
+        @pointerdown.prevent
+        @click="toggleCtrlArmed"
+      >
+        CTRL
+      </button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('\x1b')">ESC</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('\t')">TAB</button>
+      <button type="button" class="vm-key vm-key--arrow" aria-label="Up arrow" @pointerdown.prevent @click="sendExtraKey('\x1b[A')">↑</button>
+      <button type="button" class="vm-key vm-key--arrow" aria-label="Down arrow" @pointerdown.prevent @click="sendExtraKey('\x1b[B')">↓</button>
+      <button type="button" class="vm-key vm-key--arrow" aria-label="Left arrow" @pointerdown.prevent @click="sendExtraKey('\x1b[D')">←</button>
+      <button type="button" class="vm-key vm-key--arrow" aria-label="Right arrow" @pointerdown.prevent @click="sendExtraKey('\x1b[C')">→</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('\x03')">^C</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('\x04')">^D</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('\x0c')">^L</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('|')">|</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('/')">/</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('~')">~</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="sendExtraKey('-')">-</button>
+      <button type="button" class="vm-key" @pointerdown.prevent @click="pasteClipboard">Paste</button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.vm-term-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  background: #0a0c10;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.vm-term-pane--active {
+  border-color: rgba(0, 111, 255, 0.55);
+}
+
+.vm-term-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: #101319;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
+}
+
+.vm-term-bar__left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.vm-term-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.vm-term-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--ae-text-muted);
+}
+
+.vm-term-dot--live {
+  background: var(--ae-emerald-fg, #1cc88a);
+  box-shadow: 0 0 6px rgba(28, 200, 138, 0.55);
+}
+
+.vm-term-dot--warn {
+  background: var(--ae-amber-fg, #f5b025);
+}
+
+.vm-term-dot--dead {
+  background: var(--ae-rose-fg, #f9685d);
+}
+
+.vm-term-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  white-space: nowrap;
+}
+
+.vm-term-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.vm-term-target {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-term-close {
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 6px;
+}
+
+.vm-term-canvas {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 6px 8px;
+  background: #0a0c10;
+  overflow: hidden;
+}
+
+.vm-term-canvas :deep(.xterm) {
+  height: 100%;
+}
+
+.vm-term-canvas :deep(.xterm-viewport) {
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Mobile edge-to-edge terminal + compact header + SSH extra-keys bar */
+.vm-term-pane--mobile {
+  border: 0;
+  border-radius: 0;
+}
+
+.vm-term-pane--mobile .vm-term-bar {
+  padding: 5px 8px;
+  gap: 6px;
+}
+
+.vm-term-pane--mobile .vm-term-label {
+  max-width: 44vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-term-pane--mobile .vm-term-canvas {
+  padding: 4px 6px;
+}
+
+.vm-term-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vm-term-mini-btn:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.vm-term-mini-btn--close {
+  font-size: 16px;
+  color: #f87171;
+}
+
+.vm-term-keys {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  background: #10131a;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  overflow-x: auto;
+  flex-shrink: 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.vm-term-keys::-webkit-scrollbar {
+  display: none;
+}
+
+.vm-key {
+  flex: 0 0 auto;
+  min-width: 38px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #191e2a;
+  color: #e2e8f0;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vm-key:active {
+  background: #283145;
+  transform: scale(0.96);
+}
+
+.vm-key--arrow {
+  min-width: 36px;
+  padding: 0 8px;
+  font-size: 14px;
+}
+
+.vm-key--armed {
+  background: var(--ae-accent-primary, #006fff);
+  border-color: var(--ae-accent-primary, #006fff);
+  color: #fff;
+}
+</style>

@@ -1,0 +1,2338 @@
+//! Structured conversation transcript reader for live AGY & Claude tmux sessions.
+//!
+//! Instead of scraping raw terminal cells (`tmux capture-pane`) which suffers from hard column
+//! wrapping, TUI chrome, and duplicate snapshots, this module reads the canonical structured
+//! JSONL transcripts written directly by `agy` and `claude` inside their isolated Auto-Entity
+//! profile directories (`HOME/.gemini/antigravity-cli/brain/.../transcript.jsonl` and
+//! `CLAUDE_CONFIG_DIR/projects/.../*.jsonl`).
+
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ae_protocol::AgentRuntime;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptToolCall {
+    pub name: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptMessage {
+    pub id: String,
+    /// `"user" | "assistant" | "error" | "system"`
+    pub role: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<TranscriptToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptResponse {
+    pub ok: bool,
+    pub source: String, // "agy_jsonl" | "claude_jsonl" | "events"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub messages: Vec<TranscriptMessage>,
+    #[serde(default)]
+    pub queued_prompts: Vec<crate::engine::QueuedPromptItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ae_protocol::EntityStatus>,
+}
+
+/// Discover or confirm the canonical `conversation_id` for `spec` inside its isolated profile
+/// directory (excluding conversations already owned by other agents). Used by BOTH
+/// `api_agent_transcript` and `tmux::ensure_tmux_session` so a dying/reconnecting tmux session
+/// ALWAYS resumes the exact same conversation as Chat!
+pub fn discover_conversation_id_for_agent(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+    env_map: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(existing) = spec
+        .conversation_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(existing.to_string());
+    }
+
+    let claimed_by_others: HashSet<String> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|other| other.entity_id != spec.entity_id)
+        .filter_map(|other| other.conversation_id)
+        .collect();
+
+    let created_cutoff = state.store.get_entity(&spec.entity_id).ok().map(|e| {
+        let secs = e.created_at.timestamp().saturating_sub(2).max(0) as u64;
+        UNIX_EPOCH + Duration::from_secs(secs)
+    });
+
+    match &spec.runtime {
+        AgentRuntime::Agy => {
+            let home = env_map.get("HOME")?;
+            let (cid, _) = find_agy_transcript(
+                Path::new(home),
+                None,
+                &claimed_by_others,
+                created_cutoff,
+            )?;
+            Some(cid)
+        }
+        AgentRuntime::Claude => {
+            let claude_dir = env_map.get("CLAUDE_CONFIG_DIR")?;
+            let (cid, _) = find_claude_transcript(
+                Path::new(claude_dir),
+                None,
+                &claimed_by_others,
+                created_cutoff,
+            )?;
+            Some(cid)
+        }
+        AgentRuntime::Codex => {
+            let codex_dir = env_map
+                .get("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env_map.get("HOME").map(|h| Path::new(h).join(".codex")))?;
+            let (cid, _) = find_codex_transcript(
+                &codex_dir,
+                None,
+                &claimed_by_others,
+                created_cutoff,
+            )?;
+            Some(cid)
+        }
+        _ => None,
+    }
+}
+
+/// If a pinned `conversation_id` wasn't in the primary profile dir (e.g. tmux died right after
+/// switching accounts), search sibling isolated profiles of the same provider for that exact UUID
+/// so Chat NEVER drops its transcript during a reconnect or account switch.
+fn find_pinned_across_profiles(
+    state: &AppState,
+    runtime: &AgentRuntime,
+    pinned_cid: &str,
+) -> Option<PathBuf> {
+    let creds_root = state.integrations.credentials_dir();
+    let entries = std::fs::read_dir(creds_root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        match runtime {
+            AgentRuntime::Agy => {
+                let candidate = p
+                    .join("home")
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("brain")
+                    .join(pinned_cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            AgentRuntime::Claude => {
+                let projects = p.join("claude").join("projects");
+                if let Ok(projs) = std::fs::read_dir(&projects) {
+                    let fname = format!("{pinned_cid}.jsonl");
+                    for proj in projs.flatten() {
+                        let candidate = proj.path().join(&fname);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            AgentRuntime::Codex => {
+                let codex_dir = p.join("codex");
+                if let Some((_, path)) =
+                    find_codex_transcript(&codex_dir, Some(pinned_cid), &HashSet::new(), None)
+                {
+                    return Some(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn tmux_env_var(spec: &ae_protocol::AgentSessionSpec, key: &str) -> Option<String> {
+    let sess = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    let exact = format!("={sess}");
+    let out = crate::tmux::tmux_command_for(spec.execution_target, spec.execution_distro.as_deref())
+        .args(["show-environment", "-t", &exact, key])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    line.strip_prefix(&format!("{key}="))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// `GET /api/v1/agents/{id}/transcript`
+pub async fn api_agent_transcript(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<TranscriptResponse>, (StatusCode, Json<Value>)> {
+    if state.store.get_agent_session(&id).is_err() {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let val = crate::peer_federation::proxy_peer_get(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{id}/transcript"),
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
+            let resp: TranscriptResponse = serde_json::from_value(val).map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": format!("peer transcript decode: {e}") })),
+                )
+            })?;
+            return Ok(Json(resp));
+        }
+    }
+
+    let spec = state.store.get_agent_session(&id).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+    })?;
+
+    let resolved_env = state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .ok()
+        .map(|(_, m)| m);
+
+    // Collect conversation IDs already owned by OTHER agent sessions so a brand-new session
+    // sharing the same isolated provider account can NEVER hijack another session's transcript!
+    let claimed_by_others: HashSet<String> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|other| other.entity_id != spec.entity_id)
+        .filter_map(|other| other.conversation_id)
+        .collect();
+
+    let created_cutoff = state
+        .store
+        .get_entity(&id)
+        .ok()
+        .and_then(|e| {
+            let secs = e.created_at.timestamp().saturating_sub(2).max(0) as u64;
+            Some(UNIX_EPOCH + Duration::from_secs(secs))
+        });
+
+    let queued_prompts = crate::engine::list_queued_prompts(&id);
+
+    match &spec.runtime {
+        AgentRuntime::Agy => {
+            let home_dir = tmux_env_var(&spec, "HOME")
+                .await
+                .or_else(|| resolved_env.as_ref().and_then(|m| m.get("HOME").cloned()));
+            // Before falling back to newest-mtime AGY discovery, inspect live tmux `/proc/<pid>/fd`
+            // so a freshly spawned AGY session binds its true UUID immediately instead of colliding!
+            let mut effective_conv_id = spec
+                .conversation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            if effective_conv_id.is_none() {
+                if let Some(ref home) = home_dir {
+                    let sess_name = crate::tmux::tmux_session_name(
+                        &spec.entity_id,
+                        spec.clawtree_session.as_deref(),
+                    );
+                    if let Some(live_cid) = crate::recovery::discover_agy_conversation_id_from_tmux(
+                        &sess_name,
+                        Path::new(home),
+                        None,
+                    )
+                    .await
+                    {
+                        if !claimed_by_others.contains(&live_cid) {
+                            let mut updated = spec.clone();
+                            updated.conversation_id = Some(live_cid.clone());
+                            let _ = state.store.upsert_agent_session(updated);
+                            effective_conv_id = Some(live_cid);
+                        }
+                    }
+                }
+            }
+            let found = home_dir
+                .as_deref()
+                .and_then(|home| {
+                    find_agy_transcript(
+                        Path::new(home),
+                        effective_conv_id.as_deref(),
+                        &claimed_by_others,
+                        created_cutoff,
+                    )
+                })
+                .or_else(|| {
+                    let cid = effective_conv_id.as_deref()?;
+                    let path = find_pinned_across_profiles(&state, &spec.runtime, cid)?;
+                    Some((cid.to_string(), path))
+                });
+            if let Some((conv_id, path)) = found {
+                if let Ok(mut messages) = parse_agy_transcript(&path, &id) {
+                    if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
+                        let mut updated = spec.clone();
+                        updated.conversation_id = Some(conv_id.clone());
+                        let _ = state.store.upsert_agent_session(updated);
+                    }
+                    overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+                    return Ok(Json(TranscriptResponse {
+                        ok: true,
+                        source: "agy_jsonl".into(),
+                        conversation_id: Some(conv_id),
+                        messages,
+                        queued_prompts,
+                        status: Some(spec.status),
+                    }));
+                }
+            } else if home_dir.is_some() {
+                let mut messages = vec![];
+                overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+                return Ok(Json(TranscriptResponse {
+                    ok: true,
+                    source: "agy_jsonl".into(),
+                    conversation_id: effective_conv_id.or(spec.conversation_id),
+                    messages,
+                    queued_prompts,
+                    status: Some(spec.status),
+                }));
+            }
+        }
+        AgentRuntime::Claude => {
+            let claude_dir = tmux_env_var(&spec, "CLAUDE_CONFIG_DIR").await.or_else(|| {
+                resolved_env
+                    .as_ref()
+                    .and_then(|m| m.get("CLAUDE_CONFIG_DIR").cloned())
+            });
+            let found = claude_dir
+                .as_deref()
+                .and_then(|dir| {
+                    find_claude_transcript(
+                        Path::new(dir),
+                        spec.conversation_id.as_deref(),
+                        &claimed_by_others,
+                        created_cutoff,
+                    )
+                })
+                .or_else(|| {
+                    let cid = spec.conversation_id.as_deref()?;
+                    let path = find_pinned_across_profiles(&state, &spec.runtime, cid)?;
+                    Some((cid.to_string(), path))
+                });
+            if let Some((conv_id, path)) = found {
+                if let Ok(mut messages) = parse_claude_transcript(&path) {
+                    if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
+                        let mut updated = spec.clone();
+                        updated.conversation_id = Some(conv_id.clone());
+                        let _ = state.store.upsert_agent_session(updated);
+                    }
+                    overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+                    return Ok(Json(TranscriptResponse {
+                        ok: true,
+                        source: "claude_jsonl".into(),
+                        conversation_id: Some(conv_id),
+                        messages,
+                        queued_prompts,
+                        status: Some(spec.status),
+                    }));
+                }
+            } else if spec.conversation_id.is_some() {
+                let mut messages = vec![];
+                overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+                return Ok(Json(TranscriptResponse {
+                    ok: true,
+                    source: "claude_jsonl".into(),
+                    conversation_id: spec.conversation_id,
+                    messages,
+                    queued_prompts,
+                    status: Some(spec.status),
+                }));
+            }
+        }
+        AgentRuntime::Codex => {
+            let codex_dir = tmux_env_var(&spec, "CODEX_HOME")
+                .await
+                .or_else(|| {
+                    resolved_env
+                        .as_ref()
+                        .and_then(|m| m.get("CODEX_HOME").cloned())
+                })
+                .or_else(|| {
+                    resolved_env
+                        .as_ref()
+                        .and_then(|m| m.get("HOME"))
+                        .map(|h| Path::new(h).join(".codex").to_string_lossy().into_owned())
+                });
+            let found = codex_dir
+                .as_deref()
+                .and_then(|dir| {
+                    find_codex_transcript(
+                        Path::new(dir),
+                        spec.conversation_id.as_deref(),
+                        &claimed_by_others,
+                        created_cutoff,
+                    )
+                })
+                .or_else(|| {
+                    let cid = spec.conversation_id.as_deref()?;
+                    let path = find_pinned_across_profiles(&state, &spec.runtime, cid)?;
+                    Some((cid.to_string(), path))
+                });
+            if let Some((conv_id, path)) = found {
+                if let Ok(mut messages) = parse_codex_transcript(&path, &id) {
+                    if !messages.is_empty() {
+                        if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
+                            let mut updated = spec.clone();
+                            updated.conversation_id = Some(conv_id.clone());
+                            let _ = state.store.upsert_agent_session(updated);
+                        }
+                        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+                        return Ok(Json(TranscriptResponse {
+                            ok: true,
+                            source: "codex_jsonl".into(),
+                            conversation_id: Some(conv_id),
+                            messages,
+                            queued_prompts,
+                            status: Some(spec.status),
+                        }));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Fallback to durable SQLite event log for Codex / custom / remote lock-ai sessions
+    let messages = build_event_fallback(&state, &id);
+    Ok(Json(TranscriptResponse {
+        ok: true,
+        source: "events".into(),
+        conversation_id: spec.conversation_id,
+        messages,
+        queued_prompts,
+        status: Some(spec.status),
+    }))
+}
+
+fn file_mtime(p: &Path) -> SystemTime {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Locate THIS agent's AGY `transcript.jsonl` inside `<home>/.gemini/antigravity-cli/brain/`.
+/// Strictly respects `pinned_conv_id` when present; otherwise only binds to an UNCLAIMED
+/// transcript created/modified at or after this agent was spawned so two sessions never collide.
+fn find_agy_transcript(
+    home: &Path,
+    pinned_conv_id: Option<&str>,
+    claimed_by_others: &HashSet<String>,
+    created_cutoff: Option<SystemTime>,
+) -> Option<(String, PathBuf)> {
+    let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
+
+    if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let p = brain_dir
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if p.is_file() {
+            return Some((cid.to_string(), p));
+        }
+        // Dedicated pinned conversation hasn't written its transcript yet — NEVER fall through
+        // to newest-mtime discovery and steal another session's history!
+        return None;
+    }
+
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&brain_dir) {
+        for entry in entries.flatten() {
+            let cid = entry.file_name().to_string_lossy().to_string();
+            if claimed_by_others.contains(&cid) {
+                continue;
+            }
+            let p = entry
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if p.is_file() {
+                let mtime = file_mtime(&p);
+                if let Some(cutoff) = created_cutoff {
+                    if mtime < cutoff {
+                        continue;
+                    }
+                }
+                if best.as_ref().map(|b| mtime > b.0).unwrap_or(true) {
+                    best = Some((mtime, cid, p));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, cid, p)| (cid, p))
+}
+
+/// Locate THIS agent's Claude `.jsonl` inside `<claude_dir>/projects/<slug>/`.
+/// When `pinned_conv_id` is set (every Claude session spawned with `--session-id <uuid>`),
+/// ONLY returns that exact `<uuid>.jsonl` and NEVER falls back to another session's file.
+fn find_claude_transcript(
+    claude_dir: &Path,
+    pinned_conv_id: Option<&str>,
+    claimed_by_others: &HashSet<String>,
+    created_cutoff: Option<SystemTime>,
+) -> Option<(String, PathBuf)> {
+    let projects_dir = claude_dir.join("projects");
+    let proj_entries = std::fs::read_dir(&projects_dir).ok()?;
+
+    if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        let target = format!("{cid}.jsonl");
+        for proj in proj_entries.flatten() {
+            if !proj.path().is_dir() {
+                continue;
+            }
+            let pinned_file = proj.path().join(&target);
+            if pinned_file.is_file() {
+                return Some((cid.to_string(), pinned_file));
+            }
+        }
+        // Dedicated session ID hasn't written its first turn yet — NEVER steal another session's file!
+        return None;
+    }
+
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    for proj in proj_entries.flatten() {
+        if !proj.path().is_dir() {
+            continue;
+        }
+        if let Ok(files) = std::fs::read_dir(proj.path()) {
+            for f in files.flatten() {
+                let p = f.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if stem.is_empty() || claimed_by_others.contains(&stem) {
+                    continue;
+                }
+                let mtime = file_mtime(&p);
+                if let Some(cutoff) = created_cutoff {
+                    if mtime < cutoff {
+                        continue;
+                    }
+                }
+                if best.as_ref().map(|b| mtime > b.0).unwrap_or(true) {
+                    best = Some((mtime, stem, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, cid, p)| (cid, p))
+}
+
+fn collect_jsonl_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_jsonl_files_recursive(&p, out);
+        } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+fn extract_codex_session_id(path: &Path) -> String {
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut buf = [0u8; 4096];
+        if let Ok(n) = f.read(&mut buf) {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            if let Some(first_line) = head.lines().find(|l| !l.trim().is_empty()) {
+                if let Ok(v) = serde_json::from_str::<Value>(first_line) {
+                    if let Some(id) = v
+                        .get("payload")
+                        .and_then(|p| p.get("id"))
+                        .and_then(|x| x.as_str())
+                        .or_else(|| v.get("id").and_then(|x| x.as_str()))
+                        .or_else(|| v.get("session_id").and_then(|x| x.as_str()))
+                    {
+                        let t = id.trim();
+                        if !t.is_empty() {
+                            return t.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Locate THIS agent's Codex `.jsonl` rollout transcript under `<codex_dir>/sessions/**/*.jsonl`.
+/// When `pinned_conv_id` is set, ONLY matches that exact session and NEVER falls back to another
+/// session's transcript.
+fn find_codex_transcript(
+    codex_dir: &Path,
+    pinned_conv_id: Option<&str>,
+    claimed_by_others: &HashSet<String>,
+    created_cutoff: Option<SystemTime>,
+) -> Option<(String, PathBuf)> {
+    let sessions_dir = codex_dir.join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_jsonl_files_recursive(&sessions_dir, &mut files);
+
+    if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
+        for p in files {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if stem == cid || stem.ends_with(&format!("-{cid}")) || extract_codex_session_id(&p) == cid {
+                return Some((cid.to_string(), p));
+            }
+        }
+        return None;
+    }
+
+    let mut best: Option<(SystemTime, String, PathBuf)> = None;
+    for p in files {
+        let cid = extract_codex_session_id(&p);
+        if cid.is_empty() || claimed_by_others.contains(&cid) {
+            continue;
+        }
+        let mtime = file_mtime(&p);
+        if let Some(cutoff) = created_cutoff {
+            if mtime < cutoff {
+                continue;
+            }
+        }
+        if best.as_ref().map(|b| mtime > b.0).unwrap_or(true) {
+            best = Some((mtime, cid, p));
+        }
+    }
+    best.map(|(_, cid, p)| (cid, p))
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaudeJsonlTurnState {
+    pub awaiting_tool_result: bool,
+    pub last_stop_reason: Option<String>,
+    pub mtime_age_ms: u64,
+}
+
+fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTurnState {
+    let mut pending_tool_use_ids: HashSet<String> = HashSet::new();
+    let mut last_assistant_msg_id: Option<String> = None;
+    let mut last_stop_reason: Option<String> = None;
+    let mut last_record_was_tool_result = false;
+    let mut last_assistant_in_flight = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let msg = v.get("message");
+        match kind {
+            "assistant" => {
+                last_record_was_tool_result = false;
+                let msg_id = msg.and_then(|m| m.get("id")).and_then(|x| x.as_str());
+                if msg_id.is_some() && msg_id != last_assistant_msg_id.as_deref() {
+                    last_assistant_msg_id = msg_id.map(String::from);
+                    last_stop_reason = None;
+                }
+                if let Some(sr) = msg
+                    .and_then(|m| m.get("stop_reason"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    last_stop_reason = Some(sr.to_string());
+                }
+                last_assistant_in_flight =
+                    last_assistant_msg_id.is_some() && last_stop_reason.is_none();
+                if let Some(Value::Array(blocks)) = msg.and_then(|m| m.get("content")) {
+                    for b in blocks {
+                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                            if let Some(id) = b
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                pending_tool_use_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "user" => {
+                let mut saw_tool_result = false;
+                if let Some(Value::Array(blocks)) = msg.and_then(|m| m.get("content")) {
+                    for b in blocks {
+                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                            saw_tool_result = true;
+                            if let Some(id) = b
+                                .get("tool_use_id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                pending_tool_use_ids.remove(id);
+                            }
+                        }
+                    }
+                }
+                last_record_was_tool_result = saw_tool_result;
+                if saw_tool_result {
+                    last_assistant_in_flight = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let awaiting_tool_result = last_stop_reason.as_deref() == Some("tool_use")
+        || !pending_tool_use_ids.is_empty()
+        || last_record_was_tool_result
+        || last_assistant_in_flight;
+    ClaudeJsonlTurnState {
+        awaiting_tool_result,
+        last_stop_reason,
+        mtime_age_ms,
+    }
+}
+
+/// Inspect a pinned Claude session's JSONL transcript tail to determine whether the turn is
+/// actively awaiting a tool/subagent result (`stop_reason == "tool_use"` or unmatched `tool_use`
+/// IDs) along with the file's mtime age in milliseconds.
+pub fn claude_jsonl_turn_state(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+) -> Option<ClaudeJsonlTurnState> {
+    if spec.runtime != AgentRuntime::Claude {
+        return None;
+    }
+    let cid = spec
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let resolved_env = state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .ok()
+        .map(|(_, m)| m);
+
+    let path = resolved_env
+        .as_ref()
+        .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
+        .and_then(|dir| {
+            find_claude_transcript(Path::new(dir), Some(cid), &HashSet::new(), None)
+                .map(|(_, p)| p)
+        })
+        .or_else(|| find_pinned_across_profiles(state, &spec.runtime, cid))?;
+
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let mtime_age_ms = SystemTime::now()
+        .duration_since(mtime)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    const TAIL_BYTES: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(&path).ok()?;
+    let len = meta.len();
+    let raw = if len > TAIL_BYTES {
+        f.seek(SeekFrom::Start(len - TAIL_BYTES)).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        // Drop the first potentially partial line after seeking into the middle of the file.
+        match text.find('\n') {
+            Some(pos) => text[pos + 1..].to_string(),
+            None => text.into_owned(),
+        }
+    } else {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    Some(parse_claude_jsonl_turn_state_str(&raw, mtime_age_ms))
+}
+
+fn parse_agy_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTurnState {
+    let mut awaiting = false;
+    let mut last_stop_reason: Option<String> = None;
+    let mut saw_any = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+        match kind {
+            "PLANNER_RESPONSE" => {
+                saw_any = true;
+                let has_tool_calls = v
+                    .get("tool_calls")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| !arr.is_empty())
+                    .unwrap_or(false);
+                if has_tool_calls || !status.eq_ignore_ascii_case("DONE") {
+                    awaiting = true;
+                    last_stop_reason = Some(if has_tool_calls {
+                        "tool_use".into()
+                    } else {
+                        "streaming".into()
+                    });
+                } else {
+                    awaiting = false;
+                    last_stop_reason = Some("end_turn".into());
+                }
+            }
+            "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE" => {
+                saw_any = true;
+                awaiting = true;
+                last_stop_reason = Some("tool_use".into());
+            }
+            _ => {}
+        }
+    }
+
+    ClaudeJsonlTurnState {
+        awaiting_tool_result: saw_any && awaiting,
+        last_stop_reason,
+        mtime_age_ms,
+    }
+}
+
+/// Inspect a pinned AGY session's `transcript.jsonl` tail to determine whether the turn is
+/// actively executing tools / streaming or cleanly finished (`PLANNER_RESPONSE` with `DONE`
+/// and no pending `tool_calls`).
+pub fn agy_jsonl_turn_state(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+) -> Option<ClaudeJsonlTurnState> {
+    if spec.runtime != AgentRuntime::Agy {
+        return None;
+    }
+    let cid = spec
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let resolved_env = state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .ok()
+        .map(|(_, m)| m);
+
+    let path = resolved_env
+        .as_ref()
+        .and_then(|m| m.get("HOME"))
+        .and_then(|home| {
+            find_agy_transcript(Path::new(home), Some(cid), &HashSet::new(), None).map(|(_, p)| p)
+        })
+        .or_else(|| find_pinned_across_profiles(state, &spec.runtime, cid))?;
+
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let mtime_age_ms = SystemTime::now()
+        .duration_since(mtime)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    const TAIL_BYTES: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(&path).ok()?;
+    let len = meta.len();
+    let raw = if len > TAIL_BYTES {
+        f.seek(SeekFrom::Start(len - TAIL_BYTES)).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        match text.find('\n') {
+            Some(pos) => text[pos + 1..].to_string(),
+            None => text.into_owned(),
+        }
+    } else {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    Some(parse_agy_jsonl_turn_state_str(&raw, mtime_age_ms))
+}
+
+/// Unified structured JSONL turn-state probe for both Claude and Gemini Antigravity (AGY).
+pub fn runtime_jsonl_turn_state(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+) -> Option<ClaudeJsonlTurnState> {
+    match spec.runtime {
+        AgentRuntime::Claude => claude_jsonl_turn_state(state, spec),
+        AgentRuntime::Agy => agy_jsonl_turn_state(state, spec),
+        _ => None,
+    }
+}
+
+/// Extract clean user request text from AGY's `<USER_REQUEST>...</USER_REQUEST>` wrapper.
+fn extract_agy_user_request(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            return after[..end].trim().to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+fn summarize_tool_call(name: &str, args: Option<&Value>) -> String {
+    let Some(obj) = args.and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    for key in [
+        "toolSummary",
+        "DurationSeconds",
+        "CommandLine",
+        "command",
+        "Path",
+        "file_path",
+        "path",
+        "query",
+        "pattern",
+        "Prompt",
+        "prompt",
+        "description",
+    ] {
+        if let Some(v) = obj.get(key) {
+            let raw = match v {
+                Value::String(s) => s.trim_matches('"').trim().to_string(),
+                other => other.to_string(),
+            };
+            if !raw.is_empty() {
+                let clipped: String = raw.chars().take(72).collect();
+                return if key == "DurationSeconds" {
+                    format!("{clipped}s")
+                } else {
+                    clipped
+                };
+            }
+        }
+    }
+    let _ = name;
+    String::new()
+}
+
+fn url_encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Remove `[Attached image: ...]` marker lines cleanly from a prompt string.
+pub fn strip_attached_image_markers(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("[Attached image:") && t.ends_with(']'))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Parse `[Attached image: /path/to/img.png]` lines into deduplicated media API URLs.
+fn extract_attached_image_urls(text: &str, agent_id: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("[Attached image:")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let p = rest.trim();
+            if !p.is_empty() {
+                let url = format!(
+                    "/api/v1/agents/{}/media?path={}",
+                    url_encode_query_component(agent_id),
+                    url_encode_query_component(p)
+                );
+                if seen.insert(url.clone()) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Extract AGY natively uploaded image paths from `<ADDITIONAL_METADATA>` blocks
+/// (`The user has uploaded N image(s):\n- /path/to/uploaded_media_....bmp`).
+fn extract_agy_uploaded_images(raw: &str, agent_id: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(meta_start) = raw.find("<ADDITIONAL_METADATA>") else {
+        return urls;
+    };
+    let meta = &raw[meta_start..];
+    for line in meta.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            let p = rest.trim();
+            if p.starts_with('/')
+                && (p.contains(".user_uploaded/") || p.contains("/uploads/"))
+            {
+                let url = format!(
+                    "/api/v1/agents/{}/media?path={}",
+                    url_encode_query_component(agent_id),
+                    url_encode_query_component(p)
+                );
+                if seen.insert(url.clone()) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Parse AGY's structured `transcript.jsonl` into clean chat messages & collapsible tool calls.
+pub fn parse_agy_transcript(path: &Path, agent_id: &str) -> Result<Vec<TranscriptMessage>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut messages: Vec<TranscriptMessage> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let step_idx = v
+            .get("step_index")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(messages.len() as u64);
+        let step_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let created_at = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .map(String::from);
+
+        match step_type {
+            "USER_INPUT" => {
+                let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                let clean = extract_agy_user_request(content);
+                let images = extract_agy_uploaded_images(content, agent_id);
+                if !clean.is_empty() || !images.is_empty() {
+                    messages.push(TranscriptMessage {
+                        id: format!("agy-{step_idx}"),
+                        role: "user".into(),
+                        text: clean,
+                        thinking: None,
+                        tool_calls: vec![],
+                        model: None,
+                        created_at,
+                        queued: false,
+                        images,
+                    });
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let text = v
+                    .get("content")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let thinking = v
+                    .get("thinking")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let model = v.get("model").and_then(|x| x.as_str()).map(String::from);
+                let mut calls = Vec::new();
+                if let Some(arr) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in arr {
+                        let name = tc
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let args = tc.get("args").cloned();
+                        let summary = summarize_tool_call(&name, args.as_ref());
+                        calls.push(TranscriptToolCall {
+                            name,
+                            summary,
+                            args,
+                        });
+                    }
+                }
+                if !text.is_empty() || !calls.is_empty() || thinking.is_some() {
+                    messages.push(TranscriptMessage {
+                        id: format!("agy-{step_idx}"),
+                        role: "assistant".into(),
+                        text,
+                        thinking,
+                        tool_calls: calls,
+                        model,
+                        created_at,
+                        queued: false,
+                        images: vec![],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(messages)
+}
+
+/// Returns `true` when a Claude Code JSONL user/attachment text payload is an internal runtime
+/// XML envelope (background task notifications, system reminders, local slash-command noise)
+/// that should never be rendered as a user chat bubble.
+fn is_internal_claude_xml_envelope(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("<task-notification>")
+        || t.starts_with("<system-reminder>")
+        || t.starts_with("<local-command")
+        || t.starts_with("<command-name>")
+        || t.starts_with("<command-message>")
+        || t.starts_with("<command-stdout>")
+        || t.starts_with("<command-stderr>")
+}
+
+/// Parse Claude Code's structured `.jsonl` session transcript into clean unwrapped prose & tool calls.
+pub fn parse_claude_transcript(path: &Path) -> Result<Vec<TranscriptMessage>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_claude_transcript_str(&raw)
+}
+
+fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, String> {
+    let mut messages: Vec<TranscriptMessage> = Vec::new();
+    let mut live_queue: Vec<(usize, String, Option<String>)> = Vec::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let created_at = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .map(String::from);
+        let msg = v.get("message");
+
+        match kind {
+            "queue-operation" => {
+                let op = v.get("operation").and_then(|x| x.as_str()).unwrap_or("");
+                let content = v
+                    .get("content")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                match op {
+                    "enqueue" if !content.is_empty() && !is_internal_claude_xml_envelope(&content) => {
+                        live_queue.push((idx, content, created_at));
+                    }
+                    "remove" | "dequeue" => {
+                        if let Some(pos) = live_queue.iter().position(|(_, c, _)| {
+                            content.is_empty() || normalize_prompt_text(c) == normalize_prompt_text(&content)
+                        }) {
+                            live_queue.remove(pos);
+                        } else if !live_queue.is_empty() {
+                            live_queue.remove(0);
+                        }
+                    }
+                    "popAll" | "clear" => {
+                        live_queue.clear();
+                    }
+                    _ => {}
+                }
+            }
+            "attachment" => {
+                if let Some(att) = v.get("attachment").and_then(|x| x.as_object()) {
+                    if att.get("type").and_then(|x| x.as_str()) == Some("queued_command") {
+                        let prompt = att
+                            .get("prompt")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        if !prompt.is_empty() && !is_internal_claude_xml_envelope(&prompt) {
+                            let ts = att
+                                .get("timestamp")
+                                .and_then(|x| x.as_str())
+                                .map(String::from)
+                                .or(created_at);
+                            messages.push(TranscriptMessage {
+                                id: format!("claude-att-{idx}"),
+                                role: "user".into(),
+                                text: prompt,
+                                thinking: None,
+                                tool_calls: vec![],
+                                model: None,
+                                created_at: ts,
+                                queued: false,
+                                images: vec![],
+                            });
+                        }
+                    }
+                }
+            }
+            "user" => {
+                if v.get("isMeta").and_then(|b| b.as_bool()) == Some(true) {
+                    continue;
+                }
+                let content = msg.and_then(|m| m.get("content"));
+                let mut user_images: Vec<String> = Vec::new();
+                let text = match content {
+                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::Array(blocks)) => {
+                        for b in blocks {
+                            if b.get("type").and_then(|t| t.as_str()) == Some("image") {
+                                if let Some(src) = b.get("source").and_then(|s| s.as_object()) {
+                                    if src.get("type").and_then(|t| t.as_str()) == Some("base64") {
+                                        if let Some(data) = src.get("data").and_then(|d| d.as_str()) {
+                                            let mt = src
+                                                .get("media_type")
+                                                .and_then(|m| m.as_str())
+                                                .unwrap_or("image/png");
+                                            user_images.push(format!("data:{mt};base64,{data}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .trim()
+                            .to_string()
+                    }
+                    _ => String::new(),
+                };
+                if (!text.is_empty() || !user_images.is_empty())
+                    && !is_internal_claude_xml_envelope(&text)
+                {
+                    messages.push(TranscriptMessage {
+                        id: format!("claude-{idx}"),
+                        role: "user".into(),
+                        text,
+                        thinking: None,
+                        tool_calls: vec![],
+                        model: None,
+                        created_at,
+                        queued: false,
+                        images: user_images,
+                    });
+                }
+            }
+            "assistant" => {
+                let model = msg
+                    .and_then(|m| m.get("model"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from);
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut thinking_parts: Vec<String> = Vec::new();
+                let mut calls: Vec<TranscriptToolCall> = Vec::new();
+
+                if let Some(Value::Array(blocks)) = msg.and_then(|m| m.get("content")) {
+                    for b in blocks {
+                        match b.get("type").and_then(|t| t.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                    let trimmed_t = t.trim();
+                                    if !trimmed_t.is_empty() {
+                                        text_parts.push(trimmed_t.to_string());
+                                    }
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = b.get("thinking").and_then(|x| x.as_str()) {
+                                    let trimmed_t = t.trim();
+                                    if !trimmed_t.is_empty() {
+                                        thinking_parts.push(trimmed_t.to_string());
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                let name = b
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let input = b.get("input").cloned();
+                                let summary = summarize_tool_call(&name, input.as_ref());
+                                calls.push(TranscriptToolCall {
+                                    name,
+                                    summary,
+                                    args: input,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(Value::String(s)) = msg.and_then(|m| m.get("content")) {
+                    let trimmed_s = s.trim();
+                    if !trimmed_s.is_empty() {
+                        text_parts.push(trimmed_s.to_string());
+                    }
+                }
+
+                let combined = text_parts.join("\n\n");
+                let thinking = if thinking_parts.is_empty() {
+                    None
+                } else {
+                    Some(thinking_parts.join("\n\n"))
+                };
+                if !combined.is_empty() || !calls.is_empty() || thinking.is_some() {
+                    if let Some(prev) = messages.last_mut() {
+                        if prev.role == "assistant"
+                            && !prev.tool_calls.is_empty()
+                            && prev.text.is_empty()
+                            && calls.is_empty()
+                            && !combined.is_empty()
+                        {
+                            prev.text = combined;
+                            if prev.thinking.is_none() {
+                                prev.thinking = thinking;
+                            }
+                            if prev.model.is_none() {
+                                prev.model = model;
+                            }
+                            continue;
+                        }
+                    }
+                    messages.push(TranscriptMessage {
+                        id: format!("claude-{idx}"),
+                        role: "assistant".into(),
+                        text: combined,
+                        thinking,
+                        tool_calls: calls,
+                        model,
+                        created_at,
+                        queued: false,
+                        images: vec![],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (q_idx, q_text, q_ts) in live_queue {
+        messages.push(TranscriptMessage {
+            id: format!("claude-q-{q_idx}"),
+            role: "user".into(),
+            text: q_text,
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: q_ts,
+            queued: true,
+            images: vec![],
+        });
+    }
+
+    Ok(messages)
+}
+
+fn is_internal_codex_user_boilerplate(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("<environment_context>")
+        || t.starts_with("<INSTRUCTIONS>")
+        || t.starts_with("<permissions instructions>")
+        || t.starts_with("<collaboration_mode>")
+        || t.starts_with("<user_instructions>")
+        || t.starts_with("# AGENTS.md instructions")
+}
+
+/// Parse Codex's structured rollout `.jsonl` transcript (`CODEX_HOME/sessions/**/*.jsonl`)
+/// into user/assistant messages and tool calls.
+pub fn parse_codex_transcript(path: &Path, agent_id: &str) -> Result<Vec<TranscriptMessage>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_codex_transcript_str(&raw, agent_id)
+}
+
+fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<TranscriptMessage>, String> {
+    let mut messages: Vec<TranscriptMessage> = Vec::new();
+    let mut session_model: Option<String> = None;
+
+    let push_user = |messages: &mut Vec<TranscriptMessage>,
+                     idx: usize,
+                     raw_text: &str,
+                     extra_images: Vec<String>,
+                     created_at: Option<String>| {
+        let mut images = extract_attached_image_urls(raw_text, agent_id);
+        let mut seen: HashSet<String> = images.iter().cloned().collect();
+        for img in extra_images {
+            if seen.insert(img.clone()) {
+                images.push(img);
+            }
+        }
+        let text = strip_attached_image_markers(raw_text);
+        if text.is_empty() && images.is_empty() {
+            return;
+        }
+        if is_internal_codex_user_boilerplate(&text) && images.is_empty() {
+            return;
+        }
+        if let Some(last) = messages.last() {
+            if last.role == "user"
+                && normalize_prompt_text(&last.text) == normalize_prompt_text(&text)
+                && last.images.len() == images.len()
+            {
+                return;
+            }
+        }
+        messages.push(TranscriptMessage {
+            id: format!("codex-{idx}"),
+            role: "user".into(),
+            text,
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at,
+            queued: false,
+            images,
+        });
+    };
+
+    let push_assistant_text = |messages: &mut Vec<TranscriptMessage>,
+                               idx: usize,
+                               text: String,
+                               thinking: Option<String>,
+                               model: Option<String>,
+                               created_at: Option<String>| {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() && thinking.is_none() {
+            return;
+        }
+        if let Some(last) = messages.last_mut() {
+            if last.role == "assistant" {
+                if !trimmed.is_empty()
+                    && normalize_prompt_text(&last.text) == normalize_prompt_text(&trimmed)
+                {
+                    return;
+                }
+                if last.text.is_empty() && !trimmed.is_empty() {
+                    last.text = trimmed;
+                    if last.thinking.is_none() {
+                        last.thinking = thinking;
+                    }
+                    if last.model.is_none() {
+                        last.model = model;
+                    }
+                    return;
+                }
+            }
+        }
+        messages.push(TranscriptMessage {
+            id: format!("codex-{idx}"),
+            role: "assistant".into(),
+            text: trimmed,
+            thinking,
+            tool_calls: vec![],
+            model,
+            created_at,
+            queued: false,
+            images: vec![],
+        });
+    };
+
+    let push_tool_call = |messages: &mut Vec<TranscriptMessage>,
+                          idx: usize,
+                          call: TranscriptToolCall,
+                          model: Option<String>,
+                          created_at: Option<String>| {
+        if let Some(last) = messages.last_mut() {
+            if last.role == "assistant" && last.text.is_empty() {
+                last.tool_calls.push(call);
+                return;
+            }
+        }
+        messages.push(TranscriptMessage {
+            id: format!("codex-tc-{idx}"),
+            role: "assistant".into(),
+            text: String::new(),
+            thinking: None,
+            tool_calls: vec![call],
+            model,
+            created_at,
+            queued: false,
+            images: vec![],
+        });
+    };
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let created_at = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .map(String::from);
+        let top_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+
+        match top_type {
+            "session_meta" | "turn_context" => {
+                if let Some(m) = v
+                    .get("payload")
+                    .and_then(|p| p.get("model"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    session_model = Some(m.to_string());
+                }
+            }
+            "response_item" => {
+                let Some(payload) = v.get("payload") else {
+                    continue;
+                };
+                let ptype = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                match ptype {
+                    "message" => {
+                        let role = payload.get("role").and_then(|x| x.as_str()).unwrap_or("");
+                        if role != "user" && role != "assistant" {
+                            continue;
+                        }
+                        let mut text_parts: Vec<String> = Vec::new();
+                        let mut extra_images: Vec<String> = Vec::new();
+                        match payload.get("content") {
+                            Some(Value::String(s)) => {
+                                if !s.trim().is_empty() {
+                                    text_parts.push(s.trim().to_string());
+                                }
+                            }
+                            Some(Value::Array(blocks)) => {
+                                for b in blocks {
+                                    let bt = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    match bt {
+                                        "input_text" | "output_text" | "text" => {
+                                            if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                                let st = t.trim();
+                                                if !st.is_empty()
+                                                    && (role != "user"
+                                                        || !is_internal_codex_user_boilerplate(st))
+                                                {
+                                                    text_parts.push(st.to_string());
+                                                }
+                                            }
+                                        }
+                                        "input_image" | "image" => {
+                                            if let Some(u) = b
+                                                .get("image_url")
+                                                .or_else(|| b.get("url"))
+                                                .and_then(|x| x.as_str())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                extra_images.push(u.to_string());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        let combined = text_parts.join("\n\n");
+                        if role == "user" {
+                            push_user(&mut messages, idx, &combined, extra_images, created_at);
+                        } else {
+                            push_assistant_text(
+                                &mut messages,
+                                idx,
+                                combined,
+                                None,
+                                session_model.clone(),
+                                created_at,
+                            );
+                        }
+                    }
+                    "function_call" | "custom_tool_call" | "local_shell_call" => {
+                        let name = payload
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(if ptype == "local_shell_call" {
+                                "shell"
+                            } else {
+                                "tool"
+                            })
+                            .to_string();
+                        let args: Option<Value> = payload
+                            .get("arguments")
+                            .or_else(|| payload.get("input"))
+                            .or_else(|| payload.get("action"))
+                            .map(|val| match val {
+                                Value::String(s) => {
+                                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "command": s }))
+                                }
+                                other => other.clone(),
+                            });
+                        let summary = summarize_tool_call(&name, args.as_ref());
+                        push_tool_call(
+                            &mut messages,
+                            idx,
+                            TranscriptToolCall {
+                                name,
+                                summary,
+                                args,
+                            },
+                            session_model.clone(),
+                            created_at,
+                        );
+                    }
+                    "reasoning" => {
+                        let mut parts = Vec::new();
+                        if let Some(arr) = payload.get("summary").and_then(|x| x.as_array()) {
+                            for item in arr {
+                                if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                                    let st = t.trim();
+                                    if !st.is_empty() {
+                                        parts.push(st.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if !parts.is_empty() {
+                            push_assistant_text(
+                                &mut messages,
+                                idx,
+                                String::new(),
+                                Some(parts.join("\n")),
+                                session_model.clone(),
+                                created_at,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "event_msg" => {
+                let Some(payload) = v.get("payload") else {
+                    continue;
+                };
+                let ptype = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                match ptype {
+                    "user_message" => {
+                        if let Some(msg_txt) = payload.get("message").and_then(|x| x.as_str()) {
+                            push_user(&mut messages, idx, msg_txt, vec![], created_at);
+                        }
+                    }
+                    "agent_message" => {
+                        if let Some(msg_txt) = payload.get("message").and_then(|x| x.as_str()) {
+                            push_assistant_text(
+                                &mut messages,
+                                idx,
+                                msg_txt.to_string(),
+                                None,
+                                session_model.clone(),
+                                created_at,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "message" | "" => {
+                let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+                if role == "user" || role == "assistant" {
+                    let text = match v.get("content") {
+                        Some(Value::String(s)) => s.trim().to_string(),
+                        Some(Value::Array(blocks)) => blocks
+                            .iter()
+                            .filter_map(|b| b.get("text").and_then(|x| x.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    if role == "user" {
+                        push_user(&mut messages, idx, &text, vec![], created_at);
+                    } else {
+                        push_assistant_text(
+                            &mut messages,
+                            idx,
+                            text,
+                            None,
+                            session_model.clone(),
+                            created_at,
+                        );
+                    }
+                }
+            }
+            "function_call" => {
+                let name = v
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                let args = v.get("arguments").map(|val| match val {
+                    Value::String(s) => {
+                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "command": s }))
+                    }
+                    other => other.clone(),
+                });
+                let summary = summarize_tool_call(&name, args.as_ref());
+                push_tool_call(
+                    &mut messages,
+                    idx,
+                    TranscriptToolCall {
+                        name,
+                        summary,
+                        args,
+                    },
+                    session_model.clone(),
+                    created_at,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(messages)
+}
+
+fn normalize_prompt_text(s: &str) -> String {
+    strip_attached_image_markers(s)
+        .replace("\r\n", "\n")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, Clone)]
+struct PromptEventEntry {
+    seq: i64,
+    text: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Pure reconciliation helper: given the transcript's existing user messages and the daemon's
+/// chronological `agent.prompted` events (since the last interrupt/reset), return the trailing
+/// prompts that have NOT yet been flushed into the runtime's `transcript.jsonl`.
+///
+/// Handles AGY's behavior of combining multiple queued messages into a single newline-joined
+/// `USER_INPUT` block (e.g., `"Test"` + `"What"` -> `"Test\nWhat"`), and strips `[Attached image: ...]`
+/// markers before comparing so image+caption and image-only prompts never duplicate.
+fn compute_unconsumed_queued_prompts(
+    existing_messages: &[TranscriptMessage],
+    prompted: &[PromptEventEntry],
+    is_active: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<TranscriptMessage> {
+    if prompted.is_empty() {
+        return vec![];
+    }
+
+    let user_entries: Vec<(String, bool)> = existing_messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| (normalize_prompt_text(&m.text), !m.images.is_empty()))
+        .filter(|(s, has_img)| !s.is_empty() || *has_img)
+        .collect();
+
+    let mut u_cursor = 0usize;
+    let mut p_idx = 0usize;
+    let mut last_matched_end = 0usize; // exclusive index in `prompted`
+
+    while p_idx < prompted.len() {
+        let raw_p = &prompted[p_idx].text;
+        let has_img_marker = raw_p.contains("[Attached image:");
+        let p_norm = normalize_prompt_text(raw_p);
+
+        if p_norm.is_empty() {
+            if has_img_marker {
+                // Image-only prompt (no caption): match against the next user message carrying images.
+                if let Some((offset, _)) = user_entries[u_cursor..]
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, has_img))| *has_img)
+                {
+                    u_cursor = u_cursor + offset + 1;
+                    p_idx += 1;
+                    last_matched_end = p_idx;
+                    continue;
+                }
+            } else if last_matched_end == p_idx {
+                last_matched_end = p_idx + 1;
+            }
+            p_idx += 1;
+            continue;
+        }
+
+        let mut matched_u: Option<(usize, usize)> = None; // (u_index, consumed_count)
+        for (offset, (u_norm, _)) in user_entries[u_cursor..].iter().enumerate() {
+            let uj = u_cursor + offset;
+            if *u_norm == p_norm {
+                matched_u = Some((uj, 1));
+                break;
+            }
+            // Check AGY combined multi-message USER_INPUT (consecutive prompts joined by '\n')
+            if u_norm.starts_with(&p_norm)
+                && u_norm.as_bytes().get(p_norm.len()) == Some(&b'\n')
+            {
+                let mut combined = p_norm.clone();
+                let mut count = 1usize;
+                while p_idx + count < prompted.len() {
+                    let next_norm = normalize_prompt_text(&prompted[p_idx + count].text);
+                    if next_norm.is_empty() {
+                        count += 1;
+                        continue;
+                    }
+                    let candidate = format!("{combined}\n{next_norm}");
+                    if *u_norm == candidate {
+                        combined = candidate;
+                        count += 1;
+                        break;
+                    } else if u_norm.starts_with(&candidate)
+                        && u_norm.as_bytes().get(candidate.len()) == Some(&b'\n')
+                    {
+                        combined = candidate;
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if *u_norm == combined {
+                    matched_u = Some((uj, count));
+                    break;
+                }
+            }
+        }
+
+        if let Some((uj, consumed)) = matched_u {
+            u_cursor = uj + 1;
+            p_idx += consumed;
+            last_matched_end = p_idx;
+        } else {
+            p_idx += 1;
+        }
+    }
+
+    let mut queued_out = Vec::new();
+    for ev in &prompted[last_matched_end..] {
+        let cleaned = strip_attached_image_markers(&ev.text);
+        let has_img_marker = ev.text.contains("[Attached image:");
+        if cleaned.is_empty() && !has_img_marker {
+            continue;
+        }
+        let age_sec = (now - ev.created_at).num_seconds();
+        // Keep showing while agent is actively working/provisioning, or within a 10s grace window
+        // for newly submitted prompts before the runtime picks them up.
+        if is_active || age_sec <= 10 {
+            queued_out.push(TranscriptMessage {
+                id: format!("pending-ev-{}", ev.seq),
+                role: "user".into(),
+                text: cleaned,
+                thinking: None,
+                tool_calls: vec![],
+                model: None,
+                created_at: Some(ev.created_at.to_rfc3339()),
+                queued: false,
+                images: vec![],
+            });
+        }
+    }
+    queued_out
+}
+
+/// Overlay prompts sent through Auto-Entity that are queued in the live CLI (not yet written to
+/// AGY's `transcript.jsonl` or Claude's `.jsonl`) so Chat immediately displays queued turns.
+fn overlay_unconsumed_prompted_events(
+    state: &AppState,
+    spec: &ae_protocol::AgentSessionSpec,
+    messages: &mut Vec<TranscriptMessage>,
+) {
+    let Ok(events) = state.store.list_events_for_entity(&spec.entity_id, 500) else {
+        return;
+    };
+
+    let mut reset_seq: i64 = 0;
+    for ev in &events {
+        if ev.entity_id.as_deref() != Some(spec.entity_id.as_str()) {
+            continue;
+        }
+        if ev.event_type == "agent.integration_updated"
+            || (ev.event_type == "agent.status_changed"
+                && ev
+                    .payload
+                    .get("interrupted")
+                    .and_then(|v| v.as_bool())
+                    == Some(true))
+        {
+            reset_seq = reset_seq.max(ev.seq);
+        }
+    }
+
+    let mut prompted: Vec<PromptEventEntry> = Vec::new();
+    for ev in events {
+        if ev.seq <= reset_seq || ev.entity_id.as_deref() != Some(spec.entity_id.as_str()) {
+            continue;
+        }
+        if ev.event_type == "agent.prompted" {
+            if let Some(p) = ev.payload.get("prompt").and_then(|x| x.as_str()) {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    prompted.push(PromptEventEntry {
+                        seq: ev.seq,
+                        text: trimmed.to_string(),
+                        created_at: ev.created_at,
+                    });
+                }
+            }
+        }
+    }
+
+    let is_active = matches!(
+        spec.status,
+        ae_protocol::EntityStatus::Working
+            | ae_protocol::EntityStatus::WaitingOnSubagents
+            | ae_protocol::EntityStatus::Provisioning
+    );
+    let mut queued =
+        compute_unconsumed_queued_prompts(messages, &prompted, is_active, chrono::Utc::now());
+    // Attach parsed image URLs for any genuinely still-pending image prompts.
+    for msg in &mut queued {
+        if let Some(seq_str) = msg.id.strip_prefix("pending-ev-") {
+            if let Ok(seq) = seq_str.parse::<i64>() {
+                if let Some(raw) = prompted.iter().find(|p| p.seq == seq) {
+                    let imgs = extract_attached_image_urls(&raw.text, &spec.entity_id);
+                    if !imgs.is_empty() {
+                        msg.images = imgs;
+                    }
+                }
+            }
+        }
+    }
+    messages.extend(queued);
+}
+
+fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessage> {
+    let Ok(events) = state.store.list_events_for_entity(agent_id, 500) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for ev in events {
+        if ev.entity_id.as_deref() != Some(agent_id) {
+            continue;
+        }
+        match ev.event_type.as_str() {
+            "agent.prompted" => {
+                if let Some(p) = ev.payload.get("prompt").and_then(|x| x.as_str()) {
+                    let images = extract_attached_image_urls(p, agent_id);
+                    let text = strip_attached_image_markers(p);
+                    if !text.is_empty() || !images.is_empty() {
+                        out.push(TranscriptMessage {
+                            id: format!("ev-{}", ev.seq),
+                            role: "user".into(),
+                            text,
+                            thinking: None,
+                            tool_calls: vec![],
+                            model: None,
+                            created_at: Some(ev.created_at.to_rfc3339()),
+                            queued: false,
+                            images,
+                        });
+                    }
+                }
+            }
+            "agent.output" => {
+                if let Some(t) = ev.payload.get("output").and_then(|x| x.as_str()) {
+                    let ok = ev.payload.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                    out.push(TranscriptMessage {
+                        id: format!("ev-{}", ev.seq),
+                        role: if ok { "assistant" } else { "error" }.into(),
+                        text: t.to_string(),
+                        thinking: None,
+                        tool_calls: vec![],
+                        model: None,
+                        created_at: Some(ev.created_at.to_rfc3339()),
+                        queued: false,
+                        images: vec![],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_clean_agy_user_request_without_metadata() {
+        let raw = "<USER_REQUEST>\ndo a 10 second timer\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-29\n</ADDITIONAL_METADATA>";
+        assert_eq!(extract_agy_user_request(raw), "do a 10 second timer");
+    }
+
+    #[test]
+    fn overlays_queued_agy_prompts_and_clears_when_dequeued_as_combined_batch() {
+        let now = chrono::Utc::now();
+        let prompted = vec![
+            PromptEventEntry { seq: 1, text: "How are things".into(), created_at: now },
+            PromptEventEntry { seq: 2, text: "Test".into(), created_at: now },
+            PromptEventEntry { seq: 3, text: "What".into(), created_at: now },
+        ];
+
+        // While AGY is still working on turn 1, "Test" and "What" aren't in transcript.jsonl yet.
+        let mid_turn = vec![TranscriptMessage {
+            id: "agy-0".into(),
+            role: "user".into(),
+            text: "How are things".into(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: None,
+            queued: false,
+            images: vec![],
+        }];
+        let queued = compute_unconsumed_queued_prompts(&mid_turn, &prompted, true, now);
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].text, "Test");
+        assert!(!queued[0].queued);
+        assert_eq!(queued[1].text, "What");
+        assert!(!queued[1].queued);
+
+        // Once AGY dequeues both into a single newline-joined USER_INPUT, zero duplicates remain.
+        let after_dequeue = vec![
+            mid_turn[0].clone(),
+            TranscriptMessage {
+                id: "agy-2".into(),
+                role: "user".into(),
+                text: "Test\nWhat".into(),
+                thinking: None,
+                tool_calls: vec![],
+                model: None,
+                created_at: None,
+                queued: false,
+                images: vec![],
+            },
+        ];
+        let queued_after = compute_unconsumed_queued_prompts(&after_dequeue, &prompted, true, now);
+        assert!(queued_after.is_empty());
+    }
+
+    #[test]
+    fn parses_claude_live_queue_and_absorbed_queued_attachments() {
+        let jsonl = r#"
+{"type":"user","timestamp":"2026-11-29T10:43:50Z","message":{"role":"user","content":"first"}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-29T10:43:51Z","content":"second"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-29T10:43:52Z","content":"third"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-11-29T10:43:53Z","content":"second"}
+{"type":"attachment","timestamp":"2026-11-29T10:43:53Z","attachment":{"type":"queued_command","prompt":"second","timestamp":"2026-11-29T10:43:51Z"}}
+"#;
+        let msgs = parse_claude_transcript_str(jsonl).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].text, "first");
+        assert!(!msgs[0].queued);
+        assert_eq!(msgs[1].text, "second");
+        assert!(!msgs[1].queued);
+        assert_eq!(msgs[2].text, "third");
+        assert!(msgs[2].queued);
+    }
+
+    #[test]
+    fn filters_internal_task_notification_and_system_reminder_xml_envelopes() {
+        let jsonl = r#"
+{"type":"user","timestamp":"2026-11-30T17:45:00Z","message":{"role":"user","content":"Check tools"}}
+{"type":"assistant","timestamp":"2026-11-30T17:45:05Z","message":{"role":"assistant","model":"claude-opus-5","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo hi"}}]}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-30T17:45:06Z","content":"<task-notification>\n<task-id>abc</task-id>\n<summary>tick 1</summary>\n</task-notification>"}
+{"type":"attachment","timestamp":"2026-11-30T17:45:07Z","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>abc</task-id>\n<summary>tick 1</summary>\n</task-notification>","timestamp":"2026-11-30T17:45:06Z"}}
+{"type":"user","timestamp":"2026-11-30T17:45:08Z","message":{"role":"user","content":"<system-reminder>internal note</system-reminder>"}}
+{"type":"assistant","timestamp":"2026-11-30T17:45:10Z","message":{"role":"assistant","model":"claude-opus-5","content":[{"type":"text","text":"All checks passed."}]}}
+"#;
+        let msgs = parse_claude_transcript_str(jsonl).unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "expected real user + 1 unified assistant message (with tool call & reply), got: {msgs:#?}"
+        );
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "Check tools");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].text, "All checks passed.");
+    }
+
+    #[test]
+    fn agy_pinned_conv_id_never_falls_back_to_other_session_transcript() {
+        let dir = std::env::temp_dir().join(format!("ae-tr-agy-pin-{}", uuid::Uuid::new_v4()));
+        let other_log = dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("other-session-uuid")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(other_log.parent().unwrap()).unwrap();
+        std::fs::write(&other_log, "{\"type\":\"USER_INPUT\",\"content\":\"secret\"}\n").unwrap();
+
+        // Pinned conversation ID that hasn't written a transcript yet MUST return None
+        // rather than falling back to `other-session-uuid`!
+        let found = find_agy_transcript(&dir, Some("my-pinned-uuid"), &HashSet::new(), None);
+        assert!(
+            found.is_none(),
+            "pinned AGY conv_id must never steal another session's transcript, got: {found:?}"
+        );
+
+        // Once the pinned transcript exists, it resolves to that exact UUID.
+        let pinned_log = dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("my-pinned-uuid")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(pinned_log.parent().unwrap()).unwrap();
+        std::fs::write(&pinned_log, "{\"type\":\"USER_INPUT\",\"content\":\"hello\"}\n").unwrap();
+
+        let found_pinned =
+            find_agy_transcript(&dir, Some("my-pinned-uuid"), &HashSet::new(), None);
+        assert_eq!(
+            found_pinned.as_ref().map(|(cid, _)| cid.as_str()),
+            Some("my-pinned-uuid")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_image_markers_dedups_urls_and_prevents_duplicate_pending_bubbles() {
+        assert_eq!(
+            strip_attached_image_markers("[Attached image: /tmp/uploads/a.png]\nLook at this UI"),
+            "Look at this UI"
+        );
+        assert_eq!(
+            strip_attached_image_markers("[Attached image: /tmp/uploads/a.png]"),
+            ""
+        );
+
+        // Deduplicate AGY uploaded image URLs when the same path appears twice in metadata
+        let raw_meta = "<USER_REQUEST>\ncheck\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n- /home/x/.user_uploaded/img1.png\n- /home/x/.user_uploaded/img1.png\n- /home/x/.user_uploaded/img2.png\n</ADDITIONAL_METADATA>";
+        let urls = extract_agy_uploaded_images(raw_meta, "agent-1");
+        assert_eq!(urls.len(), 2);
+
+        // Matching an image+caption `agent.prompted` event against a parsed JSONL user message
+        // (which has stripped caption + uploaded image URL) must NOT emit a duplicate pending bubble.
+        let now = chrono::Utc::now();
+        let prompted = vec![
+            PromptEventEntry {
+                seq: 10,
+                text: "[Attached image: /tmp/uploads/screen.png]\nFix this layout".into(),
+                created_at: now,
+            },
+            PromptEventEntry {
+                seq: 11,
+                text: "[Attached image: /tmp/uploads/only.png]".into(),
+                created_at: now,
+            },
+        ];
+        let parsed_from_jsonl = vec![
+            TranscriptMessage {
+                id: "agy-0".into(),
+                role: "user".into(),
+                text: "Fix this layout".into(),
+                thinking: None,
+                tool_calls: vec![],
+                model: None,
+                created_at: None,
+                queued: false,
+                images: vec!["/api/v1/agents/a1/media?path=%2Ftmp%2Fuploads%2Fscreen.png".into()],
+            },
+            TranscriptMessage {
+                id: "agy-1".into(),
+                role: "user".into(),
+                text: String::new(),
+                thinking: None,
+                tool_calls: vec![],
+                model: None,
+                created_at: None,
+                queued: false,
+                images: vec!["/api/v1/agents/a1/media?path=%2Ftmp%2Fuploads%2Fonly.png".into()],
+            },
+        ];
+        let pending = compute_unconsumed_queued_prompts(&parsed_from_jsonl, &prompted, true, now);
+        assert!(
+            pending.is_empty(),
+            "expected zero duplicate pending bubbles for consumed image prompts, got: {pending:#?}"
+        );
+    }
+
+    #[test]
+    fn parses_codex_jsonl_messages_and_tool_calls() {
+        let jsonl = r#"
+{"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"codex-uuid-1","model":"gpt-5-codex"}}
+{"timestamp":"2026-12-01T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>ignored</environment_context>"},{"type":"input_text","text":"Run cargo test"}]}}
+{"timestamp":"2026-12-01T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":\"cargo test\"}"}}
+{"timestamp":"2026-12-01T10:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All tests passed."}]}}
+"#;
+        let msgs = parse_codex_transcript_str(jsonl, "codex-1").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "Run cargo test");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].tool_calls[0].name, "shell");
+        assert_eq!(msgs[1].text, "All tests passed.");
+    }
+
+    #[test]
+    fn detects_claude_jsonl_turn_state_awaiting_tool_result() {
+        let awaiting = r#"
+{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Agent","input":{"prompt":"work"}}]}}
+"#;
+        let st1 = parse_claude_jsonl_turn_state_str(awaiting, 120);
+        assert!(st1.awaiting_tool_result);
+        assert_eq!(st1.last_stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(st1.mtime_age_ms, 120);
+
+        let done = r#"
+{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Agent","input":{"prompt":"work"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"done"}]}}
+{"type":"assistant","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"Finished!"}]}}
+"#;
+        let st2 = parse_claude_jsonl_turn_state_str(done, 500);
+        assert!(!st2.awaiting_tool_result);
+        assert_eq!(st2.last_stop_reason.as_deref(), Some("end_turn"));
+
+        let mid_stream = r#"
+{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}}
+{"type":"assistant","message":{"id":"m2","stop_reason":null,"content":[{"type":"text","text":"Let me check one more thing:"}]}}
+"#;
+        let st3 = parse_claude_jsonl_turn_state_str(mid_stream, 200);
+        assert!(st3.awaiting_tool_result);
+        assert_eq!(st3.last_stop_reason, None);
+
+        let after_tool_result = r#"
+{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}}
+{"type":"attachment"}
+"#;
+        let st4 = parse_claude_jsonl_turn_state_str(after_tool_result, 300);
+        assert!(st4.awaiting_tool_result);
+    }
+
+    #[test]
+    fn detects_agy_jsonl_turn_state_across_tools_and_completion() {
+        let running_tool = r#"
+{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"check tests"}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}
+"#;
+        let st1 = parse_agy_jsonl_turn_state_str(running_tool, 100);
+        assert!(st1.awaiting_tool_result);
+        assert_eq!(st1.last_stop_reason.as_deref(), Some("tool_use"));
+
+        let after_tool_output = r#"
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}]}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"ok"}
+"#;
+        let st2 = parse_agy_jsonl_turn_state_str(after_tool_output, 150);
+        assert!(st2.awaiting_tool_result);
+
+        let done_after_daemon = r#"
+{"step_index":4,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"daemon started"}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"All tests passed!"}
+"#;
+        let st3 = parse_agy_jsonl_turn_state_str(done_after_daemon, 400);
+        assert!(!st3.awaiting_tool_result);
+        assert_eq!(st3.last_stop_reason.as_deref(), Some("end_turn"));
+    }
+}
