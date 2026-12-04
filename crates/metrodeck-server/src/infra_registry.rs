@@ -11,7 +11,8 @@ use metrodeck_protocol::{
     InfraEndpointCandidate, InfraEndpointKind, InfraKind, InfraOidcSettings, InfraSetupState,
     InfraTelemetryIngest, InstallInfraProviderRequest, InstallInfraSshRequest,
     LocalHostInfraConfig, ManagedInfraMode, ManagedInfraSpec, SessionAllocationMode,
-    SetupTailscaleRequest, SetupTailscaleResponse, SyncIdentityProvider,
+    SetupNetbirdRequest, SetupNetbirdResponse, SetupTailscaleRequest, SetupTailscaleResponse,
+    SyncIdentityProvider,
 };
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -195,6 +196,134 @@ pub struct TailscaleSummary {
     pub ip: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct NetbirdSummary {
+    pub installed: bool,
+    pub active: bool,
+    pub fqdn: Option<String>,
+    pub ip: Option<String>,
+    pub management_url: Option<String>,
+}
+
+pub fn parse_netbird_status_output(raw: &str) -> NetbirdSummary {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return NetbirdSummary {
+            installed: true,
+            ..Default::default()
+        };
+    }
+
+    // 1. Structured JSON from `netbird status --json`
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let ip = val
+                .get("netbirdIp")
+                .or_else(|| val.get("ip"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.split('/').next().unwrap_or(s).trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("n/a"));
+            let fqdn = val
+                .get("fqdn")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_end_matches('.').to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("n/a"));
+            let management_url = val
+                .pointer("/management/url")
+                .or_else(|| val.pointer("/managementState/url"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mgmt_connected = val
+                .pointer("/management/connected")
+                .or_else(|| val.pointer("/managementState/connected"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return NetbirdSummary {
+                installed: true,
+                active: mgmt_connected || ip.is_some(),
+                fqdn,
+                ip,
+                management_url,
+            };
+        }
+    }
+
+    // 2. Plain text fallback from `netbird status`
+    let mut ip: Option<String> = None;
+    let mut fqdn: Option<String> = None;
+    let mut management_url: Option<String> = None;
+    let mut connected = false;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("NetBird IP:") {
+            let clean = rest.trim().split('/').next().unwrap_or("").trim();
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case("n/a") {
+                ip = Some(clean.to_string());
+            }
+        } else if let Some(rest) = l.strip_prefix("FQDN:") {
+            let clean = rest.trim().trim_end_matches('.');
+            if !clean.is_empty() && !clean.eq_ignore_ascii_case("n/a") {
+                fqdn = Some(clean.to_string());
+            }
+        } else if let Some(rest) = l.strip_prefix("Management:") {
+            let r = rest.trim();
+            if r.to_ascii_lowercase().contains("connected")
+                && !r.to_ascii_lowercase().contains("disconnected")
+            {
+                connected = true;
+            }
+            if let Some(idx) = r.find("https://").or_else(|| r.find("http://")) {
+                let url = r[idx..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches([')', ',', ';']);
+                if !url.is_empty() {
+                    management_url = Some(url.to_string());
+                }
+            }
+        }
+    }
+    NetbirdSummary {
+        installed: true,
+        active: connected || ip.is_some(),
+        fqdn,
+        ip,
+        management_url,
+    }
+}
+
+pub fn detect_netbird_summary() -> NetbirdSummary {
+    let run_netbird = |args: &[&str]| {
+        std::process::Command::new("netbird")
+            .args(args)
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("/mnt/c/Program Files/NetBird/netbird.exe")
+                    .args(args)
+                    .output()
+            })
+    };
+
+    let Ok(out) = run_netbird(&["status", "--json"]).or_else(|_| run_netbird(&["status"])) else {
+        return NetbirdSummary::default();
+    };
+    if !out.status.success() {
+        // Retry plain `netbird status` for older CLI versions that don't support `--json`.
+        if let Ok(plain) = run_netbird(&["status"]) {
+            if plain.status.success() {
+                return parse_netbird_status_output(&String::from_utf8_lossy(&plain.stdout));
+            }
+        }
+        return NetbirdSummary {
+            installed: true,
+            ..Default::default()
+        };
+    }
+    parse_netbird_status_output(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub fn detect_tailscale_summary() -> TailscaleSummary {
     let out = std::process::Command::new("tailscale")
         .args(["status", "--json"])
@@ -280,6 +409,7 @@ pub fn detect_local_endpoints(
 
     // 2. Tailscale MagicDNS & 100.x IP (priority 20-22, zero open ports!)
     let ts = detect_tailscale_summary();
+    let nb = detect_netbird_summary();
     if let Some(dns) = ts.dns_name {
         let url = format!("http://{dns}:{port}");
         if seen.insert(url.clone()) {
@@ -295,6 +425,32 @@ pub fn detect_local_endpoints(
         if seen.insert(url.clone()) {
             out.push(InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
+                url,
+                priority: 22,
+            });
+        }
+    }
+
+    // 2b. NetBird WireGuard mesh FQDN & 100.x IP (priority 20-22, zero open ports!)
+    if let Some(fqdn) = nb.fqdn {
+        let url = format!("http://{fqdn}:{port}");
+        if seen.insert(url.clone()) {
+            out.push(InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url,
+                priority: 20,
+            });
+        }
+    }
+    if let Some(ip) = nb.ip {
+        let url = format!("http://{ip}:{port}");
+        // If hostname -I already classified this NetBird IP as Tailscale (100.x), re-tag it as Netbird.
+        if let Some(existing) = out.iter_mut().find(|e| e.url == url) {
+            existing.kind = InfraEndpointKind::Netbird;
+            existing.priority = 22;
+        } else if seen.insert(url.clone()) {
+            out.push(InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
                 url,
                 priority: 22,
             });
@@ -489,6 +645,7 @@ pub async fn api_get_local_infra(
     let urls: Vec<String> = endpoints.iter().map(|e| e.url.clone()).collect();
     cfg.endpoints = endpoints.clone();
     let ts = detect_tailscale_summary();
+    let nb = detect_netbird_summary();
     let port = cfg.bind_addr.rsplit(':').next().unwrap_or("8420");
     let telemetry = collect_local_compute_telemetry();
     Json(json!({
@@ -497,6 +654,7 @@ pub async fn api_get_local_infra(
         "detected_urls": urls,
         "endpoints": endpoints,
         "tailscale": ts,
+        "netbird": nb,
         "firewall_help": firewall_port_commands(port),
         "account_oidc_available": resolve_account_oidc_settings(&state).is_some(),
         "telemetry": telemetry,
@@ -574,9 +732,19 @@ pub async fn api_update_local_infra(
         .public_url
         .clone()
         .or_else(|| {
+            if cfg.connectivity == InfraConnectivityMode::Netbird {
+                endpoints
+                    .iter()
+                    .find(|e| e.kind == InfraEndpointKind::Netbird)
+                    .map(|e| e.url.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
             endpoints
                 .iter()
-                .find(|e| e.kind == InfraEndpointKind::Tailscale)
+                .find(|e| e.kind == InfraEndpointKind::Tailscale || e.kind == InfraEndpointKind::Netbird)
                 .map(|e| e.url.clone())
         })
         .or_else(|| {
@@ -633,6 +801,7 @@ pub async fn api_update_local_infra(
         "detected_urls": urls,
         "endpoints": endpoints,
         "tailscale": detect_tailscale_summary(),
+        "netbird": detect_netbird_summary(),
         "firewall_help": firewall_port_commands(port),
         "account_oidc_available": resolve_account_oidc_settings(&state).is_some(),
         "pairing_url": primary_url,
@@ -1028,7 +1197,12 @@ pub async fn api_connect_infra(
         req.endpoints.clone()
     };
     if !endpoints.iter().any(|e| e.url.trim_end_matches('/') == endpoint) {
-        let kind = if endpoint.contains(".ts.net") || endpoint.contains("://100.") {
+        let kind = if endpoint.contains(".netbird.")
+            || (req.connectivity == Some(InfraConnectivityMode::Netbird)
+                && endpoint.contains("://100."))
+        {
+            InfraEndpointKind::Netbird
+        } else if endpoint.contains(".ts.net") || endpoint.contains("://100.") {
             InfraEndpointKind::Tailscale
         } else if endpoint.contains("127.0.0.1") || endpoint.contains("localhost") {
             InfraEndpointKind::Localhost
@@ -1849,6 +2023,9 @@ async fn run_install_infra_ssh(
     let use_tailscale = req.enable_tailscale
         || req.connectivity == InfraConnectivityMode::Tailscale
         || has_method("tailscale");
+    let use_netbird = req.enable_netbird
+        || req.connectivity == InfraConnectivityMode::Netbird
+        || has_method("netbird");
     let use_lan = req.connectivity == InfraConnectivityMode::LanOnly
         || has_method("lan")
         || req.connectivity_methods.is_empty();
@@ -1861,8 +2038,12 @@ async fn run_install_infra_ssh(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            if use_tailscale {
+            if use_netbird && !use_tailscale {
+                "netbird".into()
+            } else if use_tailscale {
                 "tailscale".into()
+            } else if use_netbird {
+                "netbird".into()
             } else if open_port {
                 "public_port".into()
             } else {
@@ -1895,6 +2076,7 @@ async fn run_install_infra_ssh(
     initial_metadata.insert("ssh_port".into(), req.ssh_port.to_string());
     initial_metadata.insert("ups_enabled".into(), req.enable_ups.to_string());
     initial_metadata.insert("tailscale".into(), use_tailscale.to_string());
+    initial_metadata.insert("netbird".into(), use_netbird.to_string());
     initial_metadata.insert("lan".into(), use_lan.to_string());
     initial_metadata.insert("open_firewall_port".into(), open_port.to_string());
     initial_metadata.insert("preferred_connectivity".into(), preferred_conn.clone());
@@ -2347,6 +2529,39 @@ async fn run_install_infra_ssh(
         ts_setup_result = Some(ts_res);
     }
 
+    let mut nb_setup_result: Option<SetupNetbirdResponse> = None;
+    if ssh_ok && use_netbird && req.netbird_auto_install {
+        let nb_req = SetupNetbirdRequest {
+            setup_key: req.netbird_setup_key.clone(),
+            management_url: req.netbird_management_url.clone(),
+            sudo_password: req
+                .sudo_password
+                .clone()
+                .or_else(|| {
+                    if ssh_auth.password_mode {
+                        ssh_auth.askpass_secret.clone()
+                    } else {
+                        None
+                    }
+                }),
+            ssh_password: None,
+            install_windows_client: false,
+        };
+        let nb_res = run_remote_netbird_setup(&ssh_auth, &target, req.ssh_port, &nb_req).await;
+        if let Some(ref fqdn) = nb_res.fqdn {
+            steps.push(format!("NetBird active: {fqdn} ({})", nb_res.ip.as_deref().unwrap_or("")));
+        } else if let Some(ref ip) = nb_res.ip {
+            steps.push(format!("NetBird active: {ip}"));
+        } else if let Some(ref url) = nb_res.auth_url {
+            steps.push(format!("NetBird installed — authorize at: {url}"));
+        } else if nb_res.needs_sudo_password {
+            steps.push("NetBird install requires a sudo password — use 1-Click NetBird Setup in the Station drawer.".into());
+        } else if !nb_res.output.trim().is_empty() {
+            steps.push(format!("NetBird setup: {}", nb_res.output.lines().last().unwrap_or("")));
+        }
+        nb_setup_result = Some(nb_res);
+    }
+
     let linked_secret_id_for_meta = ssh_auth.linked_secret_id.clone();
     drop(ssh_auth);
 
@@ -2369,8 +2584,9 @@ async fn run_install_infra_ssh(
     };
 
     let conn_flags = format!(
-        "{}{}",
+        "{}{}{}",
         if use_tailscale { " --tailscale" } else { "" },
+        if use_netbird { " --netbird" } else { "" },
         if open_port { " --open-port" } else { "" },
     );
     let manual_install_cmd = format!(
@@ -2410,6 +2626,7 @@ async fn run_install_infra_ssh(
     for ep in &mut endpoints {
         match ep.kind {
             InfraEndpointKind::Tailscale if preferred_conn == "tailscale" => ep.priority = 5,
+            InfraEndpointKind::Netbird if preferred_conn == "netbird" => ep.priority = 5,
             InfraEndpointKind::Lan if preferred_conn == "lan" => ep.priority = 5,
             InfraEndpointKind::Public if preferred_conn == "public_port" => ep.priority = 5,
             _ => {}
@@ -2430,6 +2647,20 @@ async fn run_install_infra_ssh(
             });
         }
     }
+    if let Some(nb_u) = req
+        .netbird_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !endpoints.iter().any(|e| e.url == nb_u) {
+            endpoints.push(InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url: nb_u.to_string(),
+                priority: priority_for("netbird", 10),
+            });
+        }
+    }
     if use_lan {
         let lan_u = req
             .lan_endpoint
@@ -2440,7 +2671,11 @@ async fn run_install_infra_ssh(
             .unwrap_or_else(|| endpoint.clone());
         if !endpoints.iter().any(|e| e.url == lan_u) {
             endpoints.push(InfraEndpointCandidate {
-                kind: if lan_u.contains(".ts.net") || lan_u.contains("://100.") {
+                kind: if lan_u.contains(".netbird.")
+                    || (use_netbird && !use_tailscale && lan_u.contains("://100."))
+                {
+                    InfraEndpointKind::Netbird
+                } else if lan_u.contains(".ts.net") || lan_u.contains("://100.") {
                     InfraEndpointKind::Tailscale
                 } else {
                     InfraEndpointKind::Lan
@@ -2451,13 +2686,26 @@ async fn run_install_infra_ssh(
         }
     } else if !endpoints.iter().any(|e| e.url == endpoint) {
         endpoints.push(InfraEndpointCandidate {
-            kind: if use_tailscale && (endpoint.contains(".ts.net") || endpoint.contains("://100.")) {
+            kind: if use_netbird
+                && (endpoint.contains(".netbird.") || (!use_tailscale && endpoint.contains("://100.")))
+            {
+                InfraEndpointKind::Netbird
+            } else if use_tailscale && (endpoint.contains(".ts.net") || endpoint.contains("://100.")) {
                 InfraEndpointKind::Tailscale
             } else {
                 InfraEndpointKind::Lan
             },
             url: endpoint.clone(),
-            priority: priority_for(if use_tailscale { "tailscale" } else { "lan" }, 10),
+            priority: priority_for(
+                if use_netbird && !use_tailscale {
+                    "netbird"
+                } else if use_tailscale {
+                    "tailscale"
+                } else {
+                    "lan"
+                },
+                10,
+            ),
         });
     }
     if let Some(pub_u) = req.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2474,6 +2722,11 @@ async fn run_install_infra_ssh(
         .as_ref()
         .and_then(|r| r.advertised_subnet.clone());
     let ts_needs_sudo = ts_setup_result
+        .as_ref()
+        .map(|r| r.needs_sudo_password)
+        .unwrap_or(false);
+    let nb_auth_url = nb_setup_result.as_ref().and_then(|r| r.auth_url.clone());
+    let nb_needs_sudo = nb_setup_result
         .as_ref()
         .map(|r| r.needs_sudo_password)
         .unwrap_or(false);
@@ -2496,6 +2749,28 @@ async fn run_install_infra_ssh(
                     kind: InfraEndpointKind::Tailscale,
                     url,
                     priority: priority_for("tailscale", 22),
+                });
+            }
+        }
+    }
+    if let Some(ref nb_res) = nb_setup_result {
+        if let Some(ref fqdn) = nb_res.fqdn {
+            let url = format!("http://{fqdn}:{}", req.infra_port);
+            if !endpoints.iter().any(|e| e.url == url) {
+                endpoints.push(InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Netbird,
+                    url,
+                    priority: priority_for("netbird", 20),
+                });
+            }
+        }
+        if let Some(ref ip) = nb_res.ip {
+            let url = format!("http://{ip}:{}", req.infra_port);
+            if !endpoints.iter().any(|e| e.url == url) {
+                endpoints.push(InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Netbird,
+                    url,
+                    priority: priority_for("netbird", 22),
                 });
             }
         }
@@ -2586,6 +2861,8 @@ async fn run_install_infra_ssh(
         "tailscale_auth_url": ts_auth_url,
         "tailscale_advertised_subnet": ts_advertised_subnet,
         "tailscale_needs_sudo_password": ts_needs_sudo,
+        "netbird_auth_url": nb_auth_url,
+        "netbird_needs_sudo_password": nb_needs_sudo,
         "seq": seq,
     })))
 }
@@ -2754,6 +3031,12 @@ pub struct RetryInfraInstallRequest {
     pub tailscale_auth_key: Option<String>,
     #[serde(default)]
     pub tailscale_auto_install: Option<bool>,
+    #[serde(default)]
+    pub netbird_setup_key: Option<String>,
+    #[serde(default)]
+    pub netbird_management_url: Option<String>,
+    #[serde(default)]
+    pub netbird_auto_install: Option<bool>,
 }
 
 /// `POST /api/v1/infras/{id}/retry-install` — Retry SSH installation in place for a saved Managed Station.
@@ -2831,6 +3114,12 @@ pub async fn api_retry_infra_install(
             .get("tailscale")
             .map(|s| s == "true")
             .unwrap_or(false);
+    let enable_netbird = spec.connectivity == InfraConnectivityMode::Netbird
+        || spec
+            .metadata
+            .get("netbird")
+            .map(|s| s == "true")
+            .unwrap_or(false);
     let open_firewall_port = spec.connectivity == InfraConnectivityMode::PublicPort
         || spec
             .metadata
@@ -2877,6 +3166,11 @@ pub async fn api_retry_infra_install(
             .iter()
             .find(|e| e.kind == InfraEndpointKind::Tailscale)
             .map(|e| e.url.clone()),
+        netbird_endpoint: spec
+            .endpoints
+            .iter()
+            .find(|e| e.kind == InfraEndpointKind::Netbird)
+            .map(|e| e.url.clone()),
         lan_endpoint: spec
             .endpoints
             .iter()
@@ -2886,6 +3180,10 @@ pub async fn api_retry_infra_install(
         tailscale_auto_install: opts.tailscale_auto_install.unwrap_or(false),
         tailscale_advertise_subnet: false,
         tailscale_auth_key: opts.tailscale_auth_key,
+        enable_netbird,
+        netbird_auto_install: opts.netbird_auto_install.unwrap_or(false),
+        netbird_setup_key: opts.netbird_setup_key,
+        netbird_management_url: opts.netbird_management_url,
         sudo_password: opts.sudo_password,
         open_firewall_port,
         public_url: spec
@@ -3222,6 +3520,7 @@ pub async fn api_install_infra_provider(
     };
     let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref());
     let use_tailscale = req.enable_tailscale || req.connectivity == InfraConnectivityMode::Tailscale;
+    let use_netbird = req.enable_netbird || req.connectivity == InfraConnectivityMode::Netbird;
     let open_port = req.open_firewall_port || req.connectivity == InfraConnectivityMode::PublicPort;
     let pub_cli_arg = req
         .public_url
@@ -3231,8 +3530,9 @@ pub async fn api_install_infra_provider(
         .map(|u| format!(" --public-url '{u}'"))
         .unwrap_or_default();
     let conn_flags = format!(
-        "{}{}",
+        "{}{}{}",
         if use_tailscale { " --tailscale" } else { "" },
+        if use_netbird { " --netbird" } else { "" },
         if open_port { " --open-port" } else { "" },
     );
     let ts_install_line = if use_tailscale {
@@ -3240,9 +3540,35 @@ pub async fn api_install_infra_provider(
     } else {
         ""
     };
+    let nb_install_line = if use_netbird {
+        let mut up_cmd = String::from("netbird up");
+        if let Some(murl) = req
+            .netbird_management_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = murl.replace('\'', "");
+            up_cmd.push_str(&format!(" --management-url '{clean}'"));
+        }
+        if let Some(skey) = req
+            .netbird_setup_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = skey.replace('\'', "");
+            up_cmd.push_str(&format!(" --setup-key '{clean}'"));
+        }
+        format!(
+            "  - curl -fsSL https://pkgs.netbird.io/install.sh | sh\n  - {up_cmd}\n"
+        )
+    } else {
+        String::new()
+    };
 
     let cloud_init = format!(
-        "#cloud-config\nruncmd:\n{ts_install_line}  - curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --mode {mode_str} --auth {auth_str}{}{}{}{}\n",
+        "#cloud-config\nruncmd:\n{ts_install_line}{nb_install_line}  - curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --mode {mode_str} --auth {auth_str}{}{}{}{}\n",
         pairing_token
             .as_deref()
             .map(|t| format!(" --pairing-token {t}"))
@@ -3260,8 +3586,12 @@ pub async fn api_install_infra_provider(
         .unwrap_or_else(|| format!("https://{}.pending.auto-entity.local:8430", sanitize_id(&id)));
 
     let mut endpoints = vec![InfraEndpointCandidate {
-        kind: if use_tailscale {
+        kind: if use_netbird && !use_tailscale {
+            InfraEndpointKind::Netbird
+        } else if use_tailscale {
             InfraEndpointKind::Tailscale
+        } else if use_netbird {
+            InfraEndpointKind::Netbird
         } else if open_port {
             InfraEndpointKind::Public
         } else {
@@ -3284,6 +3614,7 @@ pub async fn api_install_infra_provider(
     let mut metadata = std::collections::BTreeMap::new();
     metadata.insert("provider".into(), provider.clone());
     metadata.insert("tailscale".into(), use_tailscale.to_string());
+    metadata.insert("netbird".into(), use_netbird.to_string());
     metadata.insert("open_firewall_port".into(), open_port.to_string());
     if let Some(ref r) = req.region {
         metadata.insert("region".into(), r.clone());
@@ -4272,6 +4603,674 @@ pub async fn api_setup_infra_tailscale(
     Ok(Json(res))
 }
 
+// -----------------------------------------------------------------------------
+// 1-Click NetBird Setup (Local PC & Remote SSH Infras)
+// -----------------------------------------------------------------------------
+
+const NETBIRD_ADMIN_CONSOLE_URL: &str = "https://app.netbird.io/peers";
+
+fn build_linux_netbird_setup_script(management_url: Option<&str>) -> String {
+    let mgmt_clean = management_url
+        .unwrap_or("")
+        .trim()
+        .replace('\'', "")
+        .replace('\n', "");
+    format!(
+        r#"set -u
+IFS= read -r _AE_SUDO_PW || _AE_SUDO_PW=""
+IFS= read -r _AE_NB_SETUP_KEY || _AE_NB_SETUP_KEY=""
+export DEBIAN_FRONTEND=noninteractive
+
+run_sudo() {{
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif sudo -n true 2>/dev/null; then
+    sudo -n "$@"
+  elif [ -n "$_AE_SUDO_PW" ]; then
+    printf '%s\n' "$_AE_SUDO_PW" | sudo -S -p '' "$@"
+  else
+    echo "AE_NEEDS_SUDO_PASSWORD=1"
+    exit 42
+  fi
+}}
+
+if [ "$(id -u)" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+  if [ -z "$_AE_SUDO_PW" ]; then
+    echo "AE_NEEDS_SUDO_PASSWORD=1"
+    exit 42
+  fi
+  if ! printf '%s\n' "$_AE_SUDO_PW" | sudo -S -p '' -v 2>/dev/null; then
+    echo "AE_SUDO_BAD_PASSWORD=1"
+    echo "Incorrect sudo password."
+    exit 43
+  fi
+fi
+
+if ! command -v netbird >/dev/null 2>&1; then
+  echo "Installing NetBird via official installer..."
+  run_sudo sh -c 'curl -fsSL https://pkgs.netbird.io/install.sh | sh'
+fi
+
+if command -v netbird >/dev/null 2>&1; then
+  echo "AE_NB_INSTALLED=1"
+else
+  echo "AE_NB_INSTALLED=0"
+  echo "NetBird installation failed."
+  exit 1
+fi
+
+run_sudo netbird service install >/dev/null 2>&1 || true
+run_sudo netbird service start >/dev/null 2>&1 || run_sudo systemctl enable --now netbird >/dev/null 2>&1 || true
+
+_AE_NB_MGMT="{mgmt_clean}"
+set -- netbird up
+if [ -n "$_AE_NB_MGMT" ]; then
+  set -- "$@" "--management-url" "$_AE_NB_MGMT"
+  echo "AE_NB_MGMT_URL=$_AE_NB_MGMT"
+fi
+if [ -n "$_AE_NB_SETUP_KEY" ]; then
+  set -- "$@" "--setup-key" "$_AE_NB_SETUP_KEY"
+  _NB_TIMEOUT="30s"
+else
+  _NB_TIMEOUT="12s"
+fi
+
+echo "Running netbird up..."
+if command -v timeout >/dev/null 2>&1; then
+  _UP_OUT="$(timeout "$_NB_TIMEOUT" run_sudo "$@" 2>&1 || true)"
+else
+  _UP_OUT="$(run_sudo "$@" 2>&1 || true)"
+fi
+printf '%s\n' "$_UP_OUT"
+
+_AUTH_URL="$(printf '%s\n' "$_UP_OUT" | grep -Eo 'https://[^[:space:]"'\'')>]+' | grep -Ev 'pkgs\.netbird\.io|docs\.netbird\.io|github\.com/netbirdio' | head -n 1 || true)"
+_STATUS_JSON="$(netbird status --json 2>/dev/null || run_sudo netbird status --json 2>/dev/null || true)"
+if [ -n "$_STATUS_JSON" ]; then
+  _NB_IP="$(printf '%s' "$_STATUS_JSON" | sed -n 's/.*"netbirdIp"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 | cut -d'/' -f1)"
+  _NB_FQDN="$(printf '%s' "$_STATUS_JSON" | sed -n 's/.*"fqdn"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 | sed 's/\.$//')"
+  [ -n "$_NB_IP" ] && echo "AE_NB_IP=$_NB_IP"
+  [ -n "$_NB_FQDN" ] && echo "AE_NB_FQDN=$_NB_FQDN"
+  if printf '%s' "$_STATUS_JSON" | grep -Eq '"connected"[[:space:]]*:[[:space:]]*true' || [ -n "$_NB_IP" ]; then
+    echo "AE_NB_ACTIVE=1"
+  else
+    echo "AE_NB_ACTIVE=0"
+  fi
+else
+  _STATUS_TXT="$(netbird status 2>/dev/null || run_sudo netbird status 2>/dev/null || true)"
+  if [ -n "$_STATUS_TXT" ]; then
+    _NB_IP="$(printf '%s\n' "$_STATUS_TXT" | sed -n 's/^[[:space:]]*NetBird IP:[[:space:]]*\([^[:space:]\/]*\).*/\1/p' | head -n 1)"
+    _NB_FQDN="$(printf '%s\n' "$_STATUS_TXT" | sed -n 's/^[[:space:]]*FQDN:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1 | sed 's/\.$//')"
+    [ -n "$_NB_IP" ] && echo "AE_NB_IP=$_NB_IP"
+    [ -n "$_NB_FQDN" ] && echo "AE_NB_FQDN=$_NB_FQDN"
+    if printf '%s\n' "$_STATUS_TXT" | grep -Eqi 'Management:[[:space:]]*Connected' || [ -n "$_NB_IP" ]; then
+      echo "AE_NB_ACTIVE=1"
+    else
+      echo "AE_NB_ACTIVE=0"
+    fi
+  fi
+fi
+[ -n "$_AUTH_URL" ] && echo "AE_NB_AUTH_URL=$_AUTH_URL"
+unset _AE_SUDO_PW _AE_NB_SETUP_KEY
+"#
+    )
+}
+
+fn extract_netbird_login_url(text: &str) -> Option<String> {
+    let mut best_fallback: Option<String> = None;
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(idx) = rest.find("https://").or_else(|| rest.find("http://")) {
+            let candidate_slice = &rest[idx..];
+            let url: String = candidate_slice
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ')' && *c != '>')
+                .collect();
+            let lower = url.to_ascii_lowercase();
+            let skip = lower.contains("pkgs.netbird.io")
+                || lower.contains("docs.netbird.io")
+                || lower.contains("github.com/netbirdio")
+                || url.len() <= "https://a.b".len();
+            if !skip {
+                if lower.contains("netbird.io")
+                    || lower.contains("login")
+                    || lower.contains("auth")
+                    || lower.contains("device")
+                    || lower.contains("oauth")
+                    || lower.contains("sso")
+                {
+                    return Some(url);
+                }
+                if best_fallback.is_none() {
+                    best_fallback = Some(url.clone());
+                }
+            }
+            let advance = idx + url.len().max(7);
+            if advance >= rest.len() {
+                break;
+            }
+            rest = &rest[advance..];
+        }
+    }
+    best_fallback
+}
+
+fn parse_netbird_setup_output(
+    stdout: &str,
+    stderr: &str,
+    requested_management_url: Option<&str>,
+) -> SetupNetbirdResponse {
+    let mut installed = false;
+    let mut active = false;
+    let mut ip: Option<String> = None;
+    let mut fqdn: Option<String> = None;
+    let mut management_url: Option<String> = requested_management_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut auth_url: Option<String> = None;
+    let mut needs_sudo_password = false;
+    let mut bad_sudo_password = false;
+    let mut clean_lines: Vec<String> = Vec::new();
+
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if trimmed == "AE_NEEDS_SUDO_PASSWORD=1" {
+            needs_sudo_password = true;
+            continue;
+        }
+        if trimmed == "AE_SUDO_BAD_PASSWORD=1" {
+            bad_sudo_password = true;
+            needs_sudo_password = true;
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("AE_NB_INSTALLED=") {
+            installed = v.trim() == "1";
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("AE_NB_ACTIVE=") {
+            active = v.trim() == "1";
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("AE_NB_IP=") {
+            let s = v.trim().split('/').next().unwrap_or("").trim();
+            if !s.is_empty() && s != "-" && s.to_ascii_lowercase() != "n/a" {
+                ip = Some(s.to_string());
+                installed = true;
+                active = true;
+            }
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("AE_NB_FQDN=") {
+            let s = v.trim().trim_end_matches('.');
+            if !s.is_empty() && s != "-" && s.to_ascii_lowercase() != "n/a" {
+                fqdn = Some(s.to_string());
+                installed = true;
+            }
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("AE_NB_MGMT_URL=") {
+            let s = v.trim();
+            if !s.is_empty() {
+                management_url = Some(s.to_string());
+            }
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("AE_NB_AUTH_URL=") {
+            let s = v.trim();
+            if !s.is_empty() {
+                auth_url = Some(s.to_string());
+                installed = true;
+            }
+            continue;
+        }
+        if !trimmed.is_empty() {
+            clean_lines.push(line.to_string());
+        }
+    }
+
+    if auth_url.is_none() {
+        auth_url = extract_netbird_login_url(stdout)
+            .or_else(|| extract_netbird_login_url(stderr));
+    }
+
+    let ok = !needs_sudo_password && !bad_sudo_password && (active || auth_url.is_some() || installed);
+    let output = if bad_sudo_password {
+        "Incorrect sudo password — please check your sudo password and try again.".into()
+    } else if needs_sudo_password {
+        "Root permission required to install/configure NetBird. Enter your host sudo password (used strictly in memory via stdin) and click Run again.".into()
+    } else if clean_lines.is_empty() {
+        if active {
+            format!(
+                "NetBird is online{}",
+                ip.as_deref()
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default()
+            )
+        } else if let Some(ref u) = auth_url {
+            format!("NetBird installed! Open {u} to authorize this peer.")
+        } else {
+            "NetBird setup completed.".into()
+        }
+    } else {
+        clean_lines.join("\n")
+    };
+
+    let admin_console_url = management_url
+        .as_deref()
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| NETBIRD_ADMIN_CONSOLE_URL.into());
+
+    SetupNetbirdResponse {
+        ok,
+        installed,
+        active,
+        ip,
+        fqdn,
+        management_url,
+        auth_url,
+        needs_sudo_password,
+        admin_console_url,
+        output,
+        infra: None,
+    }
+}
+
+async fn run_remote_netbird_setup(
+    ssh_auth: &SshInstallAuth,
+    target: &str,
+    ssh_port: u16,
+    req: &SetupNetbirdRequest,
+) -> SetupNetbirdResponse {
+    let script = build_linux_netbird_setup_script(req.management_url.as_deref());
+    let mut cmd = Command::new("ssh");
+    ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .arg(target)
+        .arg(format!("bash -s <<'__AE_NB_EOF__'\n{script}\n__AE_NB_EOF__"));
+
+    let admin_url = req
+        .management_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| NETBIRD_ADMIN_CONSOLE_URL.into());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return SetupNetbirdResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                fqdn: None,
+                management_url: req.management_url.clone(),
+                auth_url: None,
+                needs_sudo_password: false,
+                admin_console_url: admin_url,
+                output: format!("Failed to spawn ssh: {e}"),
+                infra: None,
+            };
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let sudo_line = req
+            .sudo_password
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\r', '\n'], "");
+        let key_line = req
+            .setup_key
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\r', '\n'], "");
+        let payload = format!("{sudo_line}\n{key_line}\n");
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output()).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parse_netbird_setup_output(&stdout, &stderr, req.management_url.as_deref())
+        }
+        Ok(Err(e)) => SetupNetbirdResponse {
+            ok: false,
+            installed: false,
+            active: false,
+            ip: None,
+            fqdn: None,
+            management_url: req.management_url.clone(),
+            auth_url: None,
+            needs_sudo_password: false,
+            admin_console_url: admin_url,
+            output: format!("SSH NetBird setup error: {e}"),
+            infra: None,
+        },
+        Err(_) => SetupNetbirdResponse {
+            ok: false,
+            installed: false,
+            active: false,
+            ip: None,
+            fqdn: None,
+            management_url: req.management_url.clone(),
+            auth_url: None,
+            needs_sudo_password: false,
+            admin_console_url: admin_url,
+            output: "Timed out after 120s running NetBird setup over SSH.".into(),
+            infra: None,
+        },
+    }
+}
+
+/// `POST /api/v1/local-infra/netbird/setup` — 1-Click NetBird install & mesh join on THIS PC (Linux/WSL/Windows).
+pub async fn api_setup_local_netbird(
+    State(state): State<AppState>,
+    Json(req): Json<SetupNetbirdRequest>,
+) -> Result<Json<SetupNetbirdResponse>, (StatusCode, Json<Value>)> {
+    let is_wsl = std::fs::read_to_string("/proc/version")
+        .map(|s| s.to_ascii_lowercase().contains("microsoft"))
+        .unwrap_or(false);
+    let admin_url = req
+        .management_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| NETBIRD_ADMIN_CONSOLE_URL.into());
+
+    // Option 1: On WSL2, install the Windows NetBird desktop client via winget.exe when requested
+    if req.install_windows_client && is_wsl {
+        let winget = Command::new("winget.exe")
+            .args([
+                "install",
+                "-e",
+                "--id",
+                "NetBird.NetBird",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ])
+            .output()
+            .await;
+        let nb = detect_netbird_summary();
+        let (ok, output) = match winget {
+            Ok(out) => {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                (
+                    out.status.success() || nb.installed,
+                    if combined.trim().is_empty() {
+                        "Triggered Windows NetBird installer via winget.".into()
+                    } else {
+                        combined.trim().to_string()
+                    },
+                )
+            }
+            Err(e) => (
+                false,
+                format!("Could not invoke winget.exe ({e}). Download from https://app.netbird.io/install"),
+            ),
+        };
+        return Ok(Json(SetupNetbirdResponse {
+            ok,
+            installed: nb.installed || ok,
+            active: nb.active,
+            ip: nb.ip,
+            fqdn: nb.fqdn,
+            management_url: nb.management_url.or(req.management_url),
+            auth_url: None,
+            needs_sudo_password: false,
+            admin_console_url: admin_url,
+            output,
+            infra: None,
+        }));
+    }
+
+    // Option 2: Native Linux / WSL NetBird install + join via stdin secrets
+    let script = build_linux_netbird_setup_script(req.management_url.as_deref());
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("Failed to spawn bash: {e}") })),
+        )
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let sudo_line = req
+            .sudo_password
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\r', '\n'], "");
+        let key_line = req
+            .setup_key
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\r', '\n'], "");
+        let payload = format!("{sudo_line}\n{key_line}\n");
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({ "ok": false, "error": "Local NetBird setup timed out after 120s" })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("Local NetBird setup error: {e}") })),
+            )
+        })?;
+
+    let mut res = parse_netbird_setup_output(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        req.management_url.as_deref(),
+    );
+    let summary = detect_netbird_summary();
+    if summary.installed {
+        res.installed = true;
+    }
+    if summary.active {
+        res.active = true;
+    }
+    if res.ip.is_none() {
+        res.ip = summary.ip;
+    }
+    if res.fqdn.is_none() {
+        res.fqdn = summary.fqdn;
+    }
+    if res.management_url.is_none() {
+        res.management_url = summary.management_url;
+    }
+
+    // Refresh local-pc Infra endpoints if local hosting is enabled
+    let mut local_cfg = get_local_infra_config(&state);
+    if local_cfg.enabled {
+        let endpoints = detect_local_endpoints(&local_cfg.bind_addr, local_cfg.public_url.as_deref());
+        local_cfg.endpoints = endpoints.clone();
+        local_cfg.updated_at = Utc::now();
+        let _ = state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg);
+        if let Ok(mut existing) = state.store.get_managed_infra("local-pc") {
+            existing.endpoints = endpoints;
+            existing.updated_at = Utc::now();
+            let _ = state.store.update_managed_infra_if_exists(existing);
+        }
+    }
+
+    Ok(Json(res))
+}
+
+/// `POST /api/v1/infras/{id}/netbird/setup` — 1-Click NetBird install & mesh join on a remote Station over SSH.
+pub async fn api_setup_infra_netbird(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SetupNetbirdRequest>,
+) -> Result<Json<SetupNetbirdResponse>, (StatusCode, Json<Value>)> {
+    let mut infra = state.store.get_managed_infra(&id).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+    })?;
+
+    if infra.mode == ManagedInfraMode::LocalHosted || infra.id == "local-pc" {
+        return api_setup_local_netbird(State(state), Json(req)).await;
+    }
+
+    let ssh_target = infra
+        .ssh_target
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            infra
+                .metadata
+                .get("ssh_target")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "This Station does not have an ssh_target recorded. Connect or install it over SSH first."
+                })),
+            )
+        })?;
+    let ssh_port: u16 = infra
+        .ssh_port
+        .or_else(|| {
+            infra
+                .metadata
+                .get("ssh_port")
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(22);
+
+    let mut ssh_auth = SshInstallAuth {
+        effective_key_path: None,
+        ephemeral_key_file: None,
+        askpass_script: None,
+        askpass_secret: None,
+        password_mode: false,
+        linked_secret_id: infra
+            .ssh_secret_id
+            .clone()
+            .or_else(|| infra.metadata.get("ssh_secret_id").cloned()),
+    };
+
+    let explicit_secret_id = ssh_auth.linked_secret_id.as_deref();
+    if let Some(pw) = req.ssh_password.as_deref().filter(|s| !s.is_empty()) {
+        let askpass = crate::secrets::write_ephemeral_ssh_askpass(&state).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+        ssh_auth.askpass_script = Some(askpass);
+        ssh_auth.askpass_secret = Some(pw.to_string());
+        ssh_auth.password_mode = true;
+    } else if let Some((_name, pem)) =
+        crate::secrets::resolve_ssh_key_for_target(&state, None, &ssh_target, explicit_secret_id)
+            .await
+    {
+        if let Ok(key_path) = crate::secrets::write_ephemeral_ssh_key(&state, &pem) {
+            ssh_auth.effective_key_path = Some(key_path.to_string_lossy().to_string());
+            ssh_auth.ephemeral_key_file = Some(key_path);
+        }
+    }
+
+    let mut res = run_remote_netbird_setup(&ssh_auth, &ssh_target, ssh_port, &req).await;
+    drop(ssh_auth);
+
+    let infra_port: u16 = infra
+        .endpoint
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(8430);
+    let preferred_conn = infra
+        .metadata
+        .get("preferred_connectivity")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "netbird".into());
+    let nb_prio = if preferred_conn == "netbird" { 5 } else { 20 };
+
+    if let Some(ref fqdn) = res.fqdn {
+        let url = format!("http://{fqdn}:{infra_port}");
+        if !infra.endpoints.iter().any(|e| e.url == url) {
+            infra.endpoints.push(InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url,
+                priority: nb_prio,
+            });
+        }
+    }
+    if let Some(ref ip) = res.ip {
+        let url = format!("http://{ip}:{infra_port}");
+        if !infra.endpoints.iter().any(|e| e.url == url) {
+            infra.endpoints.push(InfraEndpointCandidate {
+                kind: InfraEndpointKind::Netbird,
+                url,
+                priority: nb_prio.saturating_add(2),
+            });
+        }
+    }
+    if res.active || res.auth_url.is_some() {
+        infra.metadata.insert("netbird".into(), "true".into());
+    }
+    if let Some(ref mgmt) = res.management_url {
+        infra
+            .metadata
+            .insert("netbird_management_url".into(), mgmt.clone());
+    }
+
+    let token = resolve_infra_auth_token_fresh(&state, &infra, false).await;
+    if let Ok(info) = fetch_remote_infra_info(&infra.endpoint, token.as_deref()).await {
+        let discovered: Vec<InfraEndpointCandidate> = info
+            .get("endpoints")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for ep in discovered {
+            if !infra.endpoints.iter().any(|e| e.url == ep.url) {
+                infra.endpoints.push(ep);
+            }
+        }
+        infra.health = HealthState::Healthy;
+        infra.last_seen_at = Some(Utc::now());
+    }
+    infra.endpoints.sort_by_key(|e| e.priority);
+    infra.updated_at = Utc::now();
+
+    if let Ok(Some((saved, _))) = state.store.update_managed_infra_if_exists(infra) {
+        res.infra = Some(saved);
+    }
+
+    Ok(Json(res))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4409,7 +5408,7 @@ mod tests {
 
     #[test]
     fn tailscale_setup_parser_extracts_auth_url_subnet_ip_and_sudo_prompt() {
-        let auth_out = "Installing Tailscale...\nAE_TS_INSTALLED=1\nAE_TS_ROUTE=192.168.50.0/24\nTo authenticate, visit:\n\thttps://login.tailscale.com/a/abc123def456\nAE_TS_ACTIVE=0\n";
+        let auth_out = "Installing Tailscale...\nAE_TS_INSTALLED=1\nAE_TS_ROUTE=192.168.1.0/24\nTo authenticate, visit:\n\thttps://login.tailscale.com/a/abc123def456\nAE_TS_ACTIVE=0\n";
         let parsed = parse_tailscale_setup_output(auth_out, "");
         assert!(parsed.ok);
         assert!(parsed.installed);
@@ -4418,21 +5417,81 @@ mod tests {
             parsed.auth_url.as_deref(),
             Some("https://login.tailscale.com/a/abc123def456")
         );
-        assert_eq!(parsed.advertised_subnet.as_deref(), Some("192.168.50.0/24"));
+        assert_eq!(parsed.advertised_subnet.as_deref(), Some("192.168.1.0/24"));
         assert!(!parsed.needs_sudo_password);
 
-        let active_out = "AE_TS_INSTALLED=1\nAE_TS_ACTIVE=1\nAE_TS_IP=100.70.189.55\nAE_TS_DNS=sorrerserver.tailaec756.ts.net.\n";
+        let active_out = "AE_TS_INSTALLED=1\nAE_TS_ACTIVE=1\nAE_TS_IP=100.64.0.42\nAE_TS_DNS=node01.tail000000.ts.net.\n";
         let parsed2 = parse_tailscale_setup_output(active_out, "");
         assert!(parsed2.ok);
         assert!(parsed2.active);
-        assert_eq!(parsed2.ip.as_deref(), Some("100.70.189.55"));
+        assert_eq!(parsed2.ip.as_deref(), Some("100.64.0.42"));
         assert_eq!(
             parsed2.dns_name.as_deref(),
-            Some("sorrerserver.tailaec756.ts.net")
+            Some("node01.tail000000.ts.net")
         );
 
         let sudo_out = "AE_NEEDS_SUDO_PASSWORD=1\n";
         let parsed3 = parse_tailscale_setup_output(sudo_out, "");
+        assert!(!parsed3.ok);
+        assert!(parsed3.needs_sudo_password);
+    }
+
+    #[test]
+    fn netbird_status_parser_handles_json_and_plain_text() {
+        let json_out = r#"{
+            "management": { "url": "https://api.netbird.io:443", "connected": true },
+            "netbirdIp": "100.88.14.9/16",
+            "fqdn": "homelab.netbird.cloud."
+        }"#;
+        let parsed = parse_netbird_status_output(json_out);
+        assert!(parsed.installed);
+        assert!(parsed.active);
+        assert_eq!(parsed.ip.as_deref(), Some("100.88.14.9"));
+        assert_eq!(parsed.fqdn.as_deref(), Some("homelab.netbird.cloud"));
+        assert_eq!(
+            parsed.management_url.as_deref(),
+            Some("https://api.netbird.io:443")
+        );
+
+        let txt_out = "Daemon version: 0.35.0\nManagement: Connected to https://nb.example.com:443\nSignal: Connected\nFQDN: gpu-box.netbird.selfhosted\nNetBird IP: 100.88.20.5/16\n";
+        let parsed2 = parse_netbird_status_output(txt_out);
+        assert!(parsed2.installed);
+        assert!(parsed2.active);
+        assert_eq!(parsed2.ip.as_deref(), Some("100.88.20.5"));
+        assert_eq!(parsed2.fqdn.as_deref(), Some("gpu-box.netbird.selfhosted"));
+        assert_eq!(
+            parsed2.management_url.as_deref(),
+            Some("https://nb.example.com:443")
+        );
+    }
+
+    #[test]
+    fn netbird_setup_parser_extracts_auth_url_ip_fqdn_and_sudo_prompt() {
+        let auth_out = "Installing NetBird...\nAE_NB_INSTALLED=1\nPlease do the SSO login in your browser.\nIf your browser didn't open automatically, use this URL to log in:\n\nhttps://login.netbird.io/activate?user_code=ABCD-EFGH\nAE_NB_ACTIVE=0\n";
+        let parsed = parse_netbird_setup_output(auth_out, "", None);
+        assert!(parsed.ok);
+        assert!(parsed.installed);
+        assert!(!parsed.active);
+        assert_eq!(
+            parsed.auth_url.as_deref(),
+            Some("https://login.netbird.io/activate?user_code=ABCD-EFGH")
+        );
+        assert!(!parsed.needs_sudo_password);
+
+        let active_out = "AE_NB_INSTALLED=1\nAE_NB_ACTIVE=1\nAE_NB_IP=100.88.14.9/16\nAE_NB_FQDN=homelab.netbird.cloud.\nAE_NB_MGMT_URL=https://nb.example.com\n";
+        let parsed2 = parse_netbird_setup_output(active_out, "", None);
+        assert!(parsed2.ok);
+        assert!(parsed2.active);
+        assert_eq!(parsed2.ip.as_deref(), Some("100.88.14.9"));
+        assert_eq!(parsed2.fqdn.as_deref(), Some("homelab.netbird.cloud"));
+        assert_eq!(
+            parsed2.management_url.as_deref(),
+            Some("https://nb.example.com")
+        );
+        assert_eq!(parsed2.admin_console_url, "https://nb.example.com");
+
+        let sudo_out = "AE_NEEDS_SUDO_PASSWORD=1\n";
+        let parsed3 = parse_netbird_setup_output(sudo_out, "", None);
         assert!(!parsed3.ok);
         assert!(parsed3.needs_sudo_password);
     }

@@ -87,7 +87,10 @@ function pickPreset(presetId: ThemePresetId) {
           />
         </span>
         <span class="tp-card__body">
-          <span class="tp-card__name">{{ preset.name }}</span>
+          <span class="tp-card__name">
+            {{ preset.name }}
+            <span v-if="preset.id === 'oled-ink'" class="tp-default-tag">Default</span>
+          </span>
           <span v-if="!props.compact" class="tp-card__tag">{{ preset.tagline }}</span>
         </span>
         <svg
@@ -223,10 +226,24 @@ function pickPreset(presetId: ThemePresetId) {
 }
 
 .tp-card__name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ae-text-primary);
   line-height: 1.25;
+}
+
+.tp-default-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  border: 1px solid var(--ae-accent-border);
+  letter-spacing: 0.02em;
 }
 
 .tp-card__tag {

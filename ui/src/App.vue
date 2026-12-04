@@ -903,6 +903,13 @@ const configNavItems = computed(() => [
     alert: false,
   },
   {
+    path: '/appearance',
+    label: 'Appearance',
+    key: 'appearance',
+    badge: 0,
+    alert: false,
+  },
+  {
     path: '/setup',
     label: 'Setup',
     key: 'setup',
@@ -1189,6 +1196,13 @@ const hasLowBatteryEmergency = computed(() =>
                   stroke-width="1.5"
                   stroke-linejoin="round"
                 />
+              </svg>
+              <svg v-else-if="item.key === 'appearance'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5" />
+                <path d="M10 3v14" stroke="currentColor" stroke-width="1.4" opacity="0.55" />
+                <circle cx="7" cy="8" r="1.2" fill="currentColor" />
+                <circle cx="13" cy="8" r="1.2" fill="currentColor" />
+                <circle cx="13" cy="12" r="1.2" fill="currentColor" />
               </svg>
               <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
                 <path
