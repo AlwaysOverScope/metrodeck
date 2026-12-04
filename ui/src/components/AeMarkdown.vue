@@ -582,37 +582,38 @@ watch(renderedHtml, () => {
 .ae-md :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
   font-size: 13.5px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ae-bg-canvas) 82%, var(--ae-bg-sunken));
+  border: 1px solid var(--ae-border-default);
   color: var(--ae-text-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .ae-md :deep(.md-code-wrap) {
-  margin: 8px 0;
+  margin: 10px 0;
   max-width: 100%;
   min-width: 0;
-  border-radius: 6px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-canvas);
   overflow: hidden;
 }
 
 .ae-md :deep(.md-code-lang) {
-  padding: 4px 10px;
+  padding: 5px 12px;
   font-family: var(--ae-font-mono);
   font-size: 11.5px;
-  color: var(--ae-text-muted);
-  border-bottom: 1px solid var(--ae-border-subtle);
+  font-weight: 600;
+  color: var(--ae-text-secondary);
+  border-bottom: 1px solid var(--ae-border-default);
   background: var(--ae-bg-elevated);
 }
 
 .ae-md :deep(.md-pre) {
   margin: 0;
-  padding: 10px 12px;
+  padding: 11px 13px;
   max-width: 100%;
   white-space: pre;
   overflow-x: auto;
@@ -623,6 +624,7 @@ watch(renderedHtml, () => {
   font-family: var(--ae-font-mono);
   font-size: 13.5px;
   line-height: 1.55;
+  color: var(--ae-text-primary);
 }
 
 .ae-md :deep(.md-pre--ascii) {
@@ -631,9 +633,11 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-quote) {
-  margin: 6px 0;
-  padding: 4px 12px;
-  border-left: 2px solid var(--ae-border-strong);
+  margin: 8px 0;
+  padding: 8px 13px;
+  border-radius: 0 7px 7px 0;
+  border-left: 3px solid var(--ae-accent-border);
+  background: color-mix(in srgb, var(--ae-bg-canvas) 70%, var(--ae-bg-sunken));
   color: var(--ae-text-secondary);
 }
 
@@ -701,9 +705,9 @@ watch(renderedHtml, () => {
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
-  border-radius: 6px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-canvas);
 }
 
 .ae-md :deep(.md-table-block--fit .md-table-wrap) {
@@ -771,6 +775,10 @@ watch(renderedHtml, () => {
 .ae-md :deep(.md-table .md-inline-code) {
   word-break: normal;
   overflow-wrap: break-word;
+}
+
+.ae-md :deep(.md-table tbody tr:nth-child(even) td) {
+  background: color-mix(in srgb, var(--ae-bg-surface) 58%, transparent);
 }
 
 .ae-md :deep(.md-table tbody tr:last-child td) {
