@@ -28,7 +28,8 @@ type ModalStep = 'datastore' | 'setup' | 'waiting' | 'secrets' | 'ai';
 
 const step = ref<ModalStep>('datastore');
 const selectedProvider = ref<SyncIdentityProvider | null>(null);
-const icloudExpanded = ref(false);
+const nasFolderExpanded = ref(false);
+const nasFolderPath = ref('');
 const localOnlyChosen = ref(false);
 const busy = ref(false);
 const syncingPostSignIn = ref(false);
@@ -290,7 +291,8 @@ watch(
       isExistingAccountSignIn.value = false;
       step.value = 'datastore';
       selectedProvider.value = null;
-      icloudExpanded.value = false;
+      nasFolderExpanded.value = false;
+      nasFolderPath.value = app.storageStatus?.config.replicated_dir || '';
       localOnlyChosen.value = false;
       activeAuthUrl.value = null;
       localError.value = null;
@@ -376,6 +378,37 @@ async function chooseLocalOnly() {
   try {
     await app.completeOnboarding({
       storage_mode: 'local_only',
+      auto_sync_android: true,
+    });
+    localOnlyChosen.value = true;
+    await app.refreshBitwardenStatus().catch(() => null);
+    await app.refreshDefaultSecretVault().catch(() => null);
+    advanceToSecretsStep();
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function chooseNasFolder() {
+  if (busy.value) return;
+  const dir = nasFolderPath.value.trim();
+  if (!dir) {
+    localError.value = 'Enter a mounted NAS or shared folder path.';
+    return;
+  }
+  busy.value = true;
+  localError.value = null;
+  try {
+    await app.migrateStorage({
+      backend: 'replicated_dir',
+      replicated_dir: dir,
+      auto_sync_enabled: true,
+      sync_now: true,
+    });
+    await app.completeOnboarding({
+      storage_mode: 'replicated_dir',
       auto_sync_android: true,
     });
     localOnlyChosen.value = true;
@@ -744,7 +777,7 @@ async function finishStartWorkingLocally() {
                     : 'Choose where SSH keys, API tokens, and project secrets are stored.'
                 : step === 'ai'
                   ? 'Jump into a coding agent now, or start working locally right away.'
-                  : 'Sign in to restore your synced workspace, or start fresh locally.'
+                  : 'Choose where your workspace lives.'
             }}
           </p>
         </div>
@@ -752,10 +785,10 @@ async function finishStartWorkingLocally() {
         <!-- ==================== STEP 1: DATA STORE (ACCOUNT) ==================== -->
         <template v-if="step === 'datastore'">
           <div class="login-stack">
-            <!-- Google Drive (Recommended) -->
+            <!-- Google Drive -->
             <button
               type="button"
-              class="choice-card choice-card--recommended"
+              class="choice-card"
               :disabled="busy"
               @click="selectProvider('google')"
             >
@@ -770,60 +803,41 @@ async function finishStartWorkingLocally() {
               <span class="choice-card__body">
                 <span class="choice-card__head">
                   <span class="choice-card__title">Google Drive</span>
-                  <span class="step-badge step-badge--emerald">Recommended</span>
                 </span>
-                <span class="choice-card__desc">
-                  1-click sign-in — syncs projects, specs, stations &amp; secret pointers across devices.
+                <span class="choice-card__desc">Cloud sync across devices</span>
+              </span>
+              <svg class="option-card__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                <path d="M6 4.5 9.8 8 6 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+
+            <!-- Apple iCloud Drive (Disabled — Coming Soon) -->
+            <button
+              type="button"
+              class="choice-card choice-card--disabled"
+              disabled
+              aria-disabled="true"
+            >
+              <span class="choice-card__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none">
+                  <path
+                    d="M7.2 18.2h10.1a3.7 3.7 0 0 0 .5-7.36A5.2 5.2 0 0 0 7.7 9.4a4.2 4.2 0 0 0-.5 8.8Z"
+                    stroke="currentColor"
+                    stroke-width="1.65"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+              <span class="choice-card__body">
+                <span class="choice-card__head">
+                  <span class="choice-card__title">Apple iCloud Drive</span>
+                  <span class="step-badge step-badge--muted">Coming Soon</span>
                 </span>
               </span>
             </button>
 
-            <!-- Apple iCloud Drive -->
-            <div class="option-card" :class="{ 'option-card--expanded': icloudExpanded }">
-              <button
-                type="button"
-                class="option-card__head"
-                :disabled="busy"
-                @click="icloudExpanded = !icloudExpanded"
-              >
-                <span class="option-card__icon option-card__icon--neutral" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none">
-                    <path
-                      d="M7.2 18.2h10.1a3.7 3.7 0 0 0 .5-7.36A5.2 5.2 0 0 0 7.7 9.4a4.2 4.2 0 0 0-.5 8.8Z"
-                      stroke="currentColor"
-                      stroke-width="1.65"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
-                </span>
-                <span class="option-card__body">
-                  <span class="choice-card__head">
-                    <span class="option-card__title">Apple iCloud Drive</span>
-                    <span class="step-badge step-badge--muted">Status</span>
-                  </span>
-                  <span class="option-card__desc">
-                    macOS/iOS native iCloud Drive sync coming · Folder sync available today
-                  </span>
-                </span>
-              </button>
-              <div v-if="icloudExpanded" class="option-card__drawer">
-                <p class="callout-text">
-                  Native macOS/iOS iCloud Drive sync is on the way. Today, select
-                  <strong>Local Only</strong> and point your storage folder to your iCloud Drive directory in Settings → Setup &amp; Storage.
-                </p>
-                <button
-                  type="button"
-                  class="login-btn"
-                  :disabled="busy"
-                  @click="chooseLocalOnly"
-                >
-                  {{ busy ? 'Continuing…' : 'Use Local Only (Point to iCloud Folder)' }}
-                </button>
-              </div>
-            </div>
-
-            <!-- Local Only -->
-            <div class="option-card">
+            <!-- Local or NAS / Shared Folder -->
+            <div class="option-card" :class="{ 'option-card--expanded': nasFolderExpanded }">
               <button
                 type="button"
                 class="option-card__head"
@@ -838,20 +852,53 @@ async function finishStartWorkingLocally() {
                 </span>
                 <span class="option-card__body">
                   <span class="choice-card__head">
-                    <span class="option-card__title">{{ busy ? 'Setting up…' : 'Local Only' }}</span>
+                    <span class="option-card__title">{{ busy ? 'Setting up…' : 'Local' }}</span>
                     <span class="step-badge step-badge--muted">No Account</span>
                   </span>
-                  <span class="option-card__desc">Start on this machine immediately</span>
+                  <span class="option-card__desc">This machine, or a NAS / shared folder</span>
                 </span>
                 <svg class="option-card__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
                   <path d="M6 4.5 9.8 8 6 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </button>
-              <div class="inline-callout">
-                Works great locally. If you later connect a phone or second PC, you'll need to host and keep this machine online to sync.
-              </div>
+
+              <button
+                type="button"
+                class="nas-toggle-row"
+                :disabled="busy"
+                :aria-expanded="nasFolderExpanded"
+                @click="nasFolderExpanded = !nasFolderExpanded"
+              >
+                <span>Or point to a NAS / synced folder</span>
+                <span class="nas-toggle-row__arrow">{{ nasFolderExpanded ? '▾' : '▸' }}</span>
+              </button>
+
+              <form
+                v-if="nasFolderExpanded"
+                class="option-card__drawer"
+                @submit.prevent="chooseNasFolder"
+              >
+                <input
+                  v-model="nasFolderPath"
+                  type="text"
+                  class="ae-input login-input mono"
+                  placeholder="/mnt/nas/metrodeck  or  \\NAS\metrodeck"
+                  autocomplete="off"
+                />
+                <button
+                  type="submit"
+                  class="login-btn login-btn--primary"
+                  :disabled="busy || !nasFolderPath.trim()"
+                >
+                  {{ busy ? 'Connecting…' : 'Use Shared Folder' }}
+                </button>
+              </form>
             </div>
           </div>
+
+          <p class="datastore-footnote">
+            * Remote clients require shared storage (cloud account or NAS folder) to stay in sync.
+          </p>
 
           <div v-if="localError" class="login-error">
             {{ localError }}
@@ -1426,7 +1473,7 @@ async function finishStartWorkingLocally() {
 .choice-card {
   width: 100%;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 11px;
   padding: 12px 13px;
   border-radius: 11px;
@@ -1443,9 +1490,11 @@ async function finishStartWorkingLocally() {
   background: var(--ae-bg-hover);
 }
 
-.choice-card--recommended {
-  border-color: var(--ae-accent-border);
-  background: linear-gradient(135deg, var(--ae-accent-primary-soft), var(--ae-bg-elevated));
+.choice-card--disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+  background: var(--ae-bg-surface);
+  border-color: var(--ae-border-subtle);
 }
 
 .choice-card--connected {
@@ -1537,6 +1586,42 @@ async function finishStartWorkingLocally() {
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--ae-text-secondary);
+}
+
+.nas-toggle-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 13px;
+  border: none;
+  border-top: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.nas-toggle-row:hover:not(:disabled) {
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-hover);
+}
+
+.nas-toggle-row__arrow {
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.datastore-footnote {
+  margin: -2px 4px 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ae-text-muted);
+  text-align: center;
 }
 
 .callout-text {
