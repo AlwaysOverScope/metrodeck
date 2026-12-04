@@ -230,7 +230,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
             ext: ""
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             suffix: darwin-aarch64
             ext: ""
@@ -285,7 +285,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
             ext: ""
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             suffix: darwin-aarch64
             ext: ""
@@ -361,7 +361,7 @@ jobs:
         include:
           - os: ubuntu-latest
             suffix: linux-x86_64
-          - os: macos-14
+          - os: macos-15
             suffix: darwin-aarch64
           - os: windows-latest
             suffix: windows-x86_64
@@ -565,6 +565,9 @@ jobs:
           components = manifest.get("components", {})
           for k in ("core", "tools", "ui", "site"):
               components.setdefault(k, {})
+          # Drop any legacy pre-rename ae-*/aet-* entries from merged manifests
+          components["core"] = {k: v for k, v in components["core"].items() if not k.startswith("ae-")}
+          components["tools"] = {k: v for k, v in components["tools"].items() if not k.startswith("aet-")}
 
           art_dir = pathlib.Path("artifacts")
 
