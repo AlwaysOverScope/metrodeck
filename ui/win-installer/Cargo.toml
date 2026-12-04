@@ -1,0 +1,41 @@
+[package]
+name = "metrodeck-win-installer"
+version = "0.1.0"
+edition = "2021"
+description = "Custom borderless OLED Ink Windows installer for MetroDeck"
+authors = ["AlwaysOverScope"]
+include = ["Cargo.toml", "build.rs", "src/**"]
+
+[[bin]]
+name = "metrodeck-setup"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.34"
+wry = "0.53"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -31,7 +31,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["deb", "appimage", "dmg", "nsis"],
+    "targets": ["deb", "appimage", "dmg"],
     "publisher": "AlwaysOverScope",
     "shortDescription": "Subway-proof flight deck for AI agents & homelabs",
     "icon": [
@@ -39,18 +39,6 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ],
-    "windows": {
-      "nsis": {
-        "template": "nsis/installer.nsi",
-        "installMode": "currentUser",
-        "displayLanguageSelector": false,
-        "compression": "lzma",
-        "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico",
-        "headerImage": "icons/nsis-header.bmp",
-        "sidebarImage": "icons/nsis-sidebar.bmp"
-      }
-    }
+    ]
   }
 }

@@ -17,9 +17,10 @@ members = [
     "crates/mdt-ups-collector",
     "crates/mdt-cli",
 ]
-# Keep Tauri desktop/Android shell excluded so headless server/CI builds never require WebKit/GTK
+# Keep Tauri desktop/Android shell & Windows installer excluded so headless Linux/CI builds stay fast
 exclude = [
     "ui/src-tauri",
+    "ui/win-installer",
 ]
 
 [workspace.package]
