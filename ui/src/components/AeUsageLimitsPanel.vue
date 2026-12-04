@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useAppStore } from '@/stores/app';
 import {
   formatKind,
@@ -53,26 +53,48 @@ function handleUsageKeydown(ev: KeyboardEvent) {
   }
 }
 
-onMounted(() => {
-  window.addEventListener('keydown', handleUsageKeydown);
-  void app.loadUsage().catch(() => {});
-  usagePollTimer = setInterval(() => {
-    void app.loadUsage().catch(() => {});
-  }, 120_000);
-});
+const USAGE_POLL_INTERVAL_MS = 120_000;
+let lastGlobalUsagePollAt = 0;
 
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleUsageKeydown);
+function pollUsageIfStale() {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const now = Date.now();
+  if (now - lastGlobalUsagePollAt < 90_000) return;
+  lastGlobalUsagePollAt = now;
+  void app.loadUsage().catch(() => {});
+}
+
+function startUsagePoll() {
+  if (usagePollTimer) return;
+  usagePollTimer = setInterval(pollUsageIfStale, USAGE_POLL_INTERVAL_MS);
+}
+
+function stopUsagePoll() {
   if (usagePollTimer) {
     clearInterval(usagePollTimer);
     usagePollTimer = null;
   }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleUsageKeydown);
+  pollUsageIfStale();
+  startUsagePoll();
 });
 
-// Budget editor popover state
-const editingBudget = ref(false);
-const budgetInput = ref<string>('100');
-const BUDGET_PRESETS = [25, 50, 100, 250, 500];
+onActivated(() => {
+  pollUsageIfStale();
+  startUsagePoll();
+});
+
+onDeactivated(() => {
+  stopUsagePoll();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleUsageKeydown);
+  stopUsagePoll();
+});
 
 // Subscription plan & limit calibration modal
 const configuringSub = ref<IntegrationUsageSummary | null>(null);
@@ -198,12 +220,11 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
-/** Width percentage for each segment on the unified API spend bar (clamped safely to <=100% total). */
+/** Width percentage for each provider's share of total API spend on the unified spend bar. */
 function segmentBarWidthPct(seg: ApiSpendSegment): number {
   const bar = apiCostBar.value;
-  if (!bar || seg.spend_usd <= 0) return 0;
-  const denom = Math.max(bar.budget_usd, bar.total_spend_usd, 0.0001);
-  return Math.max(1.2, (seg.spend_usd / denom) * 100);
+  if (!bar || seg.spend_usd <= 0 || bar.total_spend_usd <= 0) return 0;
+  return Math.max(2, (seg.spend_usd / bar.total_spend_usd) * 100);
 }
 
 async function handleRefresh() {
@@ -214,18 +235,6 @@ async function handleRefresh() {
   } finally {
     refreshing.value = false;
   }
-}
-
-function openBudgetEditor() {
-  budgetInput.value = String(apiCostBar.value?.budget_usd ?? 100);
-  editingBudget.value = true;
-}
-
-async function saveBudget(preset?: number) {
-  const val = preset ?? Number(budgetInput.value);
-  if (!Number.isFinite(val) || val <= 0) return;
-  await app.updateUsageConfig({ monthly_api_budget_usd: val });
-  editingBudget.value = false;
 }
 
 function openSubConfig(sub: IntegrationUsageSummary) {
@@ -368,7 +377,6 @@ async function clearSubOverride() {
         </span>
         <span class="mono ct-api-mini__val">
           {{ formatUsd(apiCostBar.total_spend_usd) }}
-          <span class="muted">/ {{ formatUsd(apiCostBar.budget_usd) }}</span>
         </span>
       </div>
 
@@ -518,7 +526,7 @@ async function clearSubOverride() {
         <div>
           <h2 class="ct-card-title">API Spend · {{ apiCostBar.period_label }}</h2>
           <p class="ct-card-sub">
-            Combined pay-as-you-go spend across all API-key providers in one bar
+            Estimated pay-as-you-go spend across API-key providers — set hard caps in each provider's billing console
           </p>
         </div>
         <div class="ct-card-head-actions">
@@ -530,71 +538,28 @@ async function clearSubOverride() {
           >
             ↻
           </button>
-          <button
-            type="button"
-            class="ae-btn ae-btn--sm"
-            @click="editingBudget ? (editingBudget = false) : openBudgetEditor()"
-          >
-            Budget: {{ formatUsd(apiCostBar.budget_usd) }}
-          </button>
         </div>
       </div>
 
-      <!-- Inline Monthly Budget Editor -->
-      <div v-if="editingBudget" class="ct-budget-bar">
-        <span class="mono muted" style="font-size: 11.5px">Monthly Cap (USD):</span>
-        <div class="ct-budget-presets">
-          <button
-            v-for="p in BUDGET_PRESETS"
-            :key="p"
-            type="button"
-            class="ct-preset-chip mono"
-            :class="{ 'ct-preset-chip--active': Math.abs(apiCostBar.budget_usd - p) < 0.01 }"
-            @click="saveBudget(p)"
-          >
-            ${{ p }}
-          </button>
-        </div>
-        <form class="ct-budget-form" @submit.prevent="saveBudget()">
-          <input
-            v-model="budgetInput"
-            type="number"
-            min="1"
-            step="1"
-            class="ae-input mono"
-            style="width: 96px; padding: 4px 8px; font-size: 12px"
-          />
-          <button type="submit" class="ae-btn ae-btn--primary ae-btn--sm">Save</button>
-        </form>
-      </div>
-
-      <!-- Headline Total Spend vs Remaining Budget -->
+      <!-- Headline Total Spend + Soft Warning Indicator -->
       <div class="ct-cost-hero">
         <div class="ct-cost-hero__left">
           <span class="ct-cost-total mono">{{ formatUsd(apiCostBar.total_spend_usd) }}</span>
-          <span class="ct-cost-of mono muted">
-            / {{ formatUsd(apiCostBar.budget_usd) }}
-          </span>
+          <span class="ct-cost-of muted">estimated spend</span>
           <span
-            class="ae-pill mono"
-            :class="
-              apiCostBar.budget_used_pct >= 90
-                ? 'ae-pill--rose'
-                : apiCostBar.budget_used_pct >= 70
-                  ? 'ae-pill--amber'
-                  : 'ae-pill--emerald'
-            "
+            v-if="apiCostBar.budget_usd > 0 && apiCostBar.total_spend_usd >= apiCostBar.budget_usd"
+            class="ae-pill ae-pill--amber"
           >
-            {{ apiCostBar.budget_used_pct.toFixed(1) }}% used
+            High spend warning
           </span>
         </div>
-        <div class="ct-cost-hero__right mono">
-          {{ formatUsd(apiCostBar.remaining_budget_usd) }} left in budget
+        <div class="ct-cost-hero__right muted" style="font-size: 11.5px">
+          Warning only · billing limits managed per provider
         </div>
       </div>
 
       <!-- ONE UNIFIED SEGMENTED BAR (Claude + Gemini + OpenAI + Custom) -->
-      <div class="ct-seg-bar" role="img" :aria-label="`API spend ${formatUsd(apiCostBar.total_spend_usd)} of ${formatUsd(apiCostBar.budget_usd)}`">
+      <div class="ct-seg-bar" role="img" :aria-label="`Estimated API spend ${formatUsd(apiCostBar.total_spend_usd)}`">
         <div
           v-for="seg in apiSegments"
           :key="seg.provider_key"
