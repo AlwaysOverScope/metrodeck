@@ -89,6 +89,8 @@ interface PersistedSettings {
   sidebarCollapsed: boolean;
   activeProjectId: string | null;
   lastProjectId?: string | null;
+  lastSessionByProject?: Record<string, string>;
+  lastWorkMode?: 'chat' | 'tmux';
   pinnedProjectTabs: boolean;
   projectTabOrder: string[];
   favoriteProjectIds: string[];
@@ -122,6 +124,8 @@ function loadInitialSettings(): PersistedSettings {
     sidebarCollapsed: false,
     activeProjectId: null,
     lastProjectId: null,
+    lastSessionByProject: {},
+    lastWorkMode: 'chat',
     pinnedProjectTabs: true,
     projectTabOrder: [],
     favoriteProjectIds: [],
@@ -166,6 +170,15 @@ function loadInitialSettings(): PersistedSettings {
       voiceHotkey: parsed.voiceHotkey?.trim() || defaults.voiceHotkey,
       voiceMode: parsed.voiceMode === 'toggle' ? 'toggle' : 'hold',
       voiceAutoSend: Boolean(parsed.voiceAutoSend),
+      lastSessionByProject:
+        parsed.lastSessionByProject && typeof parsed.lastSessionByProject === 'object'
+          ? Object.fromEntries(
+              Object.entries(parsed.lastSessionByProject).filter(
+                ([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim().length > 0
+              )
+            )
+          : {},
+      lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
     };
   } catch {
     return defaults;
@@ -187,6 +200,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const sidebarCollapsed = ref<boolean>(initial.sidebarCollapsed);
   const activeProjectId = ref<string | null>(initial.activeProjectId ?? null);
   const lastProjectId = ref<string | null>(initial.lastProjectId ?? null);
+  const lastSessionByProject = ref<Record<string, string>>(initial.lastSessionByProject ?? {});
+  const lastWorkMode = ref<'chat' | 'tmux'>(initial.lastWorkMode ?? 'chat');
   const pinnedProjectTabs = ref<boolean>(initial.pinnedProjectTabs);
   const projectTabOrder = ref<string[]>(initial.projectTabOrder);
   const favoriteProjectIds = ref<string[]>(initial.favoriteProjectIds);
@@ -224,6 +239,8 @@ export const useSettingsStore = defineStore('settings', () => {
         sidebarCollapsed: sidebarCollapsed.value,
         activeProjectId: activeProjectId.value,
         lastProjectId: lastProjectId.value,
+        lastSessionByProject: lastSessionByProject.value,
+        lastWorkMode: lastWorkMode.value,
         pinnedProjectTabs: pinnedProjectTabs.value,
         projectTabOrder: projectTabOrder.value,
         favoriteProjectIds: favoriteProjectIds.value,
@@ -270,6 +287,8 @@ export const useSettingsStore = defineStore('settings', () => {
       sidebarCollapsed,
       activeProjectId,
       lastProjectId,
+      lastSessionByProject,
+      lastWorkMode,
       pinnedProjectTabs,
       projectTabOrder,
       favoriteProjectIds,
@@ -364,6 +383,36 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  function sessionScopeKey(projectId: string | null | undefined): string {
+    const trimmed = projectId?.trim();
+    return trimmed ? trimmed : '__global__';
+  }
+
+  function getSelectedSessionForProject(projectId: string | null | undefined): string | null {
+    return lastSessionByProject.value[sessionScopeKey(projectId)] ?? null;
+  }
+
+  function setSelectedSessionForProject(
+    projectId: string | null | undefined,
+    sessionKey: string | null
+  ) {
+    const scope = sessionScopeKey(projectId);
+    const next = { ...lastSessionByProject.value };
+    if (sessionKey && sessionKey.trim()) {
+      if (next[scope] === sessionKey) return;
+      next[scope] = sessionKey;
+    } else {
+      if (!(scope in next)) return;
+      delete next[scope];
+    }
+    lastSessionByProject.value = next;
+  }
+
+  function setLastWorkMode(mode: 'chat' | 'tmux') {
+    if (lastWorkMode.value === mode) return;
+    lastWorkMode.value = mode;
+  }
+
   return {
     serverUrl,
     authToken,
@@ -379,6 +428,8 @@ export const useSettingsStore = defineStore('settings', () => {
     sidebarCollapsed,
     activeProjectId,
     lastProjectId,
+    lastSessionByProject,
+    lastWorkMode,
     pinnedProjectTabs,
     projectTabOrder,
     favoriteProjectIds,
@@ -395,5 +446,8 @@ export const useSettingsStore = defineStore('settings', () => {
     setFavoriteProjectIds,
     isProjectFavorite,
     toggleFavoriteProject,
+    getSelectedSessionForProject,
+    setSelectedSessionForProject,
+    setLastWorkMode,
   };
 });
