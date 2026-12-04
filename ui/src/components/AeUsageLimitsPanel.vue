@@ -329,6 +329,7 @@ async function clearSubOverride() {
               <span>{{ Math.round(entry.win.used_pct) }}% {{ entry.tag }}</span>
             </template>
           </span>
+          <span v-else class="mono muted ct-sub-mini__pct">re-auth</span>
         </div>
         <div
           v-for="(entry, idx) in activeWindows(sub)"
@@ -495,6 +496,17 @@ async function clearSubOverride() {
               </span>
               <span>{{ entry.win.used_requests }} turns · {{ entry.win.source }}</span>
             </div>
+          </div>
+
+          <div
+            v-if="activeWindows(sub).length === 0"
+            class="ct-meter-foot mono"
+            style="padding-top: 4px"
+          >
+            <span class="muted">Live quota unavailable — OAuth session expired or revoked</span>
+            <RouterLink to="/integrations" class="ae-btn ae-btn--ghost ae-btn--sm">
+              Re-authenticate →
+            </RouterLink>
           </div>
         </div>
       </div>

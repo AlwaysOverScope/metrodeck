@@ -98,10 +98,10 @@ export const router = createRouter({
     },
     {
       path: '/infra',
-      alias: '/stations',
+      alias: ['/machines', '/stations'],
       name: 'infra',
       component: InfraMonitorView,
-      meta: { title: 'Stations', area: 'config' },
+      meta: { title: 'Machines', area: 'config' },
     },
     {
       path: '/config/agents',
@@ -143,7 +143,7 @@ export const router = createRouter({
       path: '/connect',
       name: 'connect',
       component: MobileConnectView,
-      meta: { title: 'Connect to Station', area: 'config' },
+      meta: { title: 'Connect to Machine', area: 'config' },
     },
     {
       path: '/settings',

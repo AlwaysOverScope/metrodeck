@@ -98,9 +98,20 @@ interface PersistedSettings {
   voiceHotkey: string;
   voiceMode: VoiceHotkeyMode;
   voiceAutoSend: boolean;
+  uiZoom: number;
 }
 
 const STORAGE_KEY = 'auto_entity_settings_v1';
+const UI_ZOOM_MIN = 0.5;
+const UI_ZOOM_MAX = 2.0;
+const UI_ZOOM_STEP = 0.1;
+
+function clampUiZoom(v: unknown): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return 1;
+  const clamped = Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, n));
+  return Math.round(clamped * 100) / 100;
+}
 
 function detectDefaultTheme(): ThemeMode {
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
@@ -133,6 +144,7 @@ function loadInitialSettings(): PersistedSettings {
     voiceHotkey: 'Alt+Space',
     voiceMode: 'hold',
     voiceAutoSend: false,
+    uiZoom: 1,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -179,6 +191,7 @@ function loadInitialSettings(): PersistedSettings {
             )
           : {},
       lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
+      uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
     };
   } catch {
     return defaults;
@@ -209,19 +222,60 @@ export const useSettingsStore = defineStore('settings', () => {
   const voiceHotkey = ref<string>(initial.voiceHotkey);
   const voiceMode = ref<VoiceHotkeyMode>(initial.voiceMode);
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
+  const uiZoom = ref<number>(initial.uiZoom);
+
+  async function applyUiZoom(scale: number = uiZoom.value) {
+    const safe = clampUiZoom(scale);
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    // Skip scaling on native mobile shells
+    if ('__AE_ANDROID__' in window || /Android/i.test(navigator.userAgent)) return;
+
+    const isTauri = '__TAURI_INTERNALS__' in window;
+    if (isTauri) {
+      try {
+        const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+        await getCurrentWebview().setZoom(safe);
+        document.documentElement.style.zoom = '';
+        return;
+      } catch {
+        // Fallback to CSS zoom if native setZoom is unavailable
+      }
+    }
+    document.documentElement.style.zoom = Math.abs(safe - 1) < 0.001 ? '' : String(safe);
+  }
+
+  function setUiZoom(scale: number): number {
+    const next = clampUiZoom(scale);
+    uiZoom.value = next;
+    void applyUiZoom(next);
+    return next;
+  }
+
+  function zoomIn(): number {
+    return setUiZoom(Math.round((uiZoom.value + UI_ZOOM_STEP) * 10) / 10);
+  }
+
+  function zoomOut(): number {
+    return setUiZoom(Math.round((uiZoom.value - UI_ZOOM_STEP) * 10) / 10);
+  }
+
+  function resetUiZoom(): number {
+    return setUiZoom(1);
+  }
 
   function applyTheme(mode: ThemeMode, preset: ThemePresetId = themePreset.value) {
+    const presetMeta =
+      THEME_PRESET_OPTIONS.find((p) => p.id === preset) ?? THEME_PRESET_OPTIONS[0];
+    const bgHex = mode === 'dark' ? presetMeta.darkBg : presetMeta.lightBg;
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', mode);
       document.documentElement.setAttribute('data-theme-preset', preset);
-      const presetMeta =
-        THEME_PRESET_OPTIONS.find((p) => p.id === preset) ?? THEME_PRESET_OPTIONS[0];
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) {
-        meta.setAttribute('content', mode === 'dark' ? presetMeta.darkBg : presetMeta.lightBg);
+        meta.setAttribute('content', bgHex);
       }
     }
-    syncAndroidStatusBar(mode);
+    syncAndroidStatusBar(mode, bgHex);
   }
 
   function persist() {
@@ -248,6 +302,7 @@ export const useSettingsStore = defineStore('settings', () => {
         voiceHotkey: voiceHotkey.value,
         voiceMode: voiceMode.value,
         voiceAutoSend: voiceAutoSend.value,
+        uiZoom: uiZoom.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -256,6 +311,9 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   applyTheme(theme.value, themePreset.value);
+  if (Math.abs(uiZoom.value - 1) >= 0.001) {
+    void applyUiZoom(uiZoom.value);
+  }
 
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     const mq = window.matchMedia('(prefers-color-scheme: light)');
@@ -296,6 +354,7 @@ export const useSettingsStore = defineStore('settings', () => {
       voiceHotkey,
       voiceMode,
       voiceAutoSend,
+      uiZoom,
     ],
     () => {
       persist();
@@ -437,6 +496,12 @@ export const useSettingsStore = defineStore('settings', () => {
     voiceHotkey,
     voiceMode,
     voiceAutoSend,
+    uiZoom,
+    applyUiZoom,
+    setUiZoom,
+    zoomIn,
+    zoomOut,
+    resetUiZoom,
     applyTheme,
     toggleTheme,
     setSimulatedOffline,

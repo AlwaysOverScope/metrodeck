@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { useSettingsStore } from '@/stores/settings';
+import { THEME_PRESET_OPTIONS, useSettingsStore } from '@/stores/settings';
 import AeWindowTitlebar, { type FocusArea } from '@/components/AeWindowTitlebar.vue';
 import AeProjectTabsBar from '@/components/AeProjectTabsBar.vue';
 import AeOutboxDrawer from '@/components/AeOutboxDrawer.vue';
@@ -58,6 +58,47 @@ const needsMobileLogin = computed(
 
 function handleResize() {
   viewportWidth.value = window.innerWidth;
+}
+
+const zoomHudVisible = ref(false);
+let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flashZoomHud() {
+  zoomHudVisible.value = true;
+  if (zoomHudTimer) clearTimeout(zoomHudTimer);
+  zoomHudTimer = setTimeout(() => {
+    zoomHudVisible.value = false;
+    zoomHudTimer = null;
+  }, 1150);
+}
+
+function handleGlobalZoomKeydown(ev: KeyboardEvent) {
+  if (isAndroidNativeApp() || ev.altKey) return;
+  const isMac =
+    typeof navigator !== 'undefined' &&
+    /mac/i.test(navigator.platform || navigator.userAgent || '');
+  const primaryMod = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+  if (!primaryMod) return;
+
+  const isZoomIn =
+    ev.key === '+' || ev.key === '=' || ev.code === 'Equal' || ev.code === 'NumpadAdd';
+  const isZoomOut =
+    ev.key === '-' || ev.key === '_' || ev.code === 'Minus' || ev.code === 'NumpadSubtract';
+  const isZoomReset =
+    ev.key === '0' || ev.code === 'Digit0' || ev.code === 'Numpad0';
+
+  if (!isZoomIn && !isZoomOut && !isZoomReset) return;
+
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (isZoomIn) {
+    settings.zoomIn();
+  } else if (isZoomOut) {
+    settings.zoomOut();
+  } else {
+    settings.resetUiZoom();
+  }
+  flashZoomHud();
 }
 
 const mobileKeyboardOpen = ref(false);
@@ -230,11 +271,13 @@ function dismissFirstRunModal() {
 
 onMounted(async () => {
   window.addEventListener('resize', handleResize);
+  window.addEventListener('keydown', handleGlobalZoomKeydown, true);
   window.addEventListener('online', handleVisibilityOrOnlineSync);
   window.addEventListener('ae-ime-visibility', handleNativeImeVisibility);
   document.addEventListener('visibilitychange', handleVisibilityOrOnlineSync);
   document.addEventListener('focusin', handleEditableFocusIn, true);
   document.addEventListener('focusout', handleEditableFocusOut, true);
+  void settings.applyUiZoom();
   if (isMobileShell.value && (window as unknown as { __aeImeVisible?: boolean }).__aeImeVisible) {
     nativeImeVisible = true;
     mobileKeyboardOpen.value = true;
@@ -247,7 +290,12 @@ onMounted(async () => {
       void getFreshCloudSession(false).catch(() => null);
     }
   }, 60_000);
-  syncAndroidStatusBar(settings.theme);
+  const activePreset =
+    THEME_PRESET_OPTIONS.find((p) => p.id === settings.themePreset) ?? THEME_PRESET_OPTIONS[0];
+  syncAndroidStatusBar(
+    settings.theme,
+    settings.theme === 'dark' ? activePreset.darkBg : activePreset.lightBg
+  );
 
   if (isAndroidNativeApp()) {
     unsubBackHandler = registerAndroidBackHandler(() => {
@@ -310,7 +358,7 @@ onMounted(async () => {
 
         // Case 1: Direct stateless PKCE broker callback (`?code=...&state=...`)
         if (u.searchParams.get('code')) {
-          app.addToast('info', 'Completing sign-in…', 'Exchanging token & finding fastest Infra route.');
+          app.addToast('info', 'Completing sign-in…', 'Exchanging token & finding fastest Machine route.');
           void (async () => {
             try {
               const tokens = await exchangeBrokerOAuthCode(link);
@@ -427,7 +475,7 @@ onMounted(async () => {
                 if (attachedDaemonName) {
                   app.addToast(
                     'success',
-                    `Connected via ${attachedKind?.toUpperCase() ?? 'Infra'}`,
+                    `Connected via ${attachedKind?.toUpperCase() ?? 'Machine'}`,
                     `${attachedDaemonName}${attachedMs !== null ? ` (${attachedMs}ms)` : ''}`
                   );
                   await app.refreshAll();
@@ -449,7 +497,7 @@ onMounted(async () => {
                   app.addToast(
                     'success',
                     'Signed in via Google Drive',
-                    `${bundle.projects.length} projects synced · No PC/Infra online right now.`
+                    `${bundle.projects.length} projects synced · No Machine online right now.`
                   );
                 }
 
@@ -460,7 +508,7 @@ onMounted(async () => {
               app.addToast(
                 'info',
                 `Signed in with ${tokens.provider}`,
-                'Scan a QR code or enter your Infra URL to attach your workspace.'
+                'Scan a QR code or enter your Machine URL to attach your workspace.'
               );
             } catch (brokerErr) {
               if (brokerErr instanceof DesktopNotSetUpError) {
@@ -506,8 +554,8 @@ onMounted(async () => {
               if (!winnerUrl) {
                 app.addToast(
                   'warning',
-                  'Signed in, no reachable Infra yet',
-                  'Enable Host as Infra on your desktop or add an Infra.'
+                  'Signed in, no reachable Machine yet',
+                  'Enable Host This Machine on your desktop or add a Machine.'
                 );
                 return;
               }
@@ -632,12 +680,14 @@ watch(needsMobileLogin, (needs, prev) => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', handleResize);
+  window.removeEventListener('keydown', handleGlobalZoomKeydown, true);
   window.removeEventListener('online', handleVisibilityOrOnlineSync);
   window.removeEventListener('ae-ime-visibility', handleNativeImeVisibility);
   document.removeEventListener('visibilitychange', handleVisibilityOrOnlineSync);
   document.removeEventListener('focusin', handleEditableFocusIn, true);
   document.removeEventListener('focusout', handleEditableFocusOut, true);
   if (keyboardBlurTimer) clearTimeout(keyboardBlurTimer);
+  if (zoomHudTimer) clearTimeout(zoomHudTimer);
   if (driveAutoSyncTimer) clearInterval(driveAutoSyncTimer);
   if (unsubDeepLinks) unsubDeepLinks();
   if (unsubBackHandler) unsubBackHandler();
@@ -684,7 +734,7 @@ watch(
     if (isLb && !lastUpsEmergency && isMobileShell.value) {
       sendMobileNotification(
         'UPS LOW BATTERY (OB LB)',
-        'Graceful homelab shutdown imminent. Tap to inspect Stations.',
+        'Graceful homelab shutdown imminent. Tap to inspect Machines.',
         'ups_alerts',
         'ups-ob-lb'
       );
@@ -869,7 +919,7 @@ const configNavItems = computed(() => [
   },
   {
     path: '/infra',
-    label: 'Stations',
+    label: 'Machines',
     key: 'infra',
     badge: app.criticalUpsNodes.length + offlineInfrasCount.value,
     alert: app.criticalUpsNodes.length > 0 || offlineInfrasCount.value > 0,
@@ -1014,7 +1064,7 @@ const hasLowBatteryEmergency = computed(() =>
         style="background: #fff; color: #b42318; border-color: #fff"
         @click="router.push('/infra')"
       >
-        Inspect Stations →
+        Inspect Machines →
       </button>
     </div>
 
@@ -1288,6 +1338,20 @@ const hasLowBatteryEmergency = computed(() =>
         <div v-if="t.detail" class="toast__detail">{{ t.detail }}</div>
       </div>
     </div>
+
+    <Transition name="ae-zoom-hud">
+      <div v-if="zoomHudVisible" class="zoom-hud mono" role="status" aria-live="polite">
+        <span>Zoom {{ Math.round(settings.uiZoom * 100) }}%</span>
+        <button
+          v-if="Math.abs(settings.uiZoom - 1) >= 0.001"
+          type="button"
+          class="zoom-hud__reset"
+          @click="settings.resetUiZoom(); flashZoomHud()"
+        >
+          Reset
+        </button>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -1401,6 +1465,52 @@ const hasLowBatteryEmergency = computed(() =>
   font-size: 13px;
   padding: 2px 6px;
   cursor: pointer;
+}
+
+.zoom-hud {
+  position: fixed;
+  top: 46px;
+  right: 16px;
+  z-index: 2100;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-elevated, var(--ae-bg-surface));
+  border: 1px solid var(--ae-border-default);
+  color: var(--ae-text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: var(--ae-shadow-popover, 0 8px 24px rgba(0, 0, 0, 0.38));
+  pointer-events: auto;
+}
+
+.zoom-hud__reset {
+  border: none;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.zoom-hud__reset:hover {
+  filter: brightness(1.1);
+}
+
+.ae-zoom-hud-enter-active,
+.ae-zoom-hud-leave-active {
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.ae-zoom-hud-enter-from,
+.ae-zoom-hud-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .emergency-banner {

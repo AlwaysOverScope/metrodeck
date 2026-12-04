@@ -3608,12 +3608,12 @@ mod tests {
         std::fs::create_dir_all(dir.join("home").join(".gemini").join("antigravity-cli")).unwrap();
         std::fs::write(
             dir.join("claude").join(".claude.json"),
-            r#"{"oauthAccount":{"emailAddress":"sorrer@gmail.com","organizationName":"sorrer@gmail.com's Organization"}}"#,
+            r#"{"oauthAccount":{"emailAddress":"alice@example.com","organizationName":"alice@example.com's Organization"}}"#,
         )
         .unwrap();
         std::fs::write(
             dir.join("gh").join("hosts.yml"),
-            "github.com:\n    user: Sorrer\n    git_protocol: https\n",
+            "github.com:\n    user: octocat\n    git_protocol: https\n",
         )
         .unwrap();
         std::fs::write(
@@ -3621,21 +3621,21 @@ mod tests {
                 .join(".gemini")
                 .join("antigravity-cli")
                 .join("antigravity-oauth-token"),
-            r#"{"auth_method":"oauth","id_token_email":"sorrer@gmail.com"}"#,
+            r#"{"auth_method":"oauth","id_token_email":"alice@example.com"}"#,
         )
         .unwrap();
 
         assert_eq!(
             infer_account_label_from_profile_dir(&AiProviderKind::Anthropic, &dir).as_deref(),
-            Some("sorrer@gmail.com (sorrer@gmail.com's Organization)")
+            Some("alice@example.com (alice@example.com's Organization)")
         );
         assert_eq!(
             infer_account_label_from_profile_dir(&AiProviderKind::Github, &dir).as_deref(),
-            Some("@Sorrer")
+            Some("@octocat")
         );
         assert_eq!(
             infer_account_label_from_profile_dir(&AiProviderKind::Gemini, &dir).as_deref(),
-            Some("sorrer@gmail.com")
+            Some("alice@example.com")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

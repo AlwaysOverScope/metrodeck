@@ -646,12 +646,12 @@ mod tests {
             "/mnt/m/Development/home/auto-entity/main"
         );
         assert_eq!(
-            windows_to_wsl_path("C:/Users/sorre/.local/bin/claude.exe"),
-            "/mnt/c/Users/sorre/.local/bin/claude.exe"
+            windows_to_wsl_path("C:/Users/alice/.local/bin/claude.exe"),
+            "/mnt/c/Users/alice/.local/bin/claude.exe"
         );
         assert_eq!(
-            windows_to_wsl_path(r"\\wsl.localhost\Ubuntu\home\sorrer\repo"),
-            "/home/sorrer/repo"
+            windows_to_wsl_path(r"\\wsl.localhost\Ubuntu\home\alice\repo"),
+            "/home/alice/repo"
         );
         assert_eq!(
             windows_to_wsl_path(r"\\wsl$\Ubuntu\tmp\foo"),

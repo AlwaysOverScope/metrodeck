@@ -352,9 +352,9 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
     active
 }
 
-/// Find a reachable peer `ae-daemon` matching a target `infra_id` — either directly by ID
-/// (e.g. `homelab-daemon-ba5f5f33`) or by sharing a host/IP with a companion `ae-infra` node
-/// (e.g. `homelab-5ee2ef81` on `192.168.50.95` / `sorrerserver.tailaec756.ts.net`).
+/// Find a reachable peer daemon matching a target `infra_id` — either directly by ID
+/// (e.g. `homelab-daemon-01`) or by sharing a host/IP with a companion infra node
+/// (e.g. `homelab-node01` on `192.168.1.50` / `node01.tail000000.ts.net`).
 pub async fn find_peer_for_target_infra(state: &AppState, target_infra_id: &str) -> Option<PeerDaemon> {
     let peers = discover_peer_daemons(state).await;
     if let Some(exact) = peers.iter().find(|p| p.infra_id == target_infra_id) {

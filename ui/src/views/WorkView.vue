@@ -1149,6 +1149,24 @@ function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string }
   return null;
 }
 
+const SESSION_SKELETON_WIDTHS = ['58%', '72%', '64%', '78%', '52%', '68%'];
+
+function sessionSkeletonWidth(key: string): string {
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return SESSION_SKELETON_WIDTHS[hash % SESSION_SKELETON_WIDTHS.length];
+}
+
+function isSessionPreviewLoading(s: UnifiedSession): boolean {
+  if (!s.entityId) return false;
+  if (transcriptFetchedIds.value.has(s.entityId)) return false;
+  if (isClientOffline()) return false;
+  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return false;
+  return true;
+}
+
 async function prefetchSessionPreviews() {
   const targets = sessions.value
     .filter((s) => s.entityId && s.entityId !== activeSession.value?.entityId)
@@ -1325,7 +1343,7 @@ async function fetchLiveTranscript(
     }
   } catch {
     // Aborted or offline/unreachable: keep warm cache / fall back to local durable eventLog
-    if (!prefetchOnly && !signal?.aborted) {
+    if (!signal?.aborted) {
       markTranscriptFetched(agentId);
     }
   } finally {
@@ -3996,7 +4014,7 @@ function sessionEnvBadge(
     const envPart = s.environmentId || s.sandboxId;
     return {
       label: name,
-      title: `Running on Station ${inf?.name || s.infraId}${envPart ? ` · ${envPart}` : ''}`,
+      title: `Running on Machine ${inf?.name || s.infraId}${envPart ? ` · ${envPart}` : ''}`,
       tone: 'vm',
     };
   }
@@ -4141,7 +4159,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
       kind: 'infra',
       id: b.infra_id,
       label: b.label || b.infra_id,
-      detail: 'bound station',
+      detail: 'bound machine',
       isOffline: false,
       isDefault: proj?.default_infra_id === b.infra_id,
     });
@@ -4190,8 +4208,8 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
       key: 'none',
       kind: 'infra',
       id: '',
-      label: 'No Station Host',
-      detail: 'Add a Station in Settings → Stations',
+      label: 'No Machine Host',
+      detail: 'Add a Machine in Settings → Machines',
       isOffline: true,
       isDefault: true,
     });
@@ -4571,8 +4589,8 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
     if (target.key === 'none' || (isAndroidMobile.value && target.kind === 'infra' && !target.id)) {
       app.addToast(
         'warning',
-        'No Station host configured',
-        'Add a homelab or remote Station in Settings → Stations to run coding agents from Android.'
+        'No Machine configured',
+        'Add a homelab or remote Machine in Settings → Machines to run coding agents from Android.'
       );
       return;
     }
@@ -5048,9 +5066,18 @@ async function quickApproveSessionReview(approvalId: string) {
                   }}
                 </span>
               </div>
-              <div v-if="sessionPreviewFor(s)" class="session-row__preview">
-                <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
-                {{ sessionPreviewFor(s)?.snippet }}
+              <div class="session-row__preview">
+                <template v-if="sessionPreviewFor(s)">
+                  <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
+                  <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
+                </template>
+                <span
+                  v-else-if="isSessionPreviewLoading(s)"
+                  class="session-row__skeleton"
+                  :style="{ width: sessionSkeletonWidth(s.key) }"
+                  aria-hidden="true"
+                />
+                <span v-else class="session-row__preview-empty">No messages yet</span>
               </div>
             </button>
           </div>
@@ -6286,7 +6313,7 @@ async function quickApproveSessionReview(approvalId: string) {
               <span class="t3-queue-tray__hint">
                 {{
                   activeSessionOfflineInfra
-                    ? 'Waiting for Station to reconnect — drains automatically'
+                    ? 'Waiting for Machine to reconnect — drains automatically'
                     : activeSession.status === 'working'
                       ? 'Runs automatically when turn finishes'
                       : 'Paused — click Send now to run'
@@ -6316,7 +6343,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   class="ae-pill ae-pill--amber"
                   style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                 >
-                  waiting for station
+                  waiting for machine
                 </span>
                 <div class="t3-queue-actions">
                   <button
@@ -7076,7 +7103,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 New Session{{ activeProject ? ` · ${activeProject.name}` : '' }}
               </h2>
               <div class="muted" style="font-size: 12px; margin-top: 2px">
-                Configure mode, station, and agent runtime
+                Configure mode, machine, and agent runtime
               </div>
             </div>
             <button
@@ -7138,12 +7165,12 @@ async function quickApproveSessionReview(approvalId: string) {
             class="spawn-env-box"
           >
             <div v-if="spawnTargetOptions.length > 1" class="spawn-env-row">
-              <span class="spawn-env-label">Target Station</span>
+              <span class="spawn-env-label">Target Machine</span>
               <div style="display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0">
                 <select
                   v-model="spawnForm.target_key"
                   class="ae-select spawn-env-select"
-                  aria-label="Target Station or Host"
+                  aria-label="Target Machine or Host"
                   style="max-width: 290px; width: 100%"
                 >
                   <option v-for="t in spawnTargetOptions" :key="t.key" :value="t.key">
@@ -7179,7 +7206,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 <select
                   v-model="spawnForm.sandbox_id"
                   class="ae-select spawn-env-select"
-                  aria-label="VM or Environment on target Station"
+                  aria-label="VM or Environment on target Machine"
                   style="max-width: 256px; width: 100%"
                 >
                   <option value="">
@@ -7194,7 +7221,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--sm"
                   style="padding: 3px 7px; min-width: 28px"
-                  title="Refresh VMs on this Station"
+                  title="Refresh VMs on this Machine"
                   :disabled="loadingSpawnInfraEnvs"
                   @click="loadSpawnInfraEnvs(selectedSpawnTarget.id)"
                 >
@@ -8099,19 +8126,55 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row__preview {
   padding-left: 15px;
+  height: 15px;
+  min-height: 15px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
   font-size: 11px;
-  line-height: 1.35;
+  line-height: 15px;
   color: var(--ae-text-muted);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.session-row__preview-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
+}
+
+.session-row__preview-empty {
+  opacity: 0.55;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-row__skeleton {
+  display: inline-block;
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(
+    90deg,
+    var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 25%,
+    var(--ae-bg-hover, rgba(255, 255, 255, 0.13)) 50%,
+    var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 75%
+  );
+  background-size: 200% 100%;
+  animation: ae-session-shimmer 1.35s ease-in-out infinite;
+}
+
+@keyframes ae-session-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
 .preview-you {
   color: var(--ae-text-secondary);
   font-weight: 600;
-  margin-right: 3px;
+  flex-shrink: 0;
 }
 
 .resource-row {

@@ -21,6 +21,10 @@ const isTouchMobile =
   (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches);
 
 function selectProjectTab(projectId: string) {
+  if (suppressNextTabClick) {
+    suppressNextTabClick = false;
+    return;
+  }
   if (renamingProjectId.value === projectId) return;
   if (activeProject.value?.id !== projectId) {
     app.setActiveProject(projectId);
@@ -103,7 +107,28 @@ const projectSearch = ref('');
 const projectListFilter = ref<'all' | 'favorites'>('all');
 const projectListBtnEl = ref<HTMLButtonElement | null>(null);
 const projectSearchInputEl = ref<HTMLInputElement | null>(null);
+const plistBodyEl = ref<HTMLElement | null>(null);
+const tabBarScrollEl = ref<HTMLElement | null>(null);
 const projectListCoords = ref<{ left: number; top: number }>({ left: 10, top: 76 });
+
+const starredOrderedProjects = computed<Project[]>(() =>
+  orderedProjects.value.filter((p) => favoriteSet.value.has(p.id))
+);
+
+const unstarredOrderedProjects = computed<Project[]>(() =>
+  orderedProjects.value.filter((p) => !favoriteSet.value.has(p.id))
+);
+
+const canDragInPopover = computed(
+  () => !isTouchMobile && projectSearch.value.trim() === ''
+);
+
+const showPopoverGroups = computed(
+  () =>
+    projectListFilter.value === 'all' &&
+    hasFavoriteFilter.value &&
+    projectSearch.value.trim() === ''
+);
 
 const filteredListProjects = computed<Project[]>(() => {
   const q = projectSearch.value.trim().toLowerCase();
@@ -152,10 +177,15 @@ function toggleProjectList() {
 }
 
 function closeProjectList() {
+  cancelListDrag();
   projectListOpen.value = false;
 }
 
 function selectProjectFromList(project: Project) {
+  if (suppressNextListClick) {
+    suppressNextListClick = false;
+    return;
+  }
   app.setActiveProject(project.id);
   closeProjectList();
 }
@@ -234,58 +264,41 @@ async function commitInlineRename(project: Project) {
 }
 
 // --------------------------------------------------------------------------
-// Drag-and-Drop Tab Reordering
+// Pointer-Based Drag-and-Drop Reordering (Tauri Desktop + Web compatible)
 // --------------------------------------------------------------------------
 const draggingProjectId = ref<string | null>(null);
 const dragOverProjectId = ref<string | null>(null);
 const dragOverSide = ref<'left' | 'right'>('left');
 
-function onTabDragStart(ev: DragEvent, projectId: string) {
-  if (renamingProjectId.value) {
-    ev.preventDefault();
-    return;
-  }
-  closeTabContextMenu();
-  draggingProjectId.value = projectId;
-  if (ev.dataTransfer) {
-    ev.dataTransfer.effectAllowed = 'move';
-    ev.dataTransfer.setData('text/plain', projectId);
-  }
+const listDraggingProjectId = ref<string | null>(null);
+const listDragOverProjectId = ref<string | null>(null);
+const listDragOverSide = ref<'top' | 'bottom'>('top');
+
+const dragGhost = ref<{ label: string; x: number; y: number } | null>(null);
+
+let suppressNextTabClick = false;
+let suppressNextListClick = false;
+
+interface PendingPointerDrag {
+  mode: 'tab' | 'list';
+  projectId: string;
+  label: string;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  threshold: number;
+  active: boolean;
 }
 
-function onTabDragOver(ev: DragEvent, targetId: string) {
-  if (!draggingProjectId.value || draggingProjectId.value === targetId) {
-    dragOverProjectId.value = null;
-    return;
-  }
-  ev.preventDefault();
-  if (ev.dataTransfer) {
-    ev.dataTransfer.dropEffect = 'move';
-  }
-  const el = ev.currentTarget as HTMLElement | null;
-  if (el) {
-    const rect = el.getBoundingClientRect();
-    dragOverSide.value = ev.clientX < rect.left + rect.width / 2 ? 'left' : 'right';
-  }
-  dragOverProjectId.value = targetId;
-}
+let pendingDrag: PendingPointerDrag | null = null;
 
-function onTabDragLeave(ev: DragEvent, targetId: string) {
-  const el = ev.currentTarget as HTMLElement | null;
-  if (el && ev.relatedTarget instanceof Node && el.contains(ev.relatedTarget)) {
-    return;
-  }
-  if (dragOverProjectId.value === targetId) {
-    dragOverProjectId.value = null;
-  }
-}
-
-function onTabDrop(ev: DragEvent, targetId: string) {
-  ev.preventDefault();
-  const sourceId = draggingProjectId.value || ev.dataTransfer?.getData('text/plain') || null;
-  const side = dragOverSide.value;
-  onTabDragEnd();
-  if (!sourceId || sourceId === targetId) return;
+function reorderProjectsRelative(
+  sourceId: string,
+  targetId: string,
+  position: 'before' | 'after',
+  pinSourceIfTemporary = false
+) {
+  if (!sourceId || !targetId || sourceId === targetId) return;
 
   const ids = orderedProjects.value.map((p) => p.id);
   const fromIdx = ids.indexOf(sourceId);
@@ -294,25 +307,349 @@ function onTabDrop(ev: DragEvent, targetId: string) {
 
   ids.splice(fromIdx, 1);
   const nextTargetIdx = ids.indexOf(targetId);
-  const insertIdx = side === 'right' ? nextTargetIdx + 1 : nextTargetIdx;
+  if (nextTargetIdx === -1) return;
+  const insertIdx = position === 'after' ? nextTargetIdx + 1 : nextTargetIdx;
   ids.splice(insertIdx, 0, sourceId);
   settings.setProjectTabOrder(ids);
+
+  // Keep favoriteProjectIds aligned with the new starred order (and optionally star a dragged temp tab).
+  if (hasFavoriteFilter.value) {
+    const nextFavSet = new Set(favoriteSet.value);
+    if (pinSourceIfTemporary) {
+      nextFavSet.add(sourceId);
+    }
+    const orderedFavs = ids.filter((id) => nextFavSet.has(id));
+    settings.setFavoriteProjectIds(orderedFavs);
+  }
 }
 
-function onTabDragEnd() {
+function attachWindowDragListeners() {
+  window.addEventListener('pointermove', onWindowDragPointerMove, { passive: false });
+  window.addEventListener('pointerup', onWindowDragPointerUp);
+  window.addEventListener('pointercancel', onWindowDragPointerCancel);
+}
+
+function detachWindowDragListeners() {
+  window.removeEventListener('pointermove', onWindowDragPointerMove);
+  window.removeEventListener('pointerup', onWindowDragPointerUp);
+  window.removeEventListener('pointercancel', onWindowDragPointerCancel);
+}
+
+function cancelTabDrag() {
+  if (pendingDrag?.mode === 'tab') {
+    pendingDrag = null;
+    detachWindowDragListeners();
+  }
   draggingProjectId.value = null;
   dragOverProjectId.value = null;
+  dragGhost.value = null;
+}
+
+function cancelListDrag() {
+  if (pendingDrag?.mode === 'list') {
+    pendingDrag = null;
+    detachWindowDragListeners();
+  }
+  listDraggingProjectId.value = null;
+  listDragOverProjectId.value = null;
+  dragGhost.value = null;
+}
+
+function onTabPointerDown(ev: PointerEvent, project: Project) {
+  if (isTouchMobile || ev.button !== 0 || renamingProjectId.value) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('.chrome-tab__pin') || target?.closest('input')) return;
+  if (tabBarProjects.value.length < 2) return;
+
+  pendingDrag = {
+    mode: 'tab',
+    projectId: project.id,
+    label: project.name,
+    pointerId: ev.pointerId,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    threshold: 5,
+    active: false,
+  };
+  attachWindowDragListeners();
+}
+
+function canRowDragInPopover(projectId: string): boolean {
+  if (!canDragInPopover.value) return false;
+  if (hasFavoriteFilter.value) {
+    const group = favoriteSet.value.has(projectId)
+      ? starredOrderedProjects.value
+      : unstarredOrderedProjects.value;
+    return group.length >= 2;
+  }
+  return orderedProjects.value.length >= 2;
+}
+
+function onListRowPointerDown(ev: PointerEvent, project: Project, fromHandle = false) {
+  if (ev.button !== 0 || !canRowDragInPopover(project.id)) return;
+  const target = ev.target as HTMLElement | null;
+  if (!fromHandle && target?.closest('.plist-star')) return;
+
+  pendingDrag = {
+    mode: 'list',
+    projectId: project.id,
+    label: project.name,
+    pointerId: ev.pointerId,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    threshold: fromHandle ? 3 : 6,
+    active: false,
+  };
+  if (fromHandle) {
+    ev.preventDefault();
+  }
+  attachWindowDragListeners();
+}
+
+function updateTabDropTarget(clientX: number) {
+  const container = tabBarScrollEl.value;
+  const sourceId = draggingProjectId.value;
+  if (!container || !sourceId) return;
+
+  // Auto-scroll tab bar horizontally when dragging near container edges
+  const cRect = container.getBoundingClientRect();
+  if (clientX < cRect.left + 28) {
+    container.scrollLeft -= 12;
+  } else if (clientX > cRect.right - 28) {
+    container.scrollLeft += 12;
+  }
+
+  const tabs = Array.from(container.querySelectorAll<HTMLElement>('[data-tab-project-id]'));
+  const eligible = tabs.filter((el) => {
+    const id = el.dataset.tabProjectId;
+    if (!id) return false;
+    // Don't use the temporary unstarred tab as a drop target when reordering starred tabs
+    if (hasFavoriteFilter.value && isTemporaryTab(id)) return false;
+    return true;
+  });
+
+  if (eligible.length === 0) {
+    dragOverProjectId.value = null;
+    return;
+  }
+
+  let matchedEl: HTMLElement | null = null;
+  let side: 'left' | 'right' = 'left';
+
+  for (const el of eligible) {
+    const rect = el.getBoundingClientRect();
+    if (clientX >= rect.left && clientX <= rect.right) {
+      matchedEl = el;
+      side = clientX < rect.left + rect.width / 2 ? 'left' : 'right';
+      break;
+    }
+  }
+
+  if (!matchedEl) {
+    const firstRect = eligible[0].getBoundingClientRect();
+    const lastRect = eligible[eligible.length - 1].getBoundingClientRect();
+    if (clientX < firstRect.left) {
+      matchedEl = eligible[0];
+      side = 'left';
+    } else if (clientX > lastRect.right) {
+      matchedEl = eligible[eligible.length - 1];
+      side = 'right';
+    } else {
+      // Cursor sits inside the small flex gap between two tabs: pick the nearest tab edge
+      let bestDist = Infinity;
+      for (const el of eligible) {
+        const rect = el.getBoundingClientRect();
+        const mid = rect.left + rect.width / 2;
+        const dist = Math.abs(clientX - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          matchedEl = el;
+          side = clientX < mid ? 'left' : 'right';
+        }
+      }
+    }
+  }
+
+  const targetId = matchedEl?.dataset.tabProjectId ?? null;
+  if (!targetId || targetId === sourceId) {
+    dragOverProjectId.value = null;
+    return;
+  }
+  dragOverProjectId.value = targetId;
+  dragOverSide.value = side;
+}
+
+function updateListDropTarget(clientY: number) {
+  const container = plistBodyEl.value;
+  const sourceId = listDraggingProjectId.value;
+  if (!container || !sourceId) return;
+
+  // Auto-scroll popover body vertically near top/bottom edges
+  const cRect = container.getBoundingClientRect();
+  if (clientY < cRect.top + 24) {
+    container.scrollTop -= 10;
+  } else if (clientY > cRect.bottom - 24) {
+    container.scrollTop += 10;
+  }
+
+  const sourceIsFav = favoriteSet.value.has(sourceId);
+  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-plist-project-id]'));
+  const eligible = rows.filter((el) => {
+    const id = el.dataset.plistProjectId;
+    if (!id) return false;
+    if (hasFavoriteFilter.value && favoriteSet.value.has(id) !== sourceIsFav) {
+      return false;
+    }
+    return true;
+  });
+
+  if (eligible.length === 0) {
+    listDragOverProjectId.value = null;
+    return;
+  }
+
+  let matchedEl: HTMLElement | null = null;
+  let side: 'top' | 'bottom' = 'top';
+
+  for (const el of eligible) {
+    const rect = el.getBoundingClientRect();
+    if (clientY >= rect.top && clientY <= rect.bottom) {
+      matchedEl = el;
+      side = clientY < rect.top + rect.height / 2 ? 'top' : 'bottom';
+      break;
+    }
+  }
+
+  if (!matchedEl) {
+    const firstRect = eligible[0].getBoundingClientRect();
+    const lastRect = eligible[eligible.length - 1].getBoundingClientRect();
+    if (clientY < firstRect.top) {
+      matchedEl = eligible[0];
+      side = 'top';
+    } else if (clientY > lastRect.bottom) {
+      matchedEl = eligible[eligible.length - 1];
+      side = 'bottom';
+    } else {
+      let bestDist = Infinity;
+      for (const el of eligible) {
+        const rect = el.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        const dist = Math.abs(clientY - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          matchedEl = el;
+          side = clientY < mid ? 'top' : 'bottom';
+        }
+      }
+    }
+  }
+
+  const targetId = matchedEl?.dataset.plistProjectId ?? null;
+  if (!targetId || targetId === sourceId) {
+    listDragOverProjectId.value = null;
+    return;
+  }
+  listDragOverProjectId.value = targetId;
+  listDragOverSide.value = side;
+}
+
+function onWindowDragPointerMove(ev: PointerEvent) {
+  const drag = pendingDrag;
+  if (!drag || ev.pointerId !== drag.pointerId) return;
+
+  if (!drag.active) {
+    const dist = Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY);
+    if (dist < drag.threshold) return;
+    drag.active = true;
+    closeTabContextMenu();
+    if (drag.mode === 'tab') {
+      draggingProjectId.value = drag.projectId;
+      suppressNextTabClick = true;
+    } else {
+      listDraggingProjectId.value = drag.projectId;
+      suppressNextListClick = true;
+    }
+  }
+
+  ev.preventDefault();
+  dragGhost.value = { label: drag.label, x: ev.clientX, y: ev.clientY };
+
+  if (drag.mode === 'tab') {
+    updateTabDropTarget(ev.clientX);
+  } else {
+    updateListDropTarget(ev.clientY);
+  }
+}
+
+function onWindowDragPointerUp(ev: PointerEvent) {
+  const drag = pendingDrag;
+  if (!drag || ev.pointerId !== drag.pointerId) return;
+
+  const wasActive = drag.active;
+  const mode = drag.mode;
+  pendingDrag = null;
+  detachWindowDragListeners();
+
+  if (wasActive) {
+    if (mode === 'tab') {
+      const sourceId = draggingProjectId.value;
+      const targetId = dragOverProjectId.value;
+      const side = dragOverSide.value;
+      draggingProjectId.value = null;
+      dragOverProjectId.value = null;
+      dragGhost.value = null;
+      if (sourceId && targetId && sourceId !== targetId) {
+        reorderProjectsRelative(
+          sourceId,
+          targetId,
+          side === 'right' ? 'after' : 'before',
+          isTemporaryTab(sourceId)
+        );
+      }
+      window.setTimeout(() => {
+        suppressNextTabClick = false;
+      }, 40);
+    } else {
+      const sourceId = listDraggingProjectId.value;
+      const targetId = listDragOverProjectId.value;
+      const side = listDragOverSide.value;
+      listDraggingProjectId.value = null;
+      listDragOverProjectId.value = null;
+      dragGhost.value = null;
+      if (sourceId && targetId && sourceId !== targetId) {
+        reorderProjectsRelative(
+          sourceId,
+          targetId,
+          side === 'bottom' ? 'after' : 'before',
+          false
+        );
+      }
+      window.setTimeout(() => {
+        suppressNextListClick = false;
+      }, 40);
+    }
+  } else {
+    dragGhost.value = null;
+  }
+}
+
+function onWindowDragPointerCancel() {
+  cancelTabDrag();
+  cancelListDrag();
+  suppressNextTabClick = false;
+  suppressNextListClick = false;
 }
 
 function moveProjectTab(projectId: string, delta: -1 | 1) {
-  const ids = orderedProjects.value.map((p) => p.id);
-  const idx = ids.indexOf(projectId);
+  const group =
+    hasFavoriteFilter.value && favoriteSet.value.has(projectId)
+      ? starredOrderedProjects.value
+      : orderedProjects.value;
+  const idx = group.findIndex((p) => p.id === projectId);
   if (idx === -1) return;
-  const targetIdx = idx + delta;
-  if (targetIdx < 0 || targetIdx >= ids.length) return;
-  const [moved] = ids.splice(idx, 1);
-  ids.splice(targetIdx, 0, moved);
-  settings.setProjectTabOrder(ids);
+  const target = group[idx + delta];
+  if (!target) return;
+  reorderProjectsRelative(projectId, target.id, delta < 0 ? 'before' : 'after');
   closeTabContextMenu();
 }
 
@@ -331,9 +668,18 @@ const tabCtxMenu = ref<{
   project: null,
 });
 
+const tabCtxMovableList = computed<Project[]>(() => {
+  const proj = tabCtxMenu.value.project;
+  if (!proj) return [];
+  if (hasFavoriteFilter.value) {
+    return favoriteSet.value.has(proj.id) ? starredOrderedProjects.value : [];
+  }
+  return orderedProjects.value;
+});
+
 const tabCtxIndex = computed(() => {
   if (!tabCtxMenu.value.project) return -1;
-  return tabBarProjects.value.findIndex((p) => p.id === tabCtxMenu.value.project?.id);
+  return tabCtxMovableList.value.findIndex((p) => p.id === tabCtxMenu.value.project?.id);
 });
 
 function openTabContextMenu(ev: MouseEvent, project: Project) {
@@ -390,24 +736,33 @@ function onGlobalPointerDown(ev: MouseEvent) {
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
+    if (draggingProjectId.value || listDraggingProjectId.value || pendingDrag) {
+      onWindowDragPointerCancel();
+      return;
+    }
     if (showProjectModal.value) showProjectModal.value = false;
     if (tabCtxMenu.value.open) closeTabContextMenu();
     if (projectListOpen.value) closeProjectList();
   }
 }
 
+function onWindowBlur() {
+  onWindowDragPointerCancel();
+  closeTabContextMenu();
+  closeProjectList();
+}
+
 onMounted(() => {
   window.addEventListener('pointerdown', onGlobalPointerDown);
   window.addEventListener('keydown', onGlobalKeyDown);
-  window.addEventListener('blur', closeTabContextMenu);
-  window.addEventListener('blur', closeProjectList);
+  window.addEventListener('blur', onWindowBlur);
 });
 
 onBeforeUnmount(() => {
+  onWindowDragPointerCancel();
   window.removeEventListener('pointerdown', onGlobalPointerDown);
   window.removeEventListener('keydown', onGlobalKeyDown);
-  window.removeEventListener('blur', closeTabContextMenu);
-  window.removeEventListener('blur', closeProjectList);
+  window.removeEventListener('blur', onWindowBlur);
 });
 
 // New Project Modal (accessible from any screen under Work)
@@ -482,7 +837,11 @@ async function submitProject() {
       </svg>
     </button>
 
-    <div class="project-tabbar__tabs">
+    <div
+      ref="tabBarScrollEl"
+      class="project-tabbar__tabs"
+      :class="{ 'project-tabbar__tabs--dragging': Boolean(draggingProjectId) }"
+    >
       <button
         v-for="p in tabBarProjects"
         :key="p.id"
@@ -496,21 +855,17 @@ async function submitProject() {
           'chrome-tab--drop-left': dragOverProjectId === p.id && dragOverSide === 'left',
           'chrome-tab--drop-right': dragOverProjectId === p.id && dragOverSide === 'right',
         }"
+        :data-tab-project-id="p.id"
         :aria-selected="activeProject?.id === p.id"
-        :draggable="!isTouchMobile && renamingProjectId !== p.id"
         :title="
           isTemporaryTab(p.id)
-            ? `${p.name} (not favorited — click star to pin in tab bar)`
-            : `${p.name} — double-click to rename, drag to reorder, right-click for actions`
+            ? `${p.name} (not favorited — click star or drag into tabs to pin)`
+            : `${p.name} — drag to reorder, double-click to rename, right-click for actions`
         "
         @click="selectProjectTab(p.id)"
         @dblclick.stop="startInlineRename(p)"
         @contextmenu.prevent.stop="openTabContextMenu($event, p)"
-        @dragstart="onTabDragStart($event, p.id)"
-        @dragover="onTabDragOver($event, p.id)"
-        @dragleave="onTabDragLeave($event, p.id)"
-        @drop="onTabDrop($event, p.id)"
-        @dragend="onTabDragEnd"
+        @pointerdown="onTabPointerDown($event, p)"
       >
         <span
           v-if="projectTabStatus(p.id)"
@@ -610,35 +965,180 @@ async function submitProject() {
           </div>
         </div>
 
-        <div class="plist-body">
-          <div
-            v-for="p in filteredListProjects"
-            :key="p.id"
-            class="plist-row"
-            :class="{ 'plist-row--active': activeProject?.id === p.id }"
-            @click="selectProjectFromList(p)"
-          >
-            <button
-              type="button"
-              class="plist-star"
-              :class="{ 'plist-star--on': favoriteSet.has(p.id) }"
-              :title="favoriteSet.has(p.id) ? 'Unfavorite (remove from tab bar)' : 'Favorite (pin in tab bar)'"
-              :aria-label="favoriteSet.has(p.id) ? `Unfavorite ${p.name}` : `Favorite ${p.name}`"
-              :aria-pressed="favoriteSet.has(p.id)"
-              @click.stop="toggleStarFromList(p.id)"
+        <div
+          ref="plistBodyEl"
+          class="plist-body"
+          :class="{ 'plist-body--dragging': Boolean(listDraggingProjectId) }"
+        >
+          <template v-if="showPopoverGroups">
+            <div v-if="starredOrderedProjects.length > 0" class="plist-group-label">
+              <span>Starred</span>
+              <span v-if="starredOrderedProjects.length >= 2 && !isTouchMobile" class="plist-group-hint">
+                drag to reorder
+              </span>
+            </div>
+            <div
+              v-for="p in starredOrderedProjects"
+              :key="p.id"
+              class="plist-row"
+              :class="{
+                'plist-row--active': activeProject?.id === p.id,
+                'plist-row--draggable': canRowDragInPopover(p.id),
+                'plist-row--dragging': listDraggingProjectId === p.id,
+                'plist-row--drop-top': listDragOverProjectId === p.id && listDragOverSide === 'top',
+                'plist-row--drop-bottom': listDragOverProjectId === p.id && listDragOverSide === 'bottom',
+              }"
+              :data-plist-project-id="p.id"
+              @click="selectProjectFromList(p)"
+              @pointerdown="onListRowPointerDown($event, p, false)"
             >
-              {{ favoriteSet.has(p.id) ? '★' : '☆' }}
-            </button>
-            <span
-              v-if="projectTabStatus(p.id)"
-              class="sdot"
-              :class="dotClass(projectTabStatus(p.id)!)"
-            />
-            <span class="plist-row__name">{{ p.name }}</span>
-            <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
-              {{ projectSessionCount(p.id) }}
-            </span>
-          </div>
+              <span
+                v-if="canRowDragInPopover(p.id)"
+                class="plist-drag-handle"
+                title="Drag to reorder starred project"
+                aria-hidden="true"
+                @pointerdown.stop="onListRowPointerDown($event, p, true)"
+              >
+                <svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor">
+                  <circle cx="3.5" cy="4" r="1.15" />
+                  <circle cx="8.5" cy="4" r="1.15" />
+                  <circle cx="3.5" cy="8" r="1.15" />
+                  <circle cx="8.5" cy="8" r="1.15" />
+                  <circle cx="3.5" cy="12" r="1.15" />
+                  <circle cx="8.5" cy="12" r="1.15" />
+                </svg>
+              </span>
+              <button
+                type="button"
+                class="plist-star plist-star--on"
+                title="Unfavorite (remove from tab bar)"
+                :aria-label="`Unfavorite ${p.name}`"
+                aria-pressed="true"
+                @click.stop="toggleStarFromList(p.id)"
+              >
+                ★
+              </button>
+              <span
+                v-if="projectTabStatus(p.id)"
+                class="sdot"
+                :class="dotClass(projectTabStatus(p.id)!)"
+              />
+              <span class="plist-row__name">{{ p.name }}</span>
+              <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
+                {{ projectSessionCount(p.id) }}
+              </span>
+            </div>
+
+            <div v-if="unstarredOrderedProjects.length > 0" class="plist-group-label plist-group-label--spaced">
+              <span>Other projects</span>
+            </div>
+            <div
+              v-for="p in unstarredOrderedProjects"
+              :key="p.id"
+              class="plist-row"
+              :class="{
+                'plist-row--active': activeProject?.id === p.id,
+                'plist-row--draggable': canRowDragInPopover(p.id),
+                'plist-row--dragging': listDraggingProjectId === p.id,
+                'plist-row--drop-top': listDragOverProjectId === p.id && listDragOverSide === 'top',
+                'plist-row--drop-bottom': listDragOverProjectId === p.id && listDragOverSide === 'bottom',
+              }"
+              :data-plist-project-id="p.id"
+              @click="selectProjectFromList(p)"
+              @pointerdown="onListRowPointerDown($event, p, false)"
+            >
+              <span
+                v-if="canRowDragInPopover(p.id)"
+                class="plist-drag-handle"
+                title="Drag to reorder"
+                aria-hidden="true"
+                @pointerdown.stop="onListRowPointerDown($event, p, true)"
+              >
+                <svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor">
+                  <circle cx="3.5" cy="4" r="1.15" />
+                  <circle cx="8.5" cy="4" r="1.15" />
+                  <circle cx="3.5" cy="8" r="1.15" />
+                  <circle cx="8.5" cy="8" r="1.15" />
+                  <circle cx="3.5" cy="12" r="1.15" />
+                  <circle cx="8.5" cy="12" r="1.15" />
+                </svg>
+              </span>
+              <button
+                type="button"
+                class="plist-star"
+                title="Favorite (pin in tab bar)"
+                :aria-label="`Favorite ${p.name}`"
+                aria-pressed="false"
+                @click.stop="toggleStarFromList(p.id)"
+              >
+                ☆
+              </button>
+              <span
+                v-if="projectTabStatus(p.id)"
+                class="sdot"
+                :class="dotClass(projectTabStatus(p.id)!)"
+              />
+              <span class="plist-row__name">{{ p.name }}</span>
+              <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
+                {{ projectSessionCount(p.id) }}
+              </span>
+            </div>
+          </template>
+
+          <template v-else>
+            <div
+              v-for="p in filteredListProjects"
+              :key="p.id"
+              class="plist-row"
+              :class="{
+                'plist-row--active': activeProject?.id === p.id,
+                'plist-row--draggable': canRowDragInPopover(p.id),
+                'plist-row--dragging': listDraggingProjectId === p.id,
+                'plist-row--drop-top': listDragOverProjectId === p.id && listDragOverSide === 'top',
+                'plist-row--drop-bottom': listDragOverProjectId === p.id && listDragOverSide === 'bottom',
+              }"
+              :data-plist-project-id="p.id"
+              @click="selectProjectFromList(p)"
+              @pointerdown="onListRowPointerDown($event, p, false)"
+            >
+              <span
+                v-if="canRowDragInPopover(p.id)"
+                class="plist-drag-handle"
+                title="Drag to reorder"
+                aria-hidden="true"
+                @pointerdown.stop="onListRowPointerDown($event, p, true)"
+              >
+                <svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor">
+                  <circle cx="3.5" cy="4" r="1.15" />
+                  <circle cx="8.5" cy="4" r="1.15" />
+                  <circle cx="3.5" cy="8" r="1.15" />
+                  <circle cx="8.5" cy="8" r="1.15" />
+                  <circle cx="3.5" cy="12" r="1.15" />
+                  <circle cx="8.5" cy="12" r="1.15" />
+                </svg>
+              </span>
+              <button
+                type="button"
+                class="plist-star"
+                :class="{ 'plist-star--on': favoriteSet.has(p.id) }"
+                :title="favoriteSet.has(p.id) ? 'Unfavorite (remove from tab bar)' : 'Favorite (pin in tab bar)'"
+                :aria-label="favoriteSet.has(p.id) ? `Unfavorite ${p.name}` : `Favorite ${p.name}`"
+                :aria-pressed="favoriteSet.has(p.id)"
+                @click.stop="toggleStarFromList(p.id)"
+              >
+                {{ favoriteSet.has(p.id) ? '★' : '☆' }}
+              </button>
+              <span
+                v-if="projectTabStatus(p.id)"
+                class="sdot"
+                :class="dotClass(projectTabStatus(p.id)!)"
+              />
+              <span class="plist-row__name">{{ p.name }}</span>
+              <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
+                {{ projectSessionCount(p.id) }}
+              </span>
+            </div>
+          </template>
 
           <div v-if="filteredListProjects.length === 0" class="plist-empty">
             {{
@@ -651,12 +1151,42 @@ async function submitProject() {
 
         <div class="plist-foot">
           <span class="plist-hint">
-            {{ hasFavoriteFilter ? '★ pinned to tab bar' : 'Star projects to curate tab bar' }}
+            {{
+              hasFavoriteFilter
+                ? isTouchMobile
+                  ? '★ pinned to tab bar'
+                  : '★ pinned · drag to reorder'
+                : isTouchMobile
+                  ? 'Star projects to curate tab bar'
+                  : 'Drag to reorder · star to curate'
+            }}
           </span>
           <button type="button" class="plist-new-btn" @click="openNewProjectModal">
             + New
           </button>
         </div>
+      </div>
+    </Teleport>
+
+    <!-- Floating Drag Ghost Pill (works cleanly in Tauri Desktop & Web) -->
+    <Teleport to="body">
+      <div
+        v-if="dragGhost"
+        class="ptab-drag-ghost"
+        aria-hidden="true"
+        :style="{
+          transform: `translate3d(${Math.round(dragGhost.x + 12)}px, ${Math.round(dragGhost.y - 14)}px, 0)`,
+        }"
+      >
+        <svg viewBox="0 0 12 16" width="10" height="13" fill="currentColor" style="opacity: 0.65">
+          <circle cx="3.5" cy="4" r="1.15" />
+          <circle cx="8.5" cy="4" r="1.15" />
+          <circle cx="3.5" cy="8" r="1.15" />
+          <circle cx="8.5" cy="8" r="1.15" />
+          <circle cx="3.5" cy="12" r="1.15" />
+          <circle cx="8.5" cy="12" r="1.15" />
+        </svg>
+        <span>{{ dragGhost.label }}</span>
       </div>
     </Teleport>
 
@@ -751,7 +1281,7 @@ async function submitProject() {
           type="button"
           class="ptab-ctx-item"
           role="menuitem"
-          :disabled="tabCtxIndex === -1 || tabCtxIndex >= tabBarProjects.length - 1"
+          :disabled="tabCtxIndex === -1 || tabCtxIndex >= tabCtxMovableList.length - 1"
           @click="moveProjectTab(tabCtxMenu.project.id, 1)"
         >
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
@@ -870,6 +1400,7 @@ async function submitProject() {
   gap: 6px;
   cursor: pointer;
   flex-shrink: 0;
+  user-select: none;
   transition: all var(--ae-duration-fast) ease;
 }
 
@@ -978,6 +1509,7 @@ async function submitProject() {
   gap: 7px;
   cursor: pointer;
   flex-shrink: 0;
+  user-select: none;
   transition:
     background-color var(--ae-duration-fast) var(--ae-ease-standard),
     color var(--ae-duration-fast) var(--ae-ease-standard);
@@ -995,6 +1527,12 @@ async function submitProject() {
   font-weight: 600;
   margin-bottom: -1px;
   padding-bottom: 1px;
+}
+
+.project-tabbar__tabs--dragging,
+.project-tabbar__tabs--dragging * {
+  cursor: grabbing !important;
+  user-select: none;
 }
 
 .chrome-tab--dragging {
@@ -1066,6 +1604,7 @@ async function submitProject() {
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+  user-select: none;
   transition: all var(--ae-duration-fast) ease;
 }
 
@@ -1273,7 +1812,39 @@ async function submitProject() {
   gap: 2px;
 }
 
+.plist-body--dragging,
+.plist-body--dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+
+.plist-group-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+}
+
+.plist-group-label--spaced {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.plist-group-hint {
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.8;
+}
+
 .plist-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1282,7 +1853,8 @@ async function submitProject() {
   cursor: pointer;
   color: var(--ae-text-secondary);
   font-size: 12.5px;
-  transition: background 110ms ease, color 110ms ease;
+  user-select: none;
+  transition: background 110ms ease, color 110ms ease, opacity 110ms ease;
 }
 
 .plist-row:hover {
@@ -1294,6 +1866,82 @@ async function submitProject() {
   background: var(--ae-accent-soft, rgba(59, 130, 246, 0.14));
   color: var(--ae-text-primary);
   font-weight: 600;
+}
+
+.plist-row--dragging {
+  opacity: 0.38;
+}
+
+.plist-row--drop-top::before,
+.plist-row--drop-bottom::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ae-accent-primary);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.plist-row--drop-top::before {
+  top: -1px;
+}
+
+.plist-row--drop-bottom::after {
+  bottom: -1px;
+}
+
+.plist-drag-handle {
+  width: 14px;
+  height: 20px;
+  margin-left: -2px;
+  margin-right: -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ae-text-muted);
+  opacity: 0.42;
+  cursor: grab;
+  flex-shrink: 0;
+  transition: opacity 110ms ease, color 110ms ease;
+}
+
+.plist-row:hover .plist-drag-handle {
+  opacity: 0.85;
+}
+
+.plist-drag-handle:hover {
+  color: var(--ae-text-primary);
+  opacity: 1;
+}
+
+.plist-drag-handle:active {
+  cursor: grabbing;
+}
+
+.ptab-drag-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 2000;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-elevated, var(--ae-bg-surface));
+  border: 1px solid var(--ae-accent-primary);
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--ae-shadow-popover, 0 10px 26px rgba(0, 0, 0, 0.4));
 }
 
 .plist-star {
@@ -1310,6 +1958,7 @@ async function submitProject() {
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
+  user-select: none;
   transition: color 120ms ease, transform 120ms ease, background 120ms ease;
 }
 

@@ -950,7 +950,7 @@ mod tests {
             json!({
                 "tool": "invoice.send",
                 "args": { "draft_id": draft_id },
-                "metadata": { "approved_by": "sorrer" }
+                "metadata": { "approved_by": "operator" }
             }),
         )
         .await;
