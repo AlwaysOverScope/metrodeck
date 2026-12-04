@@ -1054,7 +1054,7 @@ pub async fn api_get_profile(State(state): State<AppState>) -> ApiResult<Value> 
 }
 
 /// `PUT /api/v1/account/oauth/config` — Save OAuth Client ID (and optional Client Secret in host 0600 vault)
-/// OR configure a stateless MetroDeck OAuth Broker URL (`https://auth.metrodeck.dev`).
+/// OR configure a stateless MetroDeck OAuth Broker URL (`https://auth.metrodeck.app`).
 pub async fn api_save_oauth_client_config(
     State(state): State<AppState>,
     Json(req): Json<SaveOAuthClientConfigRequest>,
