@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { useSettingsStore } from '@/stores/settings';
+import { THEME_PRESET_OPTIONS, useSettingsStore } from '@/stores/settings';
 import { formatKind } from '@/types/protocol';
 
 const props = defineProps<{
@@ -147,11 +147,19 @@ const allCommands = computed<PaletteCommand[]>(() => {
     {
       id: 'act-theme',
       group: 'Actions',
-      label: settings.theme === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
-      subtitle: 'Toggle Obsidian Glass / Porcelain Daylight',
+      label: settings.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode',
+      subtitle: 'Toggle dark / light color mode',
       tone: 'neutral',
       run: () => settings.toggleTheme(),
     },
+    ...THEME_PRESET_OPTIONS.map((preset) => ({
+      id: `act-theme-preset-${preset.id}`,
+      group: 'Actions' as const,
+      label: `Theme: ${preset.name}${settings.themePreset === preset.id ? ' (Active)' : ''}`,
+      subtitle: preset.tagline,
+      tone: (settings.themePreset === preset.id ? 'emerald' : 'neutral') as 'emerald' | 'neutral',
+      run: () => settings.setThemePreset(preset.id),
+    })),
     {
       id: 'act-offline',
       group: 'Actions',
