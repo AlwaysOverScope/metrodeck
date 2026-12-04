@@ -3202,28 +3202,28 @@ function statusLabelFor(agent: FleetAgent): string {
 
 @media (max-width: 760px) {
   .iot-canvas {
-    padding: 14px 12px calc(32px + var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px)));
-    gap: 14px;
+    padding: 10px 12px 16px;
+    gap: 10px;
   }
 
   .iot-header {
-    gap: 12px;
+    gap: 8px;
+  }
+
+  .iot-clock,
+  .iot-live-pill {
+    display: none;
   }
 
   .iot-header__left,
   .iot-header__right {
     width: 100%;
-    gap: 8px;
-  }
-
-  .iot-clock__time {
-    font-size: 24px;
+    gap: 6px;
   }
 
   .iot-search {
-    flex: 1 1 100%;
+    flex: 1 1 auto;
     min-width: 0;
-    width: 100%;
   }
 
   .iot-search__input {
@@ -3233,9 +3233,43 @@ function statusLabelFor(agent: FleetAgent): string {
     font-size: 16px;
   }
 
+  .hero-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px;
+  }
+
+  .hero-tile {
+    min-height: auto !important;
+    padding: 11px 12px !important;
+    border-radius: 12px !important;
+  }
+
+  .hero-tile__value {
+    font-size: 22px !important;
+  }
+
+  .filter-group {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .filter-group::-webkit-scrollbar {
+    display: none;
+  }
+
+  .filter-group > * {
+    flex-shrink: 0;
+  }
+
+  .attn-banner__text {
+    min-width: 0;
+  }
+
   .iot-tile {
-    padding: 16px;
-    border-radius: 15px;
+    padding: 12px;
+    border-radius: 13px;
   }
 
   .agent-tile__controls {

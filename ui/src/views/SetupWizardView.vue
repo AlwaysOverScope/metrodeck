@@ -145,7 +145,7 @@ async function testDaemonConnection() {
 
   const [httpRes, tcpRes] = await Promise.all([
     app.checkDaemonHealth(settings.serverUrl),
-    checkLocalDaemonTcp('127.0.0.1', 8420),
+    isAndroid ? Promise.resolve(null) : checkLocalDaemonTcp('127.0.0.1', 8420),
   ]);
   tcpProbe.value = tcpRes;
 
@@ -1463,7 +1463,7 @@ onMounted(() => {
           <div class="inline-row" style="justify-content: space-between">
             <div class="inline-row">
               <button
-                v-if="app.accountProfileRes?.android_sync_uri"
+                v-if="!isAndroid && app.accountProfileRes?.android_sync_uri"
                 type="button"
                 class="ae-btn ae-btn--sm"
                 @click="copyAndroidSyncUri"
@@ -1660,5 +1660,30 @@ onMounted(() => {
   align-items: center;
   padding-top: 10px;
   border-top: 1px solid var(--ae-border-subtle);
+}
+
+@media (max-width: 760px) {
+  .step-rail {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .step-rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .step-chip {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .subform-box {
+    padding: 10px 0 0;
+    border: 0;
+    background: transparent;
+  }
 }
 </style>

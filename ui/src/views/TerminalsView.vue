@@ -108,7 +108,10 @@ const selectedMobileVmTerminals = computed<VmTerminalSession[]>(() => {
 });
 
 const activeMobileTerminal = computed<VmTerminalSession | null>(
-  () => projectTerminals.value.find((t) => t.id === activeTerminalId.value) ?? null
+  () =>
+    visibleTabs.value.find((t) => t.id === activeTerminalId.value) ??
+    terminals.value.find((t) => t.id === activeTerminalId.value) ??
+    null
 );
 
 const activeTerminalVm = computed<ProjectVmTarget | null>(() => {
@@ -119,6 +122,13 @@ const activeTerminalVm = computed<ProjectVmTarget | null>(() => {
 
 function openMobileVmDetail(vm: ProjectVmTarget) {
   selectedMobileVmId.value = vm.host_id;
+  const existing = terminalsForHost(vm.host_id);
+  if (existing.length === 0) {
+    // 1-tap direct shell launch when a VM has no open shells yet
+    triggerHaptic('click');
+    void openTerminalForVm(vm);
+    return;
+  }
   mobileView.value = 'vm';
   triggerHaptic('tick');
 }
@@ -803,14 +813,41 @@ watch(
   { immediate: true }
 );
 
+function handleTerminalsKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && showSshModal.value) {
+    showSshModal.value = false;
+  }
+}
+
+function handleTerminalsAndroidBack(ev: Event) {
+  if (showSshModal.value) {
+    showSshModal.value = false;
+    ev.preventDefault();
+    return;
+  }
+  if (!isMobile.value) return;
+  if (mobileView.value === 'terminal') {
+    exitMobileTerminal();
+    ev.preventDefault();
+  } else if (mobileView.value === 'vm') {
+    mobileView.value = 'hosts';
+    selectedMobileVmId.value = null;
+    ev.preventDefault();
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('resize', handleResize);
+  window.addEventListener('keydown', handleTerminalsKeydown);
+  window.addEventListener('ae-android-back-step', handleTerminalsAndroidBack);
   await refreshData();
   await handleQueryAutoOpen();
 });
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleResize);
+  window.removeEventListener('keydown', handleTerminalsKeydown);
+  window.removeEventListener('ae-android-back-step', handleTerminalsAndroidBack);
 });
 </script>
 
@@ -824,20 +861,32 @@ onUnmounted(() => {
       <div v-if="mobileView === 'hosts' || (mobileView === 'vm' && !selectedMobileVm) || (mobileView === 'terminal' && !activeMobileTerminal)" class="m-term-page">
         <header class="m-term-hdr">
           <div class="m-term-hdr__left">
-            <h2 class="m-term-hdr__title">VM Terminals</h2>
+            <h2 class="m-term-hdr__title">Terminals</h2>
           </div>
-          <button
-            type="button"
-            class="m-term-icon-btn"
-            aria-label="Refresh VMs & shells"
-            :disabled="loadingVms"
-            @click="refreshData(true)"
-          >
-            {{ loadingVms ? '…' : '↻' }}
-          </button>
+          <div class="m-term-hdr__right">
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="openSshModal(null)"
+            >
+              + SSH
+            </button>
+            <button
+              type="button"
+              class="m-term-icon-btn"
+              aria-label="Refresh VMs & shells"
+              :disabled="loadingVms"
+              @click="refreshData(true)"
+            >
+              {{ loadingVms ? '…' : '↻' }}
+            </button>
+          </div>
         </header>
 
         <div class="m-term-scroll">
+          <div v-if="daemonUnavailable" class="m-term-offline-banner">
+            <span>Host daemon offline — reconnect or use + SSH for direct native SSH.</span>
+          </div>
           <!-- Active shells scoped strictly to the active project -->
           <section v-if="projectTerminals.length > 0" class="m-term-section">
             <h3 class="m-term-section__title">
@@ -2460,14 +2509,14 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: 6px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 7px;
+  border-radius: 7px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.06);
   color: #cbd5e1;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -2477,8 +2526,24 @@ onUnmounted(() => {
 }
 
 .m-live-btn--close {
-  font-size: 16px;
+  margin-left: 6px;
+  font-size: 17px;
   color: #f87171;
+}
+
+.m-term-hdr__right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m-term-offline-banner {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--ae-amber-bg);
+  border: 1px solid var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+  font-size: 12.5px;
 }
 
 .m-term-subtabs {

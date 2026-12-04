@@ -64,7 +64,7 @@ export const router = createRouter({
     },
     {
       path: '/projects',
-      alias: '/notepad',
+      alias: ['/notepad', '/notes'],
       name: 'projects',
       component: ProjectsView,
       meta: { title: 'Notepad', area: 'work' },
@@ -143,6 +143,10 @@ export const router = createRouter({
       name: 'settings',
       component: MobileSettingsView,
       meta: { title: 'Settings & Configuration', area: 'config' },
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      redirect: '/',
     },
   ],
 });

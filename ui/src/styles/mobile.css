@@ -48,6 +48,10 @@
   padding-bottom: 0px !important;
 }
 
+.ae-mobile-shell.ae-keyboard-open .t3-composer-shell {
+  padding-bottom: 6px;
+}
+
 /* Prevent iOS/Android tap highlight flash and ensure touch targets >= 44px */
 @media (max-width: 959px), (pointer: coarse) {
   button,
@@ -65,6 +69,24 @@
 
   .ae-mobile-shell .ae-btn--sm {
     min-height: 34px;
+  }
+
+  /* Calm, minimal page headers on mobile — cut verbose desktop subtitles */
+  .ae-mobile-shell .ae-page-subtitle {
+    display: none;
+  }
+
+  .ae-mobile-shell .ae-page-header {
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .ae-mobile-shell .ae-page-title {
+    font-size: 17px;
+  }
+
+  .ae-mobile-shell .ae-content:not(.ae-content--flush) {
+    overflow-x: hidden;
   }
 
   /* Push toasts above the bottom nav & FAB */

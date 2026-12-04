@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAppStore, type QueuedPromptItem } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { durableStorage } from '@/services/storage';
-import { isAndroidNativeApp } from '@/services/androidBridge';
+import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
   eventToHotkeyString,
@@ -35,6 +35,10 @@ const app = useAppStore();
 const settings = useSettingsStore();
 const route = useRoute();
 const router = useRouter();
+
+const isAndroidMobile = computed(
+  () => isAndroidNativeApp() || Boolean(app.platform?.is_mobile)
+);
 
 interface UnifiedSession {
   key: string;
@@ -2306,6 +2310,7 @@ onUnmounted(() => {
   window.removeEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
+  clearSwipeTimers();
   if (finalizingResetTimer) {
     clearTimeout(finalizingResetTimer);
     finalizingResetTimer = null;
@@ -2883,7 +2888,52 @@ function onSessionHeaderClick() {
   railOpen.value = !railOpen.value;
 }
 
-let swipeOrigin: { x: number; y: number; active: boolean } = { x: 0, y: 0, active: false };
+let swipeOrigin: {
+  x: number;
+  y: number;
+  t: number;
+  active: boolean;
+  axis: 'none' | 'x' | 'y';
+  hapticFired: boolean;
+} = { x: 0, y: 0, t: 0, active: false, axis: 'none', hapticFired: false };
+
+const swipeOffsetX = ref(0);
+const swipeOpacity = ref(1);
+const swipeAnimating = ref(false);
+const swipePeek = ref<{ dir: 'prev' | 'next'; label: string; ready: boolean } | null>(null);
+let swipeCommitTimer: ReturnType<typeof setTimeout> | null = null;
+let swipeCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearSwipeTimers() {
+  if (swipeCommitTimer) {
+    clearTimeout(swipeCommitTimer);
+    swipeCommitTimer = null;
+  }
+  if (swipeCleanupTimer) {
+    clearTimeout(swipeCleanupTimer);
+    swipeCleanupTimer = null;
+  }
+}
+
+const sessionSwipeStyle = computed(() => {
+  if (swipeOffsetX.value === 0 && swipeOpacity.value === 1 && !swipeAnimating.value) {
+    return undefined;
+  }
+  return {
+    transform: `translate3d(${swipeOffsetX.value}px, 0, 0)`,
+    opacity: swipeOpacity.value,
+  };
+});
+
+const sessionBarSwipeStyle = computed(() => {
+  if (swipeOffsetX.value === 0 && swipeOpacity.value === 1 && !swipeAnimating.value) {
+    return undefined;
+  }
+  return {
+    transform: `translate3d(${Math.round(swipeOffsetX.value * 0.24)}px, 0, 0)`,
+    opacity: Math.max(0.45, swipeOpacity.value),
+  };
+});
 
 function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
   if (e.touches.length !== 1 || sessions.value.length <= 1) {
@@ -2897,24 +2947,153 @@ function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
       return;
     }
   }
+  clearSwipeTimers();
+  swipeAnimating.value = false;
+  swipeOffsetX.value = 0;
+  swipeOpacity.value = 1;
+  swipePeek.value = null;
   const t = e.touches[0];
-  swipeOrigin = { x: t.clientX, y: t.clientY, active: true };
+  swipeOrigin = {
+    x: t.clientX,
+    y: t.clientY,
+    t: Date.now(),
+    active: true,
+    axis: 'none',
+    hapticFired: false,
+  };
+}
+
+function onSessionSwipeMove(e: TouchEvent) {
+  if (!swipeOrigin.active || e.touches.length !== 1) return;
+  const list = sessions.value;
+  if (list.length <= 1) return;
+  const t = e.touches[0];
+  const dx = t.clientX - swipeOrigin.x;
+  const dy = t.clientY - swipeOrigin.y;
+
+  if (swipeOrigin.axis === 'none') {
+    if (Math.hypot(dx, dy) < 10) return;
+    if (Math.abs(dx) > Math.abs(dy) * 1.35) {
+      swipeOrigin.axis = 'x';
+    } else {
+      swipeOrigin.axis = 'y';
+      swipeOrigin.active = false;
+      return;
+    }
+  }
+  if (swipeOrigin.axis !== 'x') return;
+
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+  const maxDrag = Math.min(vw * 0.62, 260);
+  const clamped = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.88));
+  swipeAnimating.value = false;
+  swipeOffsetX.value = clamped;
+  swipeOpacity.value = Math.max(0.55, 1 - Math.abs(clamped) / (vw * 1.35));
+
+  const curIdx = list.findIndex((s) => s.key === selectedKey.value);
+  const baseIdx = curIdx >= 0 ? curIdx : 0;
+  const nextIdx =
+    dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
+  const ready = Math.abs(dx) >= 62;
+  if (ready && !swipeOrigin.hapticFired) {
+    swipeOrigin.hapticFired = true;
+    triggerHaptic('tick');
+  } else if (!ready && swipeOrigin.hapticFired) {
+    swipeOrigin.hapticFired = false;
+  }
+  swipePeek.value = {
+    dir: dx < 0 ? 'next' : 'prev',
+    label: list[nextIdx].label,
+    ready,
+  };
+}
+
+function onSessionSwipeCancel() {
+  if (!swipeOrigin.active && swipeOffsetX.value === 0) return;
+  swipeOrigin.active = false;
+  swipeOrigin.axis = 'none';
+  swipePeek.value = null;
+  swipeAnimating.value = true;
+  swipeOffsetX.value = 0;
+  swipeOpacity.value = 1;
+  clearSwipeTimers();
+  swipeCleanupTimer = setTimeout(() => {
+    swipeAnimating.value = false;
+  }, 220);
 }
 
 function onSessionSwipeEnd(e: TouchEvent) {
   if (!swipeOrigin.active || e.changedTouches.length === 0) return;
+  const axis = swipeOrigin.axis;
+  const startX = swipeOrigin.x;
+  const startY = swipeOrigin.y;
+  const startT = swipeOrigin.t;
   swipeOrigin.active = false;
+  swipeOrigin.axis = 'none';
+  swipePeek.value = null;
+
   const list = sessions.value;
-  if (list.length <= 1) return;
-  const t = e.changedTouches[0];
-  const dx = t.clientX - swipeOrigin.x;
-  const dy = t.clientY - swipeOrigin.y;
-  if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.8) {
-    const curIdx = list.findIndex((s) => s.key === selectedKey.value);
-    const baseIdx = curIdx >= 0 ? curIdx : 0;
-    const nextIdx = dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
-    selectSession(list[nextIdx].key);
+  if (list.length <= 1) {
+    swipeOffsetX.value = 0;
+    swipeOpacity.value = 1;
+    return;
   }
+  const t = e.changedTouches[0];
+  const dx = t.clientX - startX;
+  const dy = t.clientY - startY;
+  const dt = Math.max(1, Date.now() - startT);
+  const vx = Math.abs(dx) / dt;
+  const shouldCommit =
+    (axis === 'x' && (Math.abs(dx) >= 62 || (Math.abs(dx) >= 34 && vx >= 0.42))) ||
+    (axis === 'none' && Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.8);
+
+  if (!shouldCommit) {
+    swipeAnimating.value = true;
+    swipeOffsetX.value = 0;
+    swipeOpacity.value = 1;
+    clearSwipeTimers();
+    swipeCleanupTimer = setTimeout(() => {
+      swipeAnimating.value = false;
+    }, 220);
+    return;
+  }
+
+  const curIdx = list.findIndex((s) => s.key === selectedKey.value);
+  const baseIdx = curIdx >= 0 ? curIdx : 0;
+  const nextIdx =
+    dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
+  const targetKey = list[nextIdx].key;
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+  const exitX = dx < 0 ? -Math.min(vw * 0.45, 200) : Math.min(vw * 0.45, 200);
+  const enterX = dx < 0 ? 52 : -52;
+
+  if (!swipeOrigin.hapticFired) {
+    triggerHaptic('tick');
+  }
+  clearSwipeTimers();
+  swipeAnimating.value = true;
+  swipeOffsetX.value = exitX;
+  swipeOpacity.value = 0;
+
+  swipeCommitTimer = setTimeout(() => {
+    swipeCommitTimer = null;
+    selectSession(targetKey);
+    swipeAnimating.value = false;
+    swipeOffsetX.value = enterX;
+    swipeOpacity.value = 0;
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        swipeAnimating.value = true;
+        swipeOffsetX.value = 0;
+        swipeOpacity.value = 1;
+        swipeCleanupTimer = setTimeout(() => {
+          swipeCleanupTimer = null;
+          swipeAnimating.value = false;
+        }, 230);
+      });
+    });
+  }, 115);
 }
 
 // --- Queued Prompts (Server Queue + Offline Pending Bubbles) Inline Edit & Revoke ---
@@ -3623,10 +3802,6 @@ const activeProjectInfraBindings = computed(() => {
     };
   });
 });
-
-const isAndroidMobile = computed(
-  () => isAndroidNativeApp() || Boolean(app.platform?.is_mobile)
-);
 
 const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
   const proj = activeProject.value;
@@ -4646,9 +4821,15 @@ async function quickApproveSessionReview(approvalId: string) {
       <div
         class="stage-bar"
         @touchstart.passive="onSessionSwipeStart($event, false)"
+        @touchmove.passive="onSessionSwipeMove"
         @touchend.passive="onSessionSwipeEnd"
+        @touchcancel="onSessionSwipeCancel"
       >
-        <div class="stage-bar__left">
+        <div
+          class="stage-bar__left"
+          :class="{ 'stage-swipe-track--anim': swipeAnimating }"
+          :style="sessionBarSwipeStyle"
+        >
           <button
             type="button"
             class="stage-icon-btn stage-desktop-only"
@@ -5211,6 +5392,25 @@ async function quickApproveSessionReview(approvalId: string) {
 
       <!-- Stacked Stage Body: Tmux & Chat stay mounted with preserved geometry for 0ms flicker-free switching -->
       <div class="stage-body">
+        <div
+          v-if="swipePeek"
+          class="session-swipe-peek"
+          :class="[
+            swipePeek.dir === 'next' ? 'session-swipe-peek--next' : 'session-swipe-peek--prev',
+            { 'session-swipe-peek--ready': swipePeek.ready },
+          ]"
+          aria-hidden="true"
+        >
+          <span v-if="swipePeek.dir === 'prev'" class="session-swipe-peek__arrow">‹</span>
+          <span class="session-swipe-peek__label">{{ swipePeek.label }}</span>
+          <span v-if="swipePeek.dir === 'next'" class="session-swipe-peek__arrow">›</span>
+        </div>
+
+        <div
+          class="stage-swipe-track"
+          :class="{ 'stage-swipe-track--anim': swipeAnimating }"
+          :style="sessionSwipeStyle"
+        >
         <AeTmuxTerminal
           class="stage-layer"
           :class="{ 'stage-layer--active': Boolean(activeSession?.entityId && workMode === 'tmux') }"
@@ -5229,7 +5429,9 @@ async function quickApproveSessionReview(approvalId: string) {
           class="stage-stream"
           @scroll="onStreamScroll"
           @touchstart.passive="onSessionSwipeStart($event, true)"
+          @touchmove.passive="onSessionSwipeMove"
           @touchend.passive="onSessionSwipeEnd"
+          @touchcancel="onSessionSwipeCancel"
         >
             <div
               v-if="isSessionTranscriptLoading"
@@ -6217,6 +6419,7 @@ async function quickApproveSessionReview(approvalId: string) {
             </template>
           </div>
         </div>
+        </div>
       </div>
     </section>
 
@@ -7151,7 +7354,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="
                   showNotesDrawer = false;
-                  router.push('/notes');
+                  router.push('/projects');
                 "
               >
                 Full Notes
@@ -7836,6 +8039,67 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.stage-swipe-track {
+  position: absolute;
+  inset: 0;
+  will-change: transform, opacity;
+}
+
+.stage-swipe-track--anim {
+  transition:
+    transform 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 170ms ease-out;
+}
+
+.session-swipe-peek {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 12;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 62vw;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--ae-shadow-popover);
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.session-swipe-peek--prev {
+  left: 12px;
+}
+
+.session-swipe-peek--next {
+  right: 12px;
+}
+
+.session-swipe-peek--ready {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.session-swipe-peek__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-swipe-peek__arrow {
+  font-size: 15px;
+  line-height: 1;
 }
 
 .stage-layer {
@@ -10384,10 +10648,6 @@ async function quickApproveSessionReview(approvalId: string) {
 
   .t3-composer-shell {
     padding: 4px 10px 10px;
-  }
-
-  :global(.ae-keyboard-open) .t3-composer-shell {
-    padding: 4px 10px 6px;
   }
 
   .stage-bar__left {

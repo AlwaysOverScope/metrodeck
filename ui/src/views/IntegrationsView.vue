@@ -1247,7 +1247,13 @@ async function runBitwardenRefTest() {
       </button>
     </header>
 
-    <AeUsageLimitsPanel :show-empty-cta="false" />
+    <div class="integrations-usage-desktop">
+      <AeUsageLimitsPanel :show-empty-cta="false" />
+    </div>
+    <RouterLink to="/usage" class="integrations-usage-mobile-link">
+      <span>Limits &amp; Spend</span>
+      <span class="muted">View quotas &amp; budgets ›</span>
+    </RouterLink>
 
     <div class="section-label">Git &amp; Code Hosting</div>
     <div class="groups-stack">
@@ -3428,6 +3434,10 @@ async function runBitwardenRefTest() {
   gap: 6px;
 }
 
+.integrations-usage-mobile-link {
+  display: none;
+}
+
 @media (max-width: 760px) {
   .integrations-view {
     gap: 14px;
@@ -3482,6 +3492,33 @@ async function runBitwardenRefTest() {
   .key-source-toggle {
     display: grid;
     grid-template-columns: 1fr 1fr;
+  }
+
+  .key-source-toggle .ae-btn:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .bw-key-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .integrations-usage-desktop {
+    display: none;
+  }
+
+  .integrations-usage-mobile-link {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 14px;
+    border-radius: var(--ae-radius-md);
+    border: 1px solid var(--ae-border-subtle);
+    background: var(--ae-bg-surface);
+    color: var(--ae-text-primary);
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: none;
   }
 
   .key-source-toggle .ae-btn {
