@@ -1,0 +1,20 @@
+[package]
+name = "metrodeck-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+metrodeck-protocol = { workspace = true }
+argon2 = "0.6"
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+ring = "0.17"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

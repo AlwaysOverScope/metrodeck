@@ -81,6 +81,7 @@ import type {
   SystemUpdateStatusResponse,
   TaskItem,
   TestExtensionActionRequest,
+  TierCapabilitiesResponse,
   ToolAllowRule,
   ToolDefinition,
   ToolInvokeRequest,
@@ -1845,6 +1846,10 @@ export class AeApiClient {
       method: 'POST',
       body: JSON.stringify({ passphrase, path: path || null }),
     });
+  }
+
+  async getTierCapabilities(): Promise<TierCapabilitiesResponse> {
+    return this.request<TierCapabilitiesResponse>('/api/v1/tiers/capabilities');
   }
 
   async getBitwardenStatus(): Promise<import('@/types/protocol').BitwardenStatusResponse> {

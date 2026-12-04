@@ -11,13 +11,18 @@
 //!   PBKDF2-HMAC-SHA256 (210,000 rounds) + ChaCha20-Poly1305 AEAD (`ring`).
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use metrodeck_protocol::{
     CreateProjectSecretRequest, ExportEncryptedVaultRequest, ImportEncryptedVaultRequest,
-    ProjectSecretSpec, SecretInjectionMode, SecretKind, SecretSource, UpdateProjectSecretRequest,
+    ProjectSecretSpec, SecretInjectionMode, SecretKind, SecretSource, SyncTier,
+    UpdateProjectSecretRequest,
+};
+use metrodeck_vault::{
+    merge_envelopes, EncryptedVaultArchive, EncryptedVaultEntry, FilesystemEnvelopeTransport,
+    PassphraseArgon2Provider, PeerHttpEnvelopeTransport, VaultAuditEvent, VaultCryptoProvider,
+    VaultSyncTransport,
 };
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -25,9 +30,6 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use chrono::Utc;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use ring::pbkdf2;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::Command;
@@ -975,6 +977,7 @@ pub fn save_host_broker_ssh_key(
         target_infra_id: target_infra_id.map(String::from),
         ssh_host_hint: Some(ssh_target.trim().to_string()),
         require_approval: false,
+        org_id: None,
         is_set: true,
         created_at: now,
         updated_at: now,
@@ -1239,6 +1242,7 @@ pub async fn save_host_broker_ssh_key_to_vault(
         target_infra_id: target_infra_id.map(String::from),
         ssh_host_hint: Some(ssh_target.trim().to_string()),
         require_approval: false,
+        org_id: None,
         is_set: true,
         created_at: now,
         updated_at: now,
@@ -1326,6 +1330,7 @@ pub async fn api_push_external_secret(
         target_infra_id: req.target_infra_id,
         ssh_host_hint: req.ssh_host_hint,
         require_approval: false,
+        org_id: None,
         is_set: true,
         created_at: now,
         updated_at: now,
@@ -1343,23 +1348,9 @@ pub async fn api_push_external_secret(
 }
 
 // ============================================================================
-// Optional E2EE `vault.enc` Backup & Unlock (PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305)
+// Pluggable E2EE Vault Backup, Per-Entry Envelopes & Unlock (`metrodeck-vault`)
+// Argon2id + ChaCha20-Poly1305 (with seamless v1 PBKDF2-HMAC-SHA256 unlock)
 // ============================================================================
-
-const PBKDF2_ITERS: u32 = 210_000;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptedVaultEnvelope {
-    version: u32,
-    kdf: String,
-    iterations: u32,
-    cipher: String,
-    salt_b64: String,
-    nonce_b64: String,
-    ciphertext_b64: String,
-    created_at: String,
-    entry_count: usize,
-}
 
 fn collect_vault_files_recursive(
     root: &Path,
@@ -1372,7 +1363,8 @@ fn collect_vault_files_recursive(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
-        if name.to_string_lossy() == "vault.enc" {
+        let name_str = name.to_string_lossy();
+        if name_str == "vault.enc" || name_str == "vault-e2ee" {
             continue;
         }
         if path.is_dir() {
@@ -1461,49 +1453,38 @@ pub fn export_encrypted_vault(
     let mut entries = BTreeMap::new();
     collect_vault_files_recursive(&vault_dir, &vault_dir, &mut entries);
     // Also encrypt isolated AI & Git integration vault/OAuth auth files so unlocking
-    // `vault.enc` on a new machine or remote Infra restores integration auth seamlessly!
+    // E2EE envelopes on a new machine or remote Station restores integration auth seamlessly.
     let creds_dir = state.integrations.credentials_dir();
     if creds_dir.is_dir() {
         collect_integration_credentials_targeted(creds_dir, &mut entries);
     }
 
+    let storage_cfg = crate::storage_sync::get_storage_config(state);
+    let org_id = storage_cfg.org_id.clone();
+    let provider = PassphraseArgon2Provider::new(passphrase).map_err(|e| e.to_string())?;
+    let now = Utc::now();
+
+    // 1. Emit conflict-free per-entry Argon2id envelopes under `vault/vault-e2ee/`
+    let mut sealed_entries: Vec<EncryptedVaultEntry> = Vec::with_capacity(entries.len());
+    for (rel, b64_val) in &entries {
+        if let Ok(raw_bytes) = B64.decode(b64_val) {
+            let env = provider
+                .seal_entry(rel, &raw_bytes, org_id.clone(), now)
+                .map_err(|e| e.to_string())?;
+            sealed_entries.push(env);
+        }
+    }
+    let local_fs = FilesystemEnvelopeTransport::new(&vault_dir, storage_cfg.backend.tier());
+    local_fs
+        .write_merged_sync(&sealed_entries)
+        .map_err(|e| format!("write vault-e2ee envelopes: {e}"))?;
+
+    // 2. Also emit v2 Argon2id `vault.enc` snapshot archive for backward compatibility
     let plaintext = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
-
-    let rng = SystemRandom::new();
-    let mut salt = [0u8; 16];
-    let mut nonce_bytes = [0u8; 12];
-    rng.fill(&mut salt).map_err(|_| "RNG failure for salt")?;
-    rng.fill(&mut nonce_bytes).map_err(|_| "RNG failure for nonce")?;
-
-    let mut key_bytes = [0u8; 32];
-    pbkdf2::derive(
-        pbkdf2::PBKDF2_HMAC_SHA256,
-        NonZeroU32::new(PBKDF2_ITERS).unwrap(),
-        &salt,
-        passphrase.as_bytes(),
-        &mut key_bytes,
-    );
-
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
-        .map_err(|_| "failed to init ChaCha20-Poly1305 key")?;
-    let key = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-    let mut in_out = plaintext;
-    key.seal_in_place_append_tag(nonce, Aad::from(b"auto-entity-vault-v1"), &mut in_out)
-        .map_err(|_| "AEAD encryption failed")?;
-
-    let envelope = EncryptedVaultEnvelope {
-        version: 1,
-        kdf: "pbkdf2-hmac-sha256".into(),
-        iterations: PBKDF2_ITERS,
-        cipher: "chacha20-poly1305".into(),
-        salt_b64: B64.encode(salt),
-        nonce_b64: B64.encode(nonce_bytes),
-        ciphertext_b64: B64.encode(&in_out),
-        created_at: Utc::now().to_rfc3339(),
-        entry_count: entries.len(),
-    };
-    let body = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
+    let archive = provider
+        .seal_archive(&plaintext, entries.len(), org_id.clone())
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(&archive).map_err(|e| e.to_string())?;
 
     std::fs::create_dir_all(&vault_dir).map_err(|e| format!("mkdir vault dir: {e}"))?;
     let vault_enc_path = vault_dir.join("vault.enc");
@@ -1513,9 +1494,48 @@ pub fn export_encrypted_vault(
         let pdir = default_portable_dir(state);
         let _ = std::fs::create_dir_all(&pdir);
         let _ = std::fs::write(pdir.join("vault.enc"), &body);
+        let portable_fs = FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted);
+        let _ = portable_fs.write_merged_sync(&sealed_entries);
     }
 
+    state.vault_plugins.emit_audit(&VaultAuditEvent {
+        action: "vault.export_e2ee".into(),
+        tier: storage_cfg.backend.tier(),
+        org_id,
+        entry_count: entries.len(),
+        detail: format!("Encrypted {} vault entries (Argon2id + ChaCha20-Poly1305)", entries.len()),
+        timestamp: now,
+    });
+
     Ok((vault_enc_path, entries.len()))
+}
+
+fn write_restored_vault_entry(
+    vault_dir: &Path,
+    creds_dir: &Path,
+    rel: &str,
+    bytes: &[u8],
+) -> Option<bool> {
+    if rel.contains("..") || rel.starts_with('/') {
+        return None;
+    }
+    let (dst, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
+        (creds_dir.join(cred_rel), true)
+    } else {
+        (vault_dir.join(rel), false)
+    };
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&dst, bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+        }
+        return Some(is_cred);
+    }
+    None
 }
 
 pub fn import_encrypted_vault(
@@ -1523,79 +1543,84 @@ pub fn import_encrypted_vault(
     passphrase: &str,
     explicit_path: Option<&str>,
 ) -> Result<usize, String> {
+    let provider = PassphraseArgon2Provider::new(passphrase).map_err(|e| e.to_string())?;
+    let vault_dir = vault_root_dir(state);
+    let pdir = default_portable_dir(state);
+    let creds_dir = state.integrations.credentials_dir();
+
+    let mut restored = 0usize;
+    let mut restored_integration_files = 0usize;
+
+    // 1. If no explicit archive file override is given, unlock & merge v2 per-entry envelopes first!
+    if explicit_path.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        let local_envelopes = FilesystemEnvelopeTransport::new(&vault_dir, SyncTier::Tier1Local)
+            .read_all_sync()
+            .unwrap_or_default();
+        let portable_envelopes = FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted)
+            .read_all_sync()
+            .unwrap_or_default();
+        let (merged, _) = merge_envelopes(&local_envelopes, &portable_envelopes);
+        if !merged.is_empty() {
+            for env in &merged {
+                if env.deleted {
+                    let target = if let Some(cred_rel) = env.rel_path.strip_prefix("__credentials__/") {
+                        creds_dir.join(cred_rel)
+                    } else {
+                        vault_dir.join(&env.rel_path)
+                    };
+                    let _ = std::fs::remove_file(target);
+                    continue;
+                }
+                let pt = provider.open_entry(env).map_err(|e| e.to_string())?;
+                if let Some(is_cred) = write_restored_vault_entry(&vault_dir, creds_dir, &env.rel_path, &pt) {
+                    restored += 1;
+                    if is_cred {
+                        restored_integration_files += 1;
+                    }
+                }
+            }
+            if restored_integration_files > 0 {
+                state.integrations.reconcile_restored_vault_integrations();
+            }
+            let storage_cfg = crate::storage_sync::get_storage_config(state);
+            state.vault_plugins.emit_audit(&VaultAuditEvent {
+                action: "vault.import_e2ee".into(),
+                tier: storage_cfg.backend.tier(),
+                org_id: storage_cfg.org_id,
+                entry_count: restored,
+                detail: format!("Unlocked {restored} per-entry Argon2id envelope(s)"),
+                timestamp: Utc::now(),
+            });
+            return Ok(restored);
+        }
+    }
+
+    // 2. Fallback / explicit archive path: unlock v2 Argon2id or legacy v1 PBKDF2 `vault.enc`
     let src_path = explicit_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let in_portable = default_portable_dir(state).join("vault.enc");
+            let in_portable = pdir.join("vault.enc");
             if in_portable.is_file() {
                 in_portable
             } else {
-                vault_root_dir(state).join("vault.enc")
+                vault_dir.join("vault.enc")
             }
         });
 
     let raw = std::fs::read_to_string(&src_path)
         .map_err(|e| format!("could not read {}: {e}", src_path.display()))?;
-    let env: EncryptedVaultEnvelope =
+    let archive: EncryptedVaultArchive =
         serde_json::from_str(&raw).map_err(|e| format!("invalid vault.enc envelope: {e}"))?;
-
-    let salt = B64.decode(&env.salt_b64).map_err(|_| "invalid salt base64")?;
-    let nonce_vec = B64.decode(&env.nonce_b64).map_err(|_| "invalid nonce base64")?;
-    if nonce_vec.len() != 12 {
-        return Err("invalid nonce length".into());
-    }
-    let mut nonce_arr = [0u8; 12];
-    nonce_arr.copy_from_slice(&nonce_vec);
-    let mut ciphertext = B64
-        .decode(&env.ciphertext_b64)
-        .map_err(|_| "invalid ciphertext base64")?;
-
-    let iters = NonZeroU32::new(env.iterations.max(100_000)).unwrap();
-    let mut key_bytes = [0u8; 32];
-    pbkdf2::derive(
-        pbkdf2::PBKDF2_HMAC_SHA256,
-        iters,
-        &salt,
-        passphrase.as_bytes(),
-        &mut key_bytes,
-    );
-
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
-        .map_err(|_| "failed to init decrypt key")?;
-    let key = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(nonce_arr);
-    let plaintext = key
-        .open_in_place(nonce, Aad::from(b"auto-entity-vault-v1"), &mut ciphertext)
-        .map_err(|_| "Wrong passphrase or corrupted vault.enc (AEAD verification failed)".to_string())?;
+    let plaintext = provider.open_archive(&archive).map_err(|e| e.to_string())?;
 
     let entries: BTreeMap<String, String> =
-        serde_json::from_slice(plaintext).map_err(|e| format!("invalid vault payload: {e}"))?;
+        serde_json::from_slice(&plaintext).map_err(|e| format!("invalid vault payload: {e}"))?;
 
-    let vault_dir = vault_root_dir(state);
-    let creds_dir = state.integrations.credentials_dir();
-    let mut restored = 0usize;
-    let mut restored_integration_files = 0usize;
     for (rel, b64_val) in entries {
-        if rel.contains("..") || rel.starts_with('/') {
-            continue;
-        }
         if let Ok(bytes) = B64.decode(&b64_val) {
-            let (dst, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
-                (creds_dir.join(cred_rel), true)
-            } else {
-                (vault_dir.join(&rel), false)
-            };
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::write(&dst, bytes).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
-                }
+            if let Some(is_cred) = write_restored_vault_entry(&vault_dir, creds_dir, &rel, &bytes) {
                 restored += 1;
                 if is_cred {
                     restored_integration_files += 1;
@@ -1606,7 +1631,93 @@ pub fn import_encrypted_vault(
     if restored_integration_files > 0 {
         state.integrations.reconcile_restored_vault_integrations();
     }
+    let storage_cfg = crate::storage_sync::get_storage_config(state);
+    state.vault_plugins.emit_audit(&VaultAuditEvent {
+        action: "vault.import_e2ee".into(),
+        tier: storage_cfg.backend.tier(),
+        org_id: storage_cfg.org_id,
+        entry_count: restored,
+        detail: format!("Unlocked vault.enc archive ({restored} entries)"),
+        timestamp: Utc::now(),
+    });
     Ok(restored)
+}
+
+/// Collect merged opaque E2EE envelopes from `vault/vault-e2ee/` and `portable/vault-e2ee/`.
+pub fn load_merged_e2ee_envelopes(state: &AppState) -> Vec<EncryptedVaultEntry> {
+    let local_fs = FilesystemEnvelopeTransport::new(vault_root_dir(state), SyncTier::Tier1Local);
+    let portable_fs =
+        FilesystemEnvelopeTransport::new(default_portable_dir(state), SyncTier::Tier2Hosted);
+    let a = local_fs.read_all_sync().unwrap_or_default();
+    let b = portable_fs.read_all_sync().unwrap_or_default();
+    merge_envelopes(&a, &b).0
+}
+
+/// Bi-directionally merge opaque E2EE envelopes (and `vault.enc` snapshot) between this host's
+/// vault and a Tier 2 target directory (Replicated Dir / NAS / Syncthing / opt-in Private Git).
+pub fn sync_e2ee_envelopes_with_dir(
+    state: &AppState,
+    target_root: &Path,
+) -> Result<(usize, usize), String> {
+    let vault_dir = vault_root_dir(state);
+    let pdir = default_portable_dir(state);
+    let local_fs = FilesystemEnvelopeTransport::new(&vault_dir, SyncTier::Tier1Local);
+    let portable_fs = FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted);
+    let remote_fs = FilesystemEnvelopeTransport::new(target_root, SyncTier::Tier2Hosted);
+
+    let local_all = load_merged_e2ee_envelopes(state);
+    let remote_all = remote_fs.read_all_sync().unwrap_or_default();
+    let (merged, report) = merge_envelopes(&local_all, &remote_all);
+
+    if !merged.is_empty() {
+        local_fs
+            .write_merged_sync(&merged)
+            .map_err(|e| format!("write local vault-e2ee: {e}"))?;
+        let _ = portable_fs.write_merged_sync(&merged);
+        remote_fs
+            .write_merged_sync(&merged)
+            .map_err(|e| format!("write remote vault-e2ee: {e}"))?;
+    }
+
+    // Mirror v2 `vault.enc` archive if present on either side
+    let local_arch = vault_dir.join("vault.enc");
+    let remote_arch = target_root.join("vault.enc");
+    if local_arch.is_file() && !remote_arch.is_file() {
+        let _ = std::fs::copy(&local_arch, &remote_arch);
+    } else if remote_arch.is_file() && !local_arch.is_file() {
+        let _ = std::fs::create_dir_all(&vault_dir);
+        let _ = std::fs::copy(&remote_arch, &local_arch);
+        let _ = std::fs::create_dir_all(&pdir);
+        let _ = std::fs::copy(&remote_arch, pdir.join("vault.enc"));
+    }
+
+    Ok((merged.len(), report.updated_from_remote))
+}
+
+/// Bi-directionally merge opaque E2EE envelopes directly with a Tier 2 Homelab Peer daemon.
+pub async fn sync_e2ee_envelopes_with_peer(
+    state: &AppState,
+    peer_url: &str,
+    bearer_token: Option<&str>,
+) -> Result<(usize, usize), String> {
+    let peer = PeerHttpEnvelopeTransport::new(peer_url, bearer_token.map(String::from))
+        .map_err(|e| e.to_string())?;
+    let local_all = load_merged_e2ee_envelopes(state);
+    let remote_all = peer.list_envelopes().await.unwrap_or_default();
+    let (merged, report) = merge_envelopes(&local_all, &remote_all);
+
+    if !merged.is_empty() {
+        let vault_dir = vault_root_dir(state);
+        let pdir = default_portable_dir(state);
+        let local_fs = FilesystemEnvelopeTransport::new(&vault_dir, SyncTier::Tier1Local);
+        let portable_fs = FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted);
+        local_fs
+            .write_merged_sync(&merged)
+            .map_err(|e| format!("write local vault-e2ee: {e}"))?;
+        let _ = portable_fs.write_merged_sync(&merged);
+        let _ = peer.push_envelopes(&merged).await.map_err(|e| e.to_string())?;
+    }
+    Ok((merged.len(), report.updated_from_remote))
 }
 
 // ============================================================================
@@ -1639,7 +1750,9 @@ pub async fn api_list_secrets(
         .map(|s| hydrate_secret_status(&state, s))
         .collect();
 
-    let vault_enc_exists = vault_root_dir(&state).join("vault.enc").is_file()
+    let e2ee_envelopes = load_merged_e2ee_envelopes(&state);
+    let vault_enc_exists = !e2ee_envelopes.is_empty()
+        || vault_root_dir(&state).join("vault.enc").is_file()
         || default_portable_dir(&state).join("vault.enc").is_file();
 
     Ok(Json(json!({
@@ -1647,6 +1760,7 @@ pub async fn api_list_secrets(
         "secrets": filtered,
         "external_clis": detect_external_secret_clis(),
         "e2ee_vault_backup_present": vault_enc_exists,
+        "e2ee_envelope_count": e2ee_envelopes.len(),
     })))
 }
 
@@ -1710,6 +1824,7 @@ pub async fn api_create_secret(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         require_approval: req.require_approval,
+        org_id: None,
         is_set: false,
         created_at: now,
         updated_at: now,
@@ -1836,7 +1951,7 @@ pub async fn api_verify_secret(
     }
 }
 
-/// `POST /api/v1/secrets/vault/export-e2ee` — Encrypt local Vault into passphrase-locked `vault.enc`.
+/// `POST /api/v1/secrets/vault/export-e2ee` — Encrypt local Vault into per-entry Argon2id E2EE envelopes + `vault.enc`.
 pub async fn api_export_e2ee_vault(
     State(state): State<AppState>,
     Json(req): Json<ExportEncryptedVaultRequest>,
@@ -1848,11 +1963,12 @@ pub async fn api_export_e2ee_vault(
         "vault_enc_path": path,
         "encrypted_entries": count,
         "copied_to_portable": req.copy_to_portable,
-        "message": format!("Encrypted {count} Vault item(s) with PBKDF2-SHA256 + ChaCha20-Poly1305"),
+        "kdf": "argon2id",
+        "message": format!("Encrypted {count} Vault item(s) with Argon2id + ChaCha20-Poly1305 (per-entry E2EE envelopes + vault.enc)"),
     })))
 }
 
-/// `POST /api/v1/secrets/vault/import-e2ee` — Unlock & restore an E2EE `vault.enc` archive.
+/// `POST /api/v1/secrets/vault/import-e2ee` — Unlock & restore Argon2id per-entry envelopes or legacy `vault.enc`.
 pub async fn api_import_e2ee_vault(
     State(state): State<AppState>,
     Json(req): Json<ImportEncryptedVaultRequest>,
@@ -1862,7 +1978,119 @@ pub async fn api_import_e2ee_vault(
     Ok(Json(json!({
         "ok": true,
         "restored_entries": restored,
-        "message": format!("Unlocked vault.enc and restored {restored} secret file(s) to local Vault"),
+        "message": format!("Unlocked E2EE Vault and restored {restored} secret file(s) to local Vault"),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushE2eeEnvelopesRequest {
+    #[serde(default)]
+    pub envelopes: Vec<EncryptedVaultEntry>,
+}
+
+/// `GET /api/v1/secrets/vault/e2ee/envelopes` — Serve opaque E2EE ciphertext envelopes for Tier 2
+/// Homelab Peer / Mobile sync (zero plaintext secrets ever leave the host).
+pub async fn api_list_e2ee_envelopes(State(state): State<AppState>) -> ApiResult<Value> {
+    let envelopes = load_merged_e2ee_envelopes(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "count": envelopes.len(),
+        "envelopes": envelopes,
+    })))
+}
+
+/// `POST /api/v1/secrets/vault/e2ee/envelopes` — Conflict-free LWW merge of opaque E2EE ciphertext
+/// envelopes pushed from a peer MetroDeck daemon or Mobile device.
+pub async fn api_push_e2ee_envelopes(
+    State(state): State<AppState>,
+    Json(req): Json<PushE2eeEnvelopesRequest>,
+) -> ApiResult<Value> {
+    let vault_dir = vault_root_dir(&state);
+    let pdir = default_portable_dir(&state);
+    let local_fs = FilesystemEnvelopeTransport::new(&vault_dir, SyncTier::Tier1Local);
+    let portable_fs = FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted);
+
+    let existing = load_merged_e2ee_envelopes(&state);
+    let (merged, report) = merge_envelopes(&existing, &req.envelopes);
+
+    local_fs
+        .write_merged_sync(&merged)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = portable_fs.write_merged_sync(&merged);
+
+    let storage_cfg = crate::storage_sync::get_storage_config(&state);
+    state.vault_plugins.emit_audit(&VaultAuditEvent {
+        action: "vault.peer_sync_e2ee".into(),
+        tier: storage_cfg.backend.tier(),
+        org_id: storage_cfg.org_id,
+        entry_count: merged.len(),
+        detail: format!("Merged {} incoming opaque E2EE envelope(s)", req.envelopes.len()),
+        timestamp: Utc::now(),
+    });
+
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+        "count": merged.len(),
+        "envelopes": merged,
+    })))
+}
+
+/// `GET /api/v1/tiers/capabilities` — Unified 3-tier status across Data Sync, Secrets Vault,
+/// and installed Tier 3 Enterprise expansion plugins.
+pub async fn api_tiers_capabilities(State(state): State<AppState>) -> ApiResult<Value> {
+    let storage_cfg = crate::storage_sync::get_storage_config(&state);
+    let data_tier = storage_cfg.backend.tier();
+    let e2ee_envelopes = load_merged_e2ee_envelopes(&state);
+    let e2ee_present = !e2ee_envelopes.is_empty()
+        || vault_root_dir(&state).join("vault.enc").is_file()
+        || default_portable_dir(&state).join("vault.enc").is_file();
+    let profile = crate::account_sync::get_or_init_profile(&state);
+    let vault_tier = if state.vault_plugins.has_enterprise_plugins() {
+        SyncTier::Tier3Enterprise
+    } else if storage_cfg.include_e2ee_vault && data_tier != SyncTier::Tier1Local {
+        SyncTier::Tier2Hosted
+    } else if matches!(
+        profile.default_secret_vault.as_deref(),
+        Some("bitwarden" | "one_password" | "hashicorp_vault" | "infisical")
+    ) {
+        SyncTier::Tier2Hosted
+    } else {
+        SyncTier::Tier1Local
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "data_sync_tier": data_tier,
+        "vault_tier": vault_tier,
+        "storage_backend": storage_cfg.backend,
+        "include_e2ee_vault": storage_cfg.include_e2ee_vault,
+        "peer_endpoint": storage_cfg.peer_endpoint,
+        "e2ee_vault_present": e2ee_present,
+        "e2ee_envelope_count": e2ee_envelopes.len(),
+        "default_secret_vault": profile.default_secret_vault,
+        "org_id": storage_cfg.org_id,
+        "enterprise_plugins": state.vault_plugins.list_descriptors(),
+        "tiers": {
+            "tier1_local": {
+                "label": "Tier 1 · Local-Only",
+                "summary": "Local client connecting directly to your VMs & Stations. Data and secrets stay strictly on this host.",
+                "storage_backends": ["local"],
+                "vault_backends": ["local_vault", "host_env"],
+            },
+            "tier2_hosted": {
+                "label": "Tier 2 · Hosted & Mobile Sync",
+                "summary": "Self-hosted or cloud synced Data + E2EE Vault enabling Mobile & multi-device access anywhere.",
+                "storage_backends": ["homelab_peer", "replicated_dir", "google_drive", "private_git"],
+                "vault_backends": ["e2ee_envelopes", "bitwarden", "one_password", "hashicorp_vault", "infisical"],
+            },
+            "tier3_enterprise": {
+                "label": "Tier 3 · Enterprise / Scale Plugin",
+                "summary": "Pluggable Enterprise upgrade for multi-tenant Orgs, RBAC, SAML/SCIM, KMS/HSM, HA Postgres/S3, and SIEM audit streaming.",
+                "storage_backends": ["external_db"],
+                "plugins_loaded": state.vault_plugins.list_descriptors().len(),
+            },
+        },
     })))
 }
 
@@ -2839,6 +3067,7 @@ mod tests {
             target_infra_id: None,
             ssh_host_hint: Some("ubuntu@10.0.0.50".into()),
             require_approval: true,
+            org_id: None,
             is_set: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -2861,6 +3090,7 @@ mod tests {
             target_infra_id: None,
             ssh_host_hint: None,
             require_approval: false,
+            org_id: None,
             is_set: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
