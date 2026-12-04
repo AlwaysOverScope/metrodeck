@@ -679,6 +679,16 @@ export const useAppStore = defineStore('app', () => {
     const pid = activeProject.value?.id ?? null;
     const candidates = agents.value.filter((a) => !pid || a.project_id === pid);
     if (candidates.length === 0) return null;
+    const remembered = settings.getSelectedSessionForProject(pid);
+    if (remembered) {
+      const rememberedAgent = candidates.find(
+        (a) =>
+          `agent:${a.entity_id}` === remembered ||
+          a.entity_id === remembered ||
+          (a.clawtree_session && `clawtree:${a.clawtree_session}` === remembered)
+      );
+      if (rememberedAgent) return rememberedAgent.entity_id;
+    }
     const statusRank = (s: string) => {
       if (s === 'needs_input') return 0;
       if (s === 'working' || s === 'provisioning') return 1;
