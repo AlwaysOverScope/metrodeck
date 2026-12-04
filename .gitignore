@@ -4,6 +4,7 @@
 
 # Runtime data, local SQLite databases & secrets
 /data/
+crates/metrodeck-server/data/
 *.db
 *.db-shm
 *.db-wal
@@ -24,6 +25,7 @@ ui/win-installer/payload.exe.gz
 # Marketing / Docs Site
 site/node_modules/
 site/dist/
+site/dist-ssr/
 
 # Editor / OS junk
 *.swp

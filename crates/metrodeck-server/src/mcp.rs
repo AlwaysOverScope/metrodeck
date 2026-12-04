@@ -518,7 +518,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "request_extension",
-            "description": "Request installing and enabling an MetroDeck extension (from the built-in catalog or a manifest URL) via operator Inbox approval.",
+            "description": "Request installing and enabling a MetroDeck extension (from the built-in catalog or a manifest URL) via operator Inbox approval.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -541,6 +541,25 @@ pub fn mcp_tool_definitions() -> Value {
                     "project_id": { "type": "string" }
                 },
                 "required": ["reason"]
+            }
+        },
+        {
+            "name": "invoke_extension",
+            "description": "Invoke an action exposed by an installed MetroDeck extension (e.g. android.devices, android.deploy_apk, android.build_and_deploy, android.logcat). Runs through MetroDeck PolicyProver and creates an Inbox approval automatically if operator approval is required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": {
+                        "type": "string",
+                        "description": "Extension action/tool name from search_extensions (e.g. 'android.deploy_apk')."
+                    },
+                    "args": {
+                        "type": "object",
+                        "description": "JSON arguments object matching the action's args_hint."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["tool"]
             }
         },
         {
@@ -570,6 +589,81 @@ pub fn mcp_tool_definitions() -> Value {
                     "project_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "browser_open",
+            "description": "Open a live web preview tab inside MetroDeck's built-in desktop browser (core.browser extension). Use this whenever you build or launch a web app, dev server, docs site, or HTML preview (e.g. http://localhost:5173) so the user can view and interact with it directly inside MetroDeck without leaving the app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "HTTP or HTTPS URL to open in MetroDeck's built-in browser tab (e.g. 'http://localhost:5173')."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional short label for the browser tab (e.g. 'Dashboard Preview')."
+                    },
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Optional existing tab_id to navigate/update in place instead of opening a new tab."
+                    },
+                    "viewport": {
+                        "type": "string",
+                        "enum": ["desktop", "tablet", "mobile"],
+                        "description": "Optional viewport framing preset (default 'desktop')."
+                    },
+                    "focus": {
+                        "type": "boolean",
+                        "description": "Whether to immediately switch Workspace focus to this browser tab (default true)."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_reload",
+            "description": "Reload an open MetroDeck in-app browser preview tab (optionally updating its URL) after rebuilding or modifying files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "string",
+                        "description": "Optional tab_id to reload (defaults to the most recent preview tab in this project)."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Optional new http(s) URL to navigate to on reload."
+                    },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_close",
+            "description": "Close an open MetroDeck in-app browser preview tab by tab_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": {
+                        "type": "string",
+                        "description": "ID of the browser tab to close."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "browser_list",
+            "description": "List currently open MetroDeck in-app browser preview tabs for this project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -584,7 +678,7 @@ fn initialize_result() -> Value {
             "name": "metrodeck",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "MetroDeck inter-session, SDD vault, Git resource, and Code Review MCP server. Use list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, git_list_resources/git_link_resource/git_add_repo/git_unlink_resource/git_list_remote_repos to link or clone additional Git repositories into the project, and submit_code_review/get_review_status to submit branches for operator review & approval (mandatory instead of direct `git push` when the project is in Branch Approval mode)."
+        "instructions": "MetroDeck inter-session, SDD vault, Git resource, Desktop Browser Preview, and Code Review MCP server. Use list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_open/browser_reload/browser_close/browser_list whenever you build or run a web app or dev server so the user can preview it directly inside MetroDeck's built-in desktop browser tab, git_* tools for Git repositories, and submit_code_review/get_review_status to submit branches for operator review & approval."
     })
 }
 
@@ -1447,6 +1541,7 @@ async fn execute_mcp_tool_direct(
                         "actions": c.actions.iter().map(|a| json!({
                             "name": a.name,
                             "description": a.description,
+                            "args_hint": a.args_hint,
                         })).collect::<Vec<_>>(),
                     })
                 })
@@ -1468,6 +1563,7 @@ async fn execute_mcp_tool_direct(
                         "actions": e.actions.iter().map(|a| json!({
                             "name": a.name,
                             "description": a.description,
+                            "args_hint": a.args_hint,
                         })).collect::<Vec<_>>(),
                     })
                 })
@@ -1479,6 +1575,56 @@ async fn execute_mcp_tool_direct(
                 "catalog": catalog_matches,
                 "installed": installed_matches,
             }))
+        }
+        "invoke_extension" => {
+            let tool_name = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if tool_name.is_empty() {
+                return mcp_tool_err("tool is required");
+            }
+            let tool_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+            let proj_id = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| ctx.project_id.clone());
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("source".into(), "mcp".into());
+            if let Some(pid) = &proj_id {
+                meta.insert("project_id".into(), pid.clone());
+            }
+            match state
+                .tools
+                .invoke(metrodeck_protocol::ToolInvokeRequest {
+                    tool_name: tool_name.clone(),
+                    requester_entity_id: ctx.agent_id.clone(),
+                    project_id: proj_id,
+                    args: tool_args,
+                    metadata: meta,
+                })
+                .await
+            {
+                Ok(resp) => mcp_tool_ok(json!({
+                    "ok": resp.ok,
+                    "tool": tool_name,
+                    "result": resp.result,
+                    "error": resp.error,
+                    "approval_id": resp.approval_id,
+                    "awaiting_review": resp.awaiting_review,
+                    "note": if resp.approval_id.is_some() {
+                        Some("Approval requested in operator Inbox; poll get_approval_status to check decision.")
+                    } else {
+                        None
+                    },
+                })),
+                Err(e) => mcp_tool_err(format!("failed to invoke extension tool '{tool_name}': {e}")),
+            }
         }
         "request_extension" => {
             let catalog_id = args
@@ -1568,6 +1714,67 @@ async fn execute_mcp_tool_direct(
             )
             .await;
             mcp_tool_ok(topology)
+        }
+        "browser_open" | "browser_reload" | "browser_close" | "browser_list" => {
+            let ext_action = match tool_name {
+                "browser_open" => "browser.open",
+                "browser_reload" => "browser.reload",
+                "browser_close" => "browser.close",
+                _ => "browser.list",
+            };
+            let proj_id = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| ctx.project_id.clone());
+
+            // Respect core.browser extension policy & enabled state when installed.
+            if let Ok(ext) = state.store.get_extension("core.browser") {
+                if !ext.enabled {
+                    return mcp_tool_err(
+                        "Desktop Browser Preview extension ('core.browser') is disabled in Settings → Tools & Policy.",
+                    );
+                }
+                let mut meta = std::collections::BTreeMap::new();
+                meta.insert("source".into(), "mcp".into());
+                if let Some(pid) = &proj_id {
+                    meta.insert("project_id".into(), pid.clone());
+                }
+                return match state
+                    .tools
+                    .invoke(metrodeck_protocol::ToolInvokeRequest {
+                        tool_name: ext_action.to_string(),
+                        requester_entity_id: ctx.agent_id.clone(),
+                        project_id: proj_id,
+                        args: args.clone(),
+                        metadata: meta,
+                    })
+                    .await
+                {
+                    Ok(resp) if resp.ok => mcp_tool_ok(resp.result.unwrap_or_else(|| json!({ "ok": true }))),
+                    Ok(resp) => mcp_tool_ok(json!({
+                        "ok": false,
+                        "error": resp.error,
+                        "approval_id": resp.approval_id,
+                        "awaiting_review": resp.awaiting_review,
+                    })),
+                    Err(e) => mcp_tool_err(format!("{ext_action} failed: {e}")),
+                };
+            }
+
+            match crate::extensions::execute_browser_action(
+                state,
+                ext_action,
+                args,
+                proj_id,
+                ctx.agent_id.clone(),
+                true,
+            ) {
+                Ok(val) => mcp_tool_ok(val),
+                Err(e) => mcp_tool_err(e),
+            }
         }
         other => mcp_tool_err(format!("unknown tool: {other}")),
     }
@@ -1809,8 +2016,13 @@ mod tests {
         assert!(names.contains(&"request_access"));
         assert!(names.contains(&"search_extensions"));
         assert!(names.contains(&"request_extension"));
+        assert!(names.contains(&"invoke_extension"));
         assert!(names.contains(&"get_stack_topology"));
         assert!(names.contains(&"list_stations"));
+        assert!(names.contains(&"browser_open"));
+        assert!(names.contains(&"browser_reload"));
+        assert!(names.contains(&"browser_close"));
+        assert!(names.contains(&"browser_list"));
     }
 
     #[test]

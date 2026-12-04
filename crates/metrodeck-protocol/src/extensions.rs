@@ -140,6 +140,12 @@ pub struct ExtensionPackage {
     pub name: String,
     #[serde(default = "default_ext_version")]
     pub version: String,
+    /// Latest version available from the Core Catalog or remote manifest (computed on read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    /// True when `available_version` is newer than the installed `version`.
+    #[serde(default)]
+    pub update_available: bool,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -217,6 +223,10 @@ pub struct ExtensionCatalogItem {
     pub tags: Vec<String>,
     #[serde(default)]
     pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
 }
 
 /// Request to install a Core catalog extension, import a remote manifest URL, connect an MCP server,

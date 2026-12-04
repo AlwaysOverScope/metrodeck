@@ -22,8 +22,34 @@ const savingConfig = ref(false);
 const applyingUpdate = ref(false);
 const rollingBack = ref(false);
 const restarting = ref(false);
+const upgradingToolId = ref<string | null>(null);
+const upgradingAllTools = ref(false);
 const rebuildDashboard = ref(true);
 const autoRestartAfterUpdate = ref(false);
+
+async function handleUpgradeTool(id: string) {
+  if (upgradingToolId.value) return;
+  upgradingToolId.value = id;
+  try {
+    await app.upgradeExtension(id);
+  } catch (err) {
+    app.addToast('danger', 'Tool update failed', String(err));
+  } finally {
+    upgradingToolId.value = null;
+  }
+}
+
+async function handleUpgradeAllTools() {
+  if (upgradingAllTools.value) return;
+  upgradingAllTools.value = true;
+  try {
+    await app.upgradeAllExtensions();
+  } catch (err) {
+    app.addToast('danger', 'Could not update tools', String(err));
+  } finally {
+    upgradingAllTools.value = false;
+  }
+}
 
 const configForm = reactive({
   channel: 'git' as UpdateChannel | string,
@@ -439,6 +465,81 @@ function copyText(text: string) {
       </article>
     </section>
 
+    <!-- Installed Tools & Extensions Versioning Matrix -->
+    <section class="ae-card tools-ver-card">
+      <div class="card-head">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <h3 class="card-title">Tools &amp; Extensions</h3>
+          <span
+            class="ae-pill mono"
+            :class="app.outdatedExtensions.length > 0 ? 'ae-pill--warning' : 'ae-pill--success'"
+          >
+            {{
+              app.outdatedExtensions.length > 0
+                ? `${app.outdatedExtensions.length} update${app.outdatedExtensions.length === 1 ? '' : 's'} available`
+                : `${app.extensions.length} up to date`
+            }}
+          </span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <button
+            v-if="app.outdatedExtensions.length > 0"
+            type="button"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            :disabled="upgradingAllTools"
+            @click="handleUpgradeAllTools"
+          >
+            {{ upgradingAllTools ? 'Updating…' : `Update All (${app.outdatedExtensions.length})` }}
+          </button>
+          <RouterLink to="/tools" class="ae-btn ae-btn--ghost ae-btn--sm">
+            Manage →
+          </RouterLink>
+        </div>
+      </div>
+
+      <div v-if="app.extensions.length === 0" class="muted" style="font-size: 12.5px">
+        No extensions installed yet.
+      </div>
+      <div v-else class="tools-ver-list">
+        <div
+          v-for="ext in app.extensions"
+          :key="ext.id"
+          class="tools-ver-row"
+          :class="{ 'tools-ver-row--outdated': app.isExtensionUpdateAvailable(ext) }"
+        >
+          <div class="tools-ver-row__main">
+            <span
+              class="tools-ver-dot"
+              :class="ext.enabled ? 'tools-ver-dot--on' : 'tools-ver-dot--off'"
+              :title="ext.enabled ? 'Enabled' : 'Disabled'"
+            />
+            <span class="tools-ver-name">{{ ext.name }}</span>
+            <span class="tools-ver-id mono muted">{{ ext.id }}</span>
+          </div>
+          <div class="tools-ver-row__right">
+            <span class="ae-pill mono">v{{ ext.version }}</span>
+            <template v-if="app.isExtensionUpdateAvailable(ext)">
+              <span class="muted mono" style="font-size: 11px">→</span>
+              <span class="ae-pill ae-pill--warning mono">
+                v{{ app.extensionAvailableVersion(ext) }}
+              </span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--xs"
+                :disabled="upgradingToolId === ext.id"
+                @click="handleUpgradeTool(ext.id)"
+              >
+                {{ upgradingToolId === ext.id ? 'Updating…' : 'Update' }}
+              </button>
+            </template>
+            <span v-else class="muted mono" style="font-size: 11px">
+              {{ app.extensionAvailableVersion(ext) ? 'Up to date' : 'Custom' }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Update Preferences & Rollback -->
     <section class="settings-grid">
       <article class="ae-card">
@@ -756,6 +857,76 @@ function copyText(text: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tools-ver-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tools-ver-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tools-ver-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  flex-wrap: wrap;
+}
+
+.tools-ver-row--outdated {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+}
+
+.tools-ver-row__main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.tools-ver-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.tools-ver-dot--on {
+  background: var(--ae-emerald-fg);
+}
+
+.tools-ver-dot--off {
+  background: var(--ae-text-muted);
+  opacity: 0.5;
+}
+
+.tools-ver-name {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ae-text-primary);
+}
+
+.tools-ver-id {
+  font-size: 11px;
+}
+
+.tools-ver-row__right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
 }
 
 .dirty-tag {

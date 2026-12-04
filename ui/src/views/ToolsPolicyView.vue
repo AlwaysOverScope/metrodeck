@@ -214,11 +214,19 @@ function hasPresetRule(pattern: string): boolean {
   );
 }
 
-const allowToolsExpanded = ref(typeof window === 'undefined' ? true : window.innerWidth > 760);
+const extSearchQuery = ref('');
+const showCustomBuilder = ref(false);
+const customBuilderTab = ref<'mcp' | 'script' | 'import'>('mcp');
+const showBuilderAdvanced = ref(false);
+const showAutoManagedRules = ref(false);
+const drawerTab = ref<'settings' | 'test'>('settings');
 
 function handleToolsKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && selectedExtId.value) {
+  if (ev.key !== 'Escape') return;
+  if (selectedExtId.value) {
     selectedExtId.value = null;
+  } else if (showCustomBuilder.value) {
+    showCustomBuilder.value = false;
   }
 }
 
@@ -239,11 +247,156 @@ watch(
 );
 
 const activeTab = ref<'installed' | 'catalog' | 'policy'>('installed');
+const installedStatusFilter = ref<'all' | 'enabled' | 'disabled'>('all');
 const busyId = ref<string | null>(null);
+const upgradingExtId = ref<string | null>(null);
+const upgradingAllExts = ref(false);
 const busy = ref(false);
 
-const coreExtensions = computed(() => app.extensions.filter((e) => e.kind === 'core'));
-const customExtensions = computed(() => app.extensions.filter((e) => e.kind === 'custom'));
+async function handleUpgradeExtension(ext: ExtensionPackage) {
+  if (upgradingExtId.value) return;
+  upgradingExtId.value = ext.id;
+  try {
+    const res = await app.upgradeExtension(ext.id);
+    if (selectedExtId.value === ext.id && res.extension) {
+      syncDrawerFromExt(res.extension);
+    }
+  } catch (err) {
+    app.addToast('danger', `Failed to update ${ext.name}`, String(err));
+  } finally {
+    upgradingExtId.value = null;
+  }
+}
+
+async function handleUpgradeAllExtensions() {
+  if (upgradingAllExts.value) return;
+  upgradingAllExts.value = true;
+  try {
+    await app.upgradeAllExtensions();
+    if (selectedExt.value) {
+      syncDrawerFromExt(selectedExt.value);
+    }
+  } catch (err) {
+    app.addToast('danger', 'Failed to update tools', String(err));
+  } finally {
+    upgradingAllExts.value = false;
+  }
+}
+const activeSttBackend = computed<string>(() => {
+  const raw = drawerDraft.config_values?.backend;
+  if (typeof raw === 'string' && (raw === 'whisper_cli' || raw === 'openai_compat')) {
+    return raw;
+  }
+  return 'whisper_cli';
+});
+
+const sttBackendPipelineInfo = computed<{
+  badge: string;
+  tone: 'emerald' | 'cyan';
+  title: string;
+  summary: string;
+  detail: string;
+}>(() => {
+  if (activeSttBackend.value === 'openai_compat') {
+    return {
+      badge: 'HTTP Multipart · API',
+      tone: 'cyan',
+      title: 'OpenAI-Compatible Transcription Server',
+      summary: 'Captures audio via MediaRecorder and POSTs multipart/form-data to your configured endpoint using your Vault STT_API_KEY.',
+      detail: 'Works with OpenAI Whisper, Groq Whisper, or a self-hosted faster-whisper / speaches server on your homelab.',
+    };
+  }
+  return {
+    badge: '100% Offline · Local Host',
+    tone: 'emerald',
+    title: 'Local Whisper CLI',
+    summary: 'Captures audio via MediaRecorder, writes a temporary file on the daemon host, and runs the local whisper-cli binary.',
+    detail: 'No audio leaves your machine. Set Model Name to your ggml model file path (e.g. /path/to/ggml-base.en.bin) if required.',
+  };
+});
+
+const VOICE_HOTKEY_PRESETS = ['Alt+Space', 'Ctrl+Shift+V', 'F9', 'Alt+V'];
+
+const hasCoreSttInstalled = computed(() => app.extensions.some((e) => e.id === 'core.stt'));
+
+function matchesInstalledStatus(ext: ExtensionPackage): boolean {
+  if (installedStatusFilter.value === 'enabled') return ext.enabled;
+  if (installedStatusFilter.value === 'disabled') return !ext.enabled;
+  return true;
+}
+
+function matchesExtSearch(name: string, id: string, desc: string, tags?: string[]): boolean {
+  const q = extSearchQuery.value.trim().toLowerCase();
+  if (!q) return true;
+  return (
+    name.toLowerCase().includes(q) ||
+    id.toLowerCase().includes(q) ||
+    desc.toLowerCase().includes(q) ||
+    (tags ?? []).some((t) => t.toLowerCase().includes(q))
+  );
+}
+
+const coreExtensions = computed(() =>
+  app.extensions.filter(
+    (e) =>
+      e.kind === 'core' &&
+      matchesInstalledStatus(e) &&
+      matchesExtSearch(e.name, e.id, e.description, e.tags)
+  )
+);
+const customExtensions = computed(() =>
+  app.extensions.filter(
+    (e) =>
+      e.kind === 'custom' &&
+      matchesInstalledStatus(e) &&
+      matchesExtSearch(e.name, e.id, e.description, e.tags)
+  )
+);
+
+async function toggleLocalVoiceFallback() {
+  const next = !settings.voiceEnabled;
+  settings.voiceEnabled = next;
+  const catalogItem = app.extensionCatalog.find((c) => c.id === 'core.stt');
+  if (catalogItem && !hasCoreSttInstalled.value) {
+    try {
+      busyId.value = 'core.stt';
+      await app.installExtension({ catalog_id: 'core.stt' });
+      await app.updateExtension('core.stt', { enabled: next });
+    } catch {
+      // keep local toggle working seamlessly on older daemons
+    } finally {
+      busyId.value = null;
+    }
+  }
+  app.addToast(
+    'info',
+    `Voice & Speech ${next ? 'enabled' : 'disabled'}`,
+    next ? `Hotkey: ${settings.voiceHotkey}` : 'Mic controls and voice hotkeys hidden'
+  );
+}
+const filteredCatalog = computed(() =>
+  app.extensionCatalog.filter((c) => matchesExtSearch(c.name, c.id, c.description, c.tags))
+);
+
+const manualPermissionRules = computed(() =>
+  app.permissions.filter((r) => !r.id.startsWith('ext_'))
+);
+const autoManagedPermissionRules = computed(() =>
+  app.permissions.filter((r) => r.id.startsWith('ext_'))
+);
+const displayedPermissionRules = computed(() =>
+  showAutoManagedRules.value ? app.permissions : manualPermissionRules.value
+);
+
+function missingRequiredSecretsCount(ext: ExtensionPackage): number {
+  return (ext.secret_fields ?? []).filter((s) => s.required && !s.is_set).length;
+}
+
+function permHelpText(pm: ExtensionPermissionMode): string {
+  if (pm === 'auto_allow') return 'Agents can run this extension automatically without asking.';
+  if (pm === 'ask_approval') return 'Agents must request approval in your Inbox before running actions.';
+  return 'Blocked — agents cannot invoke this extension.';
+}
 
 function runtimeLabel(rt: ExtensionRuntime): string {
   switch (rt) {
@@ -309,8 +462,9 @@ const testingAction = ref(false);
 const testOutput = ref<string | null>(null);
 const testError = ref<string | null>(null);
 
-function openExtensionDrawer(ext: ExtensionPackage) {
+function openExtensionDrawer(ext: ExtensionPackage, initialTab: 'settings' | 'test' = 'settings') {
   selectedExtId.value = ext.id;
+  drawerTab.value = initialTab;
   syncDrawerFromExt(ext);
 }
 
@@ -326,7 +480,11 @@ function syncDrawerFromExt(ext: ExtensionPackage) {
   const cfgMap: Record<string, string> = {};
   for (const field of ext.config_schema ?? []) {
     const cur = ext.config_values?.[field.key] ?? field.default_value ?? '';
-    cfgMap[field.key] = cur === null || cur === undefined ? '' : String(cur);
+    let val = cur === null || cur === undefined ? '' : String(cur);
+    if (ext.id === 'core.stt' && field.key === 'backend' && (!val || val === 'mock')) {
+      val = 'whisper_cli';
+    }
+    cfgMap[field.key] = val;
   }
   drawerDraft.config_values = cfgMap;
 
@@ -375,12 +533,16 @@ function toggleProjectInScope(projectId: string) {
 
 async function quickToggleExtension(ext: ExtensionPackage) {
   busyId.value = ext.id;
+  const nextEnabled = !ext.enabled;
   try {
-    await app.updateExtension(ext.id, { enabled: !ext.enabled });
+    await app.updateExtension(ext.id, { enabled: nextEnabled });
+    if (ext.id === 'core.stt') {
+      settings.voiceEnabled = nextEnabled;
+    }
     app.addToast(
       'success',
-      `${ext.name} ${!ext.enabled ? 'enabled' : 'disabled'}`,
-      !ext.enabled ? `Mode: ${permLabel(ext.permission_mode)}` : 'All actions paused'
+      `${ext.name} ${nextEnabled ? 'enabled' : 'disabled'}`,
+      nextEnabled ? `Mode: ${permLabel(ext.permission_mode)}` : 'All actions paused'
     );
   } catch (err) {
     app.addToast('danger', 'Failed to toggle extension', String(err));
@@ -430,6 +592,10 @@ async function saveDrawerChanges() {
       config_values: Object.keys(cfgOut).length > 0 ? cfgOut : undefined,
       secrets: Object.keys(secretUpdates).length > 0 ? secretUpdates : undefined,
     });
+
+    if (ext.id === 'core.stt') {
+      settings.voiceEnabled = drawerDraft.enabled;
+    }
 
     // Clear password inputs after storing into Vault
     for (const k of Object.keys(drawerDraft.secret_inputs)) {
@@ -541,6 +707,7 @@ async function installCatalogItem(item: ExtensionCatalogItem) {
   busyId.value = item.id;
   try {
     const res = await app.installExtension({ catalog_id: item.id });
+    showCustomBuilder.value = false;
     activeTab.value = 'installed';
     openExtensionDrawer(res.extension);
   } catch (err) {
@@ -559,6 +726,7 @@ async function submitManifestUrlImport() {
   try {
     const res = await app.installExtension({ manifest_url: manifestImportUrl.value.trim() });
     manifestImportUrl.value = '';
+    showCustomBuilder.value = false;
     activeTab.value = 'installed';
     openExtensionDrawer(res.extension);
   } catch (err) {
@@ -568,27 +736,93 @@ async function submitManifestUrlImport() {
   }
 }
 
-// Guided Custom Extension Builder (Zero raw JSON!)
+// Lightweight Custom Extension Builder (2 inputs by default, optional Advanced)
 const builder = reactive({
   name: '',
+  target: '',
   description: '',
-  runtime: 'script' as ExtensionRuntime,
   extends_core: [] as string[],
-  endpoint: '',
-  args_text: '',
   target_infra_id: '',
   permission_mode: 'ask_approval' as ExtensionPermissionMode,
-  actions: [
-    {
-      name: '',
-      description: '',
-      args_hint: '{}',
-      expose_to_lockai: true,
-    },
-  ],
-  secrets: [] as Array<{ key: string; label: string; value: string }>,
+  actions: [] as Array<{ name: string; description: string; args_hint: string; expose_to_lockai: boolean }>,
+  secrets: [] as Array<{ key: string; value: string }>,
 });
 const creatingCustom = ref(false);
+
+function splitCommandLine(raw: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+const parsedBuilderTarget = computed<{
+  runtime: ExtensionRuntime;
+  endpoint: string;
+  args: string[];
+  summary: string;
+}>(() => {
+  const raw = builder.target.trim();
+  const isUrl = /^https?:\/\//i.test(raw);
+  if (customBuilderTab.value === 'mcp') {
+    if (isUrl) {
+      return {
+        runtime: 'mcp_http',
+        endpoint: raw,
+        args: [],
+        summary: 'Streamable HTTP MCP · actions auto-discovered on install',
+      };
+    }
+    const tokens = splitCommandLine(raw);
+    return {
+      runtime: 'mcp_stdio',
+      endpoint: tokens[0] ?? '',
+      args: tokens.slice(1),
+      summary:
+        tokens.length > 0
+          ? `MCP stdio · ${tokens[0]}${tokens.length > 1 ? ` (${tokens.length - 1} arg${tokens.length > 2 ? 's' : ''})` : ''} · actions auto-discovered`
+          : '',
+    };
+  }
+  if (isUrl) {
+    return {
+      runtime: 'http',
+      endpoint: raw,
+      args: [],
+      summary: 'HTTP webhook endpoint',
+    };
+  }
+  const tokens = splitCommandLine(raw);
+  return {
+    runtime: 'script',
+    endpoint: tokens[0] ?? '',
+    args: tokens.slice(1),
+    summary:
+      tokens.length > 0
+        ? `Local script · ${tokens[0]}${tokens.length > 1 ? ` (${tokens.length - 1} arg${tokens.length > 2 ? 's' : ''})` : ''}`
+        : '',
+  };
+});
 
 function toggleCoreDep(coreId: string) {
   const idx = builder.extends_core.indexOf(coreId);
@@ -605,7 +839,7 @@ function removeBuilderActionRow(idx: number) {
 }
 
 function addBuilderSecretRow() {
-  builder.secrets.push({ key: '', label: '', value: '' });
+  builder.secrets.push({ key: '', value: '' });
 }
 
 function removeBuilderSecretRow(idx: number) {
@@ -613,7 +847,8 @@ function removeBuilderSecretRow(idx: number) {
 }
 
 async function submitCustomExtension() {
-  if (!builder.name.trim()) return;
+  const parsed = parsedBuilderTarget.value;
+  if (!builder.name.trim() || !parsed.endpoint) return;
   creatingCustom.value = true;
   try {
     const slug = builder.name
@@ -622,33 +857,29 @@ async function submitCustomExtension() {
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'custom';
 
-    const actions: ExtensionActionSpec[] =
-      builder.runtime === 'mcp_stdio' || builder.runtime === 'mcp_http'
-        ? builder.actions
-            .filter((a) => a.name.trim())
-            .map((a) => ({
-              name: a.name.trim(),
-              description: a.description.trim(),
-              args_hint: a.args_hint.trim() || '{}',
-              expose_to_lockai: a.expose_to_lockai,
-            }))
-        : builder.actions
-            .filter((a) => a.name.trim())
-            .map((a) => ({
-              name: a.name.trim().includes('.') ? a.name.trim() : `${slug}.${a.name.trim()}`,
-              description: a.description.trim() || `Run ${a.name.trim()}`,
-              args_hint: a.args_hint.trim() || '{}',
-              expose_to_lockai: a.expose_to_lockai,
-            }));
+    const isMcp = parsed.runtime === 'mcp_stdio' || parsed.runtime === 'mcp_http';
+    const actions: ExtensionActionSpec[] = isMcp
+      ? builder.actions
+          .filter((a) => a.name.trim())
+          .map((a) => ({
+            name: a.name.trim(),
+            description: a.description.trim(),
+            args_hint: a.args_hint.trim() || '{}',
+            expose_to_lockai: a.expose_to_lockai,
+          }))
+      : builder.actions
+          .filter((a) => a.name.trim())
+          .map((a) => ({
+            name: a.name.trim().includes('.') ? a.name.trim() : `${slug}.${a.name.trim()}`,
+            description: a.description.trim() || `Run ${a.name.trim()}`,
+            args_hint: a.args_hint.trim() || '{}',
+            expose_to_lockai: a.expose_to_lockai,
+          }));
 
-    if (
-      actions.length === 0 &&
-      builder.runtime !== 'mcp_stdio' &&
-      builder.runtime !== 'mcp_http'
-    ) {
+    if (actions.length === 0 && !isMcp) {
       actions.push({
         name: `${slug}.run`,
-        description: builder.description.trim() || `Execute ${builder.name.trim()}`,
+        description: builder.description.trim() || `Run ${builder.name.trim()}`,
         args_hint: '{}',
         expose_to_lockai: true,
       });
@@ -658,7 +889,7 @@ async function submitCustomExtension() {
       .filter((s) => s.key.trim())
       .map((s) => ({
         key: s.key.trim().toUpperCase(),
-        label: s.label.trim() || s.key.trim().toUpperCase(),
+        label: s.key.trim().toUpperCase(),
         required: true,
         description: 'Stored strictly in local Vault',
         is_set: false,
@@ -671,18 +902,13 @@ async function submitCustomExtension() {
       }
     }
 
-    const args = builder.args_text
-      .split(/\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
     const res = await app.installExtension({
       name: builder.name.trim(),
       description: builder.description.trim(),
-      runtime: builder.runtime,
+      runtime: parsed.runtime,
       extends_core: [...builder.extends_core],
-      endpoint: builder.endpoint.trim(),
-      args,
+      endpoint: parsed.endpoint,
+      args: parsed.args,
       target_infra_id: builder.target_infra_id || null,
       permission_mode: builder.permission_mode,
       actions,
@@ -692,13 +918,16 @@ async function submitCustomExtension() {
 
     // Reset builder
     builder.name = '';
+    builder.target = '';
     builder.description = '';
-    builder.endpoint = '';
-    builder.args_text = '';
     builder.extends_core = [];
-    builder.actions = [{ name: '', description: '', args_hint: '{}', expose_to_lockai: true }];
+    builder.target_infra_id = '';
+    builder.permission_mode = 'ask_approval';
+    builder.actions = [];
     builder.secrets = [];
+    showBuilderAdvanced.value = false;
 
+    showCustomBuilder.value = false;
     activeTab.value = 'installed';
     openExtensionDrawer(res.extension);
   } catch (err) {
@@ -786,15 +1015,15 @@ const simulatedDecision = computed(() => {
 
 <template>
   <div class="ext-view">
-    <header class="ae-page-header">
+    <header class="ae-page-header ext-header">
       <div>
         <h1 class="ae-page-title">Extensions &amp; Tools</h1>
         <p class="ae-page-subtitle">
-          Core extensions (GitHub, GitLab, Git, Invoicing, Voice) and custom extensions built on top of them, with Vault secrets and per-extension approvals.
+          Install capabilities for agents, configure per-extension permissions, and manage CLI auto-allow rules.
         </p>
       </div>
 
-      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+      <div class="ext-header__controls">
         <div class="ae-segmented">
           <button
             type="button"
@@ -810,7 +1039,7 @@ const simulatedDecision = computed(() => {
             :class="{ 'ae-segmented__btn--active': activeTab === 'catalog' }"
             @click="activeTab = 'catalog'"
           >
-            Catalog &amp; Create
+            Catalog <span class="mono muted">{{ app.extensionCatalog.length }}</span>
           </button>
           <button
             type="button"
@@ -818,362 +1047,372 @@ const simulatedDecision = computed(() => {
             :class="{ 'ae-segmented__btn--active': activeTab === 'policy' }"
             @click="activeTab = 'policy'"
           >
-            Advanced Policy <span class="mono muted">{{ app.permissions.length }}</span>
+            Permissions <span class="mono muted">{{ toolAllowRules.length + manualPermissionRules.length }}</span>
           </button>
         </div>
 
         <button
-          v-if="activeTab !== 'catalog'"
+          v-if="!isAndroid"
           type="button"
           class="ae-btn ae-btn--primary ae-btn--sm"
-          @click="activeTab = 'catalog'"
+          @click="
+            showCustomBuilder = true;
+            showBuilderAdvanced = false;
+          "
         >
-          + Add Extension
+          + Custom Extension
         </button>
       </div>
     </header>
 
-    <!-- ================================================================== -->
-    <!-- PERSISTENT ALWAYS-ALLOW AGENT TOOLS (CLAUDE / AGY / CODEX)          -->
-    <!-- ================================================================== -->
-    <section class="ae-card allow-tools-card">
-      <div class="section-row" style="cursor: pointer" @click="allowToolsExpanded = !allowToolsExpanded">
-        <div>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-            <h2 class="allow-tools-title">Always-Allow Agent Tools</h2>
-            <span class="ae-pill ae-pill--emerald mono">{{ toolAllowRules.length }} rules</span>
-          </div>
-          <p class="ae-page-subtitle" style="margin: 4px 0 0; font-size: 12.5px">
-            Rules persist across restarts and sync into isolated Claude, AGY, and Codex configs automatically.
-          </p>
-        </div>
-        <div style="display: flex; align-items: center; gap: 6px" @click.stop>
-          <button
-            v-if="allowToolsExpanded"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm"
-            :disabled="loadingToolRules"
-            @click="fetchToolAllowRules"
-          >
-            {{ loadingToolRules ? 'Refreshing…' : 'Refresh' }}
-          </button>
-          <button
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm"
-            @click="allowToolsExpanded = !allowToolsExpanded"
-          >
-            {{ allowToolsExpanded ? 'Hide' : 'Show' }}
-          </button>
-        </div>
-      </div>
-
-      <template v-if="allowToolsExpanded">
-      <!-- Quick Add Form -->
-      <form class="allow-tools-form" @submit.prevent="addToolAllowRule()">
-        <div class="ae-field">
-          <label class="ae-label">Runtime</label>
-          <select v-model="toolAllowForm.runtime" class="ae-select">
-            <option value="all">All (Claude / AGY / Codex)</option>
-            <option value="claude">Claude</option>
-            <option value="agy">AGY</option>
-            <option value="codex">Codex</option>
-          </select>
-        </div>
-
-        <div class="ae-field">
-          <label class="ae-label">Scope</label>
-          <div class="allow-scope-row">
-            <select v-model="toolAllowForm.scopeType" class="ae-select">
-              <option value="global">Global</option>
-              <option value="project" :disabled="app.projects.length === 0">Project</option>
-            </select>
-            <select
-              v-if="toolAllowForm.scopeType === 'project' && app.projects.length > 0"
-              v-model="toolAllowForm.projectId"
-              class="ae-select"
-              aria-label="Target project"
-            >
-              <option v-for="p in app.projects" :key="p.id" :value="p.id">
-                {{ p.name }}
-              </option>
-            </select>
-          </div>
-        </div>
-
-        <div class="ae-field allow-pattern-field">
-          <label class="ae-label">Tool Pattern</label>
-          <div class="allow-pattern-row">
-            <input
-              v-model="toolAllowForm.tool_pattern"
-              type="text"
-              class="ae-input mono"
-              placeholder="Bash(git *), Edit, mcp__metrodeck__*"
-              required
-            />
-            <button
-              type="submit"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="savingToolRule || !toolAllowForm.tool_pattern.trim()"
-            >
-              {{ savingToolRule ? 'Adding…' : '+ Add Rule' }}
-            </button>
-          </div>
-        </div>
-      </form>
-
-      <!-- Preset Quick-Add Buttons -->
-      <div class="allow-presets-row">
-        <span class="muted" style="font-size: 11.5px">Quick presets:</span>
+    <!-- Clean Inline Search & Quick Status Filter on Installed & Catalog tabs -->
+    <div v-if="activeTab === 'installed' || activeTab === 'catalog'" class="ext-toolbar">
+      <input
+        v-model="extSearchQuery"
+        type="search"
+        class="ae-input ext-search-input"
+        :placeholder="
+          activeTab === 'installed'
+            ? 'Filter installed extensions…'
+            : 'Search catalog (e.g. Android, GitHub, Voice, Browser)…'
+        "
+      />
+      <div v-if="activeTab === 'installed'" class="ae-segmented ext-status-filter">
         <button
-          v-for="preset in TOOL_ALLOW_PRESETS"
-          :key="preset.pattern"
           type="button"
-          class="ae-btn ae-btn--sm mono"
-          :class="hasPresetRule(preset.pattern) ? 'ae-btn--ghost' : ''"
-          :disabled="savingToolRule || hasPresetRule(preset.pattern)"
-          :title="`Add ${preset.pattern}`"
-          @click="addToolAllowRule(preset.pattern)"
+          class="ae-segmented__btn"
+          :class="{ 'ae-segmented__btn--active': installedStatusFilter === 'all' }"
+          @click="installedStatusFilter = 'all'"
         >
-          {{ hasPresetRule(preset.pattern) ? `${preset.label} (Active)` : `+ ${preset.label}` }}
+          All
+        </button>
+        <button
+          type="button"
+          class="ae-segmented__btn"
+          :class="{ 'ae-segmented__btn--active': installedStatusFilter === 'enabled' }"
+          @click="installedStatusFilter = 'enabled'"
+        >
+          Enabled
+        </button>
+        <button
+          type="button"
+          class="ae-segmented__btn"
+          :class="{ 'ae-segmented__btn--active': installedStatusFilter === 'disabled' }"
+          @click="installedStatusFilter = 'disabled'"
+        >
+          Disabled
+        </button>
+      </div>
+      <button
+        v-if="extSearchQuery"
+        type="button"
+        class="ae-btn ae-btn--ghost ae-btn--sm"
+        @click="extSearchQuery = ''"
+      >
+        Clear
+      </button>
+    </div>
+
+    <!-- ================================================================== -->
+    <!-- TAB 1: INSTALLED EXTENSIONS (Calm, Scannable Cards)                 -->
+    <!-- ================================================================== -->
+    <template v-if="activeTab === 'installed'">
+      <div v-if="app.outdatedExtensions.length > 0" class="ae-card ext-upgrade-banner">
+        <div>
+          <strong>
+            {{ app.outdatedExtensions.length }}
+            {{ app.outdatedExtensions.length === 1 ? 'tool update' : 'tool updates' }} available
+          </strong>
+          <div class="muted mono" style="font-size: 11.5px; margin-top: 2px">
+            {{
+              app.outdatedExtensions
+                .map((e) => `${e.name} (v${e.version} → v${app.extensionAvailableVersion(e) ?? '?'})`)
+                .join(' · ')
+            }}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--primary ae-btn--sm"
+          :disabled="upgradingAllExts"
+          @click="handleUpgradeAllExtensions"
+        >
+          {{ upgradingAllExts ? 'Updating…' : `Update All (${app.outdatedExtensions.length})` }}
         </button>
       </div>
 
-      <div v-if="toolRulesError" class="allow-err-strip">
-        {{ toolRulesError }}
-      </div>
-
-      <!-- Persisted Rules List -->
-      <div v-if="loadingToolRules && toolAllowRules.length === 0" class="muted" style="font-size: 12.5px">
-        Loading persisted always-allow rules…
-      </div>
-      <div v-else-if="toolAllowRules.length === 0" class="allow-empty muted">
-        No persistent always-allow tool rules yet. Add a pattern above or click a preset to pre-authorize tools across Claude, AGY, and Codex.
-      </div>
-      <div v-else class="allow-rules-list">
-        <div v-for="rule in toolAllowRules" :key="rule.id" class="allow-rule-row">
-          <div class="allow-rule-main">
-            <span class="ae-pill ae-pill--cyan">{{ formatToolRuleRuntime(rule.runtime) }}</span>
-            <span class="ae-pill">{{ formatToolRuleScope(rule.scope) }}</span>
-            <code class="allow-rule-pattern mono">{{ rule.tool_pattern }}</code>
+      <div v-if="app.extensions.length === 0" class="ae-card empty-custom">
+        <div>
+          <strong>No extensions installed yet</strong>
+          <div class="muted" style="font-size: 12.5px; margin-top: 3px">
+            Browse the Catalog to add Android Dev Deploy, GitHub, GitLab, Voice STT, or Invoicing in one click.
           </div>
-          <button
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm"
-            :disabled="deletingToolRuleId === rule.id"
-            @click="deleteToolAllowRule(rule.id)"
-          >
-            {{ deletingToolRuleId === rule.id ? 'Removing…' : 'Delete' }}
-          </button>
         </div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--primary ae-btn--sm"
+          @click="activeTab = 'catalog'"
+        >
+          Browse Catalog →
+        </button>
       </div>
-      </template>
-    </section>
 
-    <!-- ================================================================== -->
-    <!-- TAB 1: INSTALLED EXTENSIONS (Core + Custom)                         -->
-    <!-- ================================================================== -->
-    <template v-if="activeTab === 'installed'">
-      <!-- Core Extensions -->
-      <section class="ext-section">
-        <div class="section-row">
-          <span class="overline">Core Extensions ({{ coreExtensions.length }})</span>
-          <span class="muted" style="font-size: 12px">
-            First-party capabilities that custom extensions can compose against
-          </span>
-        </div>
-
-        <div v-if="coreExtensions.length === 0" class="ae-card muted" style="font-size: 13px">
-          No Core extensions installed. Open <strong>Catalog &amp; Create</strong> to install GitHub, GitLab, Local Git, Invoicing, or Voice STT in 1 click.
-        </div>
-
-        <div v-else class="ext-grid">
-          <article
-            v-for="ext in coreExtensions"
-            :key="ext.id"
-            class="ae-card ext-card"
-            :class="{ 'ext-card--disabled': !ext.enabled }"
-            @click="openExtensionDrawer(ext)"
-          >
-            <div class="ext-card-top">
-              <div style="min-width: 0">
-                <div class="ext-title-row">
-                  <h3 class="ext-name">{{ ext.name }}</h3>
-                  <span class="ae-pill ae-pill--cyan">Core</span>
-                </div>
-                <div class="muted mono" style="font-size: 11px">{{ ext.id }} · v{{ ext.version }}</div>
-              </div>
-
-              <button
-                type="button"
-                class="toggle-switch"
-                :class="{ 'toggle-switch--on': ext.enabled }"
-                :disabled="busyId === ext.id"
-                :title="ext.enabled ? 'Disable extension' : 'Enable extension'"
-                @click.stop="quickToggleExtension(ext)"
-              >
-                <span class="toggle-knob" />
-              </button>
-            </div>
-
-            <p class="ext-desc">{{ ext.description }}</p>
-
-            <div class="ext-pills">
-              <span class="ae-pill" :class="permPillClass(ext.permission_mode)">
-                {{ permLabel(ext.permission_mode) }}
-              </span>
-              <span class="ae-pill mono">{{ ext.actions.length }} actions</span>
-              <span class="ae-pill">{{ infraDisplayName(ext.target_infra_id) }}</span>
-              <span
-                v-if="ext.scope === 'selected_projects'"
-                class="ae-pill ae-pill--indigo"
-              >
-                {{ ext.project_ids.length }} project(s)
-              </span>
-            </div>
-
-            <div class="ext-card-foot" @click.stop>
-              <span class="muted mono" style="font-size: 11px">
-                {{
-                  ext.secret_fields.length > 0
-                    ? `Vault: ${ext.secret_fields.filter((s) => s.is_set).length}/${ext.secret_fields.length} secrets`
-                    : 'No secrets required'
-                }}
-              </span>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="openExtensionDrawer(ext)"
-              >
-                Configure →
-              </button>
-            </div>
-          </article>
-        </div>
-      </section>
-
-      <!-- Custom Extensions -->
-      <section class="ext-section">
-        <div class="section-row">
-          <span class="overline">Custom Extensions ({{ customExtensions.length }})</span>
-          <button
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm"
-            @click="activeTab = 'catalog'"
-          >
-            + Create Custom Extension
-          </button>
-        </div>
-
-        <div v-if="customExtensions.length === 0" class="ae-card empty-custom">
-          <div>
-            <strong>No custom extensions yet</strong>
-            <div class="muted" style="font-size: 12.5px; margin-top: 3px">
-              Build custom scripts, webhooks, or MCP servers on top of Core extensions (like GitHub or GitLab) using the guided builder — no raw JSON required.
-            </div>
+      <template v-else>
+        <!-- Custom & Add-on Extensions First (user-installed highlight) -->
+        <section v-if="customExtensions.length > 0" class="ext-section">
+          <div class="section-row">
+            <span class="overline">Custom &amp; Add-on Extensions ({{ customExtensions.length }})</span>
           </div>
-          <button
-            type="button"
-            class="ae-btn ae-btn--primary ae-btn--sm"
-            @click="activeTab = 'catalog'"
-          >
-            Create Custom Extension →
-          </button>
-        </div>
 
-        <div v-else class="ext-grid">
-          <article
-            v-for="ext in customExtensions"
-            :key="ext.id"
-            class="ae-card ext-card"
-            :class="{ 'ext-card--disabled': !ext.enabled }"
-            @click="openExtensionDrawer(ext)"
-          >
-            <div class="ext-card-top">
-              <div style="min-width: 0">
-                <div class="ext-title-row">
-                  <h3 class="ext-name">{{ ext.name }}</h3>
-                  <span class="ae-pill mono">{{ runtimeLabel(ext.runtime) }}</span>
+          <div class="ext-grid">
+            <article
+              v-for="ext in customExtensions"
+              :key="ext.id"
+              class="ae-card ext-card"
+              :class="{ 'ext-card--disabled': !ext.enabled }"
+              @click="openExtensionDrawer(ext, 'settings')"
+            >
+              <div class="ext-card-top">
+                <div style="min-width: 0">
+                  <div class="ext-title-row">
+                    <h3 class="ext-name">{{ ext.name }}</h3>
+                    <span class="ae-pill mono">{{ runtimeLabel(ext.runtime) }}</span>
+                    <span class="ae-pill mono">v{{ ext.version }}</span>
+                  </div>
                 </div>
-                <div class="muted mono" style="font-size: 11px">{{ ext.id }} · v{{ ext.version }}</div>
-              </div>
 
-              <button
-                type="button"
-                class="toggle-switch"
-                :class="{ 'toggle-switch--on': ext.enabled }"
-                :disabled="busyId === ext.id"
-                @click.stop="quickToggleExtension(ext)"
-              >
-                <span class="toggle-knob" />
-              </button>
-            </div>
-
-            <p class="ext-desc">{{ ext.description || 'Custom MetroDeck extension.' }}</p>
-
-            <div class="ext-pills">
-              <span class="ae-pill" :class="permPillClass(ext.permission_mode)">
-                {{ permLabel(ext.permission_mode) }}
-              </span>
-              <span
-                v-for="dep in ext.extends_core"
-                :key="dep"
-                class="ae-pill ae-pill--indigo mono"
-              >
-                extends {{ dep }}
-              </span>
-              <span class="ae-pill mono">{{ ext.actions.length }} actions</span>
-              <span class="ae-pill">{{ infraDisplayName(ext.target_infra_id) }}</span>
-            </div>
-
-            <div class="ext-card-foot" @click.stop>
-              <AeStatusBadge :value="ext.health" variant="health" />
-              <div style="display: flex; gap: 6px">
                 <button
                   type="button"
-                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  class="toggle-switch"
+                  :class="{ 'toggle-switch--on': ext.enabled }"
                   :disabled="busyId === ext.id"
-                  @click="runDiscover(ext)"
+                  :title="ext.enabled ? 'Disable extension' : 'Enable extension'"
+                  @click.stop="quickToggleExtension(ext)"
                 >
-                  Check
+                  <span class="toggle-knob" />
                 </button>
+              </div>
+
+              <p class="ext-desc">{{ ext.description || 'Custom MetroDeck extension.' }}</p>
+
+              <div class="ext-pills">
+                <span class="ae-pill" :class="permPillClass(ext.permission_mode)">
+                  {{ permLabel(ext.permission_mode) }}
+                </span>
+                <span class="ae-pill mono">{{ ext.actions.length }} actions</span>
+                <span
+                  v-if="missingRequiredSecretsCount(ext) > 0"
+                  class="ae-pill ae-pill--amber"
+                >
+                  Needs {{ missingRequiredSecretsCount(ext) }} secret(s)
+                </span>
+              </div>
+
+              <div class="ext-card-foot" @click.stop>
+                <span class="ext-card-state">
+                  <span class="ext-state-dot" :class="ext.enabled ? 'ext-state-dot--on' : 'ext-state-dot--off'" />
+                  <span>{{ ext.enabled ? 'Active' : 'Disabled' }}</span>
+                </span>
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <button
+                    v-if="app.isExtensionUpdateAvailable(ext)"
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="upgradingExtId === ext.id"
+                    @click="handleUpgradeExtension(ext)"
+                  >
+                    {{ upgradingExtId === ext.id ? 'Updating…' : `Update → v${app.extensionAvailableVersion(ext)}` }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="openExtensionDrawer(ext, 'settings')"
+                  >
+                    Configure →
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Core Extensions -->
+        <section v-if="coreExtensions.length > 0 || !hasCoreSttInstalled" class="ext-section">
+          <div class="section-row">
+            <span class="overline">Core Extensions ({{ coreExtensions.length + (hasCoreSttInstalled ? 0 : 1) }})</span>
+          </div>
+
+          <div class="ext-grid">
+            <!-- Built-in Voice & Speech card fallback when connected to an older daemon before core.stt is seeded -->
+            <article
+              v-if="
+                !hasCoreSttInstalled &&
+                (installedStatusFilter === 'all' ||
+                  (installedStatusFilter === 'enabled' && settings.voiceEnabled) ||
+                  (installedStatusFilter === 'disabled' && !settings.voiceEnabled)) &&
+                matchesExtSearch('Voice & Speech (Mic / STT)', 'core.stt', 'Push-to-talk microphone input and voice hotkeys', ['voice', 'mic', 'stt', 'speak'])
+              "
+              class="ae-card ext-card"
+              :class="{ 'ext-card--disabled': !settings.voiceEnabled }"
+              @click="toggleLocalVoiceFallback"
+            >
+              <div class="ext-card-top">
+                <div style="min-width: 0">
+                  <div class="ext-title-row">
+                    <h3 class="ext-name">Voice &amp; Speech (Mic / STT)</h3>
+                    <span class="ae-pill ae-pill--cyan">Core</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="toggle-switch"
+                  :class="{ 'toggle-switch--on': settings.voiceEnabled }"
+                  :disabled="busyId === 'core.stt'"
+                  :title="settings.voiceEnabled ? 'Disable Voice & Speech' : 'Enable Voice & Speech'"
+                  @click.stop="toggleLocalVoiceFallback"
+                >
+                  <span class="toggle-knob" />
+                </button>
+              </div>
+              <p class="ext-desc">
+                Push-to-talk and toggle microphone input in Chat and Tmux, plus speech-to-text transcription. Disable to hide mic controls and voice hotkeys.
+              </p>
+              <div class="ext-pills">
+                <span class="ae-pill mono">{{ settings.voiceMode === 'hold' ? 'Hold' : 'Toggle' }} · {{ settings.voiceHotkey }}</span>
+              </div>
+              <div class="ext-card-foot" @click.stop>
+                <span class="ext-card-state">
+                  <span class="ext-state-dot" :class="settings.voiceEnabled ? 'ext-state-dot--on' : 'ext-state-dot--off'" />
+                  <span>{{ settings.voiceEnabled ? 'Active' : 'Disabled' }}</span>
+                </span>
                 <button
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--sm"
-                  @click="openExtensionDrawer(ext)"
+                  @click="toggleLocalVoiceFallback"
                 >
-                  Configure →
+                  {{ settings.voiceEnabled ? 'Disable' : 'Enable' }}
                 </button>
               </div>
-            </div>
-          </article>
+            </article>
+
+            <article
+              v-for="ext in coreExtensions"
+              :key="ext.id"
+              class="ae-card ext-card"
+              :class="{ 'ext-card--disabled': !ext.enabled }"
+              @click="openExtensionDrawer(ext, 'settings')"
+            >
+              <div class="ext-card-top">
+                <div style="min-width: 0">
+                  <div class="ext-title-row">
+                    <h3 class="ext-name">{{ ext.name }}</h3>
+                    <span class="ae-pill ae-pill--cyan">Core</span>
+                    <span
+                      class="ae-pill mono"
+                      :class="app.isExtensionUpdateAvailable(ext) ? 'ae-pill--amber' : ''"
+                    >
+                      v{{ ext.version }}<template v-if="app.isExtensionUpdateAvailable(ext)"> → v{{ app.extensionAvailableVersion(ext) }}</template>
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  class="toggle-switch"
+                  :class="{ 'toggle-switch--on': ext.enabled }"
+                  :disabled="busyId === ext.id"
+                  :title="ext.enabled ? 'Disable extension' : 'Enable extension'"
+                  @click.stop="quickToggleExtension(ext)"
+                >
+                  <span class="toggle-knob" />
+                </button>
+              </div>
+
+              <p class="ext-desc">{{ ext.description }}</p>
+
+              <div class="ext-pills">
+                <span class="ae-pill" :class="permPillClass(ext.permission_mode)">
+                  {{ permLabel(ext.permission_mode) }}
+                </span>
+                <span class="ae-pill mono">{{ ext.actions.length }} {{ ext.actions.length === 1 ? 'tool' : 'tools' }}</span>
+                <span
+                  v-if="missingRequiredSecretsCount(ext) > 0"
+                  class="ae-pill ae-pill--amber"
+                >
+                  Needs {{ missingRequiredSecretsCount(ext) }} secret(s)
+                </span>
+              </div>
+
+              <div class="ext-card-foot" @click.stop>
+                <span class="ext-card-state">
+                  <span class="ext-state-dot" :class="ext.enabled ? 'ext-state-dot--on' : 'ext-state-dot--off'" />
+                  <span>{{ ext.enabled ? 'Active' : 'Disabled' }}</span>
+                </span>
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <button
+                    v-if="app.isExtensionUpdateAvailable(ext)"
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="upgradingExtId === ext.id"
+                    @click="handleUpgradeExtension(ext)"
+                  >
+                    {{ upgradingExtId === ext.id ? 'Updating…' : `Update → v${app.extensionAvailableVersion(ext)}` }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="openExtensionDrawer(ext, 'settings')"
+                  >
+                    Configure →
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <div
+          v-if="coreExtensions.length === 0 && customExtensions.length === 0 && extSearchQuery"
+          class="ae-empty"
+        >
+          No installed extensions match “{{ extSearchQuery }}”.
         </div>
-      </section>
+      </template>
     </template>
 
     <!-- ================================================================== -->
-    <!-- TAB 2: CORE CATALOG + GUIDED CUSTOM EXTENSION BUILDER + URL IMPORT  -->
+    <!-- TAB 2: 1-CLICK CATALOG                                              -->
     <!-- ================================================================== -->
     <template v-else-if="activeTab === 'catalog'">
-      <!-- 1-Click Core Extensions Catalog -->
+      <!-- 1-Click Extensions Catalog Grid -->
       <section class="ext-section">
         <div class="section-row">
-          <span class="overline">Core Extensions Catalog</span>
-          <span class="muted" style="font-size: 12px">1-click install, zero manual CLI setup</span>
+          <span class="overline">Available Extensions ({{ filteredCatalog.length }})</span>
+          <span class="muted" style="font-size: 12px">1-click install with automatic agent MCP discovery</span>
         </div>
 
-        <div class="ext-grid">
+        <div v-if="filteredCatalog.length === 0" class="ae-empty">
+          No catalog extensions match “{{ extSearchQuery }}”.
+        </div>
+
+        <div v-else class="ext-grid">
           <article
-            v-for="item in app.extensionCatalog"
+            v-for="item in filteredCatalog"
             :key="item.id"
             class="ae-card ext-card"
           >
             <div class="ext-card-top">
-              <div>
+              <div style="min-width: 0">
                 <div class="ext-title-row">
                   <h3 class="ext-name">{{ item.name }}</h3>
-                  <span class="ae-pill ae-pill--cyan">Core</span>
+                  <span
+                    class="ae-pill"
+                    :class="item.kind === 'core' ? 'ae-pill--cyan' : 'ae-pill--indigo'"
+                  >
+                    {{ item.kind === 'core' ? 'Core' : 'Installable' }}
+                  </span>
+                  <span class="ae-pill mono">v{{ item.version }}</span>
                 </div>
-                <div class="muted mono" style="font-size: 11px">{{ item.id }}</div>
               </div>
               <button
                 v-if="item.installed"
@@ -1183,11 +1422,11 @@ const simulatedDecision = computed(() => {
                   () => {
                     const found = app.extensions.find((e) => e.id === item.id);
                     activeTab = 'installed';
-                    if (found) openExtensionDrawer(found);
+                    if (found) openExtensionDrawer(found, 'settings');
                   }
                 "
               >
-                Installed · Configure
+                Configure →
               </button>
               <button
                 v-else
@@ -1203,376 +1442,215 @@ const simulatedDecision = computed(() => {
             <p class="ext-desc">{{ item.description }}</p>
 
             <div class="ext-pills">
-              <span v-for="a in item.actions" :key="a.name" class="ae-pill mono">
+              <span v-for="a in item.actions.slice(0, 3)" :key="a.name" class="ae-pill mono">
                 {{ a.name }}
+              </span>
+              <span v-if="item.actions.length > 3" class="ae-pill mono muted">
+                +{{ item.actions.length - 3 }} more
               </span>
             </div>
           </article>
         </div>
       </section>
-
-      <!-- Guided Custom Extension Builder -->
-      <form class="ae-card builder-card" @submit.prevent="submitCustomExtension">
-        <div class="section-row">
-          <div>
-            <div class="overline">Create Custom Extension</div>
-            <p class="muted" style="font-size: 12.5px; margin: 4px 0 0">
-              Build your own extension on top of Core extensions (GitHub, GitLab, Git, Invoicing, STT) using a local script, HTTP webhook, or standard MCP server.
-            </p>
-          </div>
-          <span class="ae-pill ae-pill--emerald">Secrets stay in local Vault</span>
-        </div>
-
-        <div class="ae-grid-2">
-          <div class="ae-field">
-            <label class="ae-label">Extension Name</label>
-            <input
-              v-model="builder.name"
-              type="text"
-              class="ae-input"
-              placeholder="e.g. GitHub Release Notes / Linear MCP / NAS Backup"
-              required
-            />
-          </div>
-          <div class="ae-field">
-            <label class="ae-label">Runtime</label>
-            <select v-model="builder.runtime" class="ae-select">
-              <option value="script">Local Script / CLI (JSON stdin/stdout + Vault env)</option>
-              <option value="http">HTTP / Webhook Endpoint</option>
-              <option value="mcp_stdio">Standard MCP Server (stdio: npx / uvx / binary)</option>
-              <option value="mcp_http">Standard MCP Server (Streamable HTTP URL)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="ae-field">
-          <label class="ae-label">Description</label>
-          <input
-            v-model="builder.description"
-            type="text"
-            class="ae-input"
-            placeholder="What does this extension do for your agents?"
-          />
-        </div>
-
-        <!-- Compose against Core Extensions -->
-        <div class="ae-field">
-          <label class="ae-label">Builds Against Core Extensions (Optional)</label>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap">
-            <label
-              v-for="core in app.extensionCatalog"
-              :key="core.id"
-              class="core-check-chip"
-              :class="{ 'core-check-chip--active': builder.extends_core.includes(core.id) }"
-            >
-              <input
-                type="checkbox"
-                :checked="builder.extends_core.includes(core.id)"
-                @change="toggleCoreDep(core.id)"
-              />
-              <span>{{ core.name }}</span>
-              <span class="mono muted" style="font-size: 10.5px">{{ core.id }}</span>
-            </label>
-          </div>
-        </div>
-
-        <div class="ae-grid-2">
-          <div class="ae-field">
-            <label class="ae-label">
-              {{
-                builder.runtime === 'http' || builder.runtime === 'mcp_http'
-                  ? 'Endpoint URL'
-                  : 'Command / Script Path'
-              }}
-            </label>
-            <input
-              v-model="builder.endpoint"
-              type="text"
-              class="ae-input mono"
-              :placeholder="
-                builder.runtime === 'mcp_stdio'
-                  ? 'npx'
-                  : builder.runtime === 'http'
-                    ? 'https://hooks.internal.example/action'
-                    : builder.runtime === 'mcp_http'
-                      ? 'https://mcp.internal.example/mcp'
-                      : 'python3'
-              "
-              required
-            />
-          </div>
-          <div
-            v-if="builder.runtime === 'script' || builder.runtime === 'mcp_stdio'"
-            class="ae-field"
-          >
-            <label class="ae-label">Arguments (space-separated)</label>
-            <input
-              v-model="builder.args_text"
-              type="text"
-              class="ae-input mono"
-              :placeholder="
-                builder.runtime === 'mcp_stdio'
-                  ? '-y @modelcontextprotocol/server-filesystem /srv/data'
-                  : '/path/to/my_extension.py'
-              "
-            />
-          </div>
-          <div v-else class="ae-field">
-            <label class="ae-label">Execution Host</label>
-            <select v-model="builder.target_infra_id" class="ae-select">
-              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local metrodeck-daemon (default)' }}</option>
-              <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
-                Machine: {{ inf.name }} ({{ inf.mode }})
-              </option>
-            </select>
-          </div>
-        </div>
-
-        <div class="ae-grid-2">
-          <div class="ae-field">
-            <label class="ae-label">Default Permission Mode</label>
-            <select v-model="builder.permission_mode" class="ae-select">
-              <option value="ask_approval">Ask Approval (Desktop / Android card)</option>
-              <option value="auto_allow">Auto-Allow (within project scope)</option>
-              <option value="off">Off (operator Test Run only)</option>
-            </select>
-          </div>
-          <div
-            v-if="builder.runtime === 'script' || builder.runtime === 'mcp_stdio'"
-            class="ae-field"
-          >
-            <label class="ae-label">Execution Host</label>
-            <select v-model="builder.target_infra_id" class="ae-select">
-              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local metrodeck-daemon (default)' }}</option>
-              <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
-                Machine: {{ inf.name }} ({{ inf.mode }})
-              </option>
-            </select>
-          </div>
-        </div>
-
-        <!-- Actions (auto-discovered for MCP, form-defined for Script / HTTP) -->
-        <div class="sub-box">
-          <div class="section-row">
-            <strong style="font-size: 12.5px">
-              Actions
-              <span
-                v-if="builder.runtime === 'mcp_stdio' || builder.runtime === 'mcp_http'"
-                class="muted"
-                style="font-weight: 400"
-              >
-                (auto-discovered via MCP tools/list on install)
-              </span>
-            </strong>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="addBuilderActionRow"
-            >
-              + Add Action
-            </button>
-          </div>
-
-          <div
-            v-for="(act, idx) in builder.actions"
-            :key="idx"
-            class="row-3col"
-          >
-            <input
-              v-model="act.name"
-              type="text"
-              class="ae-input mono"
-              placeholder="action name (e.g. create_release)"
-            />
-            <input
-              v-model="act.description"
-              type="text"
-              class="ae-input"
-              placeholder="Short description for agents"
-            />
-            <div style="display: flex; gap: 6px">
-              <input
-                v-model="act.args_hint"
-                type="text"
-                class="ae-input mono"
-                placeholder='{"tag":"v1.0"}'
-              />
-              <button
-                v-if="builder.actions.length > 1"
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="removeBuilderActionRow(idx)"
-              >
-                ×
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Local Vault Secrets -->
-        <div class="sub-box">
-          <div class="section-row">
-            <strong style="font-size: 12.5px">Vault Secrets (Optional — Host-Only)</strong>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="addBuilderSecretRow"
-            >
-              + Add Secret Key
-            </button>
-          </div>
-
-          <div v-if="builder.secrets.length === 0" class="muted" style="font-size: 12px">
-            Add API keys or webhook tokens here. They are saved strictly in local <span class="mono">vault/extensions/</span> and injected as env vars / bearer headers only when running.
-          </div>
-
-          <div
-            v-for="(sec, idx) in builder.secrets"
-            :key="idx"
-            class="row-3col"
-          >
-            <input
-              v-model="sec.key"
-              type="text"
-              class="ae-input mono"
-              placeholder="ENV_KEY (e.g. LINEAR_API_KEY)"
-            />
-            <input
-              v-model="sec.label"
-              type="text"
-              class="ae-input"
-              placeholder="Display label"
-            />
-            <div style="display: flex; gap: 6px">
-              <input
-                v-model="sec.value"
-                type="password"
-                class="ae-input mono"
-                placeholder="Secret value (optional now)"
-              />
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="removeBuilderSecretRow(idx)"
-              >
-                ×
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div style="display: flex; justify-content: flex-end; gap: 8px">
-          <button type="submit" class="ae-btn ae-btn--primary" :disabled="creatingCustom">
-            {{ creatingCustom ? 'Installing…' : 'Install Custom Extension' }}
-          </button>
-        </div>
-      </form>
-
-      <!-- Import from Manifest URL -->
-      <form class="ae-card" style="display: flex; flex-direction: column; gap: 10px" @submit.prevent="submitManifestUrlImport">
-        <div class="overline">Import Extension from URL / GitHub Raw Manifest</div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <input
-            v-model="manifestImportUrl"
-            type="url"
-            class="ae-input mono"
-            style="flex: 1; min-width: 260px"
-            placeholder="https://raw.githubusercontent.com/org/repo/main/metrodeck-extension.json"
-            required
-          />
-          <button type="submit" class="ae-btn ae-btn--primary" :disabled="importingManifest">
-            {{ importingManifest ? 'Importing…' : 'Import Manifest' }}
-          </button>
-        </div>
-      </form>
     </template>
 
     <!-- ================================================================== -->
-    <!-- TAB 3: ADVANCED POLICY PROVER, RULES & AUDIT LOG                    -->
+    <!-- TAB 3: UNIFIED PERMISSIONS (CLI Always-Allow + Policy Overrides)    -->
     <!-- ================================================================== -->
     <template v-else>
-      <section class="ae-card sim-card">
-        <div class="overline">Live Policy Prover Simulator</div>
-        <div class="sim-row">
-          <div class="ae-field" style="flex: 1; min-width: 180px">
-            <label class="ae-label">Subject</label>
-            <input v-model="simSubject" type="text" class="ae-input mono" />
-          </div>
-          <div class="ae-field" style="flex: 1; min-width: 180px">
-            <label class="ae-label">Capability</label>
-            <input v-model="simCapability" type="text" class="ae-input mono" />
-          </div>
-          <div
-            class="sim-result"
-            :class="`sim-result--${simulatedDecision.effect}`"
-          >
-            <AeStatusBadge :value="simulatedDecision.effect" variant="policy" />
-            <div class="mono muted" style="font-size: 11px; margin-top: 5px">
-              {{ simulatedDecision.ruleId }} — {{ simulatedDecision.reason }}
+      <!-- Section A: Agent CLI Always-Allow Rules (Claude / AGY / Codex) -->
+      <section class="ae-card allow-tools-card">
+        <div class="section-row">
+          <div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <h2 class="allow-tools-title">Agent CLI Auto-Allow</h2>
+              <span class="ae-pill ae-pill--emerald mono">{{ toolAllowRules.length }} active</span>
             </div>
+            <p class="muted" style="margin: 4px 0 0; font-size: 12.5px">
+              Commands agents can run inside Claude, AGY, and Codex sessions without prompting every time.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="loadingToolRules"
+            @click="fetchToolAllowRules"
+          >
+            {{ loadingToolRules ? 'Refreshing…' : 'Refresh' }}
+          </button>
+        </div>
+
+        <form class="allow-tools-form" @submit.prevent="addToolAllowRule()">
+          <div class="ae-field">
+            <label class="ae-label">Runtime</label>
+            <select v-model="toolAllowForm.runtime" class="ae-select">
+              <option value="all">All (Claude / AGY / Codex)</option>
+              <option value="claude">Claude</option>
+              <option value="agy">AGY</option>
+              <option value="codex">Codex</option>
+            </select>
+          </div>
+
+          <div class="ae-field">
+            <label class="ae-label">Scope</label>
+            <div class="allow-scope-row">
+              <select v-model="toolAllowForm.scopeType" class="ae-select">
+                <option value="global">Global</option>
+                <option value="project" :disabled="app.projects.length === 0">Project</option>
+              </select>
+              <select
+                v-if="toolAllowForm.scopeType === 'project' && app.projects.length > 0"
+                v-model="toolAllowForm.projectId"
+                class="ae-select"
+                aria-label="Target project"
+              >
+                <option v-for="p in app.projects" :key="p.id" :value="p.id">
+                  {{ p.name }}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div class="ae-field allow-pattern-field">
+            <label class="ae-label">Tool Pattern</label>
+            <div class="allow-pattern-row">
+              <input
+                v-model="toolAllowForm.tool_pattern"
+                type="text"
+                class="ae-input mono"
+                placeholder="Bash(git *), Edit, mcp__metrodeck__*"
+                required
+              />
+              <button
+                type="submit"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                :disabled="savingToolRule || !toolAllowForm.tool_pattern.trim()"
+              >
+                {{ savingToolRule ? 'Adding…' : '+ Add' }}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <div class="allow-presets-row">
+          <span class="muted" style="font-size: 11.5px">One-click presets:</span>
+          <button
+            v-for="preset in TOOL_ALLOW_PRESETS"
+            :key="preset.pattern"
+            type="button"
+            class="ae-btn ae-btn--sm mono"
+            :class="hasPresetRule(preset.pattern) ? 'ae-btn--ghost' : ''"
+            :disabled="savingToolRule || hasPresetRule(preset.pattern)"
+            :title="`Add ${preset.pattern}`"
+            @click="addToolAllowRule(preset.pattern)"
+          >
+            {{ hasPresetRule(preset.pattern) ? `${preset.label} ✓` : `+ ${preset.label}` }}
+          </button>
+        </div>
+
+        <div v-if="toolRulesError" class="allow-err-strip">
+          {{ toolRulesError }}
+        </div>
+
+        <div v-if="loadingToolRules && toolAllowRules.length === 0" class="muted" style="font-size: 12.5px">
+          Loading auto-allow rules…
+        </div>
+        <div v-else-if="toolAllowRules.length === 0" class="allow-empty muted">
+          No CLI auto-allow rules yet. Pick a preset above to reduce repetitive approval prompts.
+        </div>
+        <div v-else class="allow-rules-list">
+          <div v-for="rule in toolAllowRules" :key="rule.id" class="allow-rule-row">
+            <div class="allow-rule-main">
+              <span class="ae-pill ae-pill--cyan">{{ formatToolRuleRuntime(rule.runtime) }}</span>
+              <span class="ae-pill">{{ formatToolRuleScope(rule.scope) }}</span>
+              <code class="allow-rule-pattern mono">{{ rule.tool_pattern }}</code>
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              :disabled="deletingToolRuleId === rule.id"
+              @click="deleteToolAllowRule(rule.id)"
+            >
+              {{ deletingToolRuleId === rule.id ? 'Removing…' : 'Delete' }}
+            </button>
           </div>
         </div>
       </section>
 
-      <form class="ae-card" @submit.prevent="submitRule">
-        <div class="overline" style="margin-bottom: 12px">Add Explicit Override Rule</div>
-        <div class="rule-form-grid">
-          <div class="ae-field">
-            <label class="ae-label">Subject Pattern</label>
-            <input
-              v-model="ruleForm.subject"
-              type="text"
-              class="ae-input mono"
-              placeholder="*, entity:<id>, project:<id>"
-              required
-            />
+      <!-- Section B: Tool & Extension Policy Overrides -->
+      <section class="ae-card" style="display: flex; flex-direction: column; gap: 14px">
+        <div class="section-row">
+          <div>
+            <h2 class="allow-tools-title">Extension &amp; Tool Policy Overrides</h2>
+            <p class="muted" style="margin: 3px 0 0; font-size: 12.5px">
+              Most permissions are easiest to set per extension on the <strong>Installed</strong> tab. Add explicit rules here for granular overrides.
+            </p>
           </div>
-          <div class="ae-field">
-            <label class="ae-label">Capability Glob</label>
-            <input
-              v-model="ruleForm.capability"
-              type="text"
-              class="ae-input mono"
-              placeholder="github.*, invoice.create_draft"
-              required
-            />
-          </div>
-          <div class="ae-field">
-            <label class="ae-label">Effect</label>
-            <select v-model="ruleForm.effect" class="ae-select mono">
-              <option value="deny">deny</option>
-              <option value="require_approval">require_approval</option>
-              <option value="allow">allow</option>
-            </select>
-          </div>
-          <div class="ae-field">
-            <label class="ae-label">Reason</label>
-            <input v-model="ruleForm.reason" type="text" class="ae-input" placeholder="Audit note…" />
-          </div>
+          <label
+            v-if="autoManagedPermissionRules.length > 0"
+            class="muted"
+            style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer"
+          >
+            <input v-model="showAutoManagedRules" type="checkbox" />
+            Show {{ autoManagedPermissionRules.length }} auto-managed rules
+          </label>
         </div>
-        <div style="margin-top: 14px; display: flex; justify-content: flex-end">
-          <button type="submit" class="ae-btn ae-btn--primary" :disabled="busy">
-            + Add Rule
-          </button>
-        </div>
-      </form>
 
-      <section class="ae-card" style="padding: 4px 0">
+        <form @submit.prevent="submitRule">
+          <div class="rule-form-grid">
+            <div class="ae-field">
+              <label class="ae-label">Subject</label>
+              <input
+                v-model="ruleForm.subject"
+                type="text"
+                class="ae-input mono"
+                placeholder="*, entity:<id>, project:<id>"
+                required
+              />
+            </div>
+            <div class="ae-field">
+              <label class="ae-label">Action / Tool Glob</label>
+              <input
+                v-model="ruleForm.capability"
+                type="text"
+                class="ae-input mono"
+                placeholder="android.*, github.*"
+                required
+              />
+            </div>
+            <div class="ae-field">
+              <label class="ae-label">Decision</label>
+              <select v-model="ruleForm.effect" class="ae-select mono">
+                <option value="deny">deny</option>
+                <option value="require_approval">require_approval</option>
+                <option value="allow">allow</option>
+              </select>
+            </div>
+            <div class="ae-field">
+              <label class="ae-label">Reason</label>
+              <input v-model="ruleForm.reason" type="text" class="ae-input" placeholder="Optional note…" />
+            </div>
+          </div>
+          <div style="margin-top: 10px; display: flex; justify-content: flex-end">
+            <button type="submit" class="ae-btn ae-btn--primary ae-btn--sm" :disabled="busy">
+              + Add Override Rule
+            </button>
+          </div>
+        </form>
+
         <div class="ae-table-wrap">
           <table class="ae-table">
             <thead>
               <tr>
-                <th>Rule</th>
                 <th>Subject</th>
-                <th>Capability</th>
-                <th>Effect</th>
+                <th>Action / Tool</th>
+                <th>Decision</th>
                 <th>Reason</th>
-                <th style="width: 70px" />
+                <th style="width: 78px" />
               </tr>
             </thead>
             <tbody>
-              <tr v-for="r in app.permissions" :key="r.id">
-                <td class="mono muted">{{ r.id }}</td>
+              <tr v-for="r in displayedPermissionRules" :key="r.id">
                 <td class="mono">{{ r.subject }}</td>
                 <td class="mono">{{ r.capability }}</td>
                 <td><AeStatusBadge :value="r.effect" variant="policy" /></td>
@@ -1589,11 +1667,10 @@ const simulatedDecision = computed(() => {
                 </td>
               </tr>
               <tr class="baseline-row">
-                <td class="mono muted">baseline</td>
-                <td class="mono">* (Implicit)</td>
+                <td class="mono">* (Default)</td>
                 <td class="mono">*</td>
                 <td><AeStatusBadge value="deny" variant="policy" /></td>
-                <td class="muted">Locked least-permissible fallback</td>
+                <td class="muted">Fail-closed least-privilege fallback</td>
                 <td />
               </tr>
             </tbody>
@@ -1601,22 +1678,48 @@ const simulatedDecision = computed(() => {
         </div>
       </section>
 
-      <section class="ae-card" style="display: flex; flex-direction: column; gap: 10px">
-        <div class="overline">Audit Log ({{ app.eventLog.length }})</div>
-        <div class="audit-list mono">
-          <div v-if="app.eventLog.length === 0" class="muted">No audit events cached yet.</div>
-          <details v-for="ev in app.eventLog.slice(0, 40)" :key="ev.seq" class="audit-item">
-            <summary class="audit-summary">
-              <span style="color: var(--ae-accent-primary); font-weight: 600">#{{ ev.seq }}</span>
-              <span>{{ ev.event_type }}</span>
-              <span class="muted" style="margin-left: auto">
-                {{ new Date(ev.created_at).toLocaleTimeString() }}
-              </span>
-            </summary>
-            <pre class="audit-pre">{{ JSON.stringify(ev.payload, null, 2) }}</pre>
-          </details>
+      <!-- Collapsible Advanced Diagnostics (Policy Simulator + Audit Log) -->
+      <details class="ae-card collapsible-diag">
+        <summary class="collapsible-diag__summary">
+          <span class="overline">Policy Simulator &amp; Audit Log</span>
+          <span class="muted mono" style="font-size: 11px">{{ app.eventLog.length }} recent events</span>
+        </summary>
+        <div style="display: flex; flex-direction: column; gap: 16px; margin-top: 14px">
+          <div class="sim-row">
+            <div class="ae-field" style="flex: 1; min-width: 180px">
+              <label class="ae-label">Test Subject</label>
+              <input v-model="simSubject" type="text" class="ae-input mono" />
+            </div>
+            <div class="ae-field" style="flex: 1; min-width: 180px">
+              <label class="ae-label">Test Capability</label>
+              <input v-model="simCapability" type="text" class="ae-input mono" />
+            </div>
+            <div
+              class="sim-result"
+              :class="`sim-result--${simulatedDecision.effect}`"
+            >
+              <AeStatusBadge :value="simulatedDecision.effect" variant="policy" />
+              <div class="mono muted" style="font-size: 11px; margin-top: 5px">
+                {{ simulatedDecision.ruleId }} — {{ simulatedDecision.reason }}
+              </div>
+            </div>
+          </div>
+
+          <div class="audit-list mono">
+            <div v-if="app.eventLog.length === 0" class="muted">No audit events cached yet.</div>
+            <details v-for="ev in app.eventLog.slice(0, 30)" :key="ev.seq" class="audit-item">
+              <summary class="audit-summary">
+                <span style="color: var(--ae-accent-primary); font-weight: 600">#{{ ev.seq }}</span>
+                <span>{{ ev.event_type }}</span>
+                <span class="muted" style="margin-left: auto">
+                  {{ new Date(ev.created_at).toLocaleTimeString() }}
+                </span>
+              </summary>
+              <pre class="audit-pre">{{ JSON.stringify(ev.payload, null, 2) }}</pre>
+            </details>
+          </div>
         </div>
-      </section>
+      </details>
     </template>
 
     <!-- ================================================================== -->
@@ -1634,8 +1737,17 @@ const simulatedDecision = computed(() => {
                 <AeStatusBadge :value="selectedExt.health" variant="health" />
               </div>
               <h2 style="margin: 4px 0 0; font-size: 16.5px">{{ selectedExt.name }}</h2>
-              <div class="muted mono" style="font-size: 11px; margin-top: 2px">
-                {{ selectedExt.id }} · v{{ selectedExt.version }}
+              <div class="muted mono" style="font-size: 11px; margin-top: 2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <span>{{ selectedExt.id }} · v{{ selectedExt.version }}</span>
+                <button
+                  v-if="app.isExtensionUpdateAvailable(selectedExt)"
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--xs"
+                  :disabled="upgradingExtId === selectedExt.id"
+                  @click="handleUpgradeExtension(selectedExt)"
+                >
+                  {{ upgradingExtId === selectedExt.id ? 'Updating…' : `Update → v${app.extensionAvailableVersion(selectedExt)}` }}
+                </button>
               </div>
             </div>
             <button
@@ -1647,13 +1759,37 @@ const simulatedDecision = computed(() => {
             </button>
           </div>
 
+          <div class="drawer-tabs">
+            <div class="ae-segmented" style="width: 100%">
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                style="flex: 1; justify-content: center"
+                :class="{ 'ae-segmented__btn--active': drawerTab === 'settings' }"
+                @click="drawerTab = 'settings'"
+              >
+                Settings
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                style="flex: 1; justify-content: center"
+                :class="{ 'ae-segmented__btn--active': drawerTab === 'test' }"
+                @click="drawerTab = 'test'"
+              >
+                Actions &amp; Test ({{ selectedExt.actions.length }})
+              </button>
+            </div>
+          </div>
+
           <div class="drawer-body">
+            <template v-if="drawerTab === 'settings'">
             <!-- Enable + Quick Actions -->
             <div class="drawer-box" style="display: flex; align-items: center; justify-content: space-between; gap: 10px">
               <div>
                 <strong style="font-size: 13px">Extension Enabled</strong>
                 <div class="muted" style="font-size: 11.5px">
-                  {{ selectedExt.health_detail || 'Active and registered with agent SPI' }}
+                  {{ selectedExt.health_detail || 'Active and callable by agents via MCP' }}
                 </div>
               </div>
               <button
@@ -1666,11 +1802,69 @@ const simulatedDecision = computed(() => {
               </button>
             </div>
 
+            <!-- Dedicated Desktop Voice Hotkey Controls when configuring core.stt -->
+            <div v-if="selectedExt.id === 'core.stt'" class="drawer-box">
+              <div class="overline" style="margin-bottom: 8px">Desktop Voice Input</div>
+              <div class="ext-voice-row">
+                <span class="muted" style="font-size: 12px">Activation Mode</span>
+                <div class="ae-segmented">
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': settings.voiceMode === 'hold' }"
+                    @click="settings.voiceMode = 'hold'"
+                  >
+                    Hold
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': settings.voiceMode === 'toggle' }"
+                    @click="settings.voiceMode = 'toggle'"
+                  >
+                    Toggle
+                  </button>
+                </div>
+              </div>
+              <div class="ext-voice-row" style="margin-top: 8px">
+                <span class="muted" style="font-size: 12px">Hotkey</span>
+                <div style="display: flex; gap: 5px; flex-wrap: wrap">
+                  <button
+                    v-for="preset in VOICE_HOTKEY_PRESETS"
+                    :key="preset"
+                    type="button"
+                    class="ae-pill mono"
+                    :class="{ 'ae-pill--accent': settings.voiceHotkey === preset }"
+                    style="cursor: pointer"
+                    @click="settings.voiceHotkey = preset"
+                  >
+                    {{ preset }}
+                  </button>
+                </div>
+              </div>
+              <label style="display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--ae-text-secondary); cursor: pointer">
+                <input v-model="settings.voiceAutoSend" type="checkbox" />
+                <span>Send automatically after speaking</span>
+              </label>
+
+              <!-- Live STT Processing Pipeline Explainer -->
+              <div class="stt-pipeline-box" :class="`stt-pipeline-box--${sttBackendPipelineInfo.tone}`">
+                <div class="stt-pipeline-box__head">
+                  <span class="stt-pipeline-box__title">{{ sttBackendPipelineInfo.title }}</span>
+                  <span class="ae-pill mono" :class="`ae-pill--${sttBackendPipelineInfo.tone}`">
+                    {{ sttBackendPipelineInfo.badge }}
+                  </span>
+                </div>
+                <p class="stt-pipeline-box__desc">{{ sttBackendPipelineInfo.summary }}</p>
+                <p class="stt-pipeline-box__detail muted">{{ sttBackendPipelineInfo.detail }}</p>
+              </div>
+            </div>
+
             <!-- Visual Permissions & Scope (No raw globs!) -->
             <div class="drawer-box">
               <div class="overline" style="margin-bottom: 8px">Permissions &amp; Project Scope</div>
 
-              <div class="ae-segmented" style="margin-bottom: 10px">
+              <div class="ae-segmented" style="margin-bottom: 6px">
                 <button
                   type="button"
                   class="ae-segmented__btn"
@@ -1696,6 +1890,9 @@ const simulatedDecision = computed(() => {
                   Auto-Allow
                 </button>
               </div>
+              <p class="muted" style="margin: 0 0 10px; font-size: 11.5px">
+                {{ permHelpText(drawerDraft.permission_mode) }}
+              </p>
 
               <div style="display: flex; gap: 12px; font-size: 12.5px; margin-bottom: 8px">
                 <label style="display: inline-flex; align-items: center; gap: 5px">
@@ -1783,26 +1980,56 @@ const simulatedDecision = computed(() => {
               <div class="overline" style="margin-bottom: 8px">Configuration</div>
               <div style="display: flex; flex-direction: column; gap: 10px">
                 <div v-for="field in selectedExt.config_schema" :key="field.key" class="ae-field">
-                  <label class="ae-label">{{ field.label }}</label>
-                  <select
-                    v-if="field.field_type === 'select'"
-                    v-model="drawerDraft.config_values[field.key]"
-                    class="ae-select mono"
+                  <div
+                    v-if="field.field_type === 'boolean'"
+                    style="display: flex; align-items: center; justify-content: space-between; gap: 10px"
                   >
-                    <option v-for="opt in field.options" :key="opt" :value="opt">
-                      {{ opt }}
-                    </option>
-                  </select>
-                  <input
-                    v-else
-                    v-model="drawerDraft.config_values[field.key]"
-                    :type="field.field_type === 'number' ? 'number' : 'text'"
-                    class="ae-input mono"
-                    :placeholder="field.description"
-                  />
-                  <div v-if="field.description" class="muted" style="font-size: 11px">
-                    {{ field.description }}
+                    <div>
+                      <label class="ae-label">{{ field.label }}</label>
+                      <div v-if="field.description" class="muted" style="font-size: 11px">
+                        {{ field.description }}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="toggle-switch"
+                      :class="{ 'toggle-switch--on': drawerDraft.config_values[field.key] === 'true' }"
+                      @click="
+                        drawerDraft.config_values[field.key] =
+                          drawerDraft.config_values[field.key] === 'true' ? 'false' : 'true'
+                      "
+                    >
+                      <span class="toggle-knob" />
+                    </button>
                   </div>
+                  <template v-else>
+                    <label class="ae-label">{{ field.label }}</label>
+                    <select
+                      v-if="field.field_type === 'select'"
+                      v-model="drawerDraft.config_values[field.key]"
+                      class="ae-select mono"
+                    >
+                      <option
+                        v-for="opt in selectedExt.id === 'core.stt' && field.key === 'backend'
+                          ? field.options.filter((o) => o !== 'mock')
+                          : field.options"
+                        :key="opt"
+                        :value="opt"
+                      >
+                        {{ opt }}
+                      </option>
+                    </select>
+                    <input
+                      v-else
+                      v-model="drawerDraft.config_values[field.key]"
+                      :type="field.field_type === 'number' ? 'number' : 'text'"
+                      class="ae-input mono"
+                      :placeholder="field.description"
+                    />
+                    <div v-if="field.description" class="muted" style="font-size: 11px">
+                      {{ field.description }}
+                    </div>
+                  </template>
                 </div>
               </div>
             </div>
@@ -1834,47 +2061,10 @@ const simulatedDecision = computed(() => {
               </div>
             </div>
 
-            <!-- Save & Lifecycle Buttons -->
-            <div style="display: flex; gap: 8px; flex-wrap: wrap">
-              <button
-                type="button"
-                class="ae-btn ae-btn--primary"
-                :disabled="savingDrawer"
-                @click="saveDrawerChanges"
-              >
-                {{ savingDrawer ? 'Saving…' : 'Save Changes' }}
-              </button>
-              <button
-                type="button"
-                class="ae-btn"
-                :disabled="busyId === selectedExt.id"
-                @click="runDiscover(selectedExt)"
-              >
-                {{
-                  selectedExt.runtime === 'mcp_stdio' || selectedExt.runtime === 'mcp_http'
-                    ? 'Rediscover MCP Tools'
-                    : 'Health Check'
-                }}
-              </button>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost"
-                @click="copyExtensionManifest(selectedExt)"
-              >
-                {{ copiedManifest ? 'Copied JSON' : 'Export Manifest' }}
-              </button>
-              <button
-                type="button"
-                class="ae-btn ae-btn--danger"
-                style="margin-left: auto"
-                :disabled="busyId === selectedExt.id"
-                @click="runUninstall(selectedExt)"
-              >
-                {{ confirmUninstallId === selectedExt.id ? 'Confirm Uninstall?' : 'Uninstall' }}
-              </button>
-            </div>
+            </template>
 
-            <!-- Actions & Live Test Runner -->
+            <!-- TAB B: Actions & Live Test Runner -->
+            <template v-else>
             <div class="drawer-box">
               <div class="overline" style="margin-bottom: 8px">
                 Actions &amp; Live Test Runner ({{ selectedExt.actions.length }})
@@ -1898,11 +2088,19 @@ const simulatedDecision = computed(() => {
                   </button>
                 </div>
 
+                <p
+                  v-if="selectedExt.actions.find((a) => a.name === testActionName)?.description"
+                  class="muted"
+                  style="font-size: 12px; margin: 0 0 10px"
+                >
+                  {{ selectedExt.actions.find((a) => a.name === testActionName)?.description }}
+                </p>
+
                 <div class="ae-field" style="margin-bottom: 8px">
-                  <label class="ae-label">Test Arguments (JSON)</label>
+                  <label class="ae-label">Arguments (JSON)</label>
                   <textarea
                     v-model="testArgsJson"
-                    rows="3"
+                    rows="4"
                     class="ae-textarea mono"
                     style="font-size: 11.5px"
                   />
@@ -1914,7 +2112,7 @@ const simulatedDecision = computed(() => {
                   :disabled="testingAction || !testActionName"
                   @click="runActionTest"
                 >
-                  {{ testingAction ? 'Running…' : `Test Run ${testActionName}` }}
+                  {{ testingAction ? 'Running…' : `Run ${testActionName}` }}
                 </button>
 
                 <div v-if="testError" class="ae-pill ae-pill--rose" style="margin-top: 8px; display: block">
@@ -1923,8 +2121,320 @@ const simulatedDecision = computed(() => {
                 <pre v-if="testOutput" class="test-pre mono">{{ testOutput }}</pre>
               </template>
             </div>
+            </template>
+          </div>
+
+          <!-- Sticky Drawer Footer -->
+          <div class="drawer-footer">
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              :disabled="savingDrawer"
+              @click="saveDrawerChanges"
+            >
+              {{ savingDrawer ? 'Saving…' : 'Save Changes' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :disabled="busyId === selectedExt.id"
+              @click="runDiscover(selectedExt)"
+            >
+              {{
+                selectedExt.runtime === 'mcp_stdio' || selectedExt.runtime === 'mcp_http'
+                  ? 'Rediscover'
+                  : 'Health'
+              }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="copyExtensionManifest(selectedExt)"
+            >
+              {{ copiedManifest ? 'Copied' : 'Export' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--danger ae-btn--sm"
+              style="margin-left: auto"
+              :disabled="busyId === selectedExt.id"
+              @click="runUninstall(selectedExt)"
+            >
+              {{ confirmUninstallId === selectedExt.id ? 'Confirm?' : 'Uninstall' }}
+            </button>
           </div>
         </aside>
+      </div>
+    </Teleport>
+
+    <!-- ================================================================== -->
+    <!-- COMPACT ADD CUSTOM EXTENSION MODAL                                  -->
+    <!-- ================================================================== -->
+    <Teleport to="body">
+      <div
+        v-if="showCustomBuilder"
+        class="custom-modal-backdrop"
+        @click.self="showCustomBuilder = false"
+      >
+        <div class="custom-modal" role="dialog" aria-label="Add Custom Extension">
+          <div class="custom-modal__head">
+            <h3 class="custom-modal__title">Add Custom Extension</h3>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="showCustomBuilder = false"
+            >
+              ×
+            </button>
+          </div>
+
+          <div class="ae-segmented custom-modal__tabs">
+            <button
+              type="button"
+              class="ae-segmented__btn"
+              :class="{ 'ae-segmented__btn--active': customBuilderTab === 'mcp' }"
+              @click="customBuilderTab = 'mcp'"
+            >
+              MCP Server
+            </button>
+            <button
+              type="button"
+              class="ae-segmented__btn"
+              :class="{ 'ae-segmented__btn--active': customBuilderTab === 'script' }"
+              @click="customBuilderTab = 'script'"
+            >
+              Script / Webhook
+            </button>
+            <button
+              type="button"
+              class="ae-segmented__btn"
+              :class="{ 'ae-segmented__btn--active': customBuilderTab === 'import' }"
+              @click="customBuilderTab = 'import'"
+            >
+              Import URL
+            </button>
+          </div>
+
+          <!-- Mode 3: Import Manifest JSON URL -->
+          <form
+            v-if="customBuilderTab === 'import'"
+            class="custom-modal__form"
+            @submit.prevent="submitManifestUrlImport"
+          >
+            <div class="ae-field">
+              <label class="ae-label">Manifest URL</label>
+              <input
+                v-model="manifestImportUrl"
+                type="url"
+                class="ae-input mono"
+                placeholder="https://raw.githubusercontent.com/org/repo/main/metrodeck-extension.json"
+                required
+                autofocus
+              />
+            </div>
+
+            <div class="custom-modal__foot">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="showCustomBuilder = false"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                :disabled="importingManifest"
+              >
+                {{ importingManifest ? 'Importing…' : 'Import' }}
+              </button>
+            </div>
+          </form>
+
+          <!-- Mode 1 & 2: MCP Server or Script / Webhook (2 fields + optional Advanced) -->
+          <form v-else class="custom-modal__form" @submit.prevent="submitCustomExtension">
+            <div class="ae-field">
+              <label class="ae-label">Name</label>
+              <input
+                v-model="builder.name"
+                type="text"
+                class="ae-input"
+                :placeholder="
+                  customBuilderTab === 'mcp' ? 'e.g. Linear MCP' : 'e.g. Android Dev Deploy'
+                "
+                required
+                autofocus
+              />
+            </div>
+
+            <div class="ae-field">
+              <label class="ae-label">
+                {{ customBuilderTab === 'mcp' ? 'Command or MCP URL' : 'Command or Webhook URL' }}
+              </label>
+              <input
+                v-model="builder.target"
+                type="text"
+                class="ae-input mono"
+                :placeholder="
+                  customBuilderTab === 'mcp'
+                    ? 'npx -y @modelcontextprotocol/server-filesystem /srv/data'
+                    : 'python3 /path/to/extension.py'
+                "
+                required
+              />
+              <span v-if="parsedBuilderTarget.summary" class="custom-modal__hint mono">
+                {{ parsedBuilderTarget.summary }}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              class="custom-modal__adv-toggle"
+              @click="showBuilderAdvanced = !showBuilderAdvanced"
+            >
+              <span>{{ showBuilderAdvanced ? 'Hide advanced options' : 'Advanced options' }}</span>
+              <span class="mono muted" style="font-size: 11px">
+                {{ showBuilderAdvanced ? '▴' : '▾' }}
+              </span>
+            </button>
+
+            <div v-if="showBuilderAdvanced" class="custom-modal__advanced">
+              <div class="ae-field">
+                <label class="ae-label">Description</label>
+                <input
+                  v-model="builder.description"
+                  type="text"
+                  class="ae-input"
+                  placeholder="Optional short note for agents"
+                />
+              </div>
+
+              <div class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Permissions</label>
+                  <select v-model="builder.permission_mode" class="ae-select">
+                    <option value="ask_approval">Ask Approval</option>
+                    <option value="auto_allow">Auto-Allow</option>
+                    <option value="off">Off (Test Only)</option>
+                  </select>
+                </div>
+                <div class="ae-field">
+                  <label class="ae-label">Run On</label>
+                  <select v-model="builder.target_infra_id" class="ae-select">
+                    <option value="">Local daemon</option>
+                    <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
+                      {{ inf.name }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="ae-field">
+                <div class="section-row">
+                  <label class="ae-label" style="margin: 0">Vault Secrets</label>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="addBuilderSecretRow"
+                  >
+                    + Add secret
+                  </button>
+                </div>
+                <div v-for="(sec, idx) in builder.secrets" :key="idx" class="custom-modal__pair">
+                  <input
+                    v-model="sec.key"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="API_KEY"
+                  />
+                  <input
+                    v-model="sec.value"
+                    type="password"
+                    class="ae-input mono"
+                    placeholder="Value (optional)"
+                  />
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="removeBuilderSecretRow(idx)"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="customBuilderTab === 'script'" class="ae-field">
+                <div class="section-row">
+                  <label class="ae-label" style="margin: 0">Actions (defaults to .run)</label>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="addBuilderActionRow"
+                  >
+                    + Add action
+                  </button>
+                </div>
+                <div v-for="(act, idx) in builder.actions" :key="idx" class="custom-modal__pair">
+                  <input
+                    v-model="act.name"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="action_name"
+                  />
+                  <input
+                    v-model="act.description"
+                    type="text"
+                    class="ae-input"
+                    placeholder="Description"
+                  />
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="removeBuilderActionRow(idx)"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="app.extensionCatalog.length > 0" class="ae-field">
+                <label class="ae-label">Extends Core (Optional)</label>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <label
+                    v-for="core in app.extensionCatalog"
+                    :key="core.id"
+                    class="core-check-chip"
+                    :class="{ 'core-check-chip--active': builder.extends_core.includes(core.id) }"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="builder.extends_core.includes(core.id)"
+                      @change="toggleCoreDep(core.id)"
+                    />
+                    <span>{{ core.name }}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="custom-modal__foot">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="showCustomBuilder = false"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                :disabled="creatingCustom || !builder.name.trim() || !parsedBuilderTarget.endpoint"
+              >
+                {{ creatingCustom ? 'Installing…' : 'Install' }}
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
     </Teleport>
   </div>
@@ -1935,6 +2445,108 @@ const simulatedDecision = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.ext-status-filter {
+  flex-shrink: 0;
+}
+
+.ext-upgrade-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+}
+
+.ext-card-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+}
+
+.ext-state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.ext-state-dot--on {
+  background: var(--ae-emerald-fg);
+}
+
+.ext-state-dot--off {
+  background: var(--ae-text-muted);
+  opacity: 0.55;
+}
+
+.ext-voice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stt-pipeline-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.stt-pipeline-box--amber {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+}
+
+.stt-pipeline-box--emerald {
+  border-color: var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+}
+
+.stt-pipeline-box--cyan {
+  border-color: var(--ae-cyan-border, var(--ae-accent-border));
+  background: var(--ae-cyan-bg, var(--ae-accent-bg));
+}
+
+.stt-pipeline-box__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stt-pipeline-box__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.stt-pipeline-box__desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ae-text-primary);
+}
+
+.stt-pipeline-box__detail {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .ext-section {
@@ -2347,7 +2959,156 @@ const simulatedDecision = computed(() => {
   word-break: break-all;
 }
 
+.ext-header__controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ext-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-search-input {
+  max-width: 380px;
+}
+
+.collapsible-diag__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.collapsible-diag__summary::-webkit-details-marker {
+  display: none;
+}
+
+.drawer-tabs {
+  padding: 10px 18px 0;
+  flex-shrink: 0;
+}
+
+.drawer-footer {
+  padding: 12px 18px;
+  border-top: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* Compact Add Custom Extension Modal */
+.custom-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  background: rgba(5, 8, 16, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.custom-modal {
+  width: min(500px, 100%);
+  max-height: min(86vh, 720px);
+  overflow-y: auto;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-strong);
+  border-radius: var(--ae-radius-lg, 14px);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42);
+}
+
+.custom-modal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.custom-modal__title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.custom-modal__tabs {
+  align-self: flex-start;
+}
+
+.custom-modal__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.custom-modal__hint {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  margin-top: 2px;
+}
+
+.custom-modal__adv-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  background: none;
+  border: none;
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.custom-modal__adv-toggle:hover {
+  color: var(--ae-text-primary);
+}
+
+.custom-modal__advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.custom-modal__pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.custom-modal__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
 @media (max-width: 760px) {
+  .ext-search-input {
+    max-width: none;
+    flex: 1;
+  }
+
   .sim-result {
     min-width: 0;
   }

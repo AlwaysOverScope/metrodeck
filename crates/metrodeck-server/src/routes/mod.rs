@@ -136,6 +136,16 @@ pub fn router(state: AppState) -> Router {
             post(crate::vscode::api_vscode_web_start),
         )
         .route("/api/v1/vscode/open", post(crate::vscode::api_vscode_open))
+        // Built-In Desktop Browser Preview Tabs (core.browser extension + MCP)
+        .route(
+            "/api/v1/browser/tabs",
+            get(crate::extensions::api_list_browser_tabs)
+                .post(crate::extensions::api_open_browser_tab),
+        )
+        .route(
+            "/api/v1/browser/tabs/{id}",
+            delete(crate::extensions::api_close_browser_tab),
+        )
         .route(
             "/api/v1/code-reviews",
             post(crate::code_review::api_submit_code_review),
@@ -536,10 +546,18 @@ pub fn router(state: AppState) -> Router {
                 .post(crate::extensions::api_install_extension),
         )
         .route(
+            "/api/v1/extensions/upgrade-all",
+            post(crate::extensions::api_upgrade_all_extensions),
+        )
+        .route(
             "/api/v1/extensions/{id}",
             get(crate::extensions::api_get_extension)
                 .patch(crate::extensions::api_update_extension)
                 .delete(crate::extensions::api_delete_extension),
+        )
+        .route(
+            "/api/v1/extensions/{id}/upgrade",
+            post(crate::extensions::api_upgrade_extension),
         )
         .route(
             "/api/v1/extensions/{id}/discover",
