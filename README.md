@@ -25,10 +25,10 @@ Grab the installer for your platform from the [**MetroDeck App Download**](https
 
 | Platform | Download |
 |---|---|
-| **Windows** | [Windows Installer (`.exe`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
-| **macOS (Apple Silicon)** | [macOS Disk Image (`.dmg`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
-| **Linux** | [Debian / Ubuntu (`.deb`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) · [AppImage](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
-| **Self-Hosted Web** | [Static Web Bundle (`.tar.gz`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
+| **Windows** | [MetroDeck_0.1.0_x64-setup.exe](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/MetroDeck_0.1.0_x64-setup.exe) |
+| **macOS (Apple Silicon)** | [MetroDeck_0.1.0_aarch64.dmg](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/MetroDeck_0.1.0_aarch64.dmg) |
+| **Linux** | [Debian / Ubuntu (`.deb`)](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/MetroDeck_0.1.0_amd64.deb) · [AppImage](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/MetroDeck_0.1.0_amd64.AppImage) |
+| **Self-Hosted Web** | [Static Web Bundle (`.tar.gz`)](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/metrodeck-ui-web.tar.gz) |
 
 ### 2. Run the Core Server
 
