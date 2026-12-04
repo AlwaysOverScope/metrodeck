@@ -42,14 +42,14 @@
     ],
     "windows": {
       "nsis": {
+        "template": "nsis/installer.nsi",
         "installMode": "currentUser",
         "displayLanguageSelector": false,
         "compression": "lzma",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
         "headerImage": "icons/nsis-header.bmp",
-        "sidebarImage": "icons/nsis-sidebar.bmp",
-        "startMenuFolder": "MetroDeck"
+        "sidebarImage": "icons/nsis-sidebar.bmp"
       }
     }
   }
