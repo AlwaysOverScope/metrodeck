@@ -872,7 +872,7 @@ export const useAppStore = defineStore('app', () => {
           }
 
           if (synced && !initialSyncDone.value) {
-            bootStatus.value = 'Loading session…';
+            bootStatus.value = 'Loading chat history…';
             bootProgress.value = 88;
             await prefetchActiveSessionTranscript(2500);
           }
@@ -928,7 +928,7 @@ export const useAppStore = defineStore('app', () => {
           bootProgress.value = 78;
           const synced = await withTimeout(refreshAll(true), 4200, false);
           if (synced && !initialSyncDone.value) {
-            bootStatus.value = 'Loading session…';
+            bootStatus.value = 'Loading chat history…';
             bootProgress.value = 90;
             await prefetchActiveSessionTranscript(2500);
           }

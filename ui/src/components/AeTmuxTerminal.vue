@@ -32,6 +32,8 @@ const directInputEl = ref<HTMLInputElement | null>(null);
 
 const poolEl = ref<HTMLElement | null>(null);
 const connState = ref<'connecting' | 'connected' | 'disconnected'>('connecting');
+const historyState = ref<'idle' | 'loading' | 'reloading' | 'ready'>('loading');
+const hasReceivedOutput = ref(false);
 const attachCmd = ref('');
 const copied = ref(false);
 const copiedSelection = ref(false);
@@ -41,6 +43,10 @@ const rebuilding = ref(false);
 const MAX_WARM_PANES = 8;
 const ENSURE_TIMEOUT_MS = 6000;
 const WS_CONNECT_TIMEOUT_MS = 8000;
+const TMUX_HISTORY_SETTLE_MS = 240;
+const TMUX_HISTORY_MAX_STREAM_MS = 1400;
+const TMUX_HISTORY_FALLBACK_MS = 2800;
+const TMUX_RECOVER_FALLBACK_MS = 3600;
 const TOUCH_SCROLL_STEP_PX = 22;
 const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
 
@@ -51,6 +57,11 @@ interface TerminalPane {
   fitAddon: FitAddon;
   ws: WebSocket | null;
   connState: 'connecting' | 'connected' | 'disconnected';
+  historyState: 'idle' | 'loading' | 'reloading' | 'ready';
+  hasReceivedOutput: boolean;
+  firstByteAt: number;
+  historySettleTimer: ReturnType<typeof setTimeout> | null;
+  historyFallbackTimer: ReturnType<typeof setTimeout> | null;
   connectSeq: number;
   connectingSince: number;
   connectTimer: ReturnType<typeof setTimeout> | null;
@@ -190,9 +201,130 @@ function buildWsUrl(
 function syncHeaderFromPane(pane: TerminalPane) {
   if (props.agentId === pane.agentId) {
     connState.value = pane.connState;
+    historyState.value = pane.historyState;
+    hasReceivedOutput.value = pane.hasReceivedOutput;
     attachCmd.value = pane.attachCmd;
     recoveryBanner.value = pane.recoveryNote;
   }
+}
+
+const tmuxHeaderStatus = computed<{
+  label: string;
+  tone: 'ok' | 'sync' | 'warn' | 'off';
+  spinning: boolean;
+}>(() => {
+  if (rebuilding.value) {
+    return { label: 'rebuilding tmux history…', tone: 'sync', spinning: true };
+  }
+  if (connState.value === 'connecting') {
+    return {
+      label: hasReceivedOutput.value ? 'reconnecting tmux…' : 'connecting tmux…',
+      tone: 'warn',
+      spinning: true,
+    };
+  }
+  if (connState.value === 'disconnected') {
+    return { label: 'reconnecting tmux…', tone: 'off', spinning: false };
+  }
+  if (historyState.value === 'loading') {
+    return { label: 'loading tmux history…', tone: 'sync', spinning: true };
+  }
+  if (historyState.value === 'reloading') {
+    return { label: 'reloading tmux history…', tone: 'sync', spinning: true };
+  }
+  return { label: 'tmux attached', tone: 'ok', spinning: false };
+});
+
+const tmuxCanvasBanner = computed<{
+  label: string;
+  centered: boolean;
+} | null>(() => {
+  if (!props.agentId) return null;
+  if (rebuilding.value) {
+    return { label: 'Rebuilding tmux history…', centered: !hasReceivedOutput.value };
+  }
+  if (connState.value === 'connecting') {
+    return {
+      label: hasReceivedOutput.value ? 'Reconnecting to tmux…' : 'Connecting to tmux…',
+      centered: !hasReceivedOutput.value,
+    };
+  }
+  if (connState.value === 'disconnected') {
+    return {
+      label: 'Reconnecting to tmux…',
+      centered: !hasReceivedOutput.value,
+    };
+  }
+  if (historyState.value === 'loading') {
+    return { label: 'Loading tmux history…', centered: !hasReceivedOutput.value };
+  }
+  if (historyState.value === 'reloading') {
+    return { label: 'Reloading tmux history…', centered: !hasReceivedOutput.value };
+  }
+  return null;
+});
+
+function clearPaneHistoryTimers(pane: TerminalPane) {
+  if (pane.historySettleTimer) {
+    clearTimeout(pane.historySettleTimer);
+    pane.historySettleTimer = null;
+  }
+  if (pane.historyFallbackTimer) {
+    clearTimeout(pane.historyFallbackTimer);
+    pane.historyFallbackTimer = null;
+  }
+}
+
+function schedulePaneHistoryFallback(pane: TerminalPane, seq: number, timeoutMs: number) {
+  if (pane.historyFallbackTimer) {
+    clearTimeout(pane.historyFallbackTimer);
+    pane.historyFallbackTimer = null;
+  }
+  pane.historyFallbackTimer = setTimeout(() => {
+    pane.historyFallbackTimer = null;
+    if (seq !== pane.connectSeq || pane.disposed) return;
+    if (pane.historyState === 'loading' || pane.historyState === 'reloading') {
+      pane.historyState = 'ready';
+      syncHeaderFromPane(pane);
+    }
+  }, timeoutMs);
+}
+
+function notePaneHistoryFrame(pane: TerminalPane, seq: number) {
+  const wasEmpty = !pane.hasReceivedOutput;
+  pane.hasReceivedOutput = true;
+  if (pane.historyState !== 'loading' && pane.historyState !== 'reloading') {
+    if (wasEmpty) syncHeaderFromPane(pane);
+    return;
+  }
+  if (pane.historyFallbackTimer) {
+    clearTimeout(pane.historyFallbackTimer);
+    pane.historyFallbackTimer = null;
+  }
+  const now = Date.now();
+  if (!pane.firstByteAt) {
+    pane.firstByteAt = now;
+  }
+  if (wasEmpty) {
+    syncHeaderFromPane(pane);
+  }
+  if (now - pane.firstByteAt >= TMUX_HISTORY_MAX_STREAM_MS) {
+    clearPaneHistoryTimers(pane);
+    pane.historyState = 'ready';
+    syncHeaderFromPane(pane);
+    return;
+  }
+  if (pane.historySettleTimer) {
+    clearTimeout(pane.historySettleTimer);
+  }
+  pane.historySettleTimer = setTimeout(() => {
+    pane.historySettleTimer = null;
+    if (seq !== pane.connectSeq || pane.disposed) return;
+    if (pane.historyState === 'loading' || pane.historyState === 'reloading') {
+      pane.historyState = 'ready';
+      syncHeaderFromPane(pane);
+    }
+  }, TMUX_HISTORY_SETTLE_MS);
 }
 
 function hasUsableLayout(): boolean {
@@ -233,6 +365,7 @@ function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true) {
 }
 
 function closePaneSocket(pane: TerminalPane) {
+  clearPaneHistoryTimers(pane);
   if (pane.reconnectTimer) {
     clearTimeout(pane.reconnectTimer);
     pane.reconnectTimer = null;
@@ -348,13 +481,16 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
     return;
   }
 
-  pane.connState = 'connecting';
-  pane.connectingSince = Date.now();
-  syncHeaderFromPane(pane);
-
   if (resetBeforeConnect) {
     pane.term.reset();
+    pane.hasReceivedOutput = false;
   }
+
+  pane.connState = 'connecting';
+  pane.historyState = pane.hasReceivedOutput ? 'reloading' : 'loading';
+  pane.firstByteAt = 0;
+  pane.connectingSince = Date.now();
+  syncHeaderFromPane(pane);
 
   fitPaneIfNeeded(pane, false);
   const cols = pane.term.cols || 120;
@@ -402,6 +538,9 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       }
       pane.connectingSince = 0;
       pane.connState = 'connected';
+      pane.historyState = pane.hasReceivedOutput ? 'reloading' : 'loading';
+      pane.firstByteAt = 0;
+      schedulePaneHistoryFallback(pane, seq, TMUX_HISTORY_FALLBACK_MS);
       syncHeaderFromPane(pane);
       // Only send a resize if container dimensions changed while the WS handshake was in flight.
       if (props.visible && props.agentId === pane.agentId) {
@@ -416,6 +555,7 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
       if (ev.data instanceof ArrayBuffer) {
         pane.term.write(new Uint8Array(ev.data));
+        notePaneHistoryFrame(pane, seq);
       } else if (typeof ev.data === 'string') {
         // Intercept server JSON metadata frame (`attached`) without writing it to xterm.
         if (ev.data.startsWith('{')) {
@@ -437,6 +577,8 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
                   : 'transcript';
                 const modeSuffix = parsed.mode ? ` · ${parsed.mode}` : '';
                 pane.recoveryNote = `recovered ${shortId}${modeSuffix}`;
+                pane.historyState = 'reloading';
+                schedulePaneHistoryFallback(pane, seq, TMUX_RECOVER_FALLBACK_MS);
                 if (pane.recoveryTimer) clearTimeout(pane.recoveryTimer);
                 pane.recoveryTimer = setTimeout(() => {
                   pane.recoveryNote = null;
@@ -452,11 +594,13 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
           }
         }
         pane.term.write(ev.data);
+        notePaneHistoryFrame(pane, seq);
       }
     };
 
     socket.onerror = () => {
       if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
+      clearPaneHistoryTimers(pane);
       if (pane.connectTimer) {
         clearTimeout(pane.connectTimer);
         pane.connectTimer = null;
@@ -468,6 +612,7 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
 
     socket.onclose = () => {
       if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
+      clearPaneHistoryTimers(pane);
       if (pane.connectTimer) {
         clearTimeout(pane.connectTimer);
         pane.connectTimer = null;
@@ -818,6 +963,11 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     fitAddon,
     ws: null,
     connState: 'connecting',
+    historyState: 'loading',
+    hasReceivedOutput: false,
+    firstByteAt: 0,
+    historySettleTimer: null,
+    historyFallbackTimer: null,
     connectSeq: 0,
     connectingSince: 0,
     connectTimer: null,
@@ -1077,21 +1227,23 @@ onUnmounted(() => {
     <div class="tmux-strip">
       <div class="tmux-strip__left">
         <span
+          v-if="tmuxHeaderStatus.spinning"
+          class="tmux-spinner"
+          :class="{ 'tmux-spinner--warn': tmuxHeaderStatus.tone === 'warn' }"
+          aria-hidden="true"
+        />
+        <span
+          v-else
           class="tmux-dot"
           :class="{
-            'tmux-dot--ok': connState === 'connected',
-            'tmux-dot--warn': connState === 'connecting',
-            'tmux-dot--off': connState === 'disconnected',
+            'tmux-dot--ok': tmuxHeaderStatus.tone === 'ok',
+            'tmux-dot--sync': tmuxHeaderStatus.tone === 'sync',
+            'tmux-dot--warn': tmuxHeaderStatus.tone === 'warn',
+            'tmux-dot--off': tmuxHeaderStatus.tone === 'off',
           }"
         />
         <span class="mono" style="font-size: 11px; color: var(--ae-text-secondary)">
-          {{
-            connState === 'connected'
-              ? 'tmux attached'
-              : connState === 'connecting'
-                ? 'attaching tmux…'
-                : 'reconnecting tmux…'
-          }}
+          {{ tmuxHeaderStatus.label }}
         </span>
         <span v-if="recoveryBanner" class="tmux-recovered-pill mono">
           {{ recoveryBanner }}
@@ -1137,6 +1289,21 @@ onUnmounted(() => {
         :data-active-agent="activeAgentId"
         @click="focusActive"
       />
+      <Transition name="tmux-status-fade">
+        <div
+          v-if="tmuxCanvasBanner"
+          class="tmux-status-overlay"
+          :class="{ 'tmux-status-overlay--centered': tmuxCanvasBanner.centered }"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
+          <div class="tmux-status-pill">
+            <span class="tmux-spinner" aria-hidden="true" />
+            <span class="mono">{{ tmuxCanvasBanner.label }}</span>
+          </div>
+        </div>
+      </Transition>
     </div>
 
     <div v-if="showMobileKeybar && showDirectInput" class="tmux-direct-bar">
@@ -1352,8 +1519,29 @@ onUnmounted(() => {
 }
 
 .tmux-dot--ok { background: var(--ae-emerald-fg); }
+.tmux-dot--sync { background: var(--ae-accent-primary); animation: ae-pulse 1.2s ease-in-out infinite; }
 .tmux-dot--warn { background: var(--ae-amber-fg); animation: ae-pulse 1.2s ease-in-out infinite; }
 .tmux-dot--off { background: var(--ae-rose-fg); }
+
+.tmux-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--ae-accent-primary);
+  animation: ae-tmux-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.tmux-spinner--warn {
+  border-top-color: var(--ae-amber-fg);
+}
+
+@keyframes ae-tmux-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 
 .tmux-recovered-pill {
   font-size: 10.5px;
@@ -1390,6 +1578,7 @@ onUnmounted(() => {
 }
 
 .tmux-canvas-frame {
+  position: relative;
   flex: 1;
   min-height: 0;
   width: 100%;
@@ -1397,6 +1586,50 @@ onUnmounted(() => {
   display: flex;
   overflow: hidden;
   box-sizing: border-box;
+}
+
+.tmux-status-overlay {
+  position: absolute;
+  top: 12px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 12;
+  padding: 0 12px;
+}
+
+.tmux-status-overlay--centered {
+  inset: 0;
+  align-items: center;
+}
+
+.tmux-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(13, 16, 22, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #d6deeb;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.tmux-status-fade-enter-active,
+.tmux-status-fade-leave-active {
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.tmux-status-fade-enter-from,
+.tmux-status-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-5px);
 }
 
 .tmux-pool {
