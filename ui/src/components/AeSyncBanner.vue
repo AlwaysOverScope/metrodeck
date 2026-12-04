@@ -38,12 +38,28 @@ onUnmounted(() => {
 });
 
 const stateMeta = computed(() => {
+  if (app.autoStartingLocalDaemon && app.syncState !== 'live_sse') {
+    return {
+      pillClass: 'status-btn--syncing',
+      dotColor: 'var(--ae-accent-primary)',
+      live: true,
+      label: 'Starting',
+    };
+  }
+  if (app.syncAuthExpired && app.syncState !== 'live_sse') {
+    return {
+      pillClass: 'status-btn--warn',
+      dotColor: 'var(--ae-amber-fg)',
+      live: false,
+      label: 'Sign in',
+    };
+  }
   switch (app.syncState) {
     case 'live_sse':
       return {
         pillClass: 'status-btn--live',
         dotColor: 'var(--ae-emerald-fg)',
-        live: true,
+        live: false,
         label: 'Online',
       };
     case 'syncing':

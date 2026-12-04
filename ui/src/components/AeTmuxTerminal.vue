@@ -1207,6 +1207,7 @@ onMounted(() => {
   resizeObs.observe(poolEl.value);
   window.addEventListener('resize', handleWindowResize);
   window.addEventListener('online', kickActiveIfStuck);
+  window.addEventListener('focus', kickActiveIfStuck);
   document.addEventListener('visibilitychange', handleVisibilityChange);
 
   if (document.fonts?.ready) {
@@ -1233,12 +1234,25 @@ watch(
   }
 );
 
-// Reconnect warm panes cleanly if serverUrl changes
+// Reconnect warm panes cleanly if serverUrl or authToken changes
 watch(
-  () => settings.serverUrl,
+  () => [settings.serverUrl, settings.authToken] as const,
   () => {
     for (const pane of panes.values()) {
       connectPane(pane, true);
+    }
+  }
+);
+
+// Immediately revive disconnected active terminal pane the moment the daemon link comes back online
+watch(
+  () => app.syncState,
+  (nextState, prevState) => {
+    if (nextState === 'live_sse' && prevState !== 'live_sse' && props.visible && props.agentId) {
+      const active = panes.get(props.agentId);
+      if (active && !active.disposed && active.connState !== 'connected') {
+        connectPane(active, false);
+      }
     }
   }
 );
@@ -1249,6 +1263,7 @@ onUnmounted(() => {
   if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
   window.removeEventListener('resize', handleWindowResize);
   window.removeEventListener('online', kickActiveIfStuck);
+  window.removeEventListener('focus', kickActiveIfStuck);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   if (resizeObs) resizeObs.disconnect();
   for (const pane of Array.from(panes.values())) {

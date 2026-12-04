@@ -204,7 +204,9 @@ fn resolve_auth_broker_url(state: &AppState) -> Option<String> {
     {
         return Some(u);
     }
-    if let Ok(env_url) = std::env::var("AE_AUTH_BROKER_URL") {
+    if let Ok(env_url) =
+        std::env::var("METRODECK_AUTH_BROKER_URL").or_else(|_| std::env::var("AE_AUTH_BROKER_URL"))
+    {
         let trimmed = env_url.trim().trim_end_matches('/').to_string();
         if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("disabled") {
             return None;

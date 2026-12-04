@@ -1,4 +1,4 @@
-//! Desktop Core Daemon Supervisor (`ae-daemon`) with WSL2 & Native OS backend support.
+//! Desktop Core Daemon Supervisor (`metrodeck-daemon`) with WSL2 & Native OS backend support.
 //!
 //! All process-spawning and filesystem logic is gated with `#[cfg(not(mobile))]` so that
 //! Tauri v2 Android/iOS builds compile cleanly with zero desktop dependencies.
@@ -16,10 +16,10 @@ pub struct DaemonSupervisorConfig {
     /// Daemon listen address (default `"127.0.0.1:8420"`).
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
-    /// Automatically start the local `ae-daemon` when the desktop app launches.
+    /// Automatically start the local `metrodeck-daemon` when the desktop app launches.
     #[serde(default = "default_true")]
     pub auto_start: bool,
-    /// Automatically check for and apply newer local `ae-daemon` binaries.
+    /// Automatically check for and apply newer local `metrodeck-daemon` binaries.
     #[serde(default = "default_true")]
     pub auto_update: bool,
     /// Optional explicit binary path (Windows path for native, Linux path for WSL2).
@@ -98,8 +98,16 @@ mod desktop {
     use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::Duration;
+
+    /// Serializes startup auto-ensure, UI `ensure_local_daemon`, and `restart_local_daemon`
+    /// so concurrent callers never double-spawn `metrodeck-daemon` on the same port.
+    fn spawn_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 
     #[cfg(target_os = "windows")]
     use std::os::windows::process::CommandExt;
@@ -167,6 +175,8 @@ mod desktop {
     }
 
     /// Minimal HTTP/1.1 GET `/health` probe using pure `std::net::TcpStream` (no extra crate deps).
+    /// Requires an HTTP 200 response with valid MetroDeck JSON (`{"ok": true, ...}`) so unrelated
+    /// local listeners or half-dead sockets never produce false-positive "running" states.
     pub fn probe_health(bind_addr: &str) -> (bool, Option<String>, String) {
         let addr_clean = bind_addr
             .trim()
@@ -191,34 +201,61 @@ mod desktop {
             "GET /health HTTP/1.1\r\nHost: {addr_clean}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
         );
         if stream.write_all(req.as_bytes()).is_err() {
-            return (true, None, format!("TCP open on {addr_clean} (HTTP write failed)"));
+            return (
+                false,
+                None,
+                format!("HTTP write failed while probing {addr_clean}"),
+            );
         }
 
         let mut buf = Vec::new();
         let _ = stream.read_to_end(&mut buf);
         let text = String::from_utf8_lossy(&buf);
-        if let Some((_, body)) = text.split_once("\r\n\r\n") {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) {
-                let ver = json
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let ok = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-                if ok {
-                    return (
-                        true,
-                        ver.clone(),
-                        format!(
-                            "Healthy on {addr_clean}{}",
-                            ver.as_deref()
-                                .map(|v| format!(" (v{v})"))
-                                .unwrap_or_default()
-                        ),
-                    );
-                }
-            }
+        let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+            return (
+                false,
+                None,
+                format!("Incomplete HTTP response from {addr_clean}"),
+            );
+        };
+        let status_line = headers.lines().next().unwrap_or("");
+        let is_http_200 = status_line.contains(" 200 ");
+        if !is_http_200 {
+            return (
+                false,
+                None,
+                format!("Unexpected health status from {addr_clean}: {status_line}"),
+            );
         }
-        (true, None, format!("Daemon reachable on {addr_clean}"))
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+            let ver = json
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let ok = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if ok {
+                return (
+                    true,
+                    ver.clone(),
+                    format!(
+                        "Healthy on {addr_clean}{}",
+                        ver.as_deref()
+                            .map(|v| format!(" (v{v})"))
+                            .unwrap_or_default()
+                    ),
+                );
+            }
+            return (
+                false,
+                ver,
+                format!("Health endpoint on {addr_clean} reported ok=false"),
+            );
+        }
+        (
+            false,
+            None,
+            format!("Non-MetroDeck service listening on {addr_clean}"),
+        )
     }
 
     #[cfg(target_os = "windows")]
@@ -284,6 +321,30 @@ mod desktop {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 
+    fn default_native_db_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                return Some(PathBuf::from(local).join("MetroDeck").join("metrodeck.db"));
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return Some(PathBuf::from(xdg).join("metrodeck").join("metrodeck.db"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("metrodeck")
+                    .join("metrodeck.db"),
+            );
+        }
+        None
+    }
+
     fn detect_native_binary(cfg: &DaemonSupervisorConfig) -> Option<String> {
         if let Some(custom) = cfg.custom_binary_path.as_deref() {
             let trimmed = custom.trim();
@@ -292,9 +353,23 @@ mod desktop {
             }
         }
         let exe_names: &[&str] = if cfg!(target_os = "windows") {
-            &["metrodeck-daemon.exe", "ae-daemon.exe"]
+            &[
+                "metrodeck-daemon.exe",
+                "metrodeck-daemon-x86_64-pc-windows-msvc.exe",
+                "metrodeck-daemon-aarch64-pc-windows-msvc.exe",
+            ]
+        } else if cfg!(target_os = "macos") {
+            &[
+                "metrodeck-daemon",
+                "metrodeck-daemon-aarch64-apple-darwin",
+                "metrodeck-daemon-x86_64-apple-darwin",
+            ]
         } else {
-            &["metrodeck-daemon", "ae-daemon"]
+            &[
+                "metrodeck-daemon",
+                "metrodeck-daemon-x86_64-unknown-linux-gnu",
+                "metrodeck-daemon-aarch64-unknown-linux-gnu",
+            ]
         };
         let mut candidates: Vec<PathBuf> = Vec::new();
         for exe_name in exe_names {
@@ -306,6 +381,7 @@ mod desktop {
             }
             if cfg!(target_os = "windows") {
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(PathBuf::from(&local).join("MetroDeck").join(exe_name));
                     candidates.push(PathBuf::from(&local).join("metrodeck").join(exe_name));
                 }
             } else {
@@ -313,6 +389,9 @@ mod desktop {
                     candidates.push(PathBuf::from(&home).join(".local/bin").join(exe_name));
                 }
                 candidates.push(PathBuf::from("/usr/local/bin").join(exe_name));
+                if cfg!(target_os = "macos") {
+                    candidates.push(PathBuf::from("/opt/homebrew/bin").join(exe_name));
+                }
             }
         }
 
@@ -356,14 +435,16 @@ mod desktop {
 
     fn detect_binary(cfg: &DaemonSupervisorConfig) -> Option<String> {
         if cfg.backend == "wsl2" && cfg!(target_os = "windows") {
-            detect_wsl_binary(cfg)
+            detect_wsl_binary(cfg).or_else(|| detect_native_binary(cfg))
+        } else if cfg!(target_os = "windows") {
+            detect_native_binary(cfg).or_else(|| detect_wsl_binary(cfg))
         } else {
             detect_native_binary(cfg)
         }
     }
 
     fn read_binary_version(cfg: &DaemonSupervisorConfig, bin_path: &str) -> Option<String> {
-        let out = if cfg.backend == "wsl2" && cfg!(target_os = "windows") {
+        let out = if cfg.backend == "wsl2" && cfg!(target_os = "windows") && !bin_path.contains('\\') {
             let mut cmd = Command::new("wsl.exe");
             if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["-d", distro]);
@@ -382,8 +463,61 @@ mod desktop {
         if text.is_empty() {
             return None;
         }
-        // Parse e.g. "ae-daemon 0.1.0" -> "0.1.0"
+        // Parse e.g. "metrodeck-daemon 0.1.0" -> "0.1.0"
         text.split_whitespace().last().map(|s| s.trim_start_matches('v').to_string())
+    }
+
+    fn spawn_wsl_daemon(cfg: &DaemonSupervisorConfig, bind: &str, bin: &str) -> Result<String, String> {
+        let db_setup_and_arg = match cfg.db_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(p) => format!("--db {}", shell_single_quote(p)),
+            None => r#"--db "$HOME/.local/share/metrodeck/metrodeck.db""#.to_string(),
+        };
+        let script = format!(
+            r#"mkdir -p "$HOME/.local/share/metrodeck" && nohup {} --bind {} {} >>"$HOME/.local/share/metrodeck/daemon.log" 2>&1 </dev/null &"#,
+            shell_single_quote(bin),
+            shell_single_quote(bind),
+            db_setup_and_arg
+        );
+        let mut cmd = Command::new("wsl.exe");
+        if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.args(["-d", distro]);
+        }
+        cmd.args(["--", "bash", "-lc", &script]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to spawn WSL2 metrodeck-daemon: {e}"))?;
+        Ok(format!("Spawned WSL2 daemon ({bin}) on {bind}"))
+    }
+
+    fn spawn_native_daemon(
+        cfg: &DaemonSupervisorConfig,
+        bind: &str,
+        bin: &str,
+    ) -> Result<String, String> {
+        let mut cmd = Command::new(bin);
+        cmd.args(["--bind", bind]);
+        let db_path = cfg
+            .db_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(default_native_db_path);
+        if let Some(db) = db_path {
+            if let Some(parent) = db.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            cmd.args(["--db", &db.to_string_lossy()]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to spawn native metrodeck-daemon ({bin}): {e}"))?;
+        Ok(format!("Spawned native daemon ({bin}) on {bind}"))
     }
 
     fn spawn_daemon(cfg: &DaemonSupervisorConfig) -> Result<String, String> {
@@ -394,49 +528,32 @@ mod desktop {
         };
 
         if cfg.backend == "wsl2" && cfg!(target_os = "windows") {
-            let bin = detect_wsl_binary(cfg).ok_or_else(|| {
-                "Could not find ae-daemon binary inside WSL2 (~/.local/bin/ae-daemon or workspace target).".to_string()
-            })?;
-            let db_arg = cfg
-                .db_path
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|p| format!(" --db {}", shell_single_quote(p)))
-                .unwrap_or_else(|| " --db /tmp/metrodeck-dev.db".to_string());
-            let script = format!(
-                "nohup {} --bind {}{} >/tmp/ae-daemon-supervised.log 2>&1 </dev/null &",
-                shell_single_quote(&bin),
-                shell_single_quote(bind),
-                db_arg
-            );
-            let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            if let Some(bin) = detect_wsl_binary(cfg) {
+                return spawn_wsl_daemon(cfg, bind, &bin);
             }
-            cmd.args(["--", "bash", "-lc", &script]);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_no_window(&mut cmd);
-            cmd.spawn()
-                .map_err(|e| format!("Failed to spawn WSL2 ae-daemon: {e}"))?;
-            Ok(format!("Spawned WSL2 daemon ({bin}) on {bind}"))
+            // First-install fallback: Windows installers bundle `metrodeck-daemon.exe` next to
+            // `MetroDeck.exe`. If WSL2 is enabled on the PC but no Linux daemon is installed inside
+            // WSL2 yet, seamlessly launch the bundled native daemon instead of failing!
+            if let Some(native_bin) = detect_native_binary(cfg) {
+                return spawn_native_daemon(cfg, bind, &native_bin);
+            }
+            Err(
+                "Could not find metrodeck-daemon binary in WSL2 (~/.local/bin/metrodeck-daemon) or alongside MetroDeck.exe."
+                    .to_string(),
+            )
         } else {
-            let bin = detect_native_binary(cfg).ok_or_else(|| {
-                "Could not find native ae-daemon binary. Set custom binary path or switch to WSL2 backend.".to_string()
-            })?;
-            let mut cmd = Command::new(&bin);
-            cmd.args(["--bind", bind]);
-            if let Some(db) = cfg.db_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["--db", db]);
+            if let Some(native_bin) = detect_native_binary(cfg) {
+                return spawn_native_daemon(cfg, bind, &native_bin);
             }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            apply_no_window(&mut cmd);
-            cmd.spawn()
-                .map_err(|e| format!("Failed to spawn native ae-daemon ({bin}): {e}"))?;
-            Ok(format!("Spawned native daemon ({bin}) on {bind}"))
+            if cfg!(target_os = "windows") {
+                if let Some(wsl_bin) = detect_wsl_binary(cfg) {
+                    return spawn_wsl_daemon(cfg, bind, &wsl_bin);
+                }
+            }
+            Err(
+                "Could not find native metrodeck-daemon binary. Set custom binary path or switch to WSL2 backend."
+                    .to_string(),
+            )
         }
     }
 
@@ -446,19 +563,18 @@ mod desktop {
             if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["-d", distro]);
             }
-            cmd.args(["--", "bash", "-lc", "pkill -f '([m]etrodeck-daemon|[a]e-daemon)' 2>/dev/null || true"]);
+            cmd.args(["--", "bash", "-lc", "pkill -f '[m]etrodeck-daemon' 2>/dev/null || true"]);
             apply_no_window(&mut cmd);
             let _ = cmd.output();
-        } else if cfg!(target_os = "windows") {
-            for img in ["metrodeck-daemon.exe", "ae-daemon.exe"] {
-                let mut cmd = Command::new("taskkill");
-                cmd.args(["/IM", img, "/F"]);
-                apply_no_window(&mut cmd);
-                let _ = cmd.output();
-            }
+        }
+        if cfg!(target_os = "windows") {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/IM", "metrodeck-daemon.exe", "/F"]);
+            apply_no_window(&mut cmd);
+            let _ = cmd.output();
         } else {
             let _ = Command::new("pkill")
-                .args(["-f", "([m]etrodeck-daemon|[a]e-daemon)"])
+                .args(["-f", "[m]etrodeck-daemon"])
                 .output();
         }
     }
@@ -541,7 +657,19 @@ mod desktop {
         Ok(build_status(cfg, Some("Saved supervisor configuration".to_string()), false))
     }
 
+    fn wait_for_health(bind_addr: &str, max_attempts: usize) -> bool {
+        for _ in 0..max_attempts {
+            thread::sleep(Duration::from_millis(250));
+            let (up, _, _) = probe_health(bind_addr);
+            if up {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn ensure_local_daemon() -> Result<DaemonSupervisorStatus, String> {
+        let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
         let (running, _, _) = probe_health(&cfg.bind_addr);
         if running {
@@ -552,18 +680,13 @@ mod desktop {
             ));
         }
         let action = spawn_daemon(&cfg)?;
-        // Poll up to 4 seconds for /health to come online.
-        for _ in 0..16 {
-            thread::sleep(Duration::from_millis(250));
-            let (up, _, _) = probe_health(&cfg.bind_addr);
-            if up {
-                break;
-            }
-        }
+        // Poll up to 8 seconds for /health to come online (handles cold WSL2 boots cleanly).
+        let _ = wait_for_health(&cfg.bind_addr, 32);
         Ok(build_status(cfg, Some(action), false))
     }
 
     pub fn ensure_local_daemon_on_startup() {
+        let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
         if !cfg.auto_start {
             return;
@@ -574,21 +697,20 @@ mod desktop {
         if running {
             return;
         }
-        let _ = spawn_daemon(&cfg);
+        if spawn_daemon(&cfg).is_ok() {
+            // Hold the lock until the newly spawned daemon responds or times out (up to 6s)
+            // so concurrent frontend `ensure_local_daemon` calls simply observe it healthy!
+            let _ = wait_for_health(&cfg.bind_addr, 24);
+        }
     }
 
     pub fn restart_local_daemon() -> Result<DaemonSupervisorStatus, String> {
+        let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
         stop_daemon(&cfg);
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(450));
         let action = spawn_daemon(&cfg)?;
-        for _ in 0..16 {
-            thread::sleep(Duration::from_millis(250));
-            let (up, _, _) = probe_health(&cfg.bind_addr);
-            if up {
-                break;
-            }
-        }
+        let _ = wait_for_health(&cfg.bind_addr, 32);
         Ok(build_status(
             cfg,
             Some(format!("Restarted: {action}")),
@@ -727,5 +849,55 @@ pub fn check_daemon_update(apply: Option<bool>) -> Result<DaemonSupervisorStatus
     #[cfg(mobile)]
     {
         mobile_stub::check_daemon_update(apply.unwrap_or(false))
+    }
+}
+
+#[cfg(all(test, not(mobile)))]
+mod tests {
+    use super::desktop::probe_health;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn serve_once(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn probe_health_accepts_valid_metrodeck_json_200() {
+        let addr = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"metrodeck\",\"version\":\"0.1.0\"}",
+        );
+        let (ok, ver, detail) = probe_health(&addr);
+        assert!(ok, "expected healthy, got detail={detail}");
+        assert_eq!(ver.as_deref(), Some("0.1.0"));
+    }
+
+    #[test]
+    fn probe_health_rejects_non_200_and_non_metrodeck_servers() {
+        let addr_500 = serve_once(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+        );
+        assert!(!probe_health(&addr_500).0);
+
+        let addr_html = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>hello</html>",
+        );
+        assert!(!probe_health(&addr_html).0);
+
+        let addr_not_ok = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":false}",
+        );
+        assert!(!probe_health(&addr_not_ok).0);
     }
 }

@@ -60,14 +60,26 @@ function statusPillClass(status: string) {
         </div>
       </div>
 
+      <div v-if="app.syncError && app.syncState !== 'live_sse'" class="sync-error-strip">
+        <span class="mono">{{ app.syncError }}</span>
+      </div>
+
       <div class="sync-controls">
         <button
           type="button"
           class="ae-btn ae-btn--primary ae-btn--sm"
           :disabled="app.syncState === 'syncing' || settings.simulatedOffline"
-          @click="app.syncNow()"
+          @click="app.forceReconnect()"
         >
-          {{ app.syncState === 'syncing' ? 'Syncing…' : 'Sync Now' }}
+          {{
+            app.autoStartingLocalDaemon
+              ? 'Starting daemon…'
+              : app.syncState === 'syncing'
+                ? 'Syncing…'
+                : app.syncState === 'live_sse'
+                  ? 'Sync Now'
+                  : 'Reconnect'
+          }}
         </button>
 
         <button
@@ -224,6 +236,15 @@ function statusPillClass(status: string) {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.sync-error-strip {
+  padding: 8px 20px;
+  font-size: 11.5px;
+  color: var(--ae-amber-fg);
+  background: var(--ae-amber-bg);
+  border-bottom: 1px solid var(--ae-amber-border);
+  word-break: break-word;
 }
 
 .toggle-pill {

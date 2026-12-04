@@ -7,11 +7,16 @@ import type {
   SyncConnectionState,
   SyncResponse,
 } from '@/types/protocol';
-import { AeApiClient } from './api';
+import { AeApiClient, ApiHttpError } from './api';
 import { isAndroidNativeApp } from './androidBridge';
 import { isLocalhostUrl } from './endpointRace';
 import { durableStorage } from './storage';
 import { generateUuidV7 } from './uuid7';
+
+export interface SyncStateMeta {
+  authExpired: boolean;
+  consecutiveFailures: number;
+}
 
 export interface SyncEngineCallbacks {
   getServerUrl: () => string;
@@ -19,7 +24,17 @@ export interface SyncEngineCallbacks {
   onRefreshAuthToken?: () => Promise<string | null>;
   getClientId: () => string;
   isSimulatedOffline: () => boolean;
-  onStateChange: (state: SyncConnectionState, reconnectInSec?: number, lastError?: string | null) => void;
+  onStateChange: (
+    state: SyncConnectionState,
+    reconnectInSec?: number,
+    lastError?: string | null,
+    meta?: SyncStateMeta
+  ) => void;
+  onReconnectFailed?: (info: {
+    consecutiveFailures: number;
+    isAuthError: boolean;
+    error: string | null;
+  }) => void;
   onSyncSnapshot: (payload: {
     lastSeenSeq: number;
     lastSyncedAt: string | null;
@@ -32,6 +47,15 @@ export interface SyncEngineCallbacks {
 }
 
 const BACKOFF_SCHEDULE_SEC = [1, 2, 3, 5, 8, 10];
+const AUTH_BACKOFF_SCHEDULE_SEC = [12, 20, 30];
+
+function isUnauthorizedError(err: unknown): boolean {
+  if (err instanceof ApiHttpError && err.status === 401) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\b401\b|missing Authorization|unauthorized|invalid or expired.*token/i.test(msg);
+}
 
 export function describeCommandAction(action: CommandAction): string {
   switch (action.type) {
@@ -69,6 +93,10 @@ export class DurableSyncEngine {
   private serverTime: string | undefined;
   private state: SyncConnectionState = 'offline';
   private lastError: string | null = null;
+  private authExpired = false;
+  private consecutiveFailures = 0;
+  private sseConsecutiveFailures = 0;
+  private lastHttpSyncOkAt = 0;
 
   private sseAbort: AbortController | null = null;
   private syncAbort: AbortController | null = null;
@@ -76,11 +104,14 @@ export class DurableSyncEngine {
   private sseToken: string | null = null;
   private sseConnectTimer: ReturnType<typeof setTimeout> | null = null;
   private sseIdleTimer: ReturnType<typeof setInterval> | null = null;
+  private httpPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private lastSseActivityAt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
   private backoffIndex = 0;
   private syncing = false;
+  private syncStartedAt = 0;
   private syncEpoch = 0;
   private syncPendingAfterCurrent = false;
   private needsReconnectOnVisible = false;
@@ -98,6 +129,10 @@ export class DurableSyncEngine {
     return this.state;
   }
 
+  isAuthExpired(): boolean {
+    return this.authExpired;
+  }
+
   private hasAmbiguousOutbox(): boolean {
     return this.outbox.some((e) => e.status === 'ambiguous_retry');
   }
@@ -106,8 +141,13 @@ export class DurableSyncEngine {
     this.state = next;
     if (next === 'live_sse') {
       this.lastError = null;
+      this.authExpired = false;
+      this.consecutiveFailures = 0;
     }
-    this.cb.onStateChange(next, reconnectInSec, this.lastError);
+    this.cb.onStateChange(next, reconnectInSec, this.lastError, {
+      authExpired: this.authExpired,
+      consecutiveFailures: this.consecutiveFailures,
+    });
   }
 
   private emitSnapshot() {
@@ -152,10 +192,13 @@ export class DurableSyncEngine {
       window.addEventListener('online', this.handleNetworkOnline);
       window.addEventListener('offline', this.handleNetworkOffline);
       window.addEventListener('focus', this.handleWindowFocus);
+      window.addEventListener('pointerdown', this.handleUserInteractionWake, { passive: true });
+      window.addEventListener('keydown', this.handleUserInteractionWake, { passive: true });
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
     }
+    this.startLivenessWatchdog();
     void this.syncNow();
   }
 
@@ -165,14 +208,18 @@ export class DurableSyncEngine {
     this.syncAbort?.abort();
     this.syncAbort = null;
     this.syncing = false;
+    this.syncStartedAt = 0;
     this.syncPendingAfterCurrent = false;
     this.needsReconnectOnVisible = false;
+    this.stopLivenessWatchdog();
     this.stopSse();
     this.clearTimers();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.handleNetworkOnline);
       window.removeEventListener('offline', this.handleNetworkOffline);
       window.removeEventListener('focus', this.handleWindowFocus);
+      window.removeEventListener('pointerdown', this.handleUserInteractionWake);
+      window.removeEventListener('keydown', this.handleUserInteractionWake);
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -183,12 +230,56 @@ export class DurableSyncEngine {
     return typeof document !== 'undefined' && document.hidden;
   }
 
+  private startLivenessWatchdog() {
+    this.stopLivenessWatchdog();
+    // Self-healing invariant: every 10s while visible & online, verify the engine is NEVER
+    // stranded in `reconnecting`/`offline` without an active retry timer, and never wedged in `syncing`.
+    this.livenessTimer = setInterval(() => {
+      if (!this.started || this.isDocumentHidden() || this.isOfflineNow()) return;
+      if (this.syncing && this.syncStartedAt > 0 && Date.now() - this.syncStartedAt > 35_000) {
+        void this.forceReconnectNow();
+        return;
+      }
+      if (
+        this.state !== 'live_sse' &&
+        !this.syncing &&
+        !this.sseAbort &&
+        this.reconnectTimer === null &&
+        this.httpPollTimer === null
+      ) {
+        void this.syncNow();
+      }
+    }, 10_000);
+  }
+
+  private stopLivenessWatchdog() {
+    if (this.livenessTimer) {
+      clearInterval(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+  }
+
+  private handleUserInteractionWake = () => {
+    if (!this.started || this.isOfflineNow() || this.isDocumentHidden()) return;
+    // Zero-overhead wakeup if Windows WebView2 restored a window without firing visibilitychange/focus
+    if (
+      this.needsReconnectOnVisible ||
+      (this.state !== 'live_sse' &&
+        !this.syncing &&
+        !this.sseAbort &&
+        this.reconnectTimer === null &&
+        this.httpPollTimer === null)
+    ) {
+      this.handleResume(false);
+    }
+  };
+
   private handleWindowFocus = () => {
     if (!this.started) return;
     if (
       this.needsReconnectOnVisible ||
       this.state !== 'live_sse' ||
-      !this.sseAbort ||
+      (!this.sseAbort && !this.httpPollTimer) ||
       Date.now() - this.lastSseActivityAt > 25_000
     ) {
       this.handleResume(false);
@@ -219,6 +310,9 @@ export class DurableSyncEngine {
     }
     this.clearTimers();
     this.backoffIndex = 0;
+    this.authExpired = false;
+    this.consecutiveFailures = 0;
+    this.sseConsecutiveFailures = 0;
     this.needsReconnectOnVisible = false;
     this.stopSse();
 
@@ -228,6 +322,7 @@ export class DurableSyncEngine {
       this.syncAbort?.abort();
       this.syncAbort = null;
       this.syncing = false;
+      this.syncStartedAt = 0;
       this.syncPendingAfterCurrent = false;
     }
 
@@ -383,12 +478,16 @@ export class DurableSyncEngine {
     }
 
     this.syncing = true;
+    this.syncStartedAt = Date.now();
     const myEpoch = ++this.syncEpoch;
     const syncController = new AbortController();
     this.syncAbort = syncController;
     this.syncPendingAfterCurrent = false;
     this.clearTimers();
-    this.setState('syncing');
+    // Avoid jarring banner flicker when doing background HTTP fallback polls while already live
+    if (this.state !== 'live_sse') {
+      this.setState('syncing');
+    }
 
     const deliverable = this.outbox.filter(
       (e) => e.status === 'queued' || e.status === 'ambiguous_retry'
@@ -473,10 +572,14 @@ export class DurableSyncEngine {
       if (myEpoch !== this.syncEpoch) return false;
 
       this.backoffIndex = 0;
+      this.consecutiveFailures = 0;
+      this.authExpired = false;
+      this.lastHttpSyncOkAt = Date.now();
       this.needsReconnectOnVisible = false;
       this.lastError = null;
       this.emitSnapshot();
       this.syncing = false;
+      this.syncStartedAt = 0;
       this.syncAbort = null;
 
       if (this.syncPendingAfterCurrent) {
@@ -492,7 +595,14 @@ export class DurableSyncEngine {
       if (myEpoch !== this.syncEpoch) {
         return false;
       }
-      this.lastError = err instanceof Error ? err.message : String(err);
+      const isAuth = isUnauthorizedError(err);
+      this.authExpired = isAuth;
+      this.consecutiveFailures += 1;
+      this.lastError = isAuth
+        ? 'Authentication required (HTTP 401)'
+        : err instanceof Error
+          ? err.message
+          : String(err);
       // Mid-flight failure: mark in_flight entries as ambiguous_retry (NEVER discard!)
       let hasAmbiguous = false;
       for (const item of this.outbox) {
@@ -505,17 +615,24 @@ export class DurableSyncEngine {
       this.stopSse();
       this.emitSnapshot();
       this.syncing = false;
+      this.syncStartedAt = 0;
       this.syncAbort = null;
 
       if (this.isOfflineNow()) {
         this.setState('offline');
       } else {
+        this.cb.onReconnectFailed?.({
+          consecutiveFailures: this.consecutiveFailures,
+          isAuthError: isAuth,
+          error: this.lastError,
+        });
         this.scheduleReconnect(hasAmbiguous || this.hasAmbiguousOutbox());
       }
       return false;
     } finally {
       if (myEpoch === this.syncEpoch) {
         this.syncing = false;
+        this.syncStartedAt = 0;
         this.syncAbort = null;
       }
     }
@@ -530,6 +647,22 @@ export class DurableSyncEngine {
       clearInterval(this.countdownTimer);
       this.countdownTimer = null;
     }
+    if (this.httpPollTimer) {
+      clearTimeout(this.httpPollTimer);
+      this.httpPollTimer = null;
+    }
+  }
+
+  private scheduleHttpPollFallback() {
+    if (!this.started || this.isOfflineNow() || this.isDocumentHidden()) return;
+    this.clearTimers();
+    this.setState('live_sse');
+    this.httpPollTimer = setTimeout(() => {
+      this.httpPollTimer = null;
+      if (this.started && !this.isOfflineNow() && !this.isDocumentHidden()) {
+        void this.syncNow();
+      }
+    }, 8_000);
   }
 
   private scheduleReconnect(ambiguous = false) {
@@ -540,21 +673,21 @@ export class DurableSyncEngine {
     this.clearTimers();
     const isAmbiguous = ambiguous || this.hasAmbiguousOutbox();
     if (this.isDocumentHidden()) {
-      // Mark for instant reconnect on visibility/focus AND keep a gentle 15s fallback timer
-      // so desktop WebView2 windows never stay stranded in "reconnecting" if visibilitychange misses.
+      // Mark for instant reconnect on visibility/focus/interaction AND keep a 15s check timer
+      // so desktop WebView2 windows never stay stranded if visibilitychange misses.
       this.needsReconnectOnVisible = true;
       this.setState(isAmbiguous ? 'ambiguous_retry' : 'reconnecting', 15);
       this.reconnectTimer = setTimeout(() => {
         this.clearTimers();
-        if (!this.isDocumentHidden()) {
+        if (!this.isDocumentHidden() && this.started) {
           void this.syncNow();
         }
       }, 15_000);
       return;
     }
-    const delaySec =
-      BACKOFF_SCHEDULE_SEC[Math.min(this.backoffIndex, BACKOFF_SCHEDULE_SEC.length - 1)];
-    this.backoffIndex = Math.min(this.backoffIndex + 1, BACKOFF_SCHEDULE_SEC.length - 1);
+    const schedule = this.authExpired ? AUTH_BACKOFF_SCHEDULE_SEC : BACKOFF_SCHEDULE_SEC;
+    const delaySec = schedule[Math.min(this.backoffIndex, schedule.length - 1)];
+    this.backoffIndex = Math.min(this.backoffIndex + 1, schedule.length - 1);
 
     let remaining = delaySec;
     this.setState(isAmbiguous ? 'ambiguous_retry' : 'reconnecting', remaining);
@@ -630,9 +763,18 @@ export class DurableSyncEngine {
       this.sseConnectTimer = null;
       if (this.sseAbort === controller) {
         this.lastError = 'SSE stream handshake timed out';
+        this.sseConsecutiveFailures += 1;
         this.stopSse();
         if (this.started) {
-          this.scheduleReconnect(this.hasAmbiguousOutbox());
+          if (
+            !this.authExpired &&
+            this.sseConsecutiveFailures >= 2 &&
+            Date.now() - this.lastHttpSyncOkAt < 30_000
+          ) {
+            this.scheduleHttpPollFallback();
+          } else {
+            this.scheduleReconnect(this.hasAmbiguousOutbox());
+          }
         }
       }
     }, 25_000);
@@ -670,12 +812,19 @@ export class DurableSyncEngine {
             this.ensureSseStream(true);
             return;
           }
-          // Avoid tight infinite 401 loop when refresh token is revoked/offline
-          this.backoffIndex = Math.max(this.backoffIndex, 3);
+          this.authExpired = true;
+          this.consecutiveFailures += 1;
+          this.lastError = 'Authentication required (HTTP 401)';
+          this.cb.onReconnectFailed?.({
+            consecutiveFailures: this.consecutiveFailures,
+            isAuthError: true,
+            error: this.lastError,
+          });
         }
         if (!resp.ok || !resp.body) {
-          throw new Error(`SSE HTTP ${resp.status}`);
+          throw new ApiHttpError(resp.status, `SSE HTTP ${resp.status}`);
         }
+        this.sseConsecutiveFailures = 0;
         this.setState('live_sse');
         this.backoffIndex = 0;
         this.lastSseActivityAt = Date.now();
@@ -727,8 +876,10 @@ export class DurableSyncEngine {
         }
 
         if (this.sseAbort === controller) {
+          // Capture abort state BEFORE stopSse(), because stopSse() calls controller.abort()!
+          const wasAborted = controller.signal.aborted;
           this.stopSse();
-          if (!controller.signal.aborted && this.started) {
+          if (!wasAborted && this.started) {
             if (this.isOfflineNow()) {
               this.setState('offline');
             } else {
@@ -738,13 +889,32 @@ export class DurableSyncEngine {
         }
       } catch (err) {
         if (this.sseAbort === controller) {
-          if (!controller.signal.aborted) {
-            this.lastError = err instanceof Error ? err.message : String(err);
+          // Capture abort state BEFORE stopSse(), because stopSse() calls controller.abort()!
+          const wasAborted = controller.signal.aborted;
+          const isAuth = isUnauthorizedError(err);
+          if (!wasAborted) {
+            this.authExpired = isAuth;
+            this.lastError = isAuth
+              ? 'Authentication required (HTTP 401)'
+              : err instanceof Error
+                ? err.message
+                : String(err);
+            if (!isAuth) {
+              this.sseConsecutiveFailures += 1;
+            }
           }
           this.stopSse();
-          if (!controller.signal.aborted && this.started) {
+          if (!wasAborted && this.started) {
             if (this.isOfflineNow()) {
               this.setState('offline');
+            } else if (
+              !isAuth &&
+              this.sseConsecutiveFailures >= 2 &&
+              Date.now() - this.lastHttpSyncOkAt < 30_000
+            ) {
+              // HTTP `/api/v1/sync` just succeeded — stay usable via 8s HTTP sync poll
+              // instead of stranding the user in a "Reconnecting" banner behind a buffering proxy!
+              this.scheduleHttpPollFallback();
             } else {
               this.scheduleReconnect(this.hasAmbiguousOutbox());
             }

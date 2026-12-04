@@ -109,6 +109,7 @@ import {
   bwsNativeListSecrets,
   bwsNativeStatus,
   bwsNativeTestRef,
+  ensureLocalDaemon,
   getPlatformInfo,
   isTauriRuntime,
   type PlatformInfo,
@@ -134,6 +135,7 @@ import {
   probeIsDaemonEndpoint,
   raceInfraEndpoints,
 } from '@/services/endpointRace';
+import { loadSavedInfras } from '@/services/pairing';
 import { generateUuidV7 } from '@/services/uuid7';
 import {
   getAndroidDeviceInfo,
@@ -245,6 +247,8 @@ export const useAppStore = defineStore('app', () => {
   const serverTime = ref<string | undefined>(undefined);
   const reconnectInSec = ref<number | undefined>(undefined);
   const syncError = ref<string | null>(null);
+  const syncAuthExpired = ref<boolean>(false);
+  const autoStartingLocalDaemon = ref<boolean>(false);
   const outbox = ref<OutboxEntry[]>([]);
   const recentAcks = ref<CommandAck[]>([]);
   const outboxDrawerOpen = ref<boolean>(false);
@@ -442,16 +446,101 @@ export const useAppStore = defineStore('app', () => {
       .slice(0, 200);
   }
 
+  let lastAutoHealAt = 0;
+
+  async function tryAutoStartDesktopLocalDaemon(): Promise<boolean> {
+    if (!isTauriRuntime() || isAndroidNativeApp() || !isLocalhostUrl(settings.serverUrl)) {
+      return false;
+    }
+    if (autoStartingLocalDaemon.value) return false;
+    autoStartingLocalDaemon.value = true;
+    try {
+      const st = await withTimeout(ensureLocalDaemon().catch(() => null), 9_000, null);
+      return Boolean(st?.running);
+    } finally {
+      autoStartingLocalDaemon.value = false;
+    }
+  }
+
+  async function tryFailoverSavedEndpoint(): Promise<boolean> {
+    if (settings.simulatedOffline || attachingInfra.value) return false;
+    const bearer =
+      cloudSession.value?.idToken ||
+      cloudSession.value?.accessToken ||
+      settings.authToken ||
+      undefined;
+
+    if (managedInfras.value.length > 0) {
+      const attached = await withTimeout(
+        tryAttachReachableInfraFromBundle(managedInfras.value, bearer, true),
+        3_000,
+        false
+      );
+      if (attached) return true;
+    }
+
+    // Fallback: also race persisted localStorage Infra profiles (e.g., LAN <-> Tailscale endpoints
+    // saved from previous sessions before Drive/bundle hydration completes).
+    const profiles = loadSavedInfras();
+    for (const profile of profiles) {
+      const candidates =
+        profile.endpoints && profile.endpoints.length > 0
+          ? profile.endpoints
+          : [{ kind: 'lan' as const, url: profile.url, priority: 1 }];
+      const nonLocal = candidates.filter((c) => !isLocalhostUrl(c.url));
+      if (nonLocal.length === 0) continue;
+      const race = await withTimeout(
+        raceInfraEndpoints(nonLocal, profile.token || bearer, 2_400, {
+          preferTailscale: isAndroidNativeApp(),
+        }),
+        2_800,
+        null
+      );
+      if (race?.reachable && race.isDaemon && race.url !== settings.serverUrl) {
+        settings.setServerUrl(race.url);
+        if (profile.token && !settings.authToken) {
+          settings.authToken = profile.token;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
   const syncEngine = new DurableSyncEngine({
     getServerUrl: () => settings.serverUrl,
     getAuthToken: () => settings.authToken,
     onRefreshAuthToken: refreshOidcAuthToken,
     getClientId: () => settings.clientId,
     isSimulatedOffline: () => settings.simulatedOffline,
-    onStateChange: (state, retrySec, errMsg) => {
+    onStateChange: (state, retrySec, errMsg, meta) => {
       syncState.value = state;
       reconnectInSec.value = retrySec;
       syncError.value = errMsg ?? null;
+      syncAuthExpired.value = Boolean(meta?.authExpired);
+    },
+    onReconnectFailed: ({ consecutiveFailures, isAuthError }) => {
+      if (isAuthError || settings.simulatedOffline) return;
+      const now = Date.now();
+      if (consecutiveFailures < 2 || now - lastAutoHealAt < 25_000) return;
+      lastAutoHealAt = now;
+      if (isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+        void tryAutoStartDesktopLocalDaemon().then((started) => {
+          if (started) {
+            void syncEngine.forceReconnectNow().then((ok) => {
+              if (ok) void refreshAll(true);
+            });
+          }
+        });
+      } else if (!isLocalhostUrl(settings.serverUrl)) {
+        void tryFailoverSavedEndpoint().then((switched) => {
+          if (switched) {
+            void syncEngine.forceReconnectNow().then((ok) => {
+              if (ok) void refreshAll(true);
+            });
+          }
+        });
+      }
     },
     onSyncSnapshot: (snap) => {
       lastSeenSeq.value = snap.lastSeenSeq;
@@ -644,6 +733,20 @@ export const useAppStore = defineStore('app', () => {
         return;
       }
       if (!settings.simulatedOffline) {
+        syncAuthExpired.value = false;
+        syncEngine.handleResume(true);
+        void refreshAll(true);
+      }
+    }
+  );
+
+  watch(
+    () => settings.authToken,
+    (nextToken, prevToken) => {
+      if (nextToken === prevToken) return;
+      if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
+      if (!settings.simulatedOffline) {
+        syncAuthExpired.value = false;
         syncEngine.handleResume(true);
         void refreshAll(true);
       }
@@ -841,26 +944,39 @@ export const useAppStore = defineStore('app', () => {
         bootProgress.value = 100;
         bootStatus.value = 'Offline mode';
       } else if (!skipUnconfiguredMobileLocalhost) {
+        // First-install & cold-boot desktop coordination: if targeting the local daemon on
+        // desktop Tauri and it isn't listening yet, start & wait for it BEFORE firing syncEngine
+        // so first installs land directly in Online instead of flashing "Reconnecting to daemon…".
+        if (
+          !settings.simulatedOffline &&
+          isTauriRuntime() &&
+          !isAndroidNativeApp() &&
+          isLocalhostUrl(settings.serverUrl)
+        ) {
+          const quickProbe = await withTimeout(
+            checkDaemonHealth(),
+            1200,
+            { ok: false, latencyMs: 1200, error: 'timeout' }
+          );
+          if (!quickProbe.ok && !initialSyncDone.value) {
+            bootStatus.value = 'Starting local daemon…';
+            bootProgress.value = 48;
+            await tryAutoStartDesktopLocalDaemon();
+          }
+        }
+
         syncEngine.start();
         if (!settings.simulatedOffline) {
           bootStatus.value = 'Syncing workspace…';
           bootProgress.value = 62;
           let synced = await withTimeout(refreshAll(true), 4500, false);
 
-          // If saved serverUrl failed (e.g., phone moved from LAN to Tailscale), race known Infras
-          if (!synced && managedInfras.value.length > 0 && !initialSyncDone.value) {
+          // If saved serverUrl failed (e.g., laptop/phone moved between LAN and Tailscale),
+          // race known Machines & saved profiles before giving up.
+          if (!synced && !initialSyncDone.value) {
             bootStatus.value = 'Finding fastest route…';
             bootProgress.value = 72;
-            const bearer =
-              cloudSession.value?.idToken ||
-              cloudSession.value?.accessToken ||
-              settings.authToken ||
-              undefined;
-            const attached = await withTimeout(
-              tryAttachReachableInfraFromBundle(managedInfras.value, bearer, true),
-              2800,
-              false
-            );
+            const attached = await withTimeout(tryFailoverSavedEndpoint(), 3200, false);
             if (attached && !initialSyncDone.value) {
               bootStatus.value = 'Syncing workspace…';
               bootProgress.value = 80;
@@ -1098,6 +1214,28 @@ export const useAppStore = defineStore('app', () => {
 
   async function forceReconnect(): Promise<boolean> {
     if (settings.simulatedOffline) return false;
+    if (syncAuthExpired.value && cloudSession.value?.refreshToken) {
+      await refreshOidcAuthToken().catch(() => null);
+    }
+    if (isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+      const quick = await withTimeout(
+        checkDaemonHealth(),
+        1200,
+        { ok: false, latencyMs: 1200, error: 'timeout' }
+      );
+      if (!quick.ok) {
+        await tryAutoStartDesktopLocalDaemon();
+      }
+    } else if (!isLocalhostUrl(settings.serverUrl)) {
+      const quick = await withTimeout(
+        checkDaemonHealth(),
+        1500,
+        { ok: false, latencyMs: 1500, error: 'timeout' }
+      );
+      if (!quick.ok) {
+        await tryFailoverSavedEndpoint();
+      }
+    }
     const engineWithForce = syncEngine as DurableSyncEngine & {
       forceReconnectNow?: () => Promise<boolean> | void;
     };
@@ -3963,6 +4101,8 @@ export const useAppStore = defineStore('app', () => {
     serverTime,
     reconnectInSec,
     syncError,
+    syncAuthExpired,
+    autoStartingLocalDaemon,
     outbox,
     recentAcks,
     outboxDrawerOpen,
