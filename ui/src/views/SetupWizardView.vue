@@ -1137,17 +1137,17 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- Unified 3-Tier Data & E2EE Vault Sync -->
+        <!-- Flat Data & Vault Sync Selector (aligned with landing page: Local · Remote · Teams) -->
         <div class="subform-box stack-sm">
           <div class="card-head">
-            <strong style="font-size: 13px">Data &amp; Vault Sync Tier</strong>
+            <strong style="font-size: 13px">Data &amp; Vault Sync</strong>
             <span class="ae-pill" :class="selectedSyncTier === 'tier1_local' ? 'ae-pill--slate' : selectedSyncTier === 'tier2_hosted' ? 'ae-pill--cyan' : 'ae-pill--accent'">
               {{
                 selectedSyncTier === 'tier1_local'
-                  ? 'Tier 1 · Local-Only'
+                  ? 'Local · Your Computer'
                   : selectedSyncTier === 'tier2_hosted'
-                    ? 'Tier 2 · Hosted & Mobile Sync'
-                    : 'Tier 3 · Enterprise Plugin'
+                    ? 'Remote · Workstations & Mobile'
+                    : 'Teams · Coming Soon'
               }}
             </span>
           </div>
@@ -1159,7 +1159,7 @@ onMounted(() => {
               :class="{ 'ae-segmented__btn--active': selectedSyncTier === 'tier1_local' }"
               @click="selectSyncTier('tier1_local')"
             >
-              Tier 1 · Local-Only
+              Local
             </button>
             <button
               type="button"
@@ -1167,7 +1167,7 @@ onMounted(() => {
               :class="{ 'ae-segmented__btn--active': selectedSyncTier === 'tier2_hosted' }"
               @click="selectSyncTier('tier2_hosted')"
             >
-              Tier 2 · Hosted &amp; Mobile
+              Remote
             </button>
             <button
               type="button"
@@ -1175,13 +1175,13 @@ onMounted(() => {
               :class="{ 'ae-segmented__btn--active': selectedSyncTier === 'tier3_enterprise' }"
               @click="selectSyncTier('tier3_enterprise')"
             >
-              Tier 3 · Enterprise
+              Teams
             </button>
           </div>
 
-          <!-- Tier 1: Local-Only explanation -->
+          <!-- Local explanation -->
           <div v-if="selectedSyncTier === 'tier1_local'" class="muted" style="font-size: 12px; line-height: 1.45">
-            Local client connecting directly to your local/remote VMs &amp; Machines. State and secrets remain strictly on this host with zero external sync.
+            Your Computer (and attached Machines). State and secrets remain strictly on this host with zero external sync.
           </div>
 
           <!-- Tier 2: Hosted / Synced Backend Picker -->

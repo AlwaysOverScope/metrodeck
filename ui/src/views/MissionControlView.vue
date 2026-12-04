@@ -33,15 +33,15 @@ interface TierCheckItem {
   route: string;
 }
 
-interface TierReadinessCard {
-  id: 'tier1' | 'tier2' | 'tier3';
-  tierLabel: string;
+interface SetupReadinessCard {
+  id: 'local' | 'machines' | 'remote' | 'teams';
   title: string;
   subtitle: string;
   statusText: string;
   statusClass: string;
   readyCount: number;
   totalCount: number;
+  comingSoon?: boolean;
   checks: TierCheckItem[];
 }
 
@@ -49,10 +49,18 @@ const connectedIntegrationsCount = computed(
   () => app.integrations.filter((i) => i.status === 'connected').length
 );
 
-const externalHealthyMachines = computed(() =>
+const externalMachines = computed(() =>
   app.managedInfras.filter(
-    (m) => m.id !== 'local-pc' && m.mode !== 'local_hosted' && m.health === 'healthy'
+    (m) => m.id !== 'local-pc' && m.mode !== 'local_hosted'
   )
+);
+
+const externalHealthyMachines = computed(() =>
+  externalMachines.value.filter((m) => m.health === 'healthy')
+);
+
+const vaultSshKeyCount = computed(
+  () => app.projectSecrets.filter((s) => s.kind === 'ssh_key').length
 );
 
 function formatStorageBackend(backend?: string | null): string {
@@ -72,17 +80,15 @@ function formatStorageBackend(backend?: string | null): string {
   }
 }
 
-const tierReadinessCards = computed<TierReadinessCard[]>(() => {
+const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
   const cap = app.tierCapabilities;
   const daemonOnline = app.syncState !== 'offline';
   const hasProvider = connectedIntegrationsCount.value > 0;
-  const localOrRemoteMachineReady =
-    daemonOnline || externalHealthyMachines.value.length > 0;
 
-  // Tier 1: Local-Only
-  const t1Checks: TierCheckItem[] = [
+  // 1. Local — Your Computer
+  const localChecks: TierCheckItem[] = [
     {
-      label: 'Control Plane Daemon',
+      label: 'Daemon',
       value: daemonOnline ? 'Connected' : 'Offline',
       ready: daemonOnline,
       route: '/setup',
@@ -91,25 +97,42 @@ const tierReadinessCards = computed<TierReadinessCard[]>(() => {
       label: 'AI / Git Providers',
       value: hasProvider
         ? `${connectedIntegrationsCount.value} connected`
-        : 'None connected',
+        : 'None yet',
       ready: hasProvider,
       route: '/integrations',
     },
+  ];
+  const localReady = localChecks.filter((c) => c.ready).length;
+
+  // 2. Machines — VMs & servers
+  const hasHealthyMachine = externalHealthyMachines.value.length > 0;
+  const hasAnyMachineOrSsh = hasHealthyMachine || vaultSshKeyCount.value > 0;
+  const machineChecks: TierCheckItem[] = [
     {
-      label: 'Host / Machines',
+      label: 'Connected Machines',
+      value: hasHealthyMachine
+        ? `${externalHealthyMachines.value.length} online`
+        : externalMachines.value.length > 0
+          ? `${externalMachines.value.length} offline`
+          : 'None yet',
+      ready: hasHealthyMachine,
+      route: '/infra',
+    },
+    {
+      label: 'SSH / Rotating Leases',
       value:
-        externalHealthyMachines.value.length > 0
-          ? `Local + ${externalHealthyMachines.value.length} remote`
-          : daemonOnline
-            ? 'Local ready'
-            : 'Offline',
-      ready: localOrRemoteMachineReady,
+        vaultSshKeyCount.value > 0
+          ? `${vaultSshKeyCount.value} vault key${vaultSshKeyCount.value === 1 ? '' : 's'}`
+          : hasHealthyMachine
+            ? 'Ready'
+            : 'Add machine',
+      ready: hasAnyMachineOrSsh,
       route: '/infra',
     },
   ];
-  const t1Ready = t1Checks.filter((c) => c.ready).length;
+  const machinesReady = machineChecks.filter((c) => c.ready).length;
 
-  // Tier 2: Hosted & Mobile Sync
+  // 3. Remote — Other workstations and Mobile
   const syncBackend = cap?.storage_backend ?? app.storageStatus?.config?.backend ?? 'local';
   const dataSyncReady =
     cap?.data_sync_tier === 'tier2_hosted' ||
@@ -137,17 +160,16 @@ const tierReadinessCards = computed<TierReadinessCard[]>(() => {
           : 'Local only';
 
   const localHosted = Boolean(app.localInfra?.config.enabled);
-  const reachableHostReady = localHosted || externalHealthyMachines.value.length > 0;
-  const reachableHostLabel =
-    externalHealthyMachines.value.length > 0
-      ? externalHealthyMachines.value.length === 1
-        ? `${externalHealthyMachines.value[0].name} online`
-        : `${externalHealthyMachines.value.length} machines online`
-      : localHosted
-        ? 'This machine hosted'
-        : 'Not hosted';
+  const reachableHostReady = localHosted || hasHealthyMachine;
+  const reachableHostLabel = hasHealthyMachine
+    ? externalHealthyMachines.value.length === 1
+      ? `${externalHealthyMachines.value[0].name} online`
+      : `${externalHealthyMachines.value.length} online`
+    : localHosted
+      ? 'This machine hosted'
+      : 'Not hosted';
 
-  const t2Checks: TierCheckItem[] = [
+  const remoteChecks: TierCheckItem[] = [
     {
       label: 'Data Sync',
       value: formatStorageBackend(syncBackend),
@@ -161,95 +183,107 @@ const tierReadinessCards = computed<TierReadinessCard[]>(() => {
       route: '/integrations',
     },
     {
-      label: 'Reachable Machine',
+      label: 'Reachable Host',
       value: reachableHostLabel,
       ready: reachableHostReady,
       route: '/infra',
     },
   ];
-  const t2Ready = t2Checks.filter((c) => c.ready).length;
+  const remoteReady = remoteChecks.filter((c) => c.ready).length;
 
-  // Tier 3: Enterprise / Scale Plugin Seam
+  // 4. Teams — Shared notes, agents & VMs (Coming soon)
   const pluginCount = cap?.enterprise_plugins?.length ?? 0;
   const hasOrg = Boolean(cap?.org_id);
-  const hasExternalDb = syncBackend === 'external_db';
-  const t3Checks: TierCheckItem[] = [
+  const teamsChecks: TierCheckItem[] = [
     {
-      label: 'Enterprise Plugins',
-      value: pluginCount > 0 ? `${pluginCount} loaded` : 'Seam ready (0)',
+      label: 'Shared Workspace',
+      value: pluginCount > 0 ? `${pluginCount} plugin${pluginCount === 1 ? '' : 's'}` : 'Coming soon',
       ready: pluginCount > 0,
       optional: true,
       route: '/setup',
     },
     {
-      label: 'Org / Tenant Scope',
+      label: 'Org / SSO Scope',
       value: hasOrg ? cap?.org_id || 'Configured' : 'Single-owner',
       ready: hasOrg,
       optional: true,
       route: '/setup',
     },
-    {
-      label: 'External DB / HA',
-      value: hasExternalDb ? 'Active' : 'Optional',
-      ready: hasExternalDb,
-      optional: true,
-      route: '/setup',
-    },
   ];
-  const t3Ready = t3Checks.filter((c) => c.ready).length;
+  const teamsReady = teamsChecks.filter((c) => c.ready).length;
 
   return [
     {
-      id: 'tier1',
-      tierLabel: 'TIER 1',
-      title: 'Local-Only',
-      subtitle: 'Local client to VMs & hosts',
-      statusText: t1Ready === t1Checks.length ? 'Ready' : `${t1Ready}/${t1Checks.length} Ready`,
-      statusClass: t1Ready === t1Checks.length ? 'ae-pill--emerald' : 'ae-pill--amber',
-      readyCount: t1Ready,
-      totalCount: t1Checks.length,
-      checks: t1Checks,
+      id: 'local',
+      title: 'Local',
+      subtitle: 'Your Computer',
+      statusText:
+        localReady === localChecks.length ? 'Ready' : `${localReady}/${localChecks.length}`,
+      statusClass: localReady === localChecks.length ? 'ae-pill--emerald' : 'ae-pill--amber',
+      readyCount: localReady,
+      totalCount: localChecks.length,
+      checks: localChecks,
     },
     {
-      id: 'tier2',
-      tierLabel: 'TIER 2',
-      title: 'Hosted & Mobile',
-      subtitle: 'Synced data, vault & remote fleet',
+      id: 'machines',
+      title: 'Machines',
+      subtitle: 'VMs & servers',
       statusText:
-        t2Ready === t2Checks.length
+        machinesReady === machineChecks.length
           ? 'Ready'
-          : t2Ready > 0
-            ? `${t2Ready}/${t2Checks.length} Ready`
+          : machinesReady > 0
+            ? `${machinesReady}/${machineChecks.length}`
             : 'Not Set Up',
       statusClass:
-        t2Ready === t2Checks.length
+        machinesReady === machineChecks.length
           ? 'ae-pill--emerald'
-          : t2Ready > 0
+          : machinesReady > 0
             ? 'ae-pill--amber'
             : '',
-      readyCount: t2Ready,
-      totalCount: t2Checks.length,
-      checks: t2Checks,
+      readyCount: machinesReady,
+      totalCount: machineChecks.length,
+      checks: machineChecks,
     },
     {
-      id: 'tier3',
-      tierLabel: 'TIER 3',
-      title: 'Enterprise / Scale',
-      subtitle: 'Pluggable orgs, KMS & HA DB',
-      statusText: t3Ready > 0 ? `${t3Ready}/${t3Checks.length} Active` : 'Available',
-      statusClass: t3Ready > 0 ? 'ae-pill--cyan' : '',
-      readyCount: t3Ready,
-      totalCount: t3Checks.length,
-      checks: t3Checks,
+      id: 'remote',
+      title: 'Remote',
+      subtitle: 'Other workstations and Mobile',
+      statusText:
+        remoteReady === remoteChecks.length
+          ? 'Ready'
+          : remoteReady > 0
+            ? `${remoteReady}/${remoteChecks.length}`
+            : 'Not Set Up',
+      statusClass:
+        remoteReady === remoteChecks.length
+          ? 'ae-pill--emerald'
+          : remoteReady > 0
+            ? 'ae-pill--amber'
+            : '',
+      readyCount: remoteReady,
+      totalCount: remoteChecks.length,
+      checks: remoteChecks,
+    },
+    {
+      id: 'teams',
+      title: 'Teams',
+      subtitle: 'Shared notes, agents & VMs',
+      statusText: teamsReady > 0 ? 'Active' : 'Coming soon',
+      statusClass: teamsReady > 0 ? 'ae-pill--cyan' : '',
+      readyCount: teamsReady,
+      totalCount: teamsChecks.length,
+      comingSoon: teamsReady === 0,
+      checks: teamsChecks,
     },
   ];
 });
 
-const highestReadyTierSummary = computed(() => {
-  const [t1, t2, t3] = tierReadinessCards.value;
-  if (t3 && t3.readyCount > 0) return 'Tier 3 Active';
-  if (t2 && t2.readyCount === t2.totalCount) return 'Tier 2 Ready';
-  if (t1 && t1.readyCount === t1.totalCount) return 'Tier 1 Ready';
+const highestReadyStageSummary = computed(() => {
+  const [local, machines, remote, teams] = setupReadinessCards.value;
+  if (teams && teams.readyCount > 0) return 'Teams Active';
+  if (remote && remote.readyCount === remote.totalCount) return 'Remote Ready';
+  if (machines && machines.readyCount === machines.totalCount) return 'Machines Ready';
+  if (local && local.readyCount === local.totalCount) return 'Local Ready';
   return 'Setup Needed';
 });
 
@@ -435,23 +469,23 @@ function formatTime(iso: string) {
     <!-- Clawtree-Inspired Session Limits & Unified Segmented API Spend Bar -->
     <AeUsageLimitsPanel :show-empty-cta="false" />
 
-    <!-- Progressive Tier Readiness Checklist (Tier 1 Local · Tier 2 Hosted/Mobile · Tier 3 Enterprise) -->
+    <!-- Flat Setup Readiness (aligned with landing page: Local · Machines · Remote · Teams) -->
     <section class="ae-card panel tier-readiness-panel">
       <div class="panel-head">
         <div class="tier-panel-title-wrap">
-          <h2 class="panel-title">Tier Readiness</h2>
+          <h2 class="panel-title">Setup Readiness</h2>
           <span
             class="ae-pill"
             :class="
-              highestReadyTierSummary === 'Tier 2 Ready' || highestReadyTierSummary === 'Tier 1 Ready'
-                ? 'ae-pill--emerald'
-                : highestReadyTierSummary === 'Tier 3 Active'
-                  ? 'ae-pill--cyan'
-                  : 'ae-pill--amber'
+              highestReadyStageSummary === 'Teams Active'
+                ? 'ae-pill--cyan'
+                : highestReadyStageSummary === 'Setup Needed'
+                  ? 'ae-pill--amber'
+                  : 'ae-pill--emerald'
             "
             style="font-size: 10.5px"
           >
-            {{ highestReadyTierSummary }}
+            {{ highestReadyStageSummary }}
           </span>
         </div>
         <button
@@ -465,25 +499,27 @@ function formatTime(iso: string) {
 
       <div class="tier-readiness-grid">
         <div
-          v-for="tier in tierReadinessCards"
-          :key="tier.id"
+          v-for="stage in setupReadinessCards"
+          :key="stage.id"
           class="tier-card"
-          :class="{ 'tier-card--ready': tier.readyCount === tier.totalCount }"
+          :class="{
+            'tier-card--ready': !stage.comingSoon && stage.readyCount === stage.totalCount,
+            'tier-card--soon': stage.comingSoon,
+          }"
         >
           <div class="tier-card__head">
             <div>
-              <div class="tier-card__kicker mono">{{ tier.tierLabel }}</div>
-              <div class="tier-card__title">{{ tier.title }}</div>
-              <div class="tier-card__sub">{{ tier.subtitle }}</div>
+              <div class="tier-card__title">{{ stage.title }}</div>
+              <div class="tier-card__sub">{{ stage.subtitle }}</div>
             </div>
-            <span class="ae-pill" :class="tier.statusClass" style="font-size: 10px">
-              {{ tier.statusText }}
+            <span class="ae-pill" :class="stage.statusClass" style="font-size: 10px">
+              {{ stage.statusText }}
             </span>
           </div>
 
           <div class="tier-checks">
             <button
-              v-for="chk in tier.checks"
+              v-for="chk in stage.checks"
               :key="chk.label"
               type="button"
               class="tier-check-row"
@@ -948,7 +984,7 @@ function formatTime(iso: string) {
 
 .tier-readiness-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -964,6 +1000,10 @@ function formatTime(iso: string) {
 
 .tier-card--ready {
   border-color: var(--ae-emerald-border, rgba(16, 185, 129, 0.28));
+}
+
+.tier-card--soon {
+  opacity: 0.78;
 }
 
 .tier-card__head {
@@ -1059,7 +1099,13 @@ function formatTime(iso: string) {
   flex-shrink: 0;
 }
 
-@media (max-width: 980px) {
+@media (max-width: 1120px) {
+  .tier-readiness-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
   .tier-readiness-grid {
     grid-template-columns: 1fr;
   }
