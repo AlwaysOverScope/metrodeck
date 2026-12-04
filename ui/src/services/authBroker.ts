@@ -5,7 +5,7 @@ const ENV_BROKER_URL =
     : '';
 
 export const DEFAULT_AUTH_BROKER_URL =
-  ENV_BROKER_URL || 'https://metrodeck-auth.alwaysoverscope.com';
+  ENV_BROKER_URL || 'https://auth.metrodeck.app';
 export const MOBILE_OAUTH_CALLBACK_URI = 'metrodeck://auth/callback';
 
 export type BrokerProvider = 'google' | 'github' | 'gitlab';
