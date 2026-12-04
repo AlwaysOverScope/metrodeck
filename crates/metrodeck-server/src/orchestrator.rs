@@ -184,10 +184,10 @@ pub fn build_orchestrator_bootstrap_prompt(
         .map(|p| p.to_string_lossy().into_owned());
     let notes_dir = local_root
         .as_deref()
-        .map(|r| format!("{}/.auto-entity/notes", r.trim_end_matches('/')));
+        .map(|r| format!("{}/.metrodeck/notes", r.trim_end_matches('/')));
 
     let mut lines: Vec<String> = vec![
-        format!("[Auto-Entity Project Orchestrator — {}]", project.name),
+        format!("[MetroDeck Project Orchestrator — {}]", project.name),
         format!("You are the dedicated Project Orchestrator for project \"{}\" (project_id: {}).", project.name, project.id),
         "Your job is to receive incoming tasks, quick-sent notes, or spec items from the operator, inspect the project's active sessions, and feed focused, actionable prompts directly into the right worker session(s) — typing straight into their live Clawtree/tmux terminals (or spawning a new specialized worker session if none fits).".into(),
     ];
@@ -222,7 +222,7 @@ pub fn build_orchestrator_bootstrap_prompt(
     }
 
     lines.push(String::new());
-    lines.push("MCP Tools (`auto-entity` server) & Live Daemon API to control sessions in this project:".into());
+    lines.push("MCP Tools (`metrodeck` server) & Live Daemon API to control sessions in this project:".into());
     lines.push(format!(
         "1. List all sessions & live previews: MCP tool `list_sessions` (or `curl -s {base}/api/v1/projects/{}/orchestrator/sessions`)",
         project.id

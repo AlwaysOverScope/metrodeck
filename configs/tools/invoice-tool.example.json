@@ -1,7 +1,7 @@
 [
   {
     "name": "invoice.create_draft",
-    "provider_id": "auto-entity-tools-invoice",
+    "provider_id": "metrodeck-tools-invoice",
     "category": "billing",
     "description": "Generate an invoice draft using your custom invoicing backend and ping Android phone to review & send.",
     "args_hint": "{\"client\":\"Acme Corp\",\"amount\":2500.0,\"currency\":\"USD\",\"memo\":\"November sprint\"}",
@@ -25,7 +25,7 @@
   },
   {
     "name": "invoice.send",
-    "provider_id": "auto-entity-tools-invoice",
+    "provider_id": "metrodeck-tools-invoice",
     "category": "billing",
     "description": "Finalize and send an approved invoice on the trusted host side (never exposed directly to sandboxes).",
     "args_hint": "{\"draft_id\":\"INV-12345678\"}",

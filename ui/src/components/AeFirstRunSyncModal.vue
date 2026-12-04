@@ -139,7 +139,7 @@ const redirectUri = computed(() => {
     return app.accountProfileRes.oauth_redirect_uri;
   }
   if (isAndroid && isLocalhostUrl(settings.serverUrl)) {
-    return 'autoentity://auth/callback';
+    return 'metrodeck://auth/callback';
   }
   const base = (settings.serverUrl || 'http://127.0.0.1:8420').replace(/\/+$/, '');
   return `${base}/api/v1/account/oauth/callback`;

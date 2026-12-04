@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::HealthState;
 
-/// Operating role of a registered Auto-Entity Infra (`auto-entity-infra` or Local PC Host Mode).
+/// Operating role of a registered MetroDeck Infra (`metrodeck-infra` or Local PC Host Mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedInfraMode {
@@ -159,7 +159,7 @@ pub enum InfraSetupState {
     Failed,
 }
 
-/// Portable, secret-free record of a registered Station (Managed Infra) in `auto-entity`.
+/// Portable, secret-free record of a registered Station (Managed Infra) in `metrodeck`.
 /// Raw bearer tokens, SSH keys, and OIDC secrets live strictly in the local `vault/` directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedInfraSpec {
@@ -473,7 +473,7 @@ pub struct InstallInfraSshRequest {
     /// Transient SSH password for password-based 1-click install (never persisted to disk/DB).
     #[serde(default)]
     pub ssh_password: Option<String>,
-    /// Persist an inline `ssh_private_key` into Auto-Entity's isolated Host-Brokered Vault
+    /// Persist an inline `ssh_private_key` into MetroDeck's isolated Host-Brokered Vault
     /// (or into `ssh_key_vault_source` such as Bitwarden / 1Password / HashiCorp Vault / Infisical).
     #[serde(default)]
     pub save_ssh_key_to_vault: bool,

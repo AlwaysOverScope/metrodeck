@@ -1,7 +1,7 @@
-//! `auto-entity` Core Control Plane Server (`ae-daemon`).
+//! `metrodeck` Core Control Plane Server (`ae-daemon`).
 //!
-//! Exposes versioned HTTP + resumable SSE endpoints for `auto-entity-dashboards`,
-//! Android (Tauri v2 + Vue 3), CLI clients, `auto-entity-tools`, Clawtree, and `lock-ai` SPI.
+//! Exposes versioned HTTP + resumable SSE endpoints for `metrodeck`,
+//! Android (Tauri v2 + Vue 3), CLI clients, `metrodeck-tools`, Clawtree, and `lock-ai` SPI.
 
 pub mod account_sync;
 pub mod auth;

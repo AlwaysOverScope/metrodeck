@@ -49,7 +49,7 @@ const TOOL_ALLOW_PRESETS: Array<{ label: string; pattern: string }> = [
   { label: 'git', pattern: 'Bash(git *)' },
   { label: 'cargo', pattern: 'Bash(cargo *)' },
   { label: 'npm', pattern: 'Bash(npm *)' },
-  { label: 'mcp__auto-entity__*', pattern: 'mcp__auto-entity__*' },
+  { label: 'mcp__metrodeck__*', pattern: 'mcp__metrodeck__*' },
 ];
 
 watch(
@@ -907,7 +907,7 @@ const simulatedDecision = computed(() => {
               v-model="toolAllowForm.tool_pattern"
               type="text"
               class="ae-input mono"
-              placeholder="Bash(git *), Edit, mcp__auto-entity__*"
+              placeholder="Bash(git *), Edit, mcp__metrodeck__*"
               required
             />
             <button
@@ -1108,7 +1108,7 @@ const simulatedDecision = computed(() => {
               </button>
             </div>
 
-            <p class="ext-desc">{{ ext.description || 'Custom Auto-Entity extension.' }}</p>
+            <p class="ext-desc">{{ ext.description || 'Custom MetroDeck extension.' }}</p>
 
             <div class="ext-pills">
               <span class="ae-pill" :class="permPillClass(ext.permission_mode)">
@@ -1320,7 +1320,7 @@ const simulatedDecision = computed(() => {
           <div v-else class="ae-field">
             <label class="ae-label">Execution Host</label>
             <select v-model="builder.target_infra_id" class="ae-select">
-              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local ae-daemon (default)' }}</option>
+              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local metrodeck-daemon (default)' }}</option>
               <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
                 Machine: {{ inf.name }} ({{ inf.mode }})
               </option>
@@ -1343,7 +1343,7 @@ const simulatedDecision = computed(() => {
           >
             <label class="ae-label">Execution Host</label>
             <select v-model="builder.target_infra_id" class="ae-select">
-              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local ae-daemon (default)' }}</option>
+              <option value="">{{ isAndroid ? 'Active Machine (default)' : 'Local metrodeck-daemon (default)' }}</option>
               <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
                 Machine: {{ inf.name }} ({{ inf.mode }})
               </option>
@@ -1477,7 +1477,7 @@ const simulatedDecision = computed(() => {
             type="url"
             class="ae-input mono"
             style="flex: 1; min-width: 260px"
-            placeholder="https://raw.githubusercontent.com/org/repo/main/auto-entity-extension.json"
+            placeholder="https://raw.githubusercontent.com/org/repo/main/metrodeck-extension.json"
             required
           />
           <button type="submit" class="ae-btn ae-btn--primary" :disabled="importingManifest">
@@ -1741,7 +1741,7 @@ const simulatedDecision = computed(() => {
               <label class="ae-label">Execution Target</label>
               <select v-model="drawerDraft.target_infra_id" class="ae-select">
                 <option value="">
-                  {{ isAndroidNativeApp() ? 'Default Machine (auto)' : 'Local ae-daemon (default)' }}
+                  {{ isAndroidNativeApp() ? 'Default Machine (auto)' : 'Local metrodeck-daemon (default)' }}
                 </option>
                 <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
                   Machine: {{ inf.name }} ({{ inf.mode }})

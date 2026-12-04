@@ -1,6 +1,6 @@
 # Flexible Hosting Providers for `lock-ai`
 
-`auto-entity` never forces a single homelab deployment topology. The `HostProvider` trait (`crates/ae-host`) provides a uniform `spin_up` / `spin_down` / `status` lifecycle across four backends:
+`metrodeck` never forces a single homelab deployment topology. The `HostProvider` trait (`crates/ae-host`) provides a uniform `spin_up` / `spin_down` / `status` lifecycle across four backends:
 
 | Provider | `provider` value | Best For | Requirements |
 |---|---|---|---|
@@ -31,14 +31,14 @@ POST /api/v1/hosts
     "vmid": 201,
     "template_vmid": 9100,
     "vm_type": "qemu",
-    "token_id": "auto-entity@pve!controller",
+    "token_id": "metrodeck@pve!controller",
     "token_secret_env": "PVE_TOKEN_SECRET",
     "insecure_tls": true
   }
 }
 ```
 
-Then register `auto-entity` as a hot-loaded `lock-ai` external plugin:
+Then register `metrodeck` as a hot-loaded `lock-ai` external plugin:
 
 ```bash
 curl -X POST http://127.0.0.1:8420/api/v1/hosts/pve-lockai-01/register-plugin

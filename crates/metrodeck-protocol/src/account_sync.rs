@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::{ExtensionPackage, ManagedInfraSpec, Project, ProjectSecretSpec, TaskItem};
 
-/// How the user chose to save & sync their Auto-Entity setup on first launch (or later in Setup).
+/// How the user chose to save & sync their MetroDeck setup on first launch (or later in Setup).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncStorageMode {
@@ -50,7 +50,7 @@ impl SyncIdentityProvider {
     }
 }
 
-/// An external identity account linked to the same Auto-Entity Setup Sync Profile.
+/// An external identity account linked to the same MetroDeck Setup Sync Profile.
 /// Ready to anchor future multi-user collaboration workspaces (`subject` + `provider`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkedIdentityAccount {
@@ -155,7 +155,7 @@ fn default_profile_name() -> String {
 }
 
 /// Complete secret-free setup snapshot synced bidirectionally between Desktop and Android devices
-/// (and stored as `auto-entity-portable-bundle.json` in Google Drive `appDataFolder`).
+/// (and stored as `metrodeck-portable-bundle.json` in Google Drive `appDataFolder`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupSyncBundle {
     pub profile: SetupSyncProfile,
@@ -234,7 +234,7 @@ pub struct StartOAuthLinkRequest {
     pub oidc_issuer_url: Option<String>,
     #[serde(default)]
     pub redirect_base_url: Option<String>,
-    /// Optional mobile deep-link redirect target (e.g. `autoentity://auth/callback`)
+    /// Optional mobile deep-link redirect target (e.g. `metrodeck://auth/callback`)
     /// so Android Chrome Custom Tabs automatically foreground the app after OAuth completes.
     #[serde(default)]
     pub mobile_redirect_uri: Option<String>,
@@ -247,7 +247,7 @@ pub struct StartOAuthLinkRequest {
 }
 
 /// Request to save a provider's OAuth Client ID (and optional Client Secret in host 0600 vault),
-/// OR configure a stateless Auto-Entity OAuth Broker URL (e.g. `https://auth.autoentity.dev`).
+/// OR configure a stateless MetroDeck OAuth Broker URL (e.g. `https://auth.metrodeck.dev`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveOAuthClientConfigRequest {
     pub provider: SyncIdentityProvider,

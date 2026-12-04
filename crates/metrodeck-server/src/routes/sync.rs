@@ -104,11 +104,17 @@ pub async fn event_stream(
         std::future::ready(out)
     });
 
-    let combined = replay_stream.chain(live_stream);
+    // Flush an immediate SSE comment frame so WebView2 / Chromium / reverse proxies receive
+    // response headers and the first body chunk in <1ms even when `after_seq == latest_seq`.
+    let ready_frame = stream::once(std::future::ready(Ok::<Event, Infallible>(
+        Event::default().comment("connected"),
+    )));
+
+    let combined = ready_frame.chain(replay_stream).chain(live_stream);
 
     Sse::new(combined).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(15))
+            .interval(Duration::from_secs(12))
             .text("keepalive"),
     )
 }

@@ -22,9 +22,9 @@ use crate::backends::{SttConfig, TranscribeInput, transcribe};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7840";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7840";
-pub const PROVIDER_ID: &str = "auto-entity-tools-stt";
+pub const PROVIDER_ID: &str = "metrodeck-tools-stt";
 
-/// Shared Axum state for `aet-stt`.
+/// Shared Axum state for `mdt-stt`.
 #[derive(Clone)]
 pub struct SttAppState {
     pub config: SttConfig,
@@ -46,11 +46,11 @@ pub fn build_router(state: SttAppState) -> Router {
     Router::new()
         .route("/invoke", post(handle_invoke))
         .with_state(state)
-        .merge(health_router("aet-stt", env!("CARGO_PKG_VERSION")))
+        .merge(health_router("mdt-stt", env!("CARGO_PKG_VERSION")))
         .layer(TraceLayer::new_for_http())
 }
 
-/// Canonical `ToolManifest`s registered with `auto-entity` for the STT provider.
+/// Canonical `ToolManifest`s registered with `metrodeck` for the STT provider.
 ///
 /// Follows strict least-privilege: `expose_to_lockai: false`, `default_effect: Deny`,
 /// and `declared_permissions.requires_operator_opt_in: true`.

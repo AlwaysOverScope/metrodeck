@@ -1,7 +1,7 @@
-//! Least-privilege Policy Prover for `auto-entity`.
+//! Least-privilege Policy Prover for `metrodeck`.
 //!
 //! Security invariants:
-//! - Default posture is strictly `Deny` (`auto-entity` starts least-permissible).
+//! - Default posture is strictly `Deny` (`metrodeck` starts least-permissible).
 //! - Explicit `Deny` rules always override `RequireApproval` and `Allow` rules.
 //! - Expired temporary grants (`expires_at <= now`) are ignored automatically.
 //! - External tools declare their required permissions, but cannot self-grant them.

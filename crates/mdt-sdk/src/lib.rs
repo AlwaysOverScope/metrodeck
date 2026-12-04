@@ -1,6 +1,6 @@
-//! Shared SDK for `auto-entity-tools` external tool providers and telemetry collectors.
+//! Shared SDK for `metrodeck-tools` external tool providers and telemetry collectors.
 //!
-//! Provides wire-compatible types matching `auto-entity`'s `ae-protocol`, registration
+//! Provides wire-compatible types matching `metrodeck`'s `ae-protocol`, registration
 //! and telemetry HTTP clients, and shared Axum server helpers.
 
 pub mod client;

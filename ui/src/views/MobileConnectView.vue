@@ -130,7 +130,7 @@ async function finalizeAndEnterWorkspace(label?: string, latencyMs?: number) {
 
 /**
  * Standard OAuth2 + PKCE browser / Chrome Custom Tabs sign-in.
- * - For Google / GitHub / GitLab: uses the live stateless Auto-Entity OAuth broker directly
+ * - For Google / GitHub / GitLab: uses the live stateless MetroDeck OAuth broker directly
  *   (zero desktop server URL or QR required!), or the scanned target host if custom-configured.
  * - For OIDC / SSO: opens the custom setup fields (Server URL + OIDC Issuer URL + Client ID)
  *   and launches standard browser OIDC.
@@ -160,7 +160,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
           targetServerUrl: targetUrl || undefined,
         });
         signInNotice.value =
-          'Complete sign-in in your browser — Auto-Entity will sync automatically on return.';
+          'Complete sign-in in your browser — MetroDeck will sync automatically on return.';
         openAuthBrowser(authUrl);
         return;
       }
@@ -200,7 +200,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
         save_client_config:
           provider === 'oidc' && Boolean(oidcClientId.value.trim() || oidcIssuerUrl.value.trim()),
         redirect_base_url: targetUrl,
-        mobile_redirect_uri: 'autoentity://auth/callback',
+        mobile_redirect_uri: 'metrodeck://auth/callback',
       }),
     });
 
@@ -220,7 +220,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
 
     if (data.oauth_ready && data.auth_url) {
       signInNotice.value =
-        'Complete sign-in in your browser — you will return to Auto-Entity automatically.';
+        'Complete sign-in in your browser — you will return to MetroDeck automatically.';
       openAuthBrowser(data.auth_url);
     } else {
       signInNotice.value =
@@ -276,7 +276,7 @@ async function checkHostRequiresAccountLogin(url: string, token?: string): Promi
     if (resp.status === 401 || resp.status === 403) {
       return {
         requiresLogin: true,
-        reason: 'This Auto-Entity server requires sign-in before syncing.',
+        reason: 'This MetroDeck server requires sign-in before syncing.',
       };
     }
     if (!resp.ok) return { requiresLogin: false };
@@ -311,7 +311,7 @@ async function handleQrDetected(raw: string) {
   const parsed = parsePairingPayload(raw);
   if (!parsed) {
     connectError.value =
-      'Unrecognized QR / pairing payload. Expected a Machine URL or autoentity:// link.';
+      'Unrecognized QR / pairing payload. Expected a Machine URL or metrodeck:// link.';
     mode.value = 'manual';
     triggerHaptic('warning');
     return;
@@ -654,7 +654,7 @@ function deleteSaved(id: string) {
             autocapitalize="off"
             spellcheck="false"
             class="ae-input"
-            placeholder="auto-entity-mobile"
+            placeholder="metrodeck-mobile"
           />
         </div>
         <button

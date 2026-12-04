@@ -117,7 +117,7 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
     let mut count = 0usize;
 
     // Hardened .gitignore inside the portable tree so vault/secret files can never be staged.
-    let gitignore = "# Auto-Entity secret boundary — NEVER commit credentials\nvault/\n*.token\n*.key\n*.pem\n.env\n.env.*\n";
+    let gitignore = "# MetroDeck secret boundary — NEVER commit credentials\nvault/\n*.token\n*.key\n*.pem\n.env\n.env.*\n";
     write_checked_file(&target_dir.join(".gitignore"), gitignore)?;
     count += 1;
 
@@ -137,9 +137,9 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
         write_checked_file(&pdir.join("tasks.json"), &tasks_json)?;
         count += 1;
 
-        // Copy markdown notes from `<workspace>/.auto-entity/notes/` if present
+        // Copy markdown notes from `<workspace>/.metrodeck/notes/` if present
         if let Some(ws) = proj.workspace_seed.as_deref() {
-            let src_notes = Path::new(ws).join(".auto-entity").join("notes");
+            let src_notes = Path::new(ws).join(".metrodeck").join("notes");
             if src_notes.is_dir() {
                 count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
             }
@@ -488,12 +488,12 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         commit
             .args([
                 "-c",
-                "user.name=Auto-Entity Sync",
+                "user.name=MetroDeck Sync",
                 "-c",
-                "user.email=sync@auto-entity.local",
+                "user.email=sync@metrodeck.local",
                 "commit",
                 "-m",
-                &format!("auto-entity portable sync ({files} files, secret-free)"),
+                &format!("metrodeck portable sync ({files} files, secret-free)"),
             ])
             .current_dir(&sync_dir);
         let c_out = commit.output().await.map_err(|e| e.to_string())?;
@@ -608,7 +608,7 @@ async fn run_homelab_peer_sync(
     ))
 }
 
-const GOOGLE_DRIVE_BUNDLE_NAME: &str = "auto-entity-portable-bundle.json";
+const GOOGLE_DRIVE_BUNDLE_NAME: &str = "metrodeck-portable-bundle.json";
 
 /// Bidirectional Last-Write-Wins (LWW) merge of a remote `SetupSyncBundle` (e.g. pushed by Android
 /// in Serverless Cloud Mode) into this host's SQLite store & workspace markdown notes.
@@ -864,7 +864,7 @@ pub fn merge_remote_sync_bundle(
         let Some(ws) = proj.workspace_seed.as_deref() else {
             continue;
         };
-        let notes_root = Path::new(ws).join(".auto-entity").join("notes");
+        let notes_root = Path::new(ws).join(".metrodeck").join("notes");
         for (rel_path, content) in proj_notes {
             let trimmed = rel_path.trim().trim_start_matches('/');
             if trimmed.is_empty()
@@ -930,7 +930,7 @@ pub fn merge_remote_sync_bundle(
 }
 
 /// Bidirectional secret-free Google Drive `appDataFolder` sync:
-/// 1. Pull existing `auto-entity-portable-bundle.json` (if any) and LWW-merge remote changes
+/// 1. Pull existing `metrodeck-portable-bundle.json` (if any) and LWW-merge remote changes
 ///    (e.g. projects/tasks/notes created on Android in Serverless Cloud Mode).
 /// 2. Rebuild canonical secret-free bundle and push back to Google Drive `appDataFolder`.
 async fn run_google_drive_sync(
@@ -1199,7 +1199,7 @@ async fn restore_from_google_drive(
         val.pointer("/files/0/id")
             .and_then(|v| v.as_str())
             .map(String::from)
-            .ok_or_else(|| "No Auto-Entity sync bundle found in Google Drive appDataFolder".to_string())?
+            .ok_or_else(|| "No MetroDeck sync bundle found in Google Drive appDataFolder".to_string())?
     };
 
     let dl_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
@@ -1260,7 +1260,7 @@ pub async fn execute_storage_sync(
             let dir = PathBuf::from(target);
             let n = export_portable_tree(state, &dir)?;
             if state.config.db_path.is_file() {
-                let dst_db = dir.join("auto-entity-snapshot.db");
+                let dst_db = dir.join("metrodeck-snapshot.db");
                 let _ = std::fs::copy(&state.config.db_path, &dst_db);
             }
             let e2ee_note = if cfg.include_e2ee_vault {
@@ -1366,7 +1366,7 @@ pub async fn auto_enable_google_drive_sync(
                 tracing::info!(
                     restored_projects = rp,
                     restored_infras = ri,
-                    "restored existing Auto-Entity bundle from Google Drive appDataFolder on first sign-in"
+                    "restored existing MetroDeck bundle from Google Drive appDataFolder on first sign-in"
                 );
             }
         }
@@ -1836,7 +1836,7 @@ mod tests {
 
     #[test]
     fn secret_leak_guard_blocks_tokens_and_keys() {
-        assert!(scan_for_secrets(r#"{"name":"Auto-Entity","endpoint":"http://10.0.0.5:8430"}"#).is_ok());
+        assert!(scan_for_secrets(r#"{"name":"MetroDeck","endpoint":"http://10.0.0.5:8430"}"#).is_ok());
         assert!(scan_for_secrets("token=ghp_1234567890abcdef").is_err());
         assert!(scan_for_secrets("key=sk-ant-api03-secret").is_err());
         assert!(scan_for_secrets("-----BEGIN OPENSSH PRIVATE KEY-----").is_err());
@@ -1952,8 +1952,8 @@ mod tests {
         assert_eq!(updated.workspace_seed.as_deref(), Some(ws.to_string_lossy().as_ref()));
         assert!(state.store.get_project("proj_android_only").is_ok());
         assert_eq!(state.store.get_task("task_from_android").unwrap().title, "Ship serverless Google Drive sync");
-        assert!(ws.join(".auto-entity/notes/mobile-note.md").is_file());
-        assert!(!ws.join(".auto-entity/escape.md").exists());
+        assert!(ws.join(".metrodeck/notes/mobile-note.md").is_file());
+        assert!(!ws.join(".metrodeck/escape.md").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

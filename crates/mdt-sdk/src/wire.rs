@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Transport used by `auto-entity` to invoke an external tool provider.
+/// Transport used by `metrodeck` to invoke an external tool provider.
 /// Wire-compatible with `metrodeck_protocol::ToolTransport`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,7 +15,7 @@ pub enum ToolTransport {
 }
 
 /// Core policy decision for tool invocation.
-/// `auto-entity` is strictly least-permissible by default (`Deny`).
+/// `metrodeck` is strictly least-permissible by default (`Deny`).
 /// Wire-compatible with `metrodeck_protocol::PolicyEffect`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,7 +26,7 @@ pub enum PolicyEffect {
     Allow,
 }
 
-/// Permissions a tool declares it needs in `lock-ai` or `auto-entity` to function.
+/// Permissions a tool declares it needs in `lock-ai` or `metrodeck` to function.
 /// Wire-compatible with `metrodeck_protocol::DeclaredToolPermissions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredPermissions {
@@ -76,13 +76,13 @@ fn default_high() -> String {
     "high".to_string()
 }
 
-/// Tool manifest registered with `auto-entity` via `POST /api/v1/tools`.
+/// Tool manifest registered with `metrodeck` via `POST /api/v1/tools`.
 /// Wire-compatible with `metrodeck_protocol::ToolDefinition`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolManifest {
     /// Canonical tool name, e.g. `"invoice.create_draft"`, `"invoice.send"`, `"stt.transcribe"`.
     pub name: String,
-    /// Owning provider/package ID, e.g. `"auto-entity-tools-invoice"`.
+    /// Owning provider/package ID, e.g. `"metrodeck-tools-invoice"`.
     pub provider_id: String,
     #[serde(default)]
     pub category: String,
@@ -103,7 +103,7 @@ pub struct ToolManifest {
     /// Default policy effect for invoking this tool (`Deny` recommended for least-privilege).
     #[serde(default)]
     pub default_effect: PolicyEffect,
-    /// Whether this tool may be exposed to `lock-ai` sandboxes via the `auto-entity` SPI bridge.
+    /// Whether this tool may be exposed to `lock-ai` sandboxes via the `metrodeck` SPI bridge.
     #[serde(default)]
     pub expose_to_lockai: bool,
     /// Required permissions declared by this tool.
@@ -124,7 +124,7 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
-/// Payload sent by `auto-entity` to `POST <endpoint>/invoke` when invoking an HTTP tool.
+/// Payload sent by `metrodeck` to `POST <endpoint>/invoke` when invoking an HTTP tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvokeRequest {
     pub tool: String,
@@ -175,7 +175,7 @@ mod tests {
     fn tool_manifest_matches_ae_protocol_wire_format() {
         let manifest = ToolManifest {
             name: "invoice.create_draft".into(),
-            provider_id: "auto-entity-tools-invoice".into(),
+            provider_id: "metrodeck-tools-invoice".into(),
             category: "finance".into(),
             description: "Create a draft invoice for phone review".into(),
             args_hint: "{ client, amount, currency, memo }".into(),

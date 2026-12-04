@@ -1,12 +1,12 @@
 //! Bidirectional WSL ↔ Windows cross-boundary session & path interop engine.
 //!
-//! Enables two unique workflows seamlessly with strict Auto-Entity credential isolation:
+//! Enables two unique workflows seamlessly with strict MetroDeck credential isolation:
 //! 1. **WSL daemon → Windows session** (`execution_target = "windows"`):
 //!    - Translates workspace & isolated credential paths via `wslpath` / `/mnt/<drive>` mapping.
-//!    - Forwards isolated config directories (`/p`) and API keys / Auto-Entity metadata (`/w`)
+//!    - Forwards isolated config directories (`/p`) and API keys / MetroDeck metadata (`/w`)
 //!      into native Windows `.exe` processes via `WSLENV`.
 //!    - Auto-discovers installed Windows CLIs (`claude.exe`, `agy.exe`, `codex.exe`, `pwsh.exe`,
-//!      `powershell.exe`) and bridges Auto-Entity's MCP server back into WSL via `wsl.exe`.
+//!      `powershell.exe`) and bridges MetroDeck's MCP server back into WSL via `wsl.exe`.
 //! 2. **Windows daemon → WSL session** (`execution_target = "wsl"`):
 //!    - Discovers installed WSL distros (`wsl.exe -l -q`).
 //!    - Translates Windows paths (`C:\...`, `\\wsl.localhost\...`) into WSL POSIX paths (`/mnt/c/...`).
@@ -210,7 +210,7 @@ pub fn windows_to_wsl_path(path: &str) -> String {
     trimmed.replace('\\', "/")
 }
 
-/// Build the `WSLENV` string to forward isolated Auto-Entity env vars from **WSL → Windows**.
+/// Build the `WSLENV` string to forward isolated MetroDeck env vars from **WSL → Windows**.
 ///
 /// - Path vars (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, etc.) use `/p` so WSL
 ///   automatically translates POSIX paths into Windows `M:\...` or `\\wsl.localhost\...` paths.
@@ -236,7 +236,7 @@ pub fn build_wslenv_for_windows_child(env_map: &BTreeMap<String, String>) -> Str
     entries.join(":")
 }
 
-/// Build the `WSLENV` string to forward isolated Auto-Entity env vars from **Windows → WSL**.
+/// Build the `WSLENV` string to forward isolated MetroDeck env vars from **Windows → WSL**.
 ///
 /// - Path vars use `/p/u` (Win32 → WSL with automatic path translation).
 /// - Non-path vars use `/u` (Win32 → WSL verbatim).
@@ -289,7 +289,7 @@ pub fn build_windows_interop_env(
 }
 
 /// Wire Windows `git.exe` inside a WSL → Windows session to delegate HTTPS credentials back into
-/// WSL's isolated `git-credential-ae` helper (which queries Auto-Entity's JIT broker / Bitwarden
+/// WSL's isolated `git-credential-ae` helper (which queries MetroDeck's JIT broker / Bitwarden
 /// with zero plaintext on disk!) via `GIT_CONFIG_COUNT` forwarded through `WSLENV`.
 pub fn attach_windows_git_credential_bridge(
     win_env: &mut BTreeMap<String, String>,
@@ -540,7 +540,7 @@ pub fn write_windows_mcp_config_from_wsl(
 
     let doc = json!({
         "mcpServers": {
-            "auto-entity": {
+            "metrodeck": {
                 "command": "wsl.exe",
                 "args": ["-d", distro, "--", daemon_exe_posix, "--mcp"],
                 "env": env_obj,
@@ -637,13 +637,13 @@ mod tests {
     #[test]
     fn converts_paths_bidirectionally_between_wsl_and_windows() {
         assert_eq!(
-            linux_to_windows_path("/mnt/m/Development/home/auto-entity/main"),
-            r"M:\Development\home\auto-entity\main"
+            linux_to_windows_path("/mnt/m/Development/home/metrodeck/main"),
+            r"M:\Development\home\metrodeck\main"
         );
         assert_eq!(linux_to_windows_path("/mnt/c"), r"C:\");
         assert_eq!(
-            windows_to_wsl_path(r"M:\Development\home\auto-entity\main"),
-            "/mnt/m/Development/home/auto-entity/main"
+            windows_to_wsl_path(r"M:\Development\home\metrodeck\main"),
+            "/mnt/m/Development/home/metrodeck/main"
         );
         assert_eq!(
             windows_to_wsl_path("C:/Users/alice/.local/bin/claude.exe"),

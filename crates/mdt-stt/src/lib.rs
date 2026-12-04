@@ -1,4 +1,4 @@
-//! `aet-stt`: Speech-to-Text tool provider for `auto-entity`.
+//! `mdt-stt`: Speech-to-Text tool provider for `metrodeck`.
 //!
 //! Exposes `stt.transcribe` over `POST /invoke` with pluggable backends:
 //! - `mock` (dev/test fallback)

@@ -133,7 +133,7 @@ fn default_true_bool() -> bool {
     true
 }
 
-/// Portable, secret-free specification of an installed Auto-Entity Extension package.
+/// Portable, secret-free specification of an installed MetroDeck Extension package.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionPackage {
     pub id: String,
@@ -226,7 +226,7 @@ pub struct InstallExtensionRequest {
     /// Set to install a built-in catalog item in 1 click (e.g. `"core.github"`, `"core.invoicing"`).
     #[serde(default)]
     pub catalog_id: Option<String>,
-    /// Set to fetch an `auto-entity-extension.json` manifest from an HTTP/GitHub raw URL.
+    /// Set to fetch an `metrodeck-extension.json` manifest from an HTTP/GitHub raw URL.
     #[serde(default)]
     pub manifest_url: Option<String>,
     /// Custom or overridden extension fields (used by Guided Builder or manifest import).

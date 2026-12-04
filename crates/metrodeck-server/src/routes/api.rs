@@ -1,4 +1,4 @@
-//! Primary REST API handlers for `auto-entity-dashboards`, Android app, CLI, and `-tools`.
+//! Primary REST API handlers for `metrodeck`, Android app, CLI, and `-tools`.
 
 use metrodeck_protocol::{
     AgentGoalStatus, ClawtreeSendRequest, CreateProjectRequest, CreateRemoteRepoRequest,
@@ -31,7 +31,7 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
     let auth_mode = state.config.auth_mode;
     Ok(Json(json!({
         "ok": true,
-        "service": "auto-entity",
+        "service": "metrodeck",
         "instance_id": crate::peer_federation::daemon_instance_id(),
         "auth_mode": auth_mode,
         "auth_required": auth_mode != metrodeck_protocol::InfraAuthMode::Disabled,
@@ -1255,9 +1255,42 @@ pub async fn get_agent_background(
         )
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        // If remote peer confirms zero active background tasks, self-heal stale local mirror
+        // stuck in `WaitingOnSubagents` so UI never shows phantom "waiting".
+        let remote_active = res
+            .get("active_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if remote_active == 0 {
+            if let Ok(mut spec) = state.store.get_agent_session(&id) {
+                if spec.status == EntityStatus::WaitingOnSubagents {
+                    spec.status = EntityStatus::Idle;
+                    spec.updated_at = chrono::Utc::now();
+                    let _ = state.store.upsert_agent_session(spec.clone());
+                    let _ = state.store.update_entity_status(&id, EntityStatus::Idle);
+                    let _ = state.store.append_event(
+                        "agent.status_changed",
+                        Some(id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "status": EntityStatus::Idle,
+                            "reconciled_from_peer_bg": true,
+                            "background_activity": serde_json::Value::Null,
+                        }),
+                    );
+                }
+            }
+        }
         return Ok(Json(res));
     }
     let activity = crate::tmux::collect_agent_background_activity(&state, &id).await;
+    if activity.active_count == 0 {
+        if let Ok(spec) = state.store.get_agent_session(&id) {
+            if spec.status == EntityStatus::WaitingOnSubagents {
+                let _ = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
+            }
+        }
+    }
     Ok(Json(serde_json::to_value(activity).unwrap_or(Value::Null)))
 }
 

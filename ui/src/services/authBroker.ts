@@ -1,5 +1,5 @@
-export const DEFAULT_AUTH_BROKER_URL = 'https://auto-entity-auth.alwaysoverscope.com';
-export const MOBILE_OAUTH_CALLBACK_URI = 'autoentity://auth/callback';
+export const DEFAULT_AUTH_BROKER_URL = 'https://metrodeck-auth.alwaysoverscope.com';
+export const MOBILE_OAUTH_CALLBACK_URI = 'metrodeck://auth/callback';
 
 export type BrokerProvider = 'google' | 'github' | 'gitlab';
 

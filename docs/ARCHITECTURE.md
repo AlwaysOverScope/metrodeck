@@ -1,6 +1,6 @@
-# `auto-entity` Core Architecture Blueprint
+# `metrodeck` Core Architecture Blueprint
 
-`auto-entity` is a Rust control plane that unifies **homelab infrastructure monitoring**, **project/todo management**, **least-privilege AI agent orchestration**, **custom host-side tooling**, and **offline-first mobile command & review**.
+`metrodeck` is a Rust control plane that unifies **homelab infrastructure monitoring**, **project/todo management**, **least-privilege AI agent orchestration**, **custom host-side tooling**, and **offline-first mobile command & review**.
 
 Rather than locking you into "smart home lights and people," every managed resource—a Proxmox node, an APC UPS, a `lock-ai` microVM, an `agy` or `claude` coding agent shell, a consulting project ("Contract A"), a game side-project, a task, or a custom invoicing tool—is modeled as a first-class **Entity** with explicit, fail-closed permissions.
 
@@ -8,7 +8,7 @@ Rather than locking you into "smart home lights and people," every managed resou
 
 ```mermaid
 flowchart TB
-    subgraph Clients["Clients (auto-entity-dashboards: Tauri v2 + Vue 3)"]
+    subgraph Clients["Clients (metrodeck: Tauri v2 + Vue 3)"]
         Android["Android App<br/>(Offline Outbox + Push Review)"]
         Desktop["Desktop Tauri App<br/>(Mission Control + Setup Wizard)"]
         Web["Internal Web UI<br/>(Homelab LAN / Tailscale)"]
@@ -16,7 +16,7 @@ flowchart TB
         CLI["ae CLI<br/>(Local SQLite Outbox)"]
     end
 
-    subgraph Core["auto-entity Core (Rust / ae-daemon :8420)"]
+    subgraph Core["metrodeck Core (Rust / ae-daemon :8420)"]
         Sync["Durable Sync & Resumable SSE<br/>(POST /api/v1/sync + Last-Event-ID)"]
         Store["SQLite WAL Store<br/>(Monotonic Event Log + Idempotency Ledger)"]
         Prover["Least-Privilege Policy Prover<br/>(Default Deny + Scoped TTL Grants)"]
@@ -26,7 +26,7 @@ flowchart TB
         Infra["Infra & UPS Telemetry Engine<br/>(Compute + NUT/UPS Alerting)"]
     end
 
-    subgraph ToolsRepo["auto-entity-tools (Trusted Host Side)"]
+    subgraph ToolsRepo["metrodeck-tools (Trusted Host Side)"]
         STT["STT Wrapper<br/>(Whisper / Local Speech-to-Text)"]
         Invoice["Custom Invoice Tool<br/>(create_draft + host-side send)"]
         Custom["User-Defined Tools<br/>(HTTP / Unix / Exec)"]
@@ -61,13 +61,13 @@ flowchart TB
 
 1. **Least-Permissible by Default (`ae-policy`)**:
    - Every capability evaluates to `Deny` unless an explicit, non-expired `PermissionRule` matches (`subject` + `capability` glob), and explicit `Deny` always overrides `Allow`.
-   - External tools from `auto-entity-tools` declare their required `lock-ai` capabilities, domains, and secrets (`DeclaredToolPermissions`), but cannot self-grant them—registering an opt-in tool surfaces an operator approval card first.
+   - External tools from `metrodeck-tools` declare their required `lock-ai` capabilities, domains, and secrets (`DeclaredToolPermissions`), but cannot self-grant them—registering an opt-in tool surfaces an operator approval card first.
 2. **Flexible Hosting Layer (`ae-host`)**:
    - Decouples orchestration from where `lock-ai` runs. Swap freely between a single bare-metal Linux homelab (`LocalProvider`, zero Docker required), container-managed `DockerProvider`, `ProxmoxProvider` (KVM VM template cloning + lifecycle via PVE REST API), or `SshProvider` over WireGuard/Tailscale.
    - Supports **one shared VM hosting multiple agent shells** (shared `sandbox_id` pod) OR **dedicated VMs/sandboxes per project** for strict blast-radius separation.
 3. **2-Phase Human Review Workflows (`ae-tools-bridge`)**:
    - High-impact actions (like invoicing a client) split cleanly into an agent-callable draft phase (`invoice.create_draft`) and a trusted host-only finalization phase (`invoice.send`, `expose_to_lockai: false`).
-   - When the agent produces a draft, `auto-entity` persists an `ApprovalItem`, appends an event, and dispatches a push notification to your Android phone. Reviewing and tapping **Approve & Send** executes `invoice.send` on the trusted host with host credentials that never touch the sandbox.
+   - When the agent produces a draft, `metrodeck` persists an `ApprovalItem`, appends an event, and dispatches a push notification to your Android phone. Reviewing and tapping **Approve & Send** executes `invoice.send` on the trusted host with host credentials that never touch the sandbox.
 4. **Durable Subway-Proof Sync (`ae-store` + `/api/v1/sync`)**:
    - Monotonic SQLite WAL event log (`seq: i64`) + transactional idempotency ledger (`command_id`) guarantee zero dropped updates and zero duplicate side effects even when signal dies mid-request in a subway tunnel.
 5. **Dual Monitoring (Infra + Entities)**:

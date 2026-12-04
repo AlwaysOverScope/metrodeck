@@ -101,7 +101,7 @@ interface PersistedSettings {
   uiZoom: number;
 }
 
-const STORAGE_KEY = 'auto_entity_settings_v1';
+const STORAGE_KEY = 'metrodeck_settings_v1';
 const UI_ZOOM_MIN = 0.5;
 const UI_ZOOM_MAX = 2.0;
 const UI_ZOOM_STEP = 0.1;

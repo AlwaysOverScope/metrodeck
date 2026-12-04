@@ -40,7 +40,7 @@ impl LockAiClient {
             .unwrap_or(false)
     }
 
-    /// Hot-register `auto-entity` as a host-side plugin inside `lock-ai` (`POST /api/plugins`).
+    /// Hot-register `metrodeck` as a host-side plugin inside `lock-ai` (`POST /api/plugins`).
     pub async fn register_plugin(
         &self,
         endpoint: &str,
@@ -65,7 +65,7 @@ impl LockAiClient {
     /// Create (or ensure) a `lock-ai` sandbox pod with a specific isolation driver (`bwrap`, `firecracker`, `qemu`).
     ///
     /// Optionally attaches isolated read-only credential mounts and environment variables
-    /// from an authenticated `auto-entity` AI Provider Integration (never host OS user creds).
+    /// from an authenticated `metrodeck` AI Provider Integration (never host OS user creds).
     pub async fn create_sandbox(
         &self,
         endpoint: &str,

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Speech-to-Text (STT) tool provider for auto-entity supporting mock, whisper-cli, and OpenAI-compatible backends"
+description = "Speech-to-Text (STT) tool provider for metrodeck supporting mock, whisper-cli, and OpenAI-compatible backends"
 
 [dependencies]
 mdt-sdk.workspace = true

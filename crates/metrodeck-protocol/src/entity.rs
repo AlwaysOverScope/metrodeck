@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Broad classification of any managed Entity in `auto-entity`.
+/// Broad classification of any managed Entity in `metrodeck`.
 ///
 /// Designed to go far beyond "home devices" and "persons": every infrastructure node,
 /// sandbox, AI agent shell, project, task, custom tool, or physical sensor is a first-class
@@ -80,7 +80,7 @@ impl Default for EntityStatus {
     }
 }
 
-/// Core Entity record in the `auto-entity` graph.
+/// Core Entity record in the `metrodeck` graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub id: String,
@@ -146,7 +146,7 @@ impl AgentRuntime {
 ///
 /// Allows an operator running `ae-daemon` inside WSL to launch a session natively on the
 /// Windows host (`windows`), or running `ae-daemon` on Windows to launch a session inside
-/// WSL Linux (`wsl`), while preserving isolated Auto-Entity credentials & MCP tooling.
+/// WSL Linux (`wsl`), while preserving isolated MetroDeck credentials & MCP tooling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionExecutionTarget {
@@ -360,7 +360,7 @@ pub struct SpawnAgentRequest {
     #[serde(default)]
     pub project_id: Option<String>,
     /// Optional explicit AI Provider Integration ID to inject into this session.
-    /// If omitted, `auto-entity` automatically selects the default connected integration for `runtime`.
+    /// If omitted, `metrodeck` automatically selects the default connected integration for `runtime`.
     #[serde(default)]
     pub integration_id: Option<String>,
     #[serde(default)]

@@ -665,7 +665,7 @@ async function submitApiKey() {
         key: keyForm.bws_key_name.trim(),
         value: keyForm.secret.trim(),
         project_id: keyForm.bws_project_id || null,
-        note: `Auto-Entity ${group.title} credential`,
+        note: `MetroDeck ${group.title} credential`,
       });
       resolvedExtRef = created.secret.ref_by_key;
       void loadBwsSecretsPreview();
@@ -1066,7 +1066,7 @@ async function submitNewBwsSecret() {
       project_id: bwsAddForm.bws_project_id || null,
       note: bwsAddForm.note.trim() || null,
     });
-    // Optionally register a secret-free `bws://KEY` pointer in Auto-Entity's Project Secrets Vault
+    // Optionally register a secret-free `bws://KEY` pointer in MetroDeck's Project Secrets Vault
     if (bwsAddForm.bind_ae_project !== '__none__') {
       const ownerProj =
         bwsAddForm.bind_ae_project === '__global__' ? null : bwsAddForm.bind_ae_project;
@@ -1110,7 +1110,7 @@ const unlinkedBwsCount = computed(
 async function linkOneBwsSecret(sec: { key: string; ref_by_key: string }) {
   try {
     await app.linkBitwardenSecretToVault(sec, { owner_project_id: null });
-    app.addToast('success', `Linked ${sec.key} to Auto-Entity`, 'Available in Machines SSH, Projects & Agents');
+    app.addToast('success', `Linked ${sec.key} to MetroDeck`, 'Available in Machines SSH, Projects & Agents');
   } catch (err) {
     app.addToast('danger', 'Link failed', err instanceof Error ? err.message : String(err));
   }
@@ -1922,7 +1922,7 @@ async function runBitwardenRefTest() {
                       />
                     </div>
                     <div class="ae-field">
-                      <label class="ae-label">Link to Auto-Entity</label>
+                      <label class="ae-label">Link to MetroDeck</label>
                       <select v-model="bwsAddForm.bind_ae_project" class="ae-select">
                         <option value="__none__">Bitwarden only</option>
                         <option value="__global__">All Projects (Global)</option>
@@ -1976,7 +1976,7 @@ async function runBitwardenRefTest() {
                           v-if="unlinkedBwsCount > 0"
                           type="button"
                           class="bw-link-btn"
-                          title="Register all Bitwarden secrets as secret-free pointers in Auto-Entity"
+                          title="Register all Bitwarden secrets as secret-free pointers in MetroDeck"
                           @click="linkAllBwsSecrets"
                         >
                           Link all ({{ unlinkedBwsCount }})
@@ -2122,7 +2122,7 @@ async function runBitwardenRefTest() {
                   <div v-if="bwStatus && !bwStatus.bw_installed" class="bw-step-card">
                     <div class="bw-step-title">Step 1 of 2 · Install Bitwarden CLI</div>
                     <p class="muted" style="font-size: 12px; margin: 4px 0 10px">
-                      Auto-Entity installs <span class="mono">@bitwarden/cli</span> locally inside its isolated folder — no terminal needed.
+                      MetroDeck installs <span class="mono">@bitwarden/cli</span> locally inside its isolated folder — no terminal needed.
                     </p>
                     <button
                       type="button"

@@ -164,7 +164,7 @@ mod tests {
         let mut ct = payload.to_vec();
         key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
-            Aad::from(b"auto-entity-vault-v1"),
+            Aad::from(b"metrodeck-vault-v1"),
             &mut ct,
         )
         .unwrap();
