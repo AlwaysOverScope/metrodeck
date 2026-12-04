@@ -238,8 +238,12 @@ pub async fn api_agent_transcript(
         )
     })?;
 
-    // Self-heal stale `Working` status if live tmux is clearly sitting idle at its input prompt.
-    if spec.status == metrodeck_protocol::EntityStatus::Working {
+    // Self-heal stale `Working` or `NeedsInput` status against live tmux (including when a
+    // CLI permission prompt times out or disappears in terminal).
+    if matches!(
+        spec.status,
+        metrodeck_protocol::EntityStatus::Working | metrodeck_protocol::EntityStatus::NeedsInput
+    ) {
         spec.status = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
     }
 

@@ -1857,17 +1857,83 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
     })
 }
 
-/// Reconcile a session stuck in `EntityStatus::Working` against its live tmux pane & JSONL state.
-/// Returns the authoritative status (updating SQLite and emitting `agent.status_changed` if healed).
+/// Reconcile a session stuck in `EntityStatus::Working` or `EntityStatus::NeedsInput` against
+/// its live tmux pane & JSONL state. Returns the authoritative status (updating SQLite and
+/// emitting `agent.status_changed` / `agent.interactive_prompt_cleared` if healed).
 pub async fn reconcile_working_status_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
 ) -> EntityStatus {
-    if spec.status != EntityStatus::Working {
+    if !matches!(spec.status, EntityStatus::Working | EntityStatus::NeedsInput) {
         return spec.status;
     }
+
+    let age_secs = Utc::now().signed_duration_since(spec.updated_at).num_seconds();
+
+    // Handle `NeedsInput`: if no MCP ask_user/access_request is pending and the live tmux pane
+    // no longer shows an interactive permission prompt (e.g., it timed out or was resolved in
+    // terminal), self-heal back to `Working` (if busy) or `Idle` and clear stale UI prompts.
+    if spec.status == EntityStatus::NeedsInput {
+        if has_pending_agent_question_or_access(state, &spec.entity_id) {
+            return EntityStatus::NeedsInput;
+        }
+        let sess_name =
+            crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+        let pane_opt = crate::tmux::capture_pane_plain_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        .ok();
+        if let Some(ref pane) = pane_opt {
+            if crate::tmux::detect_interactive_prompt_in_pane(pane).is_some() {
+                return EntityStatus::NeedsInput;
+            }
+        }
+        let clearly_idle = pane_opt
+            .as_deref()
+            .map(pane_looks_idle_prompt)
+            .unwrap_or(false);
+        if age_secs < 2 && !clearly_idle {
+            return EntityStatus::NeedsInput;
+        }
+        let next_status = match pane_opt.as_deref() {
+            Some(p) if pane_looks_busy(p) && !pane_looks_idle_prompt(p) => EntityStatus::Working,
+            _ => EntityStatus::Idle,
+        };
+        let mut updated = spec.clone();
+        updated.status = next_status;
+        updated.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_entity_status(&spec.entity_id, next_status);
+        let _ = state.store.append_event(
+            "agent.interactive_prompt_cleared",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": spec.entity_id,
+                "status": next_status,
+                "reason": "prompt_absent_in_tmux",
+            }),
+        );
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "status": next_status,
+                "reconciled_from_tmux": true,
+                "reason": "interactive_prompt_cleared",
+            }),
+        );
+        return next_status;
+    }
+
     // Grace window right after a prompt is submitted so tmux has time to render busy chrome.
-    if Utc::now().signed_duration_since(spec.updated_at).num_seconds() < 4 {
+    if age_secs < 4 {
         return EntityStatus::Working;
     }
     if !list_queued_prompts(&spec.entity_id).is_empty() {
