@@ -891,7 +891,14 @@ interface CachedTranscript {
 
 const transcriptCache = reactive<Record<string, CachedTranscript>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
+const transcriptReloadingIds = ref<Set<string>>(new Set());
 const transcriptFetchedIds = ref<Set<string>>(new Set());
+const reloadShowTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const reloadHideTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const reloadShownAt = new Map<string, number>();
+const reloadPendingTokens = new Map<string, number>();
+const RELOAD_PILL_DELAY_MS = 140;
+const RELOAD_PILL_MIN_VISIBLE_MS = 380;
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>({});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
@@ -924,6 +931,78 @@ function setTranscriptLoading(agentId: string, isLoading: boolean) {
   if (isLoading) next.add(agentId);
   else next.delete(agentId);
   transcriptLoadingIds.value = next;
+}
+
+function setTranscriptReloadingImmediate(agentId: string, isReloading: boolean) {
+  const has = transcriptReloadingIds.value.has(agentId);
+  if (has === isReloading) return;
+  const next = new Set(transcriptReloadingIds.value);
+  if (isReloading) {
+    next.add(agentId);
+    reloadShownAt.set(agentId, Date.now());
+  } else {
+    next.delete(agentId);
+    reloadShownAt.delete(agentId);
+  }
+  transcriptReloadingIds.value = next;
+}
+
+function beginTranscriptReloadIndicator(agentId: string, token: number) {
+  reloadPendingTokens.set(agentId, token);
+  const existingHide = reloadHideTimers.get(agentId);
+  if (existingHide) {
+    clearTimeout(existingHide);
+    reloadHideTimers.delete(agentId);
+  }
+  if (transcriptReloadingIds.value.has(agentId)) return;
+  const existingShow = reloadShowTimers.get(agentId);
+  if (existingShow) {
+    clearTimeout(existingShow);
+  }
+  const timer = setTimeout(() => {
+    reloadShowTimers.delete(agentId);
+    if (reloadPendingTokens.has(agentId)) {
+      setTranscriptReloadingImmediate(agentId, true);
+    }
+  }, RELOAD_PILL_DELAY_MS);
+  reloadShowTimers.set(agentId, timer);
+}
+
+function finishTranscriptReloadIndicator(agentId: string) {
+  reloadPendingTokens.delete(agentId);
+  const existingShow = reloadShowTimers.get(agentId);
+  if (existingShow) {
+    clearTimeout(existingShow);
+    reloadShowTimers.delete(agentId);
+  }
+  if (!transcriptReloadingIds.value.has(agentId)) return;
+  const shownAt = reloadShownAt.get(agentId) ?? 0;
+  const remaining = Math.max(0, RELOAD_PILL_MIN_VISIBLE_MS - (Date.now() - shownAt));
+  const existingHide = reloadHideTimers.get(agentId);
+  if (existingHide) {
+    clearTimeout(existingHide);
+    reloadHideTimers.delete(agentId);
+  }
+  if (remaining === 0) {
+    setTranscriptReloadingImmediate(agentId, false);
+    return;
+  }
+  const timer = setTimeout(() => {
+    reloadHideTimers.delete(agentId);
+    if (!reloadPendingTokens.has(agentId)) {
+      setTranscriptReloadingImmediate(agentId, false);
+    }
+  }, remaining);
+  reloadHideTimers.set(agentId, timer);
+}
+
+function clearAllTranscriptReloadTimers() {
+  for (const timer of reloadShowTimers.values()) clearTimeout(timer);
+  reloadShowTimers.clear();
+  for (const timer of reloadHideTimers.values()) clearTimeout(timer);
+  reloadHideTimers.clear();
+  reloadPendingTokens.clear();
+  reloadShownAt.clear();
 }
 
 function markTranscriptFetched(agentId: string) {
@@ -1099,15 +1178,22 @@ function toggleActivityGroup(id: string) {
 async function fetchLiveTranscript(
   agentId: string | undefined,
   forceScroll = false,
-  prefetchOnly = false
+  prefetchOnly = false,
+  showReloadStatus = false
 ) {
   if (!agentId) return;
   if (isClientOffline()) {
-    if (!prefetchOnly) markTranscriptFetched(agentId);
+    if (!prefetchOnly) {
+      markTranscriptFetched(agentId);
+      finishTranscriptReloadIndicator(agentId);
+    }
     return;
   }
   if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) {
-    if (!prefetchOnly) markTranscriptFetched(agentId);
+    if (!prefetchOnly) {
+      markTranscriptFetched(agentId);
+      finishTranscriptReloadIndicator(agentId);
+    }
     return;
   }
   let fetchToken = 0;
@@ -1119,6 +1205,9 @@ async function fetchLiveTranscript(
     activeFetchTokenByAgent.set(agentId, fetchToken);
     if (!transcriptCache[agentId]) {
       setTranscriptLoading(agentId, true);
+    }
+    if (showReloadStatus) {
+      beginTranscriptReloadIndicator(agentId, fetchToken);
     }
     activeTranscriptAbort?.abort();
     activeTranscriptAbort = new AbortController();
@@ -1244,6 +1333,7 @@ async function fetchLiveTranscript(
       inFlightPrefetches.delete(agentId);
     } else if (activeFetchTokenByAgent.get(agentId) === fetchToken) {
       setTranscriptLoading(agentId, false);
+      finishTranscriptReloadIndicator(agentId);
       if (activeSession.value?.entityId === agentId && isFinalizingResponse.value) {
         isFinalizingResponse.value = false;
         if (finalizingResetTimer) {
@@ -1539,7 +1629,7 @@ watch(
       if (cached) {
         scrollChatToBottom(true);
       }
-      void fetchLiveTranscript(entityId, true);
+      void fetchLiveTranscript(entityId, true, false, true);
     }
   },
   { immediate: true }
@@ -1561,6 +1651,14 @@ const isSessionTranscriptLoading = computed(() => {
   return false;
 });
 
+const isSessionHistoryReloading = computed(() => {
+  const s = activeSession.value;
+  if (!s?.entityId) return false;
+  if (isSessionTranscriptLoading.value) return false;
+  if (isClientOffline()) return false;
+  return transcriptReloadingIds.value.has(s.entityId);
+});
+
 const isWorkspaceHydrating = computed(
   () =>
     !isClientOffline() &&
@@ -1579,7 +1677,7 @@ watch(
       (nextSync === 'live_sse' || nextSync === 'syncing') &&
       (prevSync === 'offline' || prevSync === 'reconnecting' || prevSync === 'ambiguous_retry')
     ) {
-      void fetchLiveTranscript(entityId, !transcriptCache[entityId]);
+      void fetchLiveTranscript(entityId, !transcriptCache[entityId], false, true);
     }
   }
 );
@@ -2298,7 +2396,7 @@ function handleWorkResumeSync() {
   void app.refreshAll(true);
   const entityId = activeSession.value?.entityId;
   if (entityId) {
-    void fetchLiveTranscript(entityId, false);
+    void fetchLiveTranscript(entityId, false, false, true);
     if (showBgPanel.value) {
       void fetchBackgroundActivity(entityId);
     }
@@ -2365,6 +2463,7 @@ onUnmounted(() => {
   window.removeEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
+  clearAllTranscriptReloadTimers();
   clearSwipeTimers();
   if (finalizingResetTimer) {
     clearTimeout(finalizingResetTimer);
@@ -2527,7 +2626,7 @@ async function handleReconnectNow() {
       await app.refreshAll(true);
     }
     if (activeSession.value?.entityId && !isClientOffline()) {
-      void fetchLiveTranscript(activeSession.value.entityId, false);
+      void fetchLiveTranscript(activeSession.value.entityId, false, false, true);
     }
   } finally {
     reconnectingNow.value = false;
@@ -5573,6 +5672,20 @@ async function quickApproveSessionReview(approvalId: string) {
           class="chat-pane stage-layer"
           :class="{ 'stage-layer--active': workMode !== 'tmux' || !activeSession.entityId }"
         >
+        <Transition name="chat-history-sync">
+          <div
+            v-if="isSessionHistoryReloading"
+            class="chat-history-sync-wrap"
+            role="status"
+            aria-live="polite"
+            aria-busy="true"
+          >
+            <div class="chat-history-sync-pill">
+              <span class="stream-loading__spinner" aria-hidden="true" />
+              <span>Reloading chat history…</span>
+            </div>
+          </div>
+        </Transition>
         <div
           ref="streamEl"
           class="stage-stream"
@@ -5591,7 +5704,7 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               <div class="stream-loading__head">
                 <span class="stream-loading__spinner" aria-hidden="true" />
-                <span class="stream-loading__text">Loading {{ activeSession.label }}…</span>
+                <span class="stream-loading__text">Loading chat history…</span>
               </div>
               <div class="stream-skeleton" aria-hidden="true">
                 <div class="skel-turn skel-turn--user">
@@ -8282,6 +8395,45 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.chat-history-sync-wrap {
+  position: absolute;
+  top: 10px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 14;
+  padding: 0 12px;
+}
+
+.chat-history-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-card);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--ae-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.chat-history-sync-enter-active,
+.chat-history-sync-leave-active {
+  transition: opacity 160ms var(--ae-ease-standard), transform 160ms var(--ae-ease-out-expo);
+}
+
+.chat-history-sync-enter-from,
+.chat-history-sync-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
 }
 
 .stage-stream {
