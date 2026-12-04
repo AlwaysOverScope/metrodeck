@@ -8839,14 +8839,14 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .stream-feed {
-  max-width: min(820px, 100%);
+  max-width: min(920px, 100%);
   width: 100%;
   min-width: 0;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding-bottom: 16px;
+  gap: 18px;
+  padding-bottom: 18px;
   box-sizing: border-box;
 }
 
@@ -8907,8 +8907,8 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--agent {
   align-items: stretch;
-  gap: 8px;
-  padding: 14px 16px;
+  gap: 10px;
+  padding: 16px 20px;
   border-radius: 12px;
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
@@ -9198,7 +9198,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-queue-tray {
-  max-width: 820px;
+  max-width: 920px;
   width: 100%;
   margin: 0 auto;
   border-radius: 12px;
@@ -9345,7 +9345,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-composer-box {
-  max-width: 820px;
+  max-width: 920px;
   width: 100%;
   margin: 0 auto;
   border-radius: 14px;
