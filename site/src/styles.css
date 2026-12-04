@@ -1988,3 +1988,232 @@ code {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Legal Pages (/privacy, /terms) — Obsidian Glass / Porcelain Crisp
+   ========================================================================== */
+
+.legal-page {
+  padding: 112px 0 80px;
+}
+
+.legal-container {
+  max-width: 860px;
+}
+
+.legal-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 32px;
+}
+
+.legal-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ae-text-secondary);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.legal-back:hover {
+  color: var(--ae-text-primary);
+}
+
+.legal-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.legal-tab {
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ae-text-secondary);
+  text-decoration: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.legal-tab:hover {
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-hover);
+}
+
+.legal-tab--active {
+  color: var(--ae-text-primary);
+  background: var(--ae-accent-primary-soft);
+  box-shadow: inset 0 0 0 1px var(--ae-accent-border);
+}
+
+.legal-header {
+  padding-bottom: 32px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  margin-bottom: 36px;
+}
+
+.legal-kicker {
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  color: var(--ae-accent-primary);
+  margin-bottom: 10px;
+}
+
+.legal-title {
+  font-size: clamp(2rem, 4vw, 2.75rem);
+  line-height: 1.12;
+  margin: 0 0 14px;
+  color: var(--ae-text-primary);
+}
+
+.legal-subtitle {
+  font-size: 15.5px;
+  line-height: 1.65;
+  color: var(--ae-text-secondary);
+  margin: 0 0 28px;
+  max-width: 72ch;
+}
+
+.legal-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.legal-summary-card {
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  box-shadow: var(--ae-shadow-card);
+}
+
+.legal-summary-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--ae-text-muted);
+  margin-bottom: 6px;
+}
+
+.legal-summary-value {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--ae-text-primary);
+  margin-bottom: 6px;
+}
+
+.legal-summary-detail {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ae-text-secondary);
+  margin: 0;
+}
+
+.legal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+
+.legal-section {
+  scroll-margin-top: 96px;
+}
+
+.legal-h2 {
+  font-size: 18.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--ae-text-primary);
+  margin: 0 0 12px;
+}
+
+.legal-p {
+  font-size: 14.5px;
+  line-height: 1.72;
+  color: var(--ae-text-secondary);
+  margin: 0 0 12px;
+}
+
+.legal-p:last-child {
+  margin-bottom: 0;
+}
+
+.legal-list {
+  margin: 8px 0 14px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.legal-list li {
+  font-size: 14.5px;
+  line-height: 1.68;
+  color: var(--ae-text-secondary);
+}
+
+.legal-callout {
+  padding: 16px 18px;
+  margin: 10px 0 16px;
+  border-radius: 12px;
+  background: var(--ae-accent-primary-soft);
+  border: 1px solid var(--ae-accent-border);
+}
+
+.legal-callout-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ae-accent-primary);
+  margin-bottom: 6px;
+}
+
+.legal-callout-text {
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--ae-text-primary);
+  margin: 0;
+}
+
+.legal-inline-link {
+  color: var(--ae-accent-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  word-break: break-word;
+}
+
+.legal-inline-link:hover {
+  color: var(--ae-accent-primary-hover);
+}
+
+.legal-bottom-nav {
+  margin-top: 48px;
+  padding-top: 28px;
+  border-top: 1px solid var(--ae-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .legal-page {
+    padding: 92px 0 56px;
+  }
+  .legal-summary-grid {
+    grid-template-columns: 1fr;
+  }
+}
