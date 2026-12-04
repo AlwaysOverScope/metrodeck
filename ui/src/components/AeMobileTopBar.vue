@@ -110,11 +110,26 @@ function dotClass(status: ClawtreeStatus): string {
 // Top-right Project Button: Swipe left/right -> switchToLastProject(), Tap -> Modal
 // ---------------------------------------------------------------------------
 const projectModalOpen = ref(false);
-const projectSwipeX = ref(0);
-const projectSwipeAnimating = ref(false);
+const projectBtnEl = ref<HTMLButtonElement | null>(null);
 let swipeStartX = 0;
 let swipeStartY = 0;
 let suppressNextBtnClick = false;
+let projectSwipeRafId: number | null = null;
+let pendingProjectSwipeX = 0;
+
+function setProjectBtnTransform(x: number, animate: boolean) {
+  const el = projectBtnEl.value;
+  if (!el) return;
+  if (!animate && x === 0) {
+    el.style.transition = '';
+    el.style.transform = '';
+    el.style.willChange = '';
+    return;
+  }
+  el.style.willChange = 'transform';
+  el.style.transition = animate ? 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+  el.style.transform = `translate3d(${x}px, 0, 0)`;
+}
 
 function onProjectBtnTouchStart(ev: TouchEvent) {
   const t = ev.touches[0];
@@ -122,8 +137,11 @@ function onProjectBtnTouchStart(ev: TouchEvent) {
   swipeStartX = t.clientX;
   swipeStartY = t.clientY;
   suppressNextBtnClick = false;
-  projectSwipeAnimating.value = false;
-  projectSwipeX.value = 0;
+  if (projectSwipeRafId !== null) {
+    cancelAnimationFrame(projectSwipeRafId);
+    projectSwipeRafId = null;
+  }
+  setProjectBtnTransform(0, false);
 }
 
 function onProjectBtnTouchMove(ev: TouchEvent) {
@@ -132,19 +150,31 @@ function onProjectBtnTouchMove(ev: TouchEvent) {
   const dx = t.clientX - swipeStartX;
   const dy = t.clientY - swipeStartY;
   if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
-    projectSwipeX.value = Math.max(-22, Math.min(22, dx * 0.45));
+    pendingProjectSwipeX = Math.max(-22, Math.min(22, dx * 0.45));
+    if (projectSwipeRafId === null) {
+      projectSwipeRafId = requestAnimationFrame(() => {
+        projectSwipeRafId = null;
+        setProjectBtnTransform(pendingProjectSwipeX, false);
+      });
+    }
   }
 }
 
 function onProjectBtnTouchCancel() {
-  projectSwipeAnimating.value = true;
-  projectSwipeX.value = 0;
+  if (projectSwipeRafId !== null) {
+    cancelAnimationFrame(projectSwipeRafId);
+    projectSwipeRafId = null;
+  }
+  setProjectBtnTransform(0, true);
 }
 
 function onProjectBtnTouchEnd(ev: TouchEvent) {
   const t = ev.changedTouches[0];
-  projectSwipeAnimating.value = true;
-  projectSwipeX.value = 0;
+  if (projectSwipeRafId !== null) {
+    cancelAnimationFrame(projectSwipeRafId);
+    projectSwipeRafId = null;
+  }
+  setProjectBtnTransform(0, true);
   if (!t) return;
   const dx = t.clientX - swipeStartX;
   const dy = t.clientY - swipeStartY;
@@ -424,18 +454,9 @@ onBeforeUnmount(() => {
 
       <!-- Top-Right Project Selector Button (Swipe to switch to last project, Tap for modal) -->
       <button
+        ref="projectBtnEl"
         type="button"
         class="mobile-project-btn"
-        :style="
-          projectSwipeX !== 0 || projectSwipeAnimating
-            ? {
-                transform: `translate3d(${projectSwipeX}px, 0, 0)`,
-                transition: projectSwipeAnimating
-                  ? 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)'
-                  : 'none',
-              }
-            : undefined
-        "
         :title="activeProject ? `${activeProject.name} — tap to switch, swipe to return to last project` : 'Select Project'"
         aria-haspopup="dialog"
         :aria-expanded="projectModalOpen"

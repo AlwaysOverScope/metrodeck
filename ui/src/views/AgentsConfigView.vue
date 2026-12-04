@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
 import {
   formatKind,
   type AgentRuntime,
@@ -12,6 +13,7 @@ import {
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 
 const app = useAppStore();
+const settings = useSettingsStore();
 const router = useRouter();
 
 const inspectingAgentId = ref<string | null>(null);
@@ -174,6 +176,10 @@ function openInWork(agent: AgentSessionSpec) {
   if (agent.project_id) {
     app.setActiveProject(agent.project_id);
   }
+  settings.setSelectedSessionForProject(
+    agent.project_id ?? app.activeProject?.id ?? null,
+    `agent:${agent.entity_id}`
+  );
   inspectingAgentId.value = null;
   void router.push('/');
 }

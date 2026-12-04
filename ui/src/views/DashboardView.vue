@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
 import {
   formatKind,
   type AgentRuntime,
@@ -24,6 +25,7 @@ import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeDrawer from '@/components/AeDrawer.vue';
 
 const app = useAppStore();
+const settings = useSettingsStore();
 const router = useRouter();
 
 // ============================================================================
@@ -757,7 +759,13 @@ function onQuickPromptKeydown(e: KeyboardEvent, agent: FleetAgent) {
 }
 
 function jumpToAgent(agent: FleetAgent, mode: 'chat' | 'tmux') {
+  const targetProjectId = agent.projectId ?? app.activeProject?.id ?? null;
   if (agent.projectId) app.setActiveProject(agent.projectId);
+  settings.setSelectedSessionForProject(
+    targetProjectId,
+    agent.entityId ? `agent:${agent.entityId}` : agent.key
+  );
+  settings.setLastWorkMode(mode);
   void router.push({
     path: '/',
     query: {
