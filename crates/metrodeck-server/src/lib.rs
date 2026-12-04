@@ -9,6 +9,7 @@ pub mod code_review;
 pub mod engine;
 pub mod extensions;
 pub mod git;
+pub mod infra_leases;
 pub mod infra_registry;
 pub mod integrations;
 pub mod interop;

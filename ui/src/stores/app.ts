@@ -681,16 +681,6 @@ export const useAppStore = defineStore('app', () => {
     const pid = activeProject.value?.id ?? null;
     const candidates = agents.value.filter((a) => !pid || a.project_id === pid);
     if (candidates.length === 0) return null;
-    const remembered = settings.getSelectedSessionForProject(pid);
-    if (remembered) {
-      const rememberedAgent = candidates.find(
-        (a) =>
-          `agent:${a.entity_id}` === remembered ||
-          a.entity_id === remembered ||
-          (a.clawtree_session && `clawtree:${a.clawtree_session}` === remembered)
-      );
-      if (rememberedAgent) return rememberedAgent.entity_id;
-    }
     const statusRank = (s: string) => {
       if (s === 'needs_input') return 0;
       if (s === 'working' || s === 'provisioning') return 1;
@@ -874,7 +864,7 @@ export const useAppStore = defineStore('app', () => {
           }
 
           if (synced && !initialSyncDone.value) {
-            bootStatus.value = 'Loading chat history…';
+            bootStatus.value = 'Loading session…';
             bootProgress.value = 88;
             await prefetchActiveSessionTranscript(2500);
           }
@@ -930,7 +920,7 @@ export const useAppStore = defineStore('app', () => {
           bootProgress.value = 78;
           const synced = await withTimeout(refreshAll(true), 4200, false);
           if (synced && !initialSyncDone.value) {
-            bootStatus.value = 'Loading chat history…';
+            bootStatus.value = 'Loading session…';
             bootProgress.value = 90;
             await prefetchActiveSessionTranscript(2500);
           }
@@ -3490,6 +3480,24 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  async function listInfraLeases(infraId: string) {
+    return api.listInfraLeases(infraId);
+  }
+
+  async function issueInfraLease(
+    infraId: string,
+    req: import('@/types/protocol').IssueInfraLeaseRequest
+  ) {
+    return api.issueInfraLease(infraId, req);
+  }
+
+  async function revokeInfraLeases(
+    infraId: string,
+    req?: import('@/types/protocol').RevokeInfraLeaseRequest
+  ) {
+    return api.revokeInfraLeases(infraId, req);
+  }
+
   async function unlockBitwarden(req: import('@/types/protocol').UnlockBitwardenRequest) {
     const res = await api.unlockBitwarden(req);
     bitwardenStatus.value = res;
@@ -4152,6 +4160,9 @@ export const useAppStore = defineStore('app', () => {
     verifyProjectSecret,
     exportE2eeVault,
     importE2eeVault,
+    listInfraLeases,
+    issueInfraLease,
+    revokeInfraLeases,
     bitwardenStatus,
     bitwardenSmSecrets,
     refreshBitwardenStatus,

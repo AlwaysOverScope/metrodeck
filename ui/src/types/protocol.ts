@@ -2220,6 +2220,85 @@ export interface ApplyUpdateRequest {
   auto_restart?: boolean;
 }
 
+// =============================================================================
+// Per-Infra Rotating Auth & Multi-Vault Secret Broker Leases
+// =============================================================================
+
+export type InfraLeaseStatus = 'active' | 'revoked' | 'compromised_reuse_detected';
+
+export interface InfraTokenFamilyInfo {
+  family_id: string;
+  infra_id: string;
+  label: string;
+  status: InfraLeaseStatus;
+  allowed_project_ids: string[];
+  allowed_secret_ids: string[];
+  allowed_scopes: string[];
+  access_ttl_secs: number;
+  refresh_ttl_secs: number;
+  rotation_count: number;
+  created_at: string;
+  last_rotated_at?: string | null;
+  last_used_at?: string | null;
+  access_expires_at?: string | null;
+  refresh_expires_at?: string | null;
+  revoked_at?: string | null;
+  revoked_reason?: string | null;
+}
+
+export interface IssueInfraLeaseRequest {
+  label?: string;
+  allowed_project_ids?: string[];
+  allowed_secret_ids?: string[];
+  allowed_scopes?: string[];
+  access_ttl_secs?: number;
+  refresh_ttl_secs?: number;
+}
+
+export interface IssueInfraLeaseResponse {
+  ok: boolean;
+  family: InfraTokenFamilyInfo;
+  access_token: string;
+  refresh_token: string;
+}
+
+export interface RevokeInfraLeaseRequest {
+  family_id?: string | null;
+  reason?: string | null;
+}
+
+export interface RevokeInfraLeaseResponse {
+  ok: boolean;
+  infra_id: string;
+  revoked_count: number;
+  families: InfraTokenFamilyInfo[];
+}
+
+export type InfraLeaseAuditAction =
+  | 'issued'
+  | 'rotated'
+  | 'reuse_detected'
+  | 'revoked'
+  | 'secret_resolved'
+  | 'denied';
+
+export interface InfraLeaseAuditEvent {
+  id: string;
+  infra_id: string;
+  family_id: string;
+  action: InfraLeaseAuditAction;
+  detail: string;
+  secret_id?: string | null;
+  created_at: string;
+}
+
+export interface ListInfraLeasesResponse {
+  ok: boolean;
+  infra_id: string;
+  families: InfraTokenFamilyInfo[];
+  audit: InfraLeaseAuditEvent[];
+}
+
 // Helpers for Rust externally-tagged Custom(String) enums
 export function formatKind(
   kind:

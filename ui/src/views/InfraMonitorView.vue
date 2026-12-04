@@ -19,6 +19,7 @@ import {
 } from '@/types/protocol';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
+import AeInfraLeasesPanel from '@/components/AeInfraLeasesPanel.vue';
 import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
@@ -3228,6 +3229,12 @@ onUnmounted(() => {
                 <span class="strict-switch__thumb" />
               </button>
             </div>
+
+            <!-- Per-Infra Rotating Auth & Multi-Vault Secret Broker Leases -->
+            <AeInfraLeasesPanel
+              :infra-id="inspectingInfra.id"
+              :infra-name="inspectingInfra.name"
+            />
 
             <!-- Collapsible Station Audit Log -->
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
