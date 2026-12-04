@@ -60,6 +60,20 @@ function handleMarkdownClick(ev: MouseEvent) {
     return;
   }
 
+  const fileChip = target?.closest?.('button.md-file-chip') as HTMLButtonElement | null;
+  if (fileChip) {
+    ev.preventDefault();
+    const filePath = fileChip.getAttribute('data-file-path')?.trim();
+    if (filePath && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(filePath).then(() => {
+        fileChip.classList.add('md-file-chip--copied');
+        window.setTimeout(() => fileChip.classList.remove('md-file-chip--copied'), 1200);
+      }).catch(() => {});
+    }
+    if (isAndroid) triggerHaptic('tick');
+    return;
+  }
+
   const anchor = target?.closest?.('a.md-link') as HTMLAnchorElement | null;
   if (!anchor) return;
   const href = anchor.getAttribute('href')?.trim();
@@ -97,6 +111,31 @@ function renderInline(line: string): string {
     return `\u0000CODE${idx}\u0000`;
   });
 
+  // Markdown file:// links [label](file:///path/to/file#L10-L20) -> clean compact file chip
+  out = out.replace(
+    /\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/g,
+    (_m, rawLabel: string, rawHref: string) => {
+      const pathPart = rawHref.replace(/^file:\/\//i, '');
+      const hashIdx = pathPart.indexOf('#');
+      const cleanPath = hashIdx >= 0 ? pathPart.slice(0, hashIdx) : pathPart;
+      const hash = hashIdx >= 0 ? pathPart.slice(hashIdx + 1) : '';
+      const lineMatch = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
+      const lineSuffix = lineMatch
+        ? lineMatch[2]
+          ? `:${lineMatch[1]}–${lineMatch[2]}`
+          : `:${lineMatch[1]}`
+        : '';
+      const alreadyHasLine = /:\d+/.test(rawLabel);
+      const displayLabel = applyEmphasis(rawLabel);
+      const lineHtml =
+        lineSuffix && !alreadyHasLine
+          ? `<span class="md-file-chip__lines">${lineSuffix}</span>`
+          : '';
+      const copyText = lineMatch ? `${cleanPath}:${lineMatch[1]}` : cleanPath;
+      return `<button type="button" class="md-file-chip" data-file-path="${copyText}" title="Click to copy path: ${pathPart}">${displayLabel}${lineHtml}</button>`;
+    }
+  );
+
   // Markdown links [label](https://...)
   out = out.replace(
     /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
@@ -104,12 +143,15 @@ function renderInline(line: string): string {
       `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer">${applyEmphasis(label)}</a>`
   );
 
-  // Protect existing <a ...>...</a> tags before autolinking bare URLs
+  // Protect existing <a ...>...</a> and <button class="md-file-chip"...>...</button> tags before autolinking/emphasis
   const protectedLinks: string[] = [];
-  out = out.replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, (tag) => {
-    const idx = protectedLinks.push(tag) - 1;
-    return `\u0000LINK${idx}\u0000`;
-  });
+  out = out.replace(
+    /<a\b[^>]*>[\s\S]*?<\/a>|<button\b[^>]*class="md-file-chip"[^>]*>[\s\S]*?<\/button>/g,
+    (tag) => {
+      const idx = protectedLinks.push(tag) - 1;
+      return `\u0000LINK${idx}\u0000`;
+    }
+  );
 
   // Autolink bare http(s):// URLs while trimming trailing punctuation & escaped angle/quote entities
   out = out.replace(/https?:\/\/[^\s<>"'`)\]]+/g, (rawMatch) => {
@@ -524,16 +566,22 @@ watch(renderedHtml, () => {
   min-width: 0;
   max-width: 100%;
   font-size: 15px;
-  line-height: 1.65;
+  line-height: 1.75;
   color: var(--ae-text-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .ae-md :deep(.md-p) {
-  margin: 0 0 10px;
+  margin: 0 0 13px;
   min-width: 0;
   max-width: 100%;
+}
+
+.ae-md :deep(.md-list + .md-p),
+.ae-md :deep(.md-code-wrap + .md-p),
+.ae-md :deep(.md-table-block + .md-p) {
+  margin-top: 16px;
 }
 
 .ae-md :deep(.md-p:last-child) {
@@ -541,24 +589,51 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-h) {
-  font-weight: 600;
-  margin: 12px 0 6px;
+  font-weight: 650;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
+  margin: 22px 0 10px;
   color: var(--ae-text-primary);
 }
 
-.ae-md :deep(.md-h1) { font-size: 17.5px; }
-.ae-md :deep(.md-h2) { font-size: 16px; }
-.ae-md :deep(.md-h3) { font-size: 15px; }
+.ae-md :deep(.md-h:first-child) {
+  margin-top: 0;
+}
+
+.ae-md :deep(.md-h1) {
+  font-size: 19px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.ae-md :deep(.md-h2) {
+  font-size: 17px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.ae-md :deep(.md-h3) {
+  font-size: 15.5px;
+}
 
 .ae-md :deep(.md-list) {
-  margin: 4px 0 10px;
+  margin: 8px 0 14px;
   padding-left: 22px;
   min-width: 0;
   max-width: 100%;
 }
 
+.ae-md :deep(.md-list > li) {
+  line-height: 1.75;
+  padding-left: 2px;
+}
+
+.ae-md :deep(.md-list > li::marker) {
+  color: var(--ae-text-muted);
+}
+
 .ae-md :deep(.md-list > li + li) {
-  margin-top: 4px;
+  margin-top: 10px;
 }
 
 .ae-md :deep(.md-list--ol) {
@@ -566,13 +641,17 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-list--nested) {
-  margin: 4px 0 2px;
-  padding-left: 18px;
+  margin: 8px 0 4px;
+  padding-left: 20px;
   list-style-type: disc;
 }
 
+.ae-md :deep(.md-list--nested > li + li) {
+  margin-top: 6px;
+}
+
 .ae-md :deep(.md-li-cont) {
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 .ae-md :deep(.md-list:last-child) {
@@ -581,14 +660,50 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 13.5px;
-  padding: 1.5px 6px;
+  font-size: 13px;
+  line-height: 1.35;
+  padding: 1px 6px;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--ae-bg-canvas) 82%, var(--ae-bg-sunken));
-  border: 1px solid var(--ae-border-default);
+  background: color-mix(in srgb, var(--ae-accent-primary) 10%, var(--ae-bg-canvas));
+  border: 1px solid color-mix(in srgb, var(--ae-accent-primary) 24%, var(--ae-border-subtle));
   color: var(--ae-text-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.ae-md :deep(.md-file-chip) {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  padding: 1px 7px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-cyan-border, var(--ae-accent-border));
+  background: var(--ae-cyan-bg, var(--ae-accent-primary-soft));
+  color: var(--ae-cyan-fg, var(--ae-accent-primary));
+  font-family: var(--ae-font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  vertical-align: baseline;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ae-md :deep(.md-file-chip:hover) {
+  border-color: var(--ae-cyan-fg, var(--ae-accent-primary));
+  background: color-mix(in srgb, var(--ae-cyan-fg, var(--ae-accent-primary)) 20%, transparent);
+}
+
+.ae-md :deep(.md-file-chip--copied) {
+  border-color: var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+  color: var(--ae-emerald-fg);
+}
+
+.ae-md :deep(.md-file-chip__lines) {
+  opacity: 0.78;
+  font-weight: 400;
 }
 
 .ae-md :deep(.md-code-wrap) {
