@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -599,6 +599,20 @@ function isRepoKind(kind: ProjectResourceKind): boolean {
   const k = formatKind(kind);
   return k === 'github_repo' || k === 'gitlab_repo' || k === 'git_repo';
 }
+
+function handleGitKeydown(ev: KeyboardEvent) {
+  if (ev.key !== 'Escape') return;
+  if (showHookGitModal.value) showHookGitModal.value = false;
+  else if (showResourceModal.value) showResourceModal.value = false;
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleGitKeydown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleGitKeydown);
+});
 </script>
 
 <template>
@@ -606,7 +620,7 @@ function isRepoKind(kind: ProjectResourceKind): boolean {
     <header class="ae-page-header">
       <div>
         <h1 class="ae-page-title">Git &amp; Resources</h1>
-        <p class="muted" style="margin: 3px 0 0; font-size: 12.5px">
+        <p class="ae-page-subtitle">
           Manage repositories, fetch/pull/push, and linked resources per project without cluttering your sessions list.
         </p>
       </div>
@@ -1387,5 +1401,34 @@ function isRepoKind(kind: ProjectResourceKind): boolean {
   border: 1px solid var(--ae-rose-border);
   color: var(--ae-rose-fg);
   font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .project-tabs {
+    display: none;
+  }
+
+  .git-card {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .git-account-select {
+    min-height: 38px;
+    height: auto;
+    padding: 6px 10px;
+    font-size: 14px;
+    max-width: 100%;
+  }
+
+  .repo-card-box {
+    padding: 10px;
+  }
+
+  .action-bar {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
 }
 </style>

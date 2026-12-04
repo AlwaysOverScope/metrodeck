@@ -47,7 +47,14 @@ const refreshing = ref(false);
 const hoveredSegmentKey = ref<string | null>(null);
 let usagePollTimer: ReturnType<typeof setInterval> | null = null;
 
+function handleUsageKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && configuringSub.value) {
+    configuringSub.value = null;
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', handleUsageKeydown);
   void app.loadUsage().catch(() => {});
   usagePollTimer = setInterval(() => {
     void app.loadUsage().catch(() => {});
@@ -55,6 +62,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleUsageKeydown);
   if (usagePollTimer) {
     clearInterval(usagePollTimer);
     usagePollTimer = null;

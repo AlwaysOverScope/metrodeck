@@ -825,8 +825,7 @@ function formatDate(iso: string) {
       <template v-if="isCodeReview">
         <button
           type="button"
-          class="ae-btn ae-btn--ghost ae-btn--sm"
-          style="margin-right: auto"
+          class="ae-btn ae-btn--ghost ae-btn--sm inspect-diff-btn"
           @click="openCodeReviewWorkbench"
         >
           Inspect Diff
@@ -1045,6 +1044,23 @@ function formatDate(iso: string) {
   gap: 8px;
   padding-top: 10px;
   border-top: 1px solid var(--ae-border-subtle);
+}
+
+.inspect-diff-btn {
+  margin-right: auto;
+}
+
+@media (max-width: 760px) {
+  .approval-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .inspect-diff-btn {
+    margin-right: 0;
+    grid-column: 1 / -1;
+  }
 }
 
 .decided-footer {

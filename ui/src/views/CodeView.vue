@@ -34,6 +34,8 @@ const pipelineSaving = ref(false);
 
 // --- Code Reviews state ---
 const selectedReviewId = ref<string | null>(null);
+const mobileReviewOpen = ref(false);
+const mobileFileOpen = ref(false);
 const selectedDiffFile = ref<string | null>(null);
 const liveFileDiff = ref<string | null>(null);
 const loadingFileDiff = ref(false);
@@ -215,6 +217,7 @@ function syncFromQuery() {
       showAllProjects.value = true;
     }
     selectedReviewId.value = qReview;
+    mobileReviewOpen.value = true;
     activeTab.value = 'reviews';
   }
   if (qTab === 'vscode' || qTab === 'files' || qTab === 'reviews') {
@@ -273,7 +276,34 @@ watch(
   }
 );
 
+function handleCodeKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && submitModalOpen.value) {
+    submitModalOpen.value = false;
+  }
+}
+
+function handleCodeAndroidBack(ev: Event) {
+  if (submitModalOpen.value) {
+    submitModalOpen.value = false;
+    ev.preventDefault();
+    return;
+  }
+  if (typeof window !== 'undefined' && window.innerWidth <= 900) {
+    if (activeTab.value === 'reviews' && mobileReviewOpen.value) {
+      mobileReviewOpen.value = false;
+      ev.preventDefault();
+      return;
+    }
+    if (activeTab.value === 'files' && mobileFileOpen.value) {
+      mobileFileOpen.value = false;
+      ev.preventDefault();
+    }
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', handleCodeKeydown);
+  window.addEventListener('ae-android-back-step', handleCodeAndroidBack);
   syncFromQuery();
   void refreshVsCodeStatus();
   if (activeTab.value === 'files') {
@@ -282,6 +312,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleCodeKeydown);
+  window.removeEventListener('ae-android-back-step', handleCodeAndroidBack);
   stopVsCodePolling();
 });
 
@@ -436,6 +468,7 @@ async function openFilePreview(path: string) {
   const pid = activeProject.value?.id;
   if (!pid) return;
   activeFilePath.value = path;
+  mobileFileOpen.value = true;
   fileReadLoading.value = true;
   try {
     filePreview.value = await app.projectReadFile(pid, path);
@@ -565,7 +598,11 @@ function fileStatusClass(st: string): string {
     </header>
 
     <!-- TAB 1: PR REVIEWS & DIFF WORKBENCH -->
-    <section v-if="activeTab === 'reviews'" class="reviews-layout">
+    <section
+      v-if="activeTab === 'reviews'"
+      class="reviews-layout"
+      :class="{ 'reviews-layout--detail': mobileReviewOpen && Boolean(selectedReview) }"
+    >
       <!-- Left Review Queue -->
       <aside class="review-list-pane">
         <div class="pane-head">
@@ -599,7 +636,10 @@ function fileStatusClass(st: string): string {
             type="button"
             class="review-row"
             :class="{ 'review-row--active': selectedReview?.id === item.id }"
-            @click="selectedReviewId = item.id"
+            @click="
+              selectedReviewId = item.id;
+              mobileReviewOpen = true;
+            "
           >
             <div class="review-row-top">
               <span class="ae-pill mono" :class="statusBadgeClass(item.status)">
@@ -630,6 +670,13 @@ function fileStatusClass(st: string): string {
         <template v-else>
           <!-- Review Header -->
           <div class="detail-header">
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm mobile-back-btn"
+              @click="mobileReviewOpen = false"
+            >
+              ‹ Reviews
+            </button>
             <div class="detail-title-col">
               <div class="detail-badges">
                 <span class="ae-pill mono" :class="statusBadgeClass(selectedReview.status)">
@@ -946,6 +993,7 @@ function fileStatusClass(st: string): string {
 
             <div class="vs-cta-row">
               <button
+                v-if="!isAndroid"
                 type="button"
                 class="ae-btn ae-btn--primary"
                 @click="openDesktopVsCode()"
@@ -1009,11 +1057,11 @@ function fileStatusClass(st: string): string {
           >
             {{ vsStarting ? 'Starting VS Code Server…' : 'Launch Integrated VS Code' }}
           </button>
-          <button type="button" class="ae-btn" @click="openDesktopVsCode()">
+          <button v-if="!isAndroid" type="button" class="ae-btn" @click="openDesktopVsCode()">
             Open in Desktop VS Code
           </button>
           <a
-            v-if="vsStatus?.vscode_uri"
+            v-if="!isAndroid && vsStatus?.vscode_uri"
             :href="vsStatus.vscode_uri"
             class="ae-btn"
           >
@@ -2179,25 +2227,100 @@ function fileStatusClass(st: string): string {
   margin-top: 4px;
 }
 
+.mobile-back-btn {
+  display: none;
+}
+
 @media (max-width: 900px) {
+  .code-toolbar {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .project-chip,
+  .pipeline-label {
+    display: none;
+  }
+
+  .code-toolbar-right {
+    gap: 6px;
+  }
+
+  .mobile-back-btn {
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
   .reviews-layout,
   .diff-workbench,
   .files-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .reviews-layout:not(.reviews-layout--detail) .review-detail-pane {
+    display: none;
+  }
+
+  .reviews-layout.reviews-layout--detail .review-list-pane {
+    display: none;
+  }
+
+  .review-list-pane {
+    max-height: none;
+    height: 100%;
     overflow-y: auto;
   }
 
-  .review-list-pane,
-  .changed-files-col,
-  .files-rail {
-    max-height: 36dvh;
+  .review-detail-pane {
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .diff-workbench {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+    flex: 1 0 auto;
+  }
+
+  .changed-files-col {
+    max-height: 140px;
+    border-right: none;
+    border-bottom: 1px solid var(--ae-border-subtle);
+    overflow-y: auto;
+    flex-shrink: 0;
+  }
+
+  .diff-viewer-col {
+    min-height: 260px;
+    overflow-x: auto;
+  }
+
+  .decision-bar {
+    flex-wrap: wrap;
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .action-select,
+  .note-input {
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .files-rail {
+    max-height: 34dvh;
+    overflow-y: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--ae-border-subtle);
   }
 
   .detail-header,
   .vscode-bar {
     flex-wrap: wrap;
     gap: 8px;
+    padding: 10px 12px;
   }
 
   .field-row {

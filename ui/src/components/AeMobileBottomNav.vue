@@ -49,15 +49,18 @@ const expiredIntegrationsCount = computed(
 );
 
 const settingsAlertCount = computed(
-  () => expiredIntegrationsCount.value + app.criticalUpsNodes.length
+  () =>
+    expiredIntegrationsCount.value +
+    app.criticalUpsNodes.length +
+    (app.updateAvailable || app.daemonRestartRequired ? 1 : 0)
 );
 
-// Project-scoped tools listed directly in the More sheet
+// Project-scoped routes directly in the More sheet; System screens stay grouped under Settings
 const projectRoutes = [
-  { path: '/terminals', label: 'VM Terminals', desc: 'Interactive host & VM shells' },
-  { path: '/git', label: 'Git & Resources', desc: 'Repos, branches & sync' },
-  { path: '/project-info', label: 'Project Info', desc: 'Bindings, secrets & paths' },
-  { path: '/dashboard', label: 'Wall Dashboard', desc: 'Live telemetry & IoT board' },
+  { path: '/terminals', label: 'Terminals' },
+  { path: '/git', label: 'Git' },
+  { path: '/project-info', label: 'Project Info' },
+  { path: '/dashboard', label: 'Dashboard' },
 ];
 
 const isMoreActive = computed(
@@ -73,6 +76,37 @@ function go(path: string) {
 function toggleMore() {
   triggerHaptic('tick');
   moreOpen.value = !moreOpen.value;
+}
+
+// Horizontal swipe across the bottom nav bar cycles cleanly between primary tabs (Work · Specs · Inbox · Code)
+let navSwipeX = 0;
+let navSwipeY = 0;
+
+function onNavTouchStart(ev: TouchEvent) {
+  const t = ev.touches[0];
+  if (!t) return;
+  navSwipeX = t.clientX;
+  navSwipeY = t.clientY;
+}
+
+function onNavTouchEnd(ev: TouchEvent) {
+  const t = ev.changedTouches[0];
+  if (!t) return;
+  const dx = t.clientX - navSwipeX;
+  const dy = t.clientY - navSwipeY;
+  if (Math.abs(dx) < 42 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+  const tabs = primaryTabs.value;
+  const curIdx = tabs.findIndex(
+    (tab) =>
+      tab.path === route.path ||
+      (tab.path === '/' && route.path === '/work') ||
+      (tab.path === '/projects' && (route.path === '/notes' || route.path === '/notepad'))
+  );
+  if (curIdx === -1) return;
+  const nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1;
+  if (nextIdx >= 0 && nextIdx < tabs.length) {
+    go(tabs[nextIdx].path);
+  }
 }
 
 function onKeyDown(ev: KeyboardEvent) {
@@ -97,7 +131,7 @@ onBeforeUnmount(() => {
       <div class="more-sheet" role="dialog" aria-label="Project Navigation & Settings">
         <div class="more-sheet__handle" aria-hidden="true" />
 
-        <div class="more-section-label">Project</div>
+        <div class="more-section-label">Workspace</div>
         <div class="more-grid">
           <button
             v-for="item in projectRoutes"
@@ -108,7 +142,6 @@ onBeforeUnmount(() => {
             @click="go(item.path)"
           >
             <span class="more-tile__label">{{ item.label }}</span>
-            <span class="more-tile__desc">{{ item.desc }}</span>
           </button>
         </div>
 
@@ -131,13 +164,10 @@ onBeforeUnmount(() => {
           </span>
           <span class="settings-entry__body">
             <span class="settings-entry__title">
-              Settings &amp; Configuration
+              System &amp; Settings
               <span v-if="settingsAlertCount > 0" class="more-tile__badge mono">
                 {{ settingsAlertCount }}
               </span>
-            </span>
-            <span class="settings-entry__desc">
-              Theme, Stations, Cloud Sync, Integrations, Agents &amp; Tools
             </span>
           </span>
           <span class="settings-entry__chev" aria-hidden="true">›</span>
@@ -146,7 +176,12 @@ onBeforeUnmount(() => {
     </div>
   </Teleport>
 
-  <nav class="mobile-bottom-nav" aria-label="Mobile Navigation">
+  <nav
+    class="mobile-bottom-nav"
+    aria-label="Mobile Navigation"
+    @touchstart.passive="onNavTouchStart"
+    @touchend.passive="onNavTouchEnd"
+  >
     <button
       v-for="tab in primaryTabs"
       :key="tab.path"
@@ -326,15 +361,16 @@ onBeforeUnmount(() => {
 
 .more-tile {
   text-align: left;
-  padding: 12px;
+  padding: 11px 13px;
   border-radius: var(--ae-radius-md);
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   cursor: pointer;
-  min-height: 60px;
+  min-height: 44px;
 }
 
 .more-tile--active {

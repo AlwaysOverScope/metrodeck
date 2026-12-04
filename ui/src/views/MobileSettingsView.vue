@@ -24,46 +24,44 @@ const themeOptions: Array<{ id: ThemePreference; label: string }> = [
 
 const configItems = computed(() => [
   {
-    path: '/overview',
-    label: 'Mission Control',
-    desc: 'System telemetry & status overview',
-    badge: 0,
-  },
-  {
     path: '/infra',
     label: 'Stations',
-    desc: 'Compute stations, Proxmox VMs, power & UPS',
     badge: app.criticalUpsNodes.length,
   },
   {
     path: '/integrations',
     label: 'Integrations',
-    desc: 'AI providers, Git accounts & vault auth',
     badge: expiredIntegrationsCount.value,
   },
   {
     path: '/config/agents',
     label: 'Agents',
-    desc: 'Agent runtimes & spawn defaults',
     badge: 0,
   },
   {
     path: '/usage',
     label: 'Limits & Spend',
-    desc: 'Token quotas & usage budgets',
     badge: 0,
   },
   {
     path: '/tools',
     label: 'Tools & Policy',
-    desc: 'Least-privilege permissions & extensions',
+    badge: 0,
+  },
+  {
+    path: '/overview',
+    label: 'Overview',
     badge: 0,
   },
   {
     path: '/setup',
     label: 'Setup & Storage',
-    desc: 'Provisioning, backups & E2EE vault',
     badge: 0,
+  },
+  {
+    path: '/updates',
+    label: 'Updates',
+    badge: app.updateAvailable || app.daemonRestartRequired ? 1 : 0,
   },
 ]);
 
@@ -116,7 +114,6 @@ function handleSignOut() {
         <div class="settings-row settings-row--static">
           <div class="row-body">
             <span class="row-label">Theme</span>
-            <span class="row-desc">Follows device default unless overridden</span>
           </div>
           <div class="theme-pills" role="radiogroup" aria-label="Theme">
             <button
@@ -161,7 +158,6 @@ function handleSignOut() {
         <button type="button" class="settings-row" @click="go('/connect')">
           <div class="row-body">
             <span class="row-label">Switch or Pair Station</span>
-            <span class="row-desc">Scan QR code or manage saved stations</span>
           </div>
           <span class="row-chev" aria-hidden="true">›</span>
         </button>
@@ -169,9 +165,6 @@ function handleSignOut() {
         <button type="button" class="settings-row" @click="toggleOffline">
           <div class="row-body">
             <span class="row-label">Offline Mode</span>
-            <span class="row-desc">
-              {{ settings.simulatedOffline ? 'Simulated offline active' : 'Automatic offline outbox' }}
-            </span>
           </div>
           <span class="row-state">{{ settings.simulatedOffline ? 'ON' : 'AUTO' }}</span>
         </button>
@@ -179,7 +172,6 @@ function handleSignOut() {
         <button type="button" class="settings-row settings-row--danger" @click="handleSignOut">
           <div class="row-body">
             <span class="row-label">Sign Out</span>
-            <span class="row-desc">Disconnect this device and return to login</span>
           </div>
           <span class="row-chev" aria-hidden="true">›</span>
         </button>
@@ -202,36 +194,9 @@ function handleSignOut() {
               {{ item.label }}
               <span v-if="item.badge > 0" class="row-badge mono">{{ item.badge }}</span>
             </span>
-            <span class="row-desc">{{ item.desc }}</span>
           </div>
           <span class="row-chev" aria-hidden="true">›</span>
         </button>
-      </div>
-    </section>
-
-    <!-- Licensing & Cloud Plan -->
-    <section class="settings-group">
-      <h2 class="group-header">Plan &amp; Licensing</h2>
-      <div class="plan-card">
-        <div class="plan-tier plan-tier--active">
-          <div class="plan-tier__head">
-            <span class="plan-tier__title">Personal</span>
-            <span class="plan-badge plan-badge--free">Free</span>
-          </div>
-          <p class="plan-tier__desc">
-            Local &amp; self-hosted Stations, BYO Google Drive sync &amp; BYO Secrets Vault.
-          </p>
-        </div>
-        <div class="plan-divider" />
-        <div class="plan-tier">
-          <div class="plan-tier__head">
-            <span class="plan-tier__title">Business</span>
-            <span class="plan-badge plan-badge--biz">Licensed</span>
-          </div>
-          <p class="plan-tier__desc">
-            Managed Data Store, Managed Secrets &amp; Multi-Seat RBAC License.
-          </p>
-        </div>
       </div>
     </section>
   </div>

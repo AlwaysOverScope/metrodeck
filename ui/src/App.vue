@@ -134,13 +134,31 @@ watch(isMobileShell, (mobile) => {
   }
 });
 
+const mobilePageTransition = ref<'ae-slide-left' | 'ae-slide-right' | 'ae-page-fade'>('ae-page-fade');
+const PRIMARY_MOBILE_TAB_ORDER = ['/', '/projects', '/approvals', '/code'];
+
+function primaryMobileTabIndex(path: string): number {
+  if (path === '/work') return 0;
+  if (path === '/notes' || path === '/notepad') return 1;
+  return PRIMARY_MOBILE_TAB_ORDER.indexOf(path);
+}
+
 watch(
   () => route.path,
-  () => {
+  (toPath, fromPath) => {
     if (!nativeImeVisible && !isEditableTarget(document.activeElement)) {
       mobileKeyboardOpen.value = false;
     }
-  }
+    if (!isMobileShell.value || !fromPath || toPath === fromPath) return;
+    const fromIdx = primaryMobileTabIndex(fromPath);
+    const toIdx = primaryMobileTabIndex(toPath);
+    if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
+      mobilePageTransition.value = toIdx > fromIdx ? 'ae-slide-left' : 'ae-slide-right';
+    } else {
+      mobilePageTransition.value = 'ae-page-fade';
+    }
+  },
+  { flush: 'sync' }
 );
 
 let unsubDeepLinks: (() => void) | null = null;
@@ -250,11 +268,17 @@ onMounted(async () => {
       // Let active views close open modals/sheets/popovers via synthetic Escape first
       const modalOpen = Boolean(
         document.querySelector(
-          '.ae-modal-backdrop, .modal-backdrop, .fab-backdrop, .drawer-scrim, .ctx-backdrop, .sheet-backdrop, .t3-lightbox, .ae-scrim, .more-backdrop, .plist-popover, .mobile-rail-scrim, .mobile-project-modal-backdrop'
+          '.ae-modal-backdrop, .modal-backdrop, .fab-backdrop, .drawer-scrim, .ctx-backdrop, .sheet-backdrop, .t3-lightbox, .ae-scrim, .more-backdrop, .plist-popover, .mobile-rail-scrim, .mobile-project-modal-backdrop, .vault-mobile-scrim, .runs-mobile-scrim'
         )
       );
       if (modalOpen) {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        return true;
+      }
+      // Let drill-down views (e.g. Terminals, Code Reviews) step back one level before leaving the route
+      const stepBackEv = new CustomEvent('ae-android-back-step', { cancelable: true });
+      window.dispatchEvent(stepBackEv);
+      if (stepBackEv.defaultPrevented) {
         return true;
       }
       if (route.path !== '/' && route.path !== '/work' && route.path !== '/connect') {
@@ -1005,7 +1029,11 @@ const hasLowBatteryEmergency = computed(() =>
         <!-- DASHBOARD MODE: Standalone full-width IoT Wall-Panel Dashboard -->
         <main v-if="activeArea === 'dashboard'" class="ae-content ae-content--flush dashboard-shell">
           <div class="flush-inner">
-            <RouterView />
+            <RouterView v-slot="{ Component, route: viewRoute }">
+              <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+                <component :is="Component" :key="viewRoute.path" />
+              </Transition>
+            </RouterView>
           </div>
         </main>
 
@@ -1077,7 +1105,11 @@ const hasLowBatteryEmergency = computed(() =>
 
       <main class="ae-content" :class="{ 'ae-content--flush': isFullBleedWork }">
         <div :class="isFullBleedWork ? 'flush-inner' : 'ae-content-inner'">
-          <RouterView />
+          <RouterView v-slot="{ Component, route: viewRoute }">
+            <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+              <component :is="Component" :key="viewRoute.path" />
+            </Transition>
+          </RouterView>
         </div>
       </main>
       </div>
@@ -1191,7 +1223,11 @@ const hasLowBatteryEmergency = computed(() =>
 
       <main class="ae-content">
         <div class="ae-content-inner">
-          <RouterView />
+          <RouterView v-slot="{ Component, route: viewRoute }">
+            <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+              <component :is="Component" :key="viewRoute.path" />
+            </Transition>
+          </RouterView>
         </div>
       </main>
     </div>
@@ -1271,6 +1307,51 @@ const hasLowBatteryEmergency = computed(() =>
 .boot-fade-leave-to {
   opacity: 0;
   transform: scale(1.012);
+}
+
+/* Mobile directional page slide transitions (GPU-accelerated, snappy) */
+.ae-slide-left-enter-active,
+.ae-slide-right-enter-active,
+.ae-page-fade-enter-active {
+  transition:
+    transform 190ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 150ms ease-out;
+  will-change: transform, opacity;
+}
+
+.ae-slide-left-leave-active,
+.ae-slide-right-leave-active,
+.ae-page-fade-leave-active {
+  transition:
+    transform 115ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 100ms ease-in;
+  will-change: transform, opacity;
+}
+
+.ae-slide-left-enter-from {
+  opacity: 0;
+  transform: translate3d(28px, 0, 0);
+}
+.ae-slide-left-leave-to {
+  opacity: 0;
+  transform: translate3d(-24px, 0, 0);
+}
+
+.ae-slide-right-enter-from {
+  opacity: 0;
+  transform: translate3d(-28px, 0, 0);
+}
+.ae-slide-right-leave-to {
+  opacity: 0;
+  transform: translate3d(24px, 0, 0);
+}
+
+.ae-page-fade-enter-from {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0);
+}
+.ae-page-fade-leave-to {
+  opacity: 0;
 }
 
 .ae-mobile-shell {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -1922,6 +1922,23 @@ function formatUptime(sec?: number | null): string {
   const h = Math.floor((sec % 86400) / 3600);
   return d > 0 ? `${d}d ${h}h` : `${h}h`;
 }
+
+function handleInfraKeydown(ev: KeyboardEvent) {
+  if (ev.key !== 'Escape') return;
+  if (showAddInfra.value) showAddInfra.value = false;
+  else if (showAddHost.value) showAddHost.value = false;
+  else if (inspectingInfraId.value) inspectingInfraId.value = null;
+  else if (inspectingHostId.value) inspectingHostId.value = null;
+  else if (inspectingNodeId.value) inspectingNodeId.value = null;
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleInfraKeydown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleInfraKeydown);
+});
 </script>
 
 <template>
@@ -1966,13 +1983,13 @@ function formatUptime(sec?: number | null): string {
 
         <button
           type="button"
-          class="ae-btn ae-btn--ghost"
+          class="ae-btn ae-btn--ghost infra-desktop-only"
           @click="showSimTools = !showSimTools"
         >
           {{ showSimTools ? 'Hide Test' : 'Test ▾' }}
         </button>
 
-        <button type="button" class="ae-btn ae-btn--ghost" @click="showAddHost = true">
+        <button type="button" class="ae-btn ae-btn--ghost infra-desktop-only" @click="showAddHost = true">
           + Legacy Host
         </button>
 
@@ -3445,7 +3462,7 @@ function formatUptime(sec?: number | null): string {
                     {{ infraUpdateBusy ? 'Updating…' : 'Check & Update Now' }}
                   </button>
                   <button
-                    v-if="inspectingInfra.metadata?.ssh_target"
+                    v-if="!isAndroid && inspectingInfra.metadata?.ssh_target"
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--sm"
                     :disabled="infraUpdateBusy"
@@ -5126,6 +5143,32 @@ function formatUptime(sec?: number | null): string {
   border-left: 1px solid var(--ae-border-default);
   display: flex;
   flex-direction: column;
+  padding-top: var(--ae-safe-top, env(safe-area-inset-top, 0px));
+  padding-bottom: var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 820px) {
+  .infra-desktop-only {
+    display: none !important;
+  }
+
+  .view-head {
+    gap: 8px;
+  }
+
+  .head-controls {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .drawer-head {
+    padding: 12px 14px;
+  }
+
+  .drawer-body {
+    padding: 12px 14px;
+  }
 }
 
 .drawer-head {

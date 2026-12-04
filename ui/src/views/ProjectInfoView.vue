@@ -1965,6 +1965,41 @@ async function copyPreviewContent() {
   .binding-row-grid {
     grid-template-columns: 1fr;
   }
+
+  .fs-arrow {
+    opacity: 0.65;
+    transform: none;
+  }
+
+  .pinfo-rename-form {
+    flex-wrap: wrap;
+  }
+
+  .pinfo-rename-input,
+  .filter-input {
+    min-height: 40px;
+    font-size: 16px;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .notes-path-val {
+    min-width: 0;
+    word-break: break-all;
+  }
+
+  .meta-target {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .repos-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .pinfo-name-pill {
+    display: none;
+  }
 }
 
 .pinfo-loading-card {

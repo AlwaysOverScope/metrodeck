@@ -109,6 +109,8 @@ function dotClass(status: ClawtreeStatus): string {
 // Top-right Project Button: Swipe left/right -> switchToLastProject(), Tap -> Modal
 // ---------------------------------------------------------------------------
 const projectModalOpen = ref(false);
+const projectSwipeX = ref(0);
+const projectSwipeAnimating = ref(false);
 let swipeStartX = 0;
 let swipeStartY = 0;
 let suppressNextBtnClick = false;
@@ -119,10 +121,29 @@ function onProjectBtnTouchStart(ev: TouchEvent) {
   swipeStartX = t.clientX;
   swipeStartY = t.clientY;
   suppressNextBtnClick = false;
+  projectSwipeAnimating.value = false;
+  projectSwipeX.value = 0;
+}
+
+function onProjectBtnTouchMove(ev: TouchEvent) {
+  const t = ev.touches[0];
+  if (!t) return;
+  const dx = t.clientX - swipeStartX;
+  const dy = t.clientY - swipeStartY;
+  if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+    projectSwipeX.value = Math.max(-22, Math.min(22, dx * 0.45));
+  }
+}
+
+function onProjectBtnTouchCancel() {
+  projectSwipeAnimating.value = true;
+  projectSwipeX.value = 0;
 }
 
 function onProjectBtnTouchEnd(ev: TouchEvent) {
   const t = ev.changedTouches[0];
+  projectSwipeAnimating.value = true;
+  projectSwipeX.value = 0;
   if (!t) return;
   const dx = t.clientX - swipeStartX;
   const dy = t.clientY - swipeStartY;
@@ -409,11 +430,23 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="mobile-project-btn"
+        :style="
+          projectSwipeX !== 0 || projectSwipeAnimating
+            ? {
+                transform: `translate3d(${projectSwipeX}px, 0, 0)`,
+                transition: projectSwipeAnimating
+                  ? 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)'
+                  : 'none',
+              }
+            : undefined
+        "
         :title="activeProject ? `${activeProject.name} — tap to switch, swipe to return to last project` : 'Select Project'"
         aria-haspopup="dialog"
         :aria-expanded="projectModalOpen"
         @touchstart.passive="onProjectBtnTouchStart"
+        @touchmove.passive="onProjectBtnTouchMove"
         @touchend="onProjectBtnTouchEnd"
+        @touchcancel="onProjectBtnTouchCancel"
         @click="onProjectBtnClick"
       >
         <span

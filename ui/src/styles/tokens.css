@@ -226,6 +226,16 @@
   --ae-shadow-fab: 0 8px 20px rgba(0, 102, 255, 0.28);
 }
 
+/* Theme-aware token aliases used across views */
+body {
+  --ae-bg: var(--ae-bg-canvas);
+  --ae-bg-surface-2: var(--ae-bg-elevated);
+  --ae-surface-2: var(--ae-bg-elevated);
+  --ae-surface-3: var(--ae-bg-hover);
+  --ae-accent: var(--ae-accent-primary);
+  --ae-accent-soft: var(--ae-accent-primary-soft);
+}
+
 @keyframes ae-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
