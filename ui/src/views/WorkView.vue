@@ -5347,9 +5347,13 @@ async function quickApproveSessionReview(approvalId: string) {
           <button
             type="button"
             class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn"
+            title="New session"
+            aria-label="New session"
             @click="openSpawnModal()"
           >
-            + Session
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
           </button>
         </div>
       </div>
@@ -10234,14 +10238,26 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* Collapsible Background Shells & Subagents Panel */
 .bg-panel {
-  border-bottom: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  padding: 9px 14px 11px;
+  position: relative;
+  z-index: 4;
+  border-top: 1px solid var(--ae-border-default);
+  border-bottom: 2px solid var(--ae-accent-border);
+  background: color-mix(in srgb, var(--ae-accent-primary) 5%, var(--ae-bg-elevated));
+  box-shadow: 0 10px 26px -6px rgba(0, 0, 0, 0.48);
+  padding: 10px 14px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 230px;
+  max-height: 240px;
   overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.stage-session-btn {
+  min-width: 30px;
+  width: 30px;
+  padding: 0;
+  justify-content: center;
   flex-shrink: 0;
 }
 
@@ -10292,15 +10308,16 @@ async function quickApproveSessionReview(approvalId: string) {
 .bg-panel__subhead {
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.05em;
-  color: var(--ae-text-muted);
+  letter-spacing: 0.06em;
+  color: var(--ae-accent-primary);
 }
 
 .bg-item {
-  padding: 7px 9px;
-  border-radius: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
   background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -10356,12 +10373,12 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .bg-item__preview {
   margin: 0;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-radius: 5px;
-  background: var(--ae-bg-sunken);
+  background: var(--ae-bg-canvas);
   border: 1px solid var(--ae-border-subtle);
   font-size: 10.5px;
-  color: var(--ae-text-muted);
+  color: var(--ae-text-secondary);
   max-height: 60px;
   overflow: auto;
   white-space: pre-wrap;
@@ -11091,12 +11108,19 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .stage-compact-btn,
-  .stage-session-btn {
+  .stage-compact-btn {
     white-space: nowrap;
     flex-shrink: 0;
     padding-left: 10px;
     padding-right: 10px;
+  }
+
+  .stage-session-btn {
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+    padding: 0;
+    flex-shrink: 0;
   }
 
   .stage-icon-btn {
