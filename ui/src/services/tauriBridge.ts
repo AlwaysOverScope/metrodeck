@@ -131,6 +131,31 @@ export async function checkDaemonUpdate(
   return await invoke<DaemonSupervisorStatus>('check_daemon_update', { apply });
 }
 
+export interface DesktopOAuthCallbackResult {
+  callback_url: string;
+  redirect_uri: string;
+}
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+    return false;
+  }
+  await invoke<void>('open_external_url', { url });
+  return true;
+}
+
+export async function desktopOAuthLoopback(
+  authUrlTemplate: string
+): Promise<DesktopOAuthCallbackResult> {
+  return await invoke<DesktopOAuthCallbackResult>('desktop_oauth_loopback_start', {
+    authUrlTemplate,
+  });
+}
+
 // Native Zero-Knowledge Bitwarden Secrets Manager (`bws://`) Client (works on Android & Desktop with zero CLI)
 export async function bwsNativeStatus(): Promise<
   import('@/types/protocol').BitwardenStatusResponse | null

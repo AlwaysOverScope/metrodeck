@@ -80,6 +80,7 @@ export async function createBrokerOAuthStartUrl(
   options?: {
     brokerUrl?: string;
     targetServerUrl?: string;
+    redirectTo?: string;
   }
 ): Promise<{ authUrl: string; state: string }> {
   const broker = (options?.brokerUrl || DEFAULT_AUTH_BROKER_URL).replace(/\/+$/, '');
@@ -101,7 +102,7 @@ export async function createBrokerOAuthStartUrl(
   }
 
   const params = new URLSearchParams({
-    redirect_to: MOBILE_OAUTH_CALLBACK_URI,
+    redirect_to: options?.redirectTo || MOBILE_OAUTH_CALLBACK_URI,
     code_challenge: codeChallenge,
     code_challenge_method: 'S256',
     state,

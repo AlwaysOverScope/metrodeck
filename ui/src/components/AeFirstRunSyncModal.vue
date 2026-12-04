@@ -6,6 +6,7 @@ import { useSettingsStore } from '@/stores/settings';
 import type { AiProviderKind, SecretSource, SyncIdentityProvider } from '@/types/protocol';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import { isTauriRuntime } from '@/services/tauriBridge';
 import AeBrandLogo from './AeBrandLogo.vue';
 
 const isAndroid = isAndroidNativeApp();
@@ -395,6 +396,22 @@ async function selectProvider(p: SyncIdentityProvider) {
   prefillProviderConfig(p);
   busy.value = true;
   try {
+    if (
+      isTauriRuntime() &&
+      !isAndroid &&
+      (p === 'google' || p === 'github' || p === 'gitlab') &&
+      (app.syncAuthExpired || !isLocalhostUrl(settings.serverUrl))
+    ) {
+      step.value = 'waiting';
+      const result = await app.signInWithBroker(p);
+      if (result.ok) {
+        await handleOAuthCompleted();
+        return;
+      }
+      localError.value = result.error || 'Browser sign-in failed.';
+      step.value = 'setup';
+      return;
+    }
     const res = await app.startOAuthLink({
       provider: p,
       open_host_browser: !isAndroid,
@@ -410,7 +427,24 @@ async function selectProvider(p: SyncIdentityProvider) {
       step.value = 'setup';
     }
   } catch (err) {
-    localError.value = err instanceof Error ? err.message : String(err);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      isTauriRuntime() &&
+      !isAndroid &&
+      (p === 'google' || p === 'github' || p === 'gitlab') &&
+      /401|missing Authorization|unauthorized/i.test(msg)
+    ) {
+      step.value = 'waiting';
+      const result = await app.signInWithBroker(p);
+      if (result.ok) {
+        await handleOAuthCompleted();
+        return;
+      }
+      localError.value = result.error || msg;
+      step.value = 'setup';
+      return;
+    }
+    localError.value = msg;
     step.value = 'setup';
   } finally {
     busy.value = false;
