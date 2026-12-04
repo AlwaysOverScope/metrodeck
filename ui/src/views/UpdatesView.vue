@@ -509,7 +509,7 @@ function copyText(text: string) {
         </div>
       </article>
 
-      <article class="ae-card">
+      <article v-if="!isAndroid" class="ae-card release-cli-card">
         <div class="card-head">
           <h3 class="card-title">Release Bump &amp; Rollback</h3>
         </div>
@@ -822,6 +822,21 @@ function copyText(text: string) {
   .version-grid,
   .settings-grid {
     grid-template-columns: 1fr;
+  }
+
+  .release-cli-card {
+    display: none;
+  }
+
+  .kv-list > div {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .path-val {
+    max-width: 100%;
+    min-width: 0;
+    word-break: break-all;
   }
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import {
@@ -178,7 +178,19 @@ function openInWork(agent: AgentSessionSpec) {
   void router.push('/');
 }
 
+const confirmShutdownId = ref<string | null>(null);
+let confirmShutdownTimer: ReturnType<typeof setTimeout> | null = null;
+
 async function handleShutdown(agent: AgentSessionSpec) {
+  if (confirmShutdownId.value !== agent.entity_id) {
+    confirmShutdownId.value = agent.entity_id;
+    if (confirmShutdownTimer) clearTimeout(confirmShutdownTimer);
+    confirmShutdownTimer = setTimeout(() => {
+      if (confirmShutdownId.value === agent.entity_id) confirmShutdownId.value = null;
+    }, 3500);
+    return;
+  }
+  confirmShutdownId.value = null;
   shuttingDownId.value = agent.entity_id;
   try {
     await app.shutdownAgent(agent.entity_id);
@@ -191,6 +203,21 @@ async function handleShutdown(agent: AgentSessionSpec) {
     shuttingDownId.value = null;
   }
 }
+
+function handleAgentsKeydown(ev: KeyboardEvent) {
+  if (ev.key !== 'Escape') return;
+  if (showSpawnModal.value) showSpawnModal.value = false;
+  else if (inspectingAgentId.value) inspectingAgentId.value = null;
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleAgentsKeydown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleAgentsKeydown);
+  if (confirmShutdownTimer) clearTimeout(confirmShutdownTimer);
+});
 
 const spawnForm = reactive({
   name: '',
@@ -245,7 +272,7 @@ async function submitSpawn() {
     </div>
 
     <!-- Compact Placement Summary -->
-    <section class="ae-grid-3">
+    <section class="ae-grid-3 agents-summary-grid">
       <div class="summary-tile">
         <span class="summary-tile__label">Total Agents</span>
         <span class="summary-tile__value mono">{{ app.agents.length }}</span>
@@ -287,7 +314,7 @@ async function submitSpawn() {
             <span class="ae-pill mono">{{ group.driver }}</span>
           </div>
           <div class="host-group__actions">
-            <span class="mono muted" style="font-size: 11px">{{ group.endpoint }}</span>
+            <span class="mono muted hide-sm" style="font-size: 11px">{{ group.endpoint }}</span>
             <button
               type="button"
               class="ae-btn ae-btn--ghost ae-btn--sm"
@@ -345,11 +372,24 @@ async function submitSpawn() {
                   <AeStatusBadge :value="ag.status" variant="entity" />
                   <button
                     type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click.stop="openInWork(ag)"
+                  >
+                    Open
+                  </button>
+                  <button
+                    type="button"
                     class="ae-btn ae-btn--danger ae-btn--sm"
                     :disabled="shuttingDownId === ag.entity_id"
                     @click.stop="handleShutdown(ag)"
                   >
-                    {{ shuttingDownId === ag.entity_id ? 'Stopping…' : 'Shut Down' }}
+                    {{
+                      shuttingDownId === ag.entity_id
+                        ? 'Stopping…'
+                        : confirmShutdownId === ag.entity_id
+                          ? 'Confirm?'
+                          : 'Stop'
+                    }}
                   </button>
                 </div>
               </div>
@@ -728,9 +768,31 @@ async function submitSpawn() {
   font-size: 13px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 760px) {
   .hide-sm {
     display: none;
+  }
+
+  .agents-summary-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 8px;
+  }
+
+  .agents-summary-grid .summary-tile {
+    padding: 10px 8px;
+  }
+
+  .host-group-card {
+    padding: 12px;
+  }
+
+  .folder-group {
+    padding: 8px;
+  }
+
+  .agent-row {
+    flex-wrap: wrap;
+    gap: 8px;
   }
 }
 </style>

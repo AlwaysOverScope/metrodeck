@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp } from '@/services/androidBridge';
@@ -214,8 +214,21 @@ function hasPresetRule(pattern: string): boolean {
   );
 }
 
+const allowToolsExpanded = ref(typeof window === 'undefined' ? true : window.innerWidth > 760);
+
+function handleToolsKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && selectedExtId.value) {
+    selectedExtId.value = null;
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', handleToolsKeydown);
   void fetchToolAllowRules();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleToolsKeydown);
 });
 
 watch(
@@ -824,26 +837,37 @@ const simulatedDecision = computed(() => {
     <!-- PERSISTENT ALWAYS-ALLOW AGENT TOOLS (CLAUDE / AGY / CODEX)          -->
     <!-- ================================================================== -->
     <section class="ae-card allow-tools-card">
-      <div class="section-row">
+      <div class="section-row" style="cursor: pointer" @click="allowToolsExpanded = !allowToolsExpanded">
         <div>
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-            <h2 class="allow-tools-title">Always-Allow Agent Tools (Claude / AGY / Codex)</h2>
+            <h2 class="allow-tools-title">Always-Allow Agent Tools</h2>
             <span class="ae-pill ae-pill--emerald mono">{{ toolAllowRules.length }} rules</span>
           </div>
-          <p class="muted" style="margin: 4px 0 0; font-size: 12.5px">
+          <p class="ae-page-subtitle" style="margin: 4px 0 0; font-size: 12.5px">
             Rules persist across restarts and sync into isolated Claude, AGY, and Codex configs automatically.
           </p>
         </div>
-        <button
-          type="button"
-          class="ae-btn ae-btn--ghost ae-btn--sm"
-          :disabled="loadingToolRules"
-          @click="fetchToolAllowRules"
-        >
-          {{ loadingToolRules ? 'Refreshing…' : 'Refresh' }}
-        </button>
+        <div style="display: flex; align-items: center; gap: 6px" @click.stop>
+          <button
+            v-if="allowToolsExpanded"
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="loadingToolRules"
+            @click="fetchToolAllowRules"
+          >
+            {{ loadingToolRules ? 'Refreshing…' : 'Refresh' }}
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            @click="allowToolsExpanded = !allowToolsExpanded"
+          >
+            {{ allowToolsExpanded ? 'Hide' : 'Show' }}
+          </button>
+        </div>
       </div>
 
+      <template v-if="allowToolsExpanded">
       <!-- Quick Add Form -->
       <form class="allow-tools-form" @submit.prevent="addToolAllowRule()">
         <div class="ae-field">
@@ -942,6 +966,7 @@ const simulatedDecision = computed(() => {
           </button>
         </div>
       </div>
+      </template>
     </section>
 
     <!-- ================================================================== -->
@@ -2320,5 +2345,15 @@ const simulatedDecision = computed(() => {
   font-weight: 600;
   color: var(--ae-text-primary);
   word-break: break-all;
+}
+
+@media (max-width: 760px) {
+  .sim-result {
+    min-width: 0;
+  }
+
+  .allow-tools-card {
+    padding: 12px;
+  }
 }
 </style>

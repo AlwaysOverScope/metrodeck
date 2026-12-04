@@ -45,7 +45,7 @@ function accountDisplayName(row: IntegrationUsageSummary): string {
     <header class="ae-page-header">
       <div>
         <h1 class="ae-page-title">Limits &amp; Spend</h1>
-        <p class="muted" style="margin: 3px 0 0; font-size: 12.5px">
+        <p class="ae-page-subtitle">
           Track rolling subscription session limits and unified API spend across Claude, Gemini, and OpenAI.
         </p>
       </div>
@@ -136,5 +136,42 @@ function accountDisplayName(row: IntegrationUsageSummary): string {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+@media (max-width: 760px) {
+  .usage-view {
+    gap: 12px;
+  }
+
+  .ae-table thead {
+    display: none;
+  }
+
+  .ae-table,
+  .ae-table tbody,
+  .ae-table tr,
+  .ae-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .ae-table tr {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--ae-border-subtle);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+  }
+
+  .ae-table td {
+    padding: 0;
+    border: 0;
+    width: auto;
+  }
+
+  .ae-table td:first-child {
+    flex: 1 1 auto;
+  }
 }
 </style>

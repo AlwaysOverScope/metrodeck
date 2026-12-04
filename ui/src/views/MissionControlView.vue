@@ -620,4 +620,27 @@ function formatTime(iso: string) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+@media (max-width: 768px) {
+  .mc-view {
+    gap: 12px;
+  }
+
+  .glance-card {
+    padding: 12px 14px;
+  }
+
+  .glance-val {
+    font-size: 22px;
+  }
+
+  .glance-arrow {
+    opacity: 0.7;
+    transform: none;
+  }
+
+  .panel {
+    padding: 12px 14px;
+  }
+}
 </style>

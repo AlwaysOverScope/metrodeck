@@ -127,7 +127,7 @@ async function triggerDemoInvoice() {
     <header class="ae-page-header">
       <div style="display: flex; align-items: baseline; gap: 10px">
         <h1 class="ae-page-title">Inbox</h1>
-        <span v-if="app.activeProject && !scopeAll" class="muted" style="font-size: 13px">
+        <span v-if="app.activeProject && !scopeAll" class="muted inbox-proj-suffix" style="font-size: 13px">
           · {{ app.activeProject.name }}
         </span>
       </div>
@@ -138,7 +138,7 @@ async function triggerDemoInvoice() {
           class="ae-btn ae-btn--ghost ae-btn--sm"
           @click="scopeAll = !scopeAll"
         >
-          {{ scopeAll ? `Filter: ${app.activeProject.name}` : 'All Projects' }}
+          {{ scopeAll ? app.activeProject.name : 'All Projects' }}
         </button>
         <div class="ae-segmented">
           <button
@@ -165,7 +165,7 @@ async function triggerDemoInvoice() {
 
         <button
           type="button"
-          class="ae-btn ae-btn--ghost"
+          class="ae-btn ae-btn--ghost demo-invoice-btn"
           :disabled="triggeringDemo"
           @click="triggerDemoInvoice"
         >
@@ -284,6 +284,41 @@ async function triggerDemoInvoice() {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+@media (max-width: 760px) {
+  .approvals-view {
+    gap: 10px;
+  }
+
+  .inbox-proj-suffix,
+  .demo-invoice-btn {
+    display: none;
+  }
+
+  .header-actions {
+    gap: 6px;
+    flex-wrap: nowrap;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .kind-filter-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .kind-filter-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .kind-pill {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
 }
 
 .kind-pill {

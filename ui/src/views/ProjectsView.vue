@@ -85,7 +85,7 @@ const activeUpdatedAt = ref<string | null>(null);
 const selectedFolder = ref<string>('');
 const collapsedFolders = ref<Set<string>>(new Set());
 
-const showTreeSidebar = ref(typeof window === 'undefined' ? true : window.innerWidth > 780);
+const showTreeSidebar = ref(typeof window === 'undefined' ? true : window.innerWidth > 959);
 const rightRailTab = ref<'none' | 'runs' | 'history'>('none');
 const rawSourceMode = ref(false); // Default false = Obsidian Live Preview!
 const saveState = ref<'saved' | 'saving' | 'offline'>('saved');
@@ -341,6 +341,9 @@ async function refreshVault(preferredPath?: string) {
 }
 
 async function openNote(relPath: string, silent = false) {
+  if (typeof window !== 'undefined' && window.innerWidth <= 959) {
+    showTreeSidebar.value = false;
+  }
   activeNotePath.value = relPath;
   const parts = relPath.split('/');
   selectedFolder.value = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
@@ -2800,6 +2803,10 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     else if (floatingPos.visible) {
       isAllDocSelected.value = false;
       clearFloating();
+    } else if (typeof window !== 'undefined' && window.innerWidth <= 959 && rightRailTab.value !== 'none') {
+      rightRailTab.value = 'none';
+    } else if (typeof window !== 'undefined' && window.innerWidth <= 959 && showTreeSidebar.value) {
+      showTreeSidebar.value = false;
     } else {
       isAllDocSelected.value = false;
       activeBlockIdx.value = null;
@@ -4081,6 +4088,12 @@ const selectedWordCount = computed(() =>
           </template>
         </div>
 
+        <div
+          v-if="rightRailTab !== 'none'"
+          class="runs-mobile-scrim"
+          aria-hidden="true"
+          @click="rightRailTab = 'none'"
+        />
         <!-- Collapsible Right Rail: Version History (with Session Diffs & Restore) OR Dispatched Runs -->
         <Transition name="ae-drawer">
           <aside v-if="rightRailTab !== 'none'" class="runs-rail" aria-label="Note history and runs">
@@ -4542,12 +4555,14 @@ const selectedWordCount = computed(() =>
   overflow: hidden;
 }
 
-.vault-mobile-scrim {
+.vault-mobile-scrim,
+.runs-mobile-scrim {
   display: none;
 }
 
-@media (max-width: 780px) {
-  .vault-mobile-scrim {
+@media (max-width: 959px) {
+  .vault-mobile-scrim,
+  .runs-mobile-scrim {
     display: block;
     position: fixed;
     inset: 0;
@@ -4563,6 +4578,81 @@ const selectedWordCount = computed(() =>
     width: min(296px, 84vw);
     z-index: 48;
     box-shadow: var(--ae-shadow-popover);
+  }
+
+  .runs-rail {
+    position: fixed;
+    top: calc(50px + var(--ae-safe-top, env(safe-area-inset-top, 0px)));
+    right: 0;
+    bottom: calc(var(--ae-bottom-nav-height) + var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    width: min(320px, 88vw);
+    z-index: 48;
+    box-shadow: var(--ae-shadow-popover);
+  }
+
+  .sdd-topbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .fmt-group {
+    display: none;
+  }
+
+  .sdd-statusbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .obsidian-page-scroll {
+    padding: 12px 14px 48px;
+  }
+
+  .doc-title {
+    font-size: 20px;
+  }
+
+  .selection-bar {
+    max-width: calc(100vw - 20px);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .selection-bar kbd,
+  .selection-bar .kbd-hint {
+    display: none;
+  }
+
+  .quick-note-input {
+    width: min(220px, 60vw);
+    font-size: 16px;
+  }
+
+  .board-bubbles-stack {
+    left: 10px;
+    right: 10px;
+    width: auto;
+  }
+
+  .vault-mini-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .tb-resolve-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .tb-mini-btn {
+    height: 30px;
+    padding: 0 9px;
+  }
+
+  .default-picker-menu,
+  .sync-export-menu {
+    max-width: calc(100vw - 24px);
+    min-width: 200px;
   }
 }
 

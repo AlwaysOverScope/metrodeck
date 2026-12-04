@@ -419,13 +419,15 @@ textarea {
   white-space: nowrap;
 }
 
-.ae-pill--emerald {
+.ae-pill--emerald,
+.ae-pill--success {
   color: var(--ae-emerald-fg);
   background: var(--ae-emerald-bg);
   border-color: var(--ae-emerald-border);
 }
 
-.ae-pill--cyan {
+.ae-pill--cyan,
+.ae-pill--info {
   color: var(--ae-cyan-fg);
   background: var(--ae-cyan-bg);
   border-color: var(--ae-cyan-border);
@@ -443,16 +445,24 @@ textarea {
   border-color: var(--ae-violet-border);
 }
 
-.ae-pill--amber {
+.ae-pill--amber,
+.ae-pill--warning {
   color: var(--ae-amber-fg);
   background: var(--ae-amber-bg);
   border-color: var(--ae-amber-border);
 }
 
-.ae-pill--rose {
+.ae-pill--rose,
+.ae-pill--danger {
   color: var(--ae-rose-fg);
   background: var(--ae-rose-bg);
   border-color: var(--ae-rose-border);
+}
+
+.ae-pill--muted {
+  color: var(--ae-text-muted);
+  background: var(--ae-bg-sunken);
+  border-color: var(--ae-border-subtle);
 }
 
 .ae-pill--critical-solid {
@@ -520,6 +530,25 @@ textarea {
   background: var(--ae-bg-elevated);
   color: var(--ae-text-primary);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 var(--ae-border-specular);
+}
+
+@media (max-width: 959px) {
+  .ae-segmented {
+    max-width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .ae-segmented::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ae-segmented__btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
 }
 
 /* ============================================================================
