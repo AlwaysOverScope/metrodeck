@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { formatKind, type ApprovalItem, type DecideApprovalRequest } from '@/types/protocol';
@@ -14,9 +14,244 @@ const router = useRouter();
 const showActivityDrawer = ref(false);
 const inspectingApproval = ref<ApprovalItem | null>(null);
 
+onMounted(() => {
+  void app.refreshTierCapabilities().catch(() => {});
+  if (!app.bitwardenStatus) {
+    void app.refreshBitwardenStatus().catch(() => {});
+  }
+});
+
 const healthyInfraCount = computed(
   () => app.infraNodes.filter((n) => n.health === 'healthy').length
 );
+
+interface TierCheckItem {
+  label: string;
+  value: string;
+  ready: boolean;
+  optional?: boolean;
+  route: string;
+}
+
+interface TierReadinessCard {
+  id: 'tier1' | 'tier2' | 'tier3';
+  tierLabel: string;
+  title: string;
+  subtitle: string;
+  statusText: string;
+  statusClass: string;
+  readyCount: number;
+  totalCount: number;
+  checks: TierCheckItem[];
+}
+
+const connectedIntegrationsCount = computed(
+  () => app.integrations.filter((i) => i.status === 'connected').length
+);
+
+const externalHealthyMachines = computed(() =>
+  app.managedInfras.filter(
+    (m) => m.id !== 'local-pc' && m.mode !== 'local_hosted' && m.health === 'healthy'
+  )
+);
+
+function formatStorageBackend(backend?: string | null): string {
+  switch (backend) {
+    case 'google_drive':
+      return 'Google Drive';
+    case 'homelab_peer':
+      return 'Homelab Peer';
+    case 'replicated_dir':
+      return 'Replicated Dir / NAS';
+    case 'private_git':
+      return 'Private Git';
+    case 'external_db':
+      return 'External DB';
+    default:
+      return 'Local only';
+  }
+}
+
+const tierReadinessCards = computed<TierReadinessCard[]>(() => {
+  const cap = app.tierCapabilities;
+  const daemonOnline = app.syncState !== 'offline';
+  const hasProvider = connectedIntegrationsCount.value > 0;
+  const localOrRemoteMachineReady =
+    daemonOnline || externalHealthyMachines.value.length > 0;
+
+  // Tier 1: Local-Only
+  const t1Checks: TierCheckItem[] = [
+    {
+      label: 'Control Plane Daemon',
+      value: daemonOnline ? 'Connected' : 'Offline',
+      ready: daemonOnline,
+      route: '/setup',
+    },
+    {
+      label: 'AI / Git Providers',
+      value: hasProvider
+        ? `${connectedIntegrationsCount.value} connected`
+        : 'None connected',
+      ready: hasProvider,
+      route: '/integrations',
+    },
+    {
+      label: 'Host / Machines',
+      value:
+        externalHealthyMachines.value.length > 0
+          ? `Local + ${externalHealthyMachines.value.length} remote`
+          : daemonOnline
+            ? 'Local ready'
+            : 'Offline',
+      ready: localOrRemoteMachineReady,
+      route: '/infra',
+    },
+  ];
+  const t1Ready = t1Checks.filter((c) => c.ready).length;
+
+  // Tier 2: Hosted & Mobile Sync
+  const syncBackend = cap?.storage_backend ?? app.storageStatus?.config?.backend ?? 'local';
+  const dataSyncReady =
+    cap?.data_sync_tier === 'tier2_hosted' ||
+    cap?.data_sync_tier === 'tier3_enterprise' ||
+    (syncBackend !== 'local' && Boolean(syncBackend));
+
+  const bwConnected = Boolean(app.bitwardenStatus?.connected);
+  const hasExternalSecret = app.projectSecrets.some(
+    (s) => s.source !== 'local_vault' && s.source !== 'host_env'
+  );
+  const e2eePresent = Boolean(cap?.e2ee_vault_present || cap?.include_e2ee_vault);
+  const vaultReady =
+    cap?.vault_tier === 'tier2_hosted' ||
+    bwConnected ||
+    hasExternalSecret ||
+    e2eePresent;
+  const vaultLabel = bwConnected
+    ? 'Bitwarden'
+    : cap?.default_secret_vault && cap.default_secret_vault !== 'local_vault'
+      ? cap.default_secret_vault
+      : e2eePresent
+        ? 'E2EE Sync'
+        : hasExternalSecret
+          ? 'External Vault'
+          : 'Local only';
+
+  const localHosted = Boolean(app.localInfra?.config.enabled);
+  const reachableHostReady = localHosted || externalHealthyMachines.value.length > 0;
+  const reachableHostLabel =
+    externalHealthyMachines.value.length > 0
+      ? externalHealthyMachines.value.length === 1
+        ? `${externalHealthyMachines.value[0].name} online`
+        : `${externalHealthyMachines.value.length} machines online`
+      : localHosted
+        ? 'This machine hosted'
+        : 'Not hosted';
+
+  const t2Checks: TierCheckItem[] = [
+    {
+      label: 'Data Sync',
+      value: formatStorageBackend(syncBackend),
+      ready: dataSyncReady,
+      route: '/setup',
+    },
+    {
+      label: 'Hosted / E2EE Vault',
+      value: vaultLabel,
+      ready: vaultReady,
+      route: '/integrations',
+    },
+    {
+      label: 'Reachable Machine',
+      value: reachableHostLabel,
+      ready: reachableHostReady,
+      route: '/infra',
+    },
+  ];
+  const t2Ready = t2Checks.filter((c) => c.ready).length;
+
+  // Tier 3: Enterprise / Scale Plugin Seam
+  const pluginCount = cap?.enterprise_plugins?.length ?? 0;
+  const hasOrg = Boolean(cap?.org_id);
+  const hasExternalDb = syncBackend === 'external_db';
+  const t3Checks: TierCheckItem[] = [
+    {
+      label: 'Enterprise Plugins',
+      value: pluginCount > 0 ? `${pluginCount} loaded` : 'Seam ready (0)',
+      ready: pluginCount > 0,
+      optional: true,
+      route: '/setup',
+    },
+    {
+      label: 'Org / Tenant Scope',
+      value: hasOrg ? cap?.org_id || 'Configured' : 'Single-owner',
+      ready: hasOrg,
+      optional: true,
+      route: '/setup',
+    },
+    {
+      label: 'External DB / HA',
+      value: hasExternalDb ? 'Active' : 'Optional',
+      ready: hasExternalDb,
+      optional: true,
+      route: '/setup',
+    },
+  ];
+  const t3Ready = t3Checks.filter((c) => c.ready).length;
+
+  return [
+    {
+      id: 'tier1',
+      tierLabel: 'TIER 1',
+      title: 'Local-Only',
+      subtitle: 'Local client to VMs & hosts',
+      statusText: t1Ready === t1Checks.length ? 'Ready' : `${t1Ready}/${t1Checks.length} Ready`,
+      statusClass: t1Ready === t1Checks.length ? 'ae-pill--emerald' : 'ae-pill--amber',
+      readyCount: t1Ready,
+      totalCount: t1Checks.length,
+      checks: t1Checks,
+    },
+    {
+      id: 'tier2',
+      tierLabel: 'TIER 2',
+      title: 'Hosted & Mobile',
+      subtitle: 'Synced data, vault & remote fleet',
+      statusText:
+        t2Ready === t2Checks.length
+          ? 'Ready'
+          : t2Ready > 0
+            ? `${t2Ready}/${t2Checks.length} Ready`
+            : 'Not Set Up',
+      statusClass:
+        t2Ready === t2Checks.length
+          ? 'ae-pill--emerald'
+          : t2Ready > 0
+            ? 'ae-pill--amber'
+            : '',
+      readyCount: t2Ready,
+      totalCount: t2Checks.length,
+      checks: t2Checks,
+    },
+    {
+      id: 'tier3',
+      tierLabel: 'TIER 3',
+      title: 'Enterprise / Scale',
+      subtitle: 'Pluggable orgs, KMS & HA DB',
+      statusText: t3Ready > 0 ? `${t3Ready}/${t3Checks.length} Active` : 'Available',
+      statusClass: t3Ready > 0 ? 'ae-pill--cyan' : '',
+      readyCount: t3Ready,
+      totalCount: t3Checks.length,
+      checks: t3Checks,
+    },
+  ];
+});
+
+const highestReadyTierSummary = computed(() => {
+  const [t1, t2, t3] = tierReadinessCards.value;
+  if (t3 && t3.readyCount > 0) return 'Tier 3 Active';
+  if (t2 && t2.readyCount === t2.totalCount) return 'Tier 2 Ready';
+  if (t1 && t1.readyCount === t1.totalCount) return 'Tier 1 Ready';
+  return 'Setup Needed';
+});
 
 const openTaskCount = computed(
   () =>
@@ -199,6 +434,90 @@ function formatTime(iso: string) {
 
     <!-- Clawtree-Inspired Session Limits & Unified Segmented API Spend Bar -->
     <AeUsageLimitsPanel :show-empty-cta="false" />
+
+    <!-- Progressive Tier Readiness Checklist (Tier 1 Local · Tier 2 Hosted/Mobile · Tier 3 Enterprise) -->
+    <section class="ae-card panel tier-readiness-panel">
+      <div class="panel-head">
+        <div class="tier-panel-title-wrap">
+          <h2 class="panel-title">Tier Readiness</h2>
+          <span
+            class="ae-pill"
+            :class="
+              highestReadyTierSummary === 'Tier 2 Ready' || highestReadyTierSummary === 'Tier 1 Ready'
+                ? 'ae-pill--emerald'
+                : highestReadyTierSummary === 'Tier 3 Active'
+                  ? 'ae-pill--cyan'
+                  : 'ae-pill--amber'
+            "
+            style="font-size: 10.5px"
+          >
+            {{ highestReadyTierSummary }}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="router.push('/setup')"
+        >
+          Configure
+        </button>
+      </div>
+
+      <div class="tier-readiness-grid">
+        <div
+          v-for="tier in tierReadinessCards"
+          :key="tier.id"
+          class="tier-card"
+          :class="{ 'tier-card--ready': tier.readyCount === tier.totalCount }"
+        >
+          <div class="tier-card__head">
+            <div>
+              <div class="tier-card__kicker mono">{{ tier.tierLabel }}</div>
+              <div class="tier-card__title">{{ tier.title }}</div>
+              <div class="tier-card__sub">{{ tier.subtitle }}</div>
+            </div>
+            <span class="ae-pill" :class="tier.statusClass" style="font-size: 10px">
+              {{ tier.statusText }}
+            </span>
+          </div>
+
+          <div class="tier-checks">
+            <button
+              v-for="chk in tier.checks"
+              :key="chk.label"
+              type="button"
+              class="tier-check-row"
+              @click="router.push(chk.route)"
+            >
+              <span class="tier-check-left">
+                <svg
+                  v-if="chk.ready"
+                  class="tier-check-icon tier-check-icon--ok"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M5.2 8.2 7.1 10.1 10.9 6.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <svg
+                  v-else
+                  class="tier-check-icon"
+                  :class="chk.optional ? 'tier-check-icon--opt' : 'tier-check-icon--pending'"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35" stroke-dasharray="2.5 2.5" />
+                </svg>
+                <span class="tier-check-label">{{ chk.label }}</span>
+              </span>
+              <span class="tier-check-val mono">{{ chk.value }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- Main 2-Column Borderless-Row Workspace -->
     <section class="ae-grid-2">
@@ -619,6 +938,131 @@ function formatTime(iso: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tier-panel-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tier-readiness-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tier-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+}
+
+.tier-card--ready {
+  border-color: var(--ae-emerald-border, rgba(16, 185, 129, 0.28));
+}
+
+.tier-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tier-card__kicker {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+}
+
+.tier-card__title {
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--ae-text-primary);
+  margin-top: 1px;
+}
+
+.tier-card__sub {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  margin-top: 1px;
+}
+
+.tier-checks {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--ae-border-subtle);
+  padding-top: 6px;
+}
+
+.tier-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.tier-check-row:hover {
+  background: var(--ae-bg-hover);
+}
+
+.tier-check-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.tier-check-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.tier-check-icon--ok {
+  color: var(--ae-emerald-fg);
+}
+
+.tier-check-icon--pending {
+  color: var(--ae-amber-fg);
+}
+
+.tier-check-icon--opt {
+  color: var(--ae-text-muted);
+  opacity: 0.7;
+}
+
+.tier-check-label {
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tier-check-val {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 980px) {
+  .tier-readiness-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 768px) {
