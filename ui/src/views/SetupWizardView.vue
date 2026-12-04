@@ -641,11 +641,35 @@ function finishWizard() {
   router.push('/');
 }
 
+function applySyncQueryParam(raw: unknown) {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (val === 'local') {
+    step.value = 5;
+    selectSyncTier('tier1_local');
+  } else if (val === 'remote') {
+    step.value = 5;
+    selectSyncTier('tier2_hosted');
+  } else if (val === 'teams') {
+    step.value = 5;
+    selectSyncTier('tier3_enterprise');
+  }
+}
+
+watch(
+  () => route.query.sync,
+  (val) => {
+    applySyncQueryParam(val);
+  }
+);
+
 onMounted(() => {
   void refreshSupervisor();
   void app.refreshStorageStatus();
   void app.refreshAccountProfile();
   void loadVaultSetupState();
+  if (route.query.sync) {
+    applySyncQueryParam(route.query.sync);
+  }
 });
 </script>
 
