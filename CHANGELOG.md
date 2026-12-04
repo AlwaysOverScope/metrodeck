@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.2.0] - 2026-12-04
+
+- Release v0.2.0
+
 All notable changes to **MetroDeck** (Core Daemon, CLI, and Desktop/Mobile App) are documented here.
 
 ## [v0.1.0] - 2026-11-29
