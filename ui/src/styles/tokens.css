@@ -53,16 +53,16 @@
   --ae-content-max: 1520px;
 
   /* Default Theme: OLED Ink Dark (Ergonomic deep charcoal ink, WCAG AA+ contrast) */
-  --ae-bg-chrome: rgba(14, 15, 20, 0.94);
-  --ae-bg-rail: #0F1016;
-  --ae-bg-canvas: #0B0C10;
+  --ae-bg-chrome: rgba(13, 14, 19, 0.95);
+  --ae-bg-rail: #0E1017;
+  --ae-bg-canvas: #090A0E;
   --ae-bg-canvas-glow: radial-gradient(ellipse 65% 38% at 50% -18%, rgba(139, 125, 255, 0.08), transparent 70%);
-  --ae-bg-surface: #14161D;
-  --ae-bg-surface-hover: #1A1D26;
-  --ae-bg-elevated: #1D202A;
-  --ae-bg-glass: rgba(20, 22, 29, 0.94);
-  --ae-bg-sunken: #0E1015;
-  --ae-bg-board-col: rgba(20, 22, 29, 0.78);
+  --ae-bg-surface: #141720;
+  --ae-bg-surface-hover: #1B1F2B;
+  --ae-bg-elevated: #1F2330;
+  --ae-bg-glass: rgba(20, 23, 32, 0.94);
+  --ae-bg-sunken: #0D0F15;
+  --ae-bg-board-col: rgba(20, 23, 32, 0.80);
   --ae-bg-hover: rgba(255, 255, 255, 0.06);
   --ae-bg-active: rgba(139, 125, 255, 0.16);
   --ae-bg-overlay: rgba(6, 7, 10, 0.74);
@@ -145,16 +145,16 @@
   --ae-border-card: 1px;
 
   /* Default Theme: OLED Ink Light (Soft stone-paper canvas & deep graphite text, zero harsh #000/#FFF glare) */
-  --ae-bg-chrome: rgba(244, 244, 247, 0.90);
-  --ae-bg-rail: #EFEFF3;
-  --ae-bg-canvas: #F4F4F7;
+  --ae-bg-chrome: rgba(236, 238, 243, 0.92);
+  --ae-bg-rail: #E6E8EF;
+  --ae-bg-canvas: #ECEEF3;
   --ae-bg-canvas-glow: radial-gradient(ellipse 70% 35% at 50% -18%, rgba(91, 75, 235, 0.045), transparent 70%);
-  --ae-bg-surface: #FBFBFD;
+  --ae-bg-surface: #FFFFFF;
   --ae-bg-surface-hover: #FFFFFF;
   --ae-bg-elevated: #FFFFFF;
-  --ae-bg-glass: rgba(251, 251, 253, 0.94);
-  --ae-bg-sunken: #EAEAEE;
-  --ae-bg-board-col: #EAEAEE;
+  --ae-bg-glass: rgba(255, 255, 255, 0.95);
+  --ae-bg-sunken: #E4E7F0;
+  --ae-bg-board-col: #E4E7F0;
   --ae-bg-hover: rgba(24, 25, 32, 0.045);
   --ae-bg-active: rgba(91, 75, 235, 0.095);
   --ae-bg-overlay: rgba(20, 21, 28, 0.42);

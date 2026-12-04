@@ -8234,16 +8234,17 @@ async function quickApproveSessionReview(approvalId: string) {
 .session-row {
   width: 100%;
   text-align: left;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  padding: 7px 8px;
-  border-radius: 6px;
+  padding: 7px 9px;
+  border-radius: 7px;
   display: flex;
   flex-direction: column;
   gap: 3px;
   cursor: pointer;
   color: var(--ae-text-secondary);
-  transition: background var(--ae-duration-instant) var(--ae-ease-standard);
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard),
+    border-color var(--ae-duration-instant) var(--ae-ease-standard);
 }
 
 .session-row__top {
@@ -8324,13 +8325,20 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row:hover,
 .resource-row:hover {
-  background: var(--ae-bg-hover);
+  background: var(--ae-bg-surface);
+  border-color: var(--ae-border-subtle);
   color: var(--ae-text-primary);
 }
 
 .session-row--active {
-  background: var(--ae-accent-primary-soft);
+  background: color-mix(in srgb, var(--ae-accent-primary) 16%, var(--ae-bg-elevated));
+  border-color: color-mix(in srgb, var(--ae-accent-primary) 40%, var(--ae-border-default));
+  box-shadow: inset 3px 0 0 var(--ae-accent-primary);
   color: var(--ae-text-primary);
+}
+
+.session-row--active .session-row__name {
+  font-weight: 600;
 }
 
 .res-icon {
@@ -8428,8 +8436,8 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-bar {
   height: 44px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-canvas);
+  border-bottom: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -8814,14 +8822,14 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .stream-feed {
-  max-width: min(780px, 100%);
+  max-width: min(820px, 100%);
   width: 100%;
   min-width: 0;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 22px;
-  padding-bottom: 12px;
+  gap: 16px;
+  padding-bottom: 16px;
   box-sizing: border-box;
 }
 
@@ -8841,10 +8849,11 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-user-bubble {
   max-width: min(82%, 100%);
   min-width: 0;
-  padding: 10px 14px;
+  padding: 11px 15px;
   border-radius: 14px 14px 4px 14px;
-  background: var(--ae-bg-elevated);
-  border: 1px solid var(--ae-border-subtle);
+  background: color-mix(in srgb, var(--ae-accent-primary) 16%, var(--ae-bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--ae-accent-primary) 34%, var(--ae-border-default));
+  box-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.24);
   color: var(--ae-text-primary);
   font-size: 15px;
   line-height: 1.58;
@@ -8855,7 +8864,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-user-bubble--queued {
   border-style: dashed;
   border-color: var(--ae-amber-border);
-  background: color-mix(in srgb, var(--ae-amber-bg) 42%, var(--ae-bg-elevated));
+  background: color-mix(in srgb, var(--ae-amber-bg) 48%, var(--ae-bg-elevated));
   color: var(--ae-text-primary);
 }
 
@@ -8881,20 +8890,27 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--agent {
   align-items: stretch;
-  gap: 6px;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
 }
 
 .t3-agent-head {
   display: flex;
   align-items: center;
   gap: 7px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--ae-border-subtle);
   font-size: 12.5px;
   color: var(--ae-text-muted);
 }
 
 .t3-agent-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 99px;
   background: var(--ae-accent-primary);
   flex-shrink: 0;
@@ -8906,7 +8922,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-agent-name {
   font-weight: 600;
-  color: var(--ae-text-secondary);
+  color: var(--ae-text-primary);
 }
 
 .t3-agent-model {
@@ -8924,11 +8940,11 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-turn:hover .t3-agent-ts {
-  opacity: 0.8;
+  opacity: 0.85;
 }
 
 .t3-agent-body {
-  padding-left: 13px;
+  padding-left: 2px;
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -8944,7 +8960,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-agent-actions {
-  padding-left: 13px;
+  padding-left: 2px;
   margin-top: 2px;
   display: flex;
   gap: 6px;
@@ -8974,7 +8990,10 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* ---- T3 Code Minimal Collapsible Work Log ---- */
 .t3-worklog {
-  padding-left: 13px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ae-bg-canvas) 74%, var(--ae-bg-sunken));
+  border: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -8987,12 +9006,12 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-worklog-trigger {
-  align-self: flex-start;
+  width: 100%;
   max-width: 100%;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 7px;
-  padding: 4px 8px 4px 4px;
+  padding: 3px 4px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -9029,7 +9048,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-worklog-latest {
   font-size: 12px;
   color: var(--ae-text-muted);
-  opacity: 0.88;
+  opacity: 0.92;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9037,12 +9056,12 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-worklog-rail {
-  margin-left: 8px;
-  padding-left: 12px;
-  border-left: 1px solid var(--ae-border-default);
+  margin-left: 6px;
+  padding: 6px 0 4px 12px;
+  border-left: 2px solid var(--ae-border-default);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   max-width: 100%;
 }
@@ -9051,6 +9070,10 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 13px;
   line-height: 1.55;
   color: var(--ae-text-secondary);
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -9070,7 +9093,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
 }
@@ -9090,19 +9113,21 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-flex;
   align-items: baseline;
   gap: 8px;
-  padding: 3px 6px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
+  padding: 4px 8px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: 6px;
+  background: var(--ae-bg-surface);
   color: var(--ae-text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
   text-align: left;
   overflow: hidden;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .t3-tool-row:hover {
-  background: var(--ae-bg-hover);
+  background: var(--ae-bg-elevated);
+  border-color: var(--ae-border-default);
   color: var(--ae-text-primary);
 }
 
@@ -9146,8 +9171,9 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* ---- T3 Code Floating Multi-Line Composer Dock + Queued Chats Tray ---- */
 .t3-composer-shell {
-  padding: 4px 20px 16px;
-  background: var(--ae-bg-canvas);
+  padding: 10px 20px 16px;
+  border-top: 1px solid var(--ae-border-subtle);
+  background: color-mix(in srgb, var(--ae-bg-rail) 68%, var(--ae-bg-canvas));
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -9155,7 +9181,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-queue-tray {
-  max-width: 780px;
+  max-width: 820px;
   width: 100%;
   margin: 0 auto;
   border-radius: 12px;
@@ -9302,13 +9328,13 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-composer-box {
-  max-width: 780px;
+  max-width: 820px;
   width: 100%;
   margin: 0 auto;
   border-radius: 14px;
-  background: var(--ae-bg-surface);
+  background: var(--ae-bg-elevated);
   border: 1px solid var(--ae-border-default);
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.24);
   display: flex;
   flex-direction: column;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -11246,9 +11272,16 @@ async function quickApproveSessionReview(approvalId: string) {
     padding: 14px 12px;
   }
 
-  .t3-agent-body,
+  .t3-turn--agent {
+    padding: 11px 12px;
+  }
+
+  .t3-agent-body {
+    padding-left: 0;
+  }
+
   .t3-worklog {
-    padding-left: 4px;
+    padding: 6px 8px;
   }
 
   .t3-user-bubble {
