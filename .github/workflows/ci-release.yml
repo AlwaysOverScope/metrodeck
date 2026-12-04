@@ -247,7 +247,7 @@ jobs:
       - name: Build metrodeck-daemon & metrodeck release binaries
         run: cargo build --release -p metrodeck-server -p metrodeck-cli
 
-      - name: Package core artifacts & SHA-256 checksums
+      - name: Package core binaries
         shell: bash
         run: |
           set -euo pipefail
@@ -257,11 +257,6 @@ jobs:
             OUT="dist-core/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
             cp "$SRC" "$OUT"
             [[ -z "${{ matrix.ext }}" ]] && chmod +x "$OUT"
-            if command -v sha256sum >/dev/null 2>&1; then
-              (cd dist-core && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
-            else
-              (cd dist-core && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
-            fi
           done
 
       - uses: actions/upload-artifact@v4
@@ -302,22 +297,30 @@ jobs:
       - name: Build standalone tool binaries & mdt CLI
         run: cargo build --release -p mdt-cli -p mdt-invoice -p mdt-stt -p mdt-ups-collector
 
-      - name: Package tool binaries & SHA-256 checksums
+      - name: Package tools archive (1 bundle per platform)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist-tools
+          STAGE="stage-tools/metrodeck-tools-${{ matrix.suffix }}"
+          mkdir -p "${STAGE}" dist-tools
           for bin in mdt mdt-invoice mdt-stt mdt-ups-collector; do
-            SRC="target/release/${bin}${{ matrix.ext }}"
-            OUT="dist-tools/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
-            cp "$SRC" "$OUT"
-            [[ -z "${{ matrix.ext }}" ]] && chmod +x "$OUT"
-            if command -v sha256sum >/dev/null 2>&1; then
-              (cd dist-tools && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
-            else
-              (cd dist-tools && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
-            fi
+            cp "target/release/${bin}${{ matrix.ext }}" "${STAGE}/${bin}${{ matrix.ext }}"
+            [[ -z "${{ matrix.ext }}" ]] && chmod +x "${STAGE}/${bin}${{ matrix.ext }}"
           done
+          cp -r custom-tools "${STAGE}/custom-tools"
+          if [[ "${{ matrix.ext }}" == ".exe" ]]; then
+            python3 - "${STAGE}" "dist-tools/metrodeck-tools-${{ matrix.suffix }}.zip" <<'PY'
+          import pathlib, sys, zipfile
+          src = pathlib.Path(sys.argv[1])
+          dst = pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:
+              for f in sorted(src.rglob("*")):
+                  if f.is_file():
+                      zf.write(f, f.relative_to(src.parent))
+          PY
+          else
+            tar -czf "dist-tools/metrodeck-tools-${{ matrix.suffix }}.tar.gz" -C stage-tools "metrodeck-tools-${{ matrix.suffix }}"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -339,13 +342,12 @@ jobs:
       - name: Build static web UI
         working-directory: ui
         run: npm ci && npm run build
-      - name: Package metrodeck-ui-web.tar.gz & checksum
+      - name: Package metrodeck-ui-web.tar.gz
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-ui-web
           tar -czf dist-ui-web/metrodeck-ui-web.tar.gz -C ui/dist .
-          (cd dist-ui-web && sha256sum metrodeck-ui-web.tar.gz > metrodeck-ui-web.tar.gz.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: ui-web
@@ -406,7 +408,7 @@ jobs:
           fi
         shell: bash
 
-      - name: Collect desktop installers & checksums
+      - name: Collect desktop installers
         shell: bash
         run: |
           set -euo pipefail
@@ -420,11 +422,6 @@ jobs:
             ui/src-tauri/target/release/bundle/nsis/*.exe; do
             BASE="$(basename "$f" | tr ' ' '-')"
             cp "$f" "dist-ui-desktop/${BASE}"
-            if command -v sha256sum >/dev/null 2>&1; then
-              (cd dist-ui-desktop && sha256sum "$BASE" > "${BASE}.sha256")
-            else
-              (cd dist-ui-desktop && shasum -a 256 "$BASE" > "${BASE}.sha256")
-            fi
           done
           ls -la dist-ui-desktop
 
@@ -449,13 +446,12 @@ jobs:
       - name: Build static site
         working-directory: site
         run: npm ci && npm run build
-      - name: Package metrodeck-site.tar.gz & checksum
+      - name: Package metrodeck-site.tar.gz
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-site
           tar -czf dist-site/metrodeck-site.tar.gz -C site/dist .
-          (cd dist-site && sha256sum metrodeck-site.tar.gz > metrodeck-site.tar.gz.sha256)
       - name: Deploy to Cloudflare Pages (when credentials are configured)
         if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         env:
@@ -469,10 +465,10 @@ jobs:
           path: dist-site/*
 
   # ---------------------------------------------------------------------------
-  # 4. Publish Release Assets & Unified releases.json Manifest
+  # 4. Publish Clean, Split GitHub Releases (Core / App / Tools / Site)
   # ---------------------------------------------------------------------------
   publish-release:
-    name: Publish GitHub Release & Manifest
+    name: Publish Split GitHub Releases & Manifest
     needs:
       - changes
       - test-core
@@ -511,10 +507,9 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-          merge-multiple: true
+          path: artifacts-raw
 
-      - name: Determine release tag & version
+      - name: Determine release version
         id: ver
         shell: bash
         run: |
@@ -528,7 +523,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Generate or merge releases.json manifest (ae-daemon updater compatible)
+      - name: Partition artifacts, generate SHA256SUMS.txt, release notes, and releases.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -538,21 +533,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Preserve untouched component metadata when a main push selectively rebuilds only some components
+          mkdir -p out/core out/app out/tools out/site
+
+          shopt -s nullglob
+          for d in artifacts-raw/core-*; do cp -a "$d"/* out/core/ 2>/dev/null || true; done
+          for d in artifacts-raw/ui-desktop-* artifacts-raw/ui-web; do cp -a "$d"/* out/app/ 2>/dev/null || true; done
+          for d in artifacts-raw/tools-*; do cp -a "$d"/* out/tools/ 2>/dev/null || true; done
+          for d in artifacts-raw/site-web; do cp -a "$d"/* out/site/ 2>/dev/null || true; done
+
+          # Fetch previous releases.json if present so selective main pushes keep untouched component metadata
           EXISTING_MANIFEST=""
           if gh release download "${TAG}" -p "releases.json" -O /tmp/prev-releases.json >/dev/null 2>&1; then
             EXISTING_MANIFEST="/tmp/prev-releases.json"
           fi
 
           python3 - "$EXISTING_MANIFEST" <<'PY'
-          import datetime, json, os, pathlib, sys
+          import datetime, hashlib, json, os, pathlib, sys, textwrap
 
           prev_path = sys.argv[1]
           repo = os.environ["REPO"]
           tag = os.environ["TAG"]
           version = os.environ["VERSION"]
           git_sha = os.environ["GIT_SHA"]
-          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          org = repo.split("/")[0]
+
+          app_tag = f"app-{tag}"
+          tools_tag = f"tools-{tag}"
+          site_tag = f"site-{tag}"
+
+          def sha256_file(p: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
 
           manifest = {}
           if prev_path and os.path.isfile(prev_path):
@@ -563,21 +577,18 @@ jobs:
 
           assets = manifest.get("assets", {})
           components = manifest.get("components", {})
-          for k in ("core", "tools", "ui", "site"):
+          for k in ("core", "app", "tools", "site"):
               components.setdefault(k, {})
-          # Drop any legacy pre-rename ae-*/aet-* entries from merged manifests
+          components.pop("ui", None)
           components["core"] = {k: v for k, v in components["core"].items() if not k.startswith("ae-")}
-          components["tools"] = {k: v for k, v in components["tools"].items() if not k.startswith("aet-")}
+          components["tools"] = {k: v for k, v in components["tools"].items() if not k.startswith("aet-") and not k.startswith("mdt-")}
 
-          art_dir = pathlib.Path("artifacts")
-
-          def read_sha(filename: str):
-              p = art_dir / f"{filename}.sha256"
-              if not p.is_file():
-                  return None
-              parts = p.read_text(encoding="utf-8").strip().split()
-              return parts[0] if parts else None
-
+          tag_map = {
+              "core": tag,
+              "app": app_tag,
+              "tools": tools_tag,
+              "site": site_tag,
+          }
           daemon_triples = {
               "metrodeck-daemon-linux-x86_64": "x86_64-unknown-linux-gnu",
               "metrodeck-daemon-linux-aarch64": "aarch64-unknown-linux-gnu",
@@ -585,56 +596,220 @@ jobs:
               "metrodeck-daemon-windows-x86_64.exe": "x86_64-pc-windows-msvc",
           }
 
-          for p in sorted(art_dir.iterdir()):
-              if not p.is_file() or p.name.endswith(".sha256") or p.name == "releases.json":
+          built_groups = {}
+          for group, rtag in tag_map.items():
+              gdir = pathlib.Path("out") / group
+              files = sorted(
+                  p for p in gdir.iterdir()
+                  if p.is_file() and p.name not in ("SHA256SUMS.txt", "releases.json", "RELEASE_NOTES.md")
+              )
+              if not files:
                   continue
-              name = p.name
-              entry = {
-                  "name": name,
-                  "url": f"{base_url}/{name}",
-                  "sha256": read_sha(name),
-              }
-              if name in daemon_triples:
-                  assets[daemon_triples[name]] = entry
-              if name.startswith("metrodeck-daemon-") or name.startswith("metrodeck-linux-") or name.startswith("metrodeck-darwin-") or name.startswith("metrodeck-windows-"):
-                  components["core"][name] = entry
-              elif name.startswith("mdt-") or name.startswith("mdt."):
-                  components["tools"][name] = entry
-              elif name.startswith("metrodeck-site"):
-                  components["site"][name] = entry
-              else:
-                  components["ui"][name] = entry
+              built_groups[group] = files
+              sums_lines = []
+              base_url = f"https://github.com/{repo}/releases/download/{rtag}"
+              for p in files:
+                  digest = sha256_file(p)
+                  sums_lines.append(f"{digest}  {p.name}")
+                  entry = {"name": p.name, "url": f"{base_url}/{p.name}", "sha256": digest}
+                  components[group][p.name] = entry
+                  if group == "core" and p.name in daemon_triples:
+                      assets[daemon_triples[p.name]] = entry
+              (gdir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
-          out = {
+          # Generate scannable Markdown release notes per component
+          def link(rtag: str, fname: str) -> str:
+              return f"[`{fname}`](https://github.com/{repo}/releases/download/{rtag}/{fname})"
+
+          # 1. Core Server & CLI (vX.Y.Z)
+          if "core" in built_groups:
+              c_files = {p.name for p in built_groups["core"]}
+              rows = []
+              for label, d_name, cli_name in [
+                  ("Linux (x86_64)", "metrodeck-daemon-linux-x86_64", "metrodeck-linux-x86_64"),
+                  ("Linux (ARM64)", "metrodeck-daemon-linux-aarch64", "metrodeck-linux-aarch64"),
+                  ("macOS (Apple Silicon)", "metrodeck-daemon-darwin-aarch64", "metrodeck-darwin-aarch64"),
+                  ("Windows (x64)", "metrodeck-daemon-windows-x86_64.exe", "metrodeck-windows-x86_64.exe"),
+              ]:
+                  d_cell = link(tag, d_name) if d_name in c_files else "—"
+                  cli_cell = link(tag, cli_name) if cli_name in c_files else "—"
+                  rows.append(f"| {label} | {d_cell} | {cli_cell} |")
+              rows_md = "\n".join(rows)
+              notes = textwrap.dedent(f"""\
+                ### Looking for another MetroDeck download?
+                - **Desktop & Web App (Windows / macOS / Linux / Web):** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})
+                - **Tools Bundle (`mdt`, invoice, STT, UPS collector):** [`{tools_tag}`](https://github.com/{repo}/releases/tag/{tools_tag})
+                - **Homelab / Remote Infra Node (`metrodeck-infra`):** [`{org}/metrodeck-infra`](https://github.com/{org}/metrodeck-infra/releases/latest)
+
+                ---
+
+                ### Core Control Plane (`metrodeck-daemon`) & CLI (`metrodeck`)
+
+                | Platform | Daemon | CLI |
+                |---|---|---|
+                """).rstrip("\n") + "\n" + rows_md + "\n\n" + (
+                  f"Checksums are in [`SHA256SUMS.txt`](https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt) "
+                  f"and updater metadata in [`releases.json`](https://github.com/{repo}/releases/download/{tag}/releases.json).\n"
+              )
+              (pathlib.Path("out/core/RELEASE_NOTES.md")).write_text(notes, encoding="utf-8")
+
+          # 2. Desktop & Web App (app-vX.Y.Z)
+          if "app" in built_groups:
+              a_files = sorted(p.name for p in built_groups["app"])
+              rows = []
+              for fname in a_files:
+                  low = fname.lower()
+                  if low.endswith("-setup.exe"):
+                      plat = "Windows (x64 — NSIS Installer)"
+                  elif low.endswith(".msi"):
+                      plat = "Windows (x64 — MSI Installer)"
+                  elif low.endswith(".dmg"):
+                      plat = "macOS (Apple Silicon — DMG)"
+                  elif low.endswith(".deb"):
+                      plat = "Linux (Ubuntu/Debian — .deb)"
+                  elif low.endswith(".appimage"):
+                      plat = "Linux (Universal — AppImage)"
+                  elif fname == "metrodeck-ui-web.tar.gz":
+                      plat = "Self-Hosted Web UI (Static Bundle)"
+                  else:
+                      plat = "App Artifact"
+                  rows.append(f"| {plat} | {link(app_tag, fname)} |")
+              rows_md = "\n".join(rows)
+              notes = textwrap.dedent(f"""\
+                ### MetroDeck Desktop & Web App (`{tag}`)
+
+                | Platform | Download |
+                |---|---|
+                """).rstrip("\n") + "\n" + rows_md + "\n\n" + textwrap.dedent(f"""\
+                > **Pair with Core Server:** Download `metrodeck-daemon` from [**Core Release `{tag}`**](https://github.com/{repo}/releases/tag/{tag}) (or connect to a remote MetroDeck server in Setup).
+                > **Homelab Nodes:** [`{org}/metrodeck-infra`](https://github.com/{org}/metrodeck-infra/releases/latest) · **Tools:** [`{tools_tag}`](https://github.com/{repo}/releases/tag/{tools_tag})
+                """)
+              (pathlib.Path("out/app/RELEASE_NOTES.md")).write_text(notes, encoding="utf-8")
+
+          # 3. Tools Bundle (tools-vX.Y.Z)
+          if "tools" in built_groups:
+              t_files = sorted(p.name for p in built_groups["tools"])
+              rows = []
+              for fname in t_files:
+                  if "linux-x86_64" in fname:
+                      plat = "Linux (x86_64)"
+                  elif "linux-aarch64" in fname:
+                      plat = "Linux (ARM64)"
+                  elif "darwin-aarch64" in fname:
+                      plat = "macOS (Apple Silicon)"
+                  elif "windows-x86_64" in fname:
+                      plat = "Windows (x64)"
+                  else:
+                      plat = "Tools Bundle"
+                  rows.append(f"| {plat} | {link(tools_tag, fname)} |")
+              rows_md = "\n".join(rows)
+              notes = textwrap.dedent(f"""\
+                ### MetroDeck Tools Bundle (`{tag}`)
+
+                Each archive includes `mdt`, `mdt-invoice`, `mdt-stt`, `mdt-ups-collector`, and `custom-tools/` examples.
+
+                | Platform | Bundle Download |
+                |---|---|
+                """).rstrip("\n") + "\n" + rows_md + "\n\n" + (
+                  f"**Core Server:** [`{tag}`](https://github.com/{repo}/releases/tag/{tag}) · "
+                  f"**Desktop App:** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})\n"
+              )
+              (pathlib.Path("out/tools/RELEASE_NOTES.md")).write_text(notes, encoding="utf-8")
+
+          # 4. Site Bundle (site-vX.Y.Z)
+          if "site" in built_groups:
+              notes = textwrap.dedent(f"""\
+                ### MetroDeck Site Static Bundle (`{tag}`)
+
+                - Download: {link(site_tag, "metrodeck-site.tar.gz")}
+                - Checksums: {link(site_tag, "SHA256SUMS.txt")}
+                """)
+              (pathlib.Path("out/site/RELEASE_NOTES.md")).write_text(notes, encoding="utf-8")
+
+          # Always write unified releases.json to out/core so metrodeck-daemon self-updater stays current
+          out_manifest = {
               "version": version,
               "tag_name": tag,
               "git_sha": git_sha,
               "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              # Keyed by Rust target triple for ae-daemon updater.rs CustomManifest compatibility
+              "releases": {
+                  "core": f"https://github.com/{repo}/releases/tag/{tag}",
+                  "app": f"https://github.com/{repo}/releases/tag/{app_tag}",
+                  "tools": f"https://github.com/{repo}/releases/tag/{tools_tag}",
+                  "site": f"https://github.com/{repo}/releases/tag/{site_tag}",
+                  "infra": f"https://github.com/{org}/metrodeck-infra/releases/latest",
+              },
+              # Keyed by Rust target triple for metrodeck-daemon updater.rs compatibility
               "assets": assets,
-              # Per-component deployable artifacts (core, tools, ui, site)
               "components": components,
           }
-          (art_dir / "releases.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+          (pathlib.Path("out/core/releases.json")).write_text(
+              json.dumps(out_manifest, indent=2) + "\n", encoding="utf-8"
+          )
           PY
 
-      - name: Create or update GitHub Release
+      - name: Publish Split GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" artifacts/* --clobber
-          else
-            PRERELEASE_FLAG=""
-            if [[ "${TAG}" == *-* ]]; then
-              PRERELEASE_FLAG="--prerelease"
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          publish_group() {
+            local RTAG="$1"
+            local TITLE="$2"
+            local DIR="$3"
+            local IS_LATEST="$4"
+            local NOTES_FILE="${DIR}/RELEASE_NOTES.md"
+
+            shopt -s nullglob
+            local FILES=()
+            for f in "${DIR}"/*; do
+              [[ "$(basename "$f")" == "RELEASE_NOTES.md" ]] && continue
+              FILES+=("$f")
+            done
+            if [ "${#FILES[@]}" -eq 0 ]; then
+              echo "Skipping ${RTAG} (no artifacts in this run)"
+              return 0
             fi
-            gh release create "${TAG}" artifacts/* \
-              --title "MetroDeck ${TAG}" \
-              --generate-notes \
-              ${PRERELEASE_FLAG}
+
+            if gh release view "${RTAG}" >/dev/null 2>&1; then
+              gh release upload "${RTAG}" "${FILES[@]}" --clobber
+              if [ -f "${NOTES_FILE}" ]; then
+                gh release edit "${RTAG}" --title "${TITLE}" --notes-file "${NOTES_FILE}" --latest="${IS_LATEST}"
+              fi
+            else
+              local NOTES_ARGS=(--generate-notes)
+              if [ -f "${NOTES_FILE}" ]; then
+                NOTES_ARGS=(--notes-file "${NOTES_FILE}")
+              fi
+              gh release create "${RTAG}" "${FILES[@]}" \
+                --title "${TITLE}" \
+                "${NOTES_ARGS[@]}" \
+                --latest="${IS_LATEST}" \
+                ${PRERELEASE_FLAG}
+            fi
+          }
+
+          # Publish component releases first (not marked latest), then Core vX.Y.Z as Latest
+          publish_group "site-${TAG}"  "MetroDeck Site ${TAG}"               "out/site"  "false"
+          publish_group "tools-${TAG}" "MetroDeck Tools ${TAG}"              "out/tools" "false"
+          publish_group "app-${TAG}"   "MetroDeck Desktop & Web App ${TAG}"  "out/app"   "false"
+          CORE_LATEST="true"
+          [[ "${TAG}" == *-* ]] && CORE_LATEST="false"
+          publish_group "${TAG}"       "MetroDeck Core Server & CLI ${TAG}"  "out/core"  "${CORE_LATEST}"
+
+          # Clean up any legacy individual .sha256 or non-core assets on Core release tag
+          STALE_CORE="$(gh release view "${TAG}" --json assets --jq '.assets[].name | select(endswith(".sha256") or startswith("mdt-") or startswith("MetroDeck_") or startswith("metrodeck-ui-") or startswith("metrodeck-site") or startswith("metrodeck-tools-"))' || true)"
+          if [ -n "${STALE_CORE}" ]; then
+            while IFS= read -r asset; do
+              [ -n "${asset}" ] && gh release delete-asset "${TAG}" "${asset}" --yes || true
+            done <<< "${STALE_CORE}"
           fi
