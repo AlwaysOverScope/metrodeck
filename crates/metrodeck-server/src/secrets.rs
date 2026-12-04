@@ -660,9 +660,9 @@ pub async fn resolve_external_ref_for_state(
     if let Some(stripped) = trimmed.strip_prefix("vault://") {
         let (path, field) = stripped
             .split_once('#')
-            .ok_or_else(|| "HashiCorp Vault ref must include '#<field>' (e.g. vault://secret/prod#api_key)".to_string())?;
+            .ok_or_else(|| "HashiCorp Vault / OpenBao ref must include '#<field>' (e.g. vault://secret/prod#api_key)".to_string())?;
         let field_arg = format!("-field={}", field.trim());
-        return run_secret_cli("vault", &["kv", "get", &field_arg, path.trim()]).await;
+        return run_vault_or_openbao_kv_get(&field_arg, path.trim()).await;
     }
     if let Some(stripped) = trimmed.strip_prefix("infisical://") {
         let (env_name, secret_name) = stripped.split_once('/').unwrap_or(("dev", stripped));
@@ -730,13 +730,13 @@ pub async fn resolve_secret_value(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "HashiCorp Vault reference (vault://secret/path#field) is required".to_string())?;
+                .ok_or_else(|| "HashiCorp Vault / OpenBao reference (vault://secret/path#field) is required".to_string())?;
             let stripped = raw_ref.strip_prefix("vault://").unwrap_or(raw_ref);
             let (path, field) = stripped
                 .split_once('#')
-                .ok_or_else(|| "HashiCorp Vault ref must include '#<field>' (e.g. vault://secret/prod#ssh_key)".to_string())?;
+                .ok_or_else(|| "HashiCorp Vault / OpenBao ref must include '#<field>' (e.g. vault://secret/prod#ssh_key)".to_string())?;
             let field_arg = format!("-field={}", field.trim());
-            run_secret_cli("vault", &["kv", "get", &field_arg, path.trim()]).await
+            run_vault_or_openbao_kv_get(&field_arg, path.trim()).await
         }
         SecretSource::Infisical => {
             let raw_ref = spec
@@ -755,6 +755,23 @@ pub async fn resolve_secret_value(
                 &["secrets", "get", secret_name.trim(), &env_arg, "--plain"],
             )
             .await
+        }
+    }
+}
+
+async fn run_vault_or_openbao_kv_get(field_arg: &str, path: &str) -> Result<String, String> {
+    let args = ["kv", "get", field_arg, path];
+    match run_secret_cli("vault", &args).await {
+        Ok(val) => Ok(val),
+        Err(vault_err) => {
+            // Automatically fall back to self-hosted OpenBao (`bao` CLI) if `vault` isn't installed
+            if vault_err.contains("failed to run 'vault' CLI") {
+                run_secret_cli("bao", &args).await.map_err(|bao_err| {
+                    format!("Neither 'vault' nor OpenBao 'bao' CLI succeeded: {vault_err}; {bao_err}")
+                })
+            } else {
+                Err(vault_err)
+            }
         }
     }
 }
@@ -880,15 +897,33 @@ pub async fn resolve_ssh_key_for_target(
 
 /// Write a resolved SSH private key into a strictly `0600` ephemeral file for `ssh -i`.
 /// Caller is responsible for deleting this file when the SSH process finishes.
-/// Native POSIX temp directory for ephemeral `0600` SSH key files & `0700` askpass scripts.
-/// Using `std::env::temp_dir()` (`/tmp/...` on Linux/WSL2) guarantees real POSIX `0600`
-/// permissions even when `data/vault/` lives on a WSL2 Windows drvfs mount (`/mnt/c`, `/mnt/m`),
-/// where `chmod 0600` is ignored and OpenSSH rejects keys with "Permissions 0777 are too open".
+///
+/// Prefers RAM-only `/dev/shm` on Linux (so private key bytes never touch persistent disk),
+/// falling back to `std::env::temp_dir()` only when `/dev/shm` is unavailable (macOS/Windows/restricted containers).
 pub fn ephemeral_ssh_dir(_state: &AppState) -> PathBuf {
     let user_tag = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "ae".to_string());
-    let dir = std::env::temp_dir().join(format!("ae-ephemeral-ssh-{}", sanitize_seg(&user_tag)));
+    let dir_name = format!("ae-ephemeral-ssh-{}", sanitize_seg(&user_tag));
+
+    #[cfg(target_os = "linux")]
+    let base_dir = {
+        let shm = PathBuf::from("/dev/shm");
+        if shm.is_dir() {
+            let candidate = shm.join(&dir_name);
+            if std::fs::create_dir_all(&candidate).is_ok() {
+                Some(candidate)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let base_dir: Option<PathBuf> = None;
+
+    let dir = base_dir.unwrap_or_else(|| std::env::temp_dir().join(&dir_name));
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {

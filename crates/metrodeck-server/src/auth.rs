@@ -326,7 +326,17 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn is_public_path(path: &str) -> bool {
-    path == "/health" || path == "/api/v1/account/oauth/callback"
+    // Public health/OAuth callback + self-authenticated per-infra rotating lease endpoints
+    // (which perform their own cryptographic verification of `mdk_iat_...` / `mdk_irt_...`).
+    matches!(
+        path,
+        "/health"
+            | "/api/v1/account/oauth/callback"
+            | "/api/v1/infra-leases/rotate"
+            | "/api/v1/infra-leases/whoami"
+            | "/api/v1/infra-leases/secrets"
+            | "/api/v1/infra-leases/secrets/resolve"
+    )
 }
 
 fn auth_error_response(status: StatusCode, msg: impl Into<String>) -> Response {

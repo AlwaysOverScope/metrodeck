@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use metrodeck_protocol::{
     AgentRuntime, AgentSessionSpec, AiProviderKind, ApprovalItem, ApprovalStatus, BillingMode,
     CommandAck, Entity, EntityKind, EntityStatus, ExtensionPackage, HealthState, HostSpec,
-    InfraSnapshot, InfraTelemetryIngest, IntegrationStatus, IntegrationUsageConfig,
+    InfraLeaseAuditAction, InfraLeaseAuditEvent, InfraLeaseStatus, InfraSnapshot,
+    InfraTelemetryIngest, InfraTokenFamilyInfo, IntegrationStatus, IntegrationUsageConfig,
     ManagedInfraSpec, NotificationRecord, PermissionRule, Project, ProjectInfraBinding,
     ProjectResource, ProjectSecretSpec, ProviderIntegration, ServerEvent, TaskItem, TaskStatus,
     ToolDefinition, UpdateTaskRequest, UpsertEntityRequest, UsageRecord,
@@ -2030,6 +2031,605 @@ impl Store {
         )?;
         Ok(ev.seq)
     }
+
+    // -------------------------------------------------------------------------
+    // Per-Infra Rotating Auth & Secret Broker Leases
+    // -------------------------------------------------------------------------
+
+    /// Create a new per-infra rotating token family. Only SHA-256 hashes of the
+    /// access & refresh tokens are stored in SQLite (zero plaintext credentials at rest).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_infra_token_family(
+        &self,
+        infra_id: &str,
+        label: &str,
+        access_hash: &str,
+        refresh_hash: &str,
+        allowed_project_ids: &[String],
+        allowed_secret_ids: &[String],
+        allowed_scopes: &[String],
+        access_ttl_secs: u64,
+        refresh_ttl_secs: u64,
+    ) -> StoreResult<InfraTokenFamilyInfo> {
+        let now = Utc::now();
+        let family_id = format!("fam-{}", Uuid::now_v7().simple());
+        let access_exp = now + chrono::Duration::seconds(access_ttl_secs as i64);
+        let refresh_exp = now + chrono::Duration::seconds(refresh_ttl_secs as i64);
+        let projects_json = serde_json::to_string(allowed_project_ids)?;
+        let secrets_json = serde_json::to_string(allowed_secret_ids)?;
+        let scopes_json = serde_json::to_string(allowed_scopes)?;
+        let now_s = now.to_rfc3339();
+        let access_exp_s = access_exp.to_rfc3339();
+        let refresh_exp_s = refresh_exp.to_rfc3339();
+        let audit_id = format!("laud-{}", Uuid::now_v7().simple());
+
+        {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO infra_token_families (
+                    family_id, infra_id, label, status,
+                    current_access_hash, access_expires_at,
+                    current_refresh_hash, refresh_expires_at,
+                    allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
+                    access_ttl_secs, refresh_ttl_secs, rotation_count,
+                    created_at, last_rotated_at, last_used_at, revoked_at, revoked_reason
+                ) VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, NULL, NULL, NULL, NULL)",
+                params![
+                    family_id,
+                    infra_id,
+                    label,
+                    access_hash,
+                    access_exp_s,
+                    refresh_hash,
+                    refresh_exp_s,
+                    projects_json,
+                    secrets_json,
+                    scopes_json,
+                    access_ttl_secs as i64,
+                    refresh_ttl_secs as i64,
+                    now_s,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO infra_refresh_tokens (token_hash, family_id, generation, used_at, expires_at, created_at)
+                 VALUES (?1, ?2, 0, NULL, ?3, ?4)",
+                params![refresh_hash, family_id, refresh_exp_s, now_s],
+            )?;
+            tx.execute(
+                "INSERT INTO infra_lease_audit_log (id, infra_id, family_id, action, detail, secret_id, created_at)
+                 VALUES (?1, ?2, ?3, 'issued', ?4, NULL, ?5)",
+                params![
+                    audit_id,
+                    infra_id,
+                    family_id,
+                    format!("Issued rotating lease '{}' (access={}s, refresh={}s)", label, access_ttl_secs, refresh_ttl_secs),
+                    now_s,
+                ],
+            )?;
+            tx.commit()?;
+        }
+
+        let family = InfraTokenFamilyInfo {
+            family_id: family_id.clone(),
+            infra_id: infra_id.to_string(),
+            label: label.to_string(),
+            status: InfraLeaseStatus::Active,
+            allowed_project_ids: allowed_project_ids.to_vec(),
+            allowed_secret_ids: allowed_secret_ids.to_vec(),
+            allowed_scopes: allowed_scopes.to_vec(),
+            access_ttl_secs,
+            refresh_ttl_secs,
+            rotation_count: 0,
+            created_at: now,
+            last_rotated_at: None,
+            last_used_at: None,
+            access_expires_at: Some(access_exp),
+            refresh_expires_at: Some(refresh_exp),
+            revoked_at: None,
+            revoked_reason: None,
+        };
+        let _ = self.append_event(
+            "infra.lease.issued",
+            Some(infra_id.to_string()),
+            None,
+            serde_json::json!({ "infra_id": infra_id, "family_id": family_id, "label": label }),
+        );
+        Ok(family)
+    }
+
+    pub fn list_infra_token_families(
+        &self,
+        infra_id: Option<&str>,
+    ) -> StoreResult<Vec<InfraTokenFamilyInfo>> {
+        let conn = self.lock()?;
+        let mut out = Vec::new();
+        if let Some(iid) = infra_id {
+            let mut stmt = conn.prepare(
+                "SELECT family_id, infra_id, label, status,
+                        allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
+                        access_ttl_secs, refresh_ttl_secs, rotation_count,
+                        created_at, last_rotated_at, last_used_at,
+                        access_expires_at, refresh_expires_at, revoked_at, revoked_reason
+                 FROM infra_token_families
+                 WHERE infra_id = ?1
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![iid], row_to_infra_family)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT family_id, infra_id, label, status,
+                        allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
+                        access_ttl_secs, refresh_ttl_secs, rotation_count,
+                        created_at, last_rotated_at, last_used_at,
+                        access_expires_at, refresh_expires_at, revoked_at, revoked_reason
+                 FROM infra_token_families
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_infra_family)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_infra_token_family(&self, family_id: &str) -> StoreResult<InfraTokenFamilyInfo> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT family_id, infra_id, label, status,
+                    allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
+                    access_ttl_secs, refresh_ttl_secs, rotation_count,
+                    created_at, last_rotated_at, last_used_at,
+                    access_expires_at, refresh_expires_at, revoked_at, revoked_reason
+             FROM infra_token_families
+             WHERE family_id = ?1",
+            params![family_id],
+            row_to_infra_family,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(format!("infra token family {family_id}")))
+    }
+
+    /// Authenticate a short-lived infra access token hash (`mdk_iat_...`).
+    /// Verifies active status + expiry and updates `last_used_at`.
+    pub fn authenticate_infra_access_hash(
+        &self,
+        access_hash: &str,
+    ) -> StoreResult<Option<InfraTokenFamilyInfo>> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let conn = self.lock()?;
+        let found: Option<InfraTokenFamilyInfo> = conn
+            .query_row(
+                "SELECT family_id, infra_id, label, status,
+                        allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
+                        access_ttl_secs, refresh_ttl_secs, rotation_count,
+                        created_at, last_rotated_at, last_used_at,
+                        access_expires_at, refresh_expires_at, revoked_at, revoked_reason
+                 FROM infra_token_families
+                 WHERE current_access_hash = ?1",
+                params![access_hash],
+                row_to_infra_family,
+            )
+            .optional()?;
+        let Some(mut family) = found else {
+            return Ok(None);
+        };
+        if family.status != InfraLeaseStatus::Active {
+            return Ok(None);
+        }
+        if let Some(exp) = family.access_expires_at {
+            if exp <= now {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+        let _ = conn.execute(
+            "UPDATE infra_token_families SET last_used_at = ?1 WHERE family_id = ?2",
+            params![now_s, family.family_id],
+        );
+        family.last_used_at = Some(now);
+        Ok(Some(family))
+    }
+
+    /// Atomically rotate a single-use infra refresh token (`mdk_irt_...`).
+    ///
+    /// Security guarantee (RFC 6819 / OAuth2 Refresh Token Rotation):
+    /// If a previously-used refresh token is presented again, the ENTIRE token family
+    /// (including its currently-active access & refresh tokens) is IMMEDIATELY revoked
+    /// with status `compromised_reuse_detected` and an audit event + live alert is emitted.
+    pub fn rotate_infra_refresh_token(
+        &self,
+        presented_refresh_hash: &str,
+        new_access_hash: &str,
+        new_refresh_hash: &str,
+    ) -> StoreResult<RotateRefreshOutcome> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let audit_id = format!("laud-{}", Uuid::now_v7().simple());
+
+        let outcome = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+
+            let token_row: Option<(String, i64, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT family_id, generation, used_at, expires_at
+                     FROM infra_refresh_tokens
+                     WHERE token_hash = ?1",
+                    params![presented_refresh_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+
+            let Some((family_id, generation, used_at, token_expires_s)) = token_row else {
+                return Ok(RotateRefreshOutcome::Unknown);
+            };
+
+            let family_row: Option<(InfraTokenFamilyInfo, Option<String>)> = tx
+                .query_row(
+                    "SELECT family_id, infra_id, label, status,
+                            allowed_project_ids_json, allowed_secret_ids_json, allowed_scopes_json,
+                            access_ttl_secs, refresh_ttl_secs, rotation_count,
+                            created_at, last_rotated_at, last_used_at,
+                            access_expires_at, refresh_expires_at, revoked_at, revoked_reason,
+                            current_refresh_hash
+                     FROM infra_token_families
+                     WHERE family_id = ?1",
+                    params![family_id],
+                    |r| Ok((row_to_infra_family(r)?, r.get::<_, Option<String>>(17)?)),
+                )
+                .optional()?;
+
+            let Some((mut family, current_refresh_hash)) = family_row else {
+                return Ok(RotateRefreshOutcome::Unknown);
+            };
+
+            // Case 1: Reuse detection! Either this refresh token was ALREADY spent (`used_at.is_some()`),
+            // or it does not match the family's active `current_refresh_hash` while the family is active.
+            let is_reused = used_at.is_some()
+                || (family.status == InfraLeaseStatus::Active
+                    && current_refresh_hash.as_deref() != Some(presented_refresh_hash));
+
+            if is_reused {
+                let reason = format!(
+                    "Refresh token reuse detected on generation {} — entire token family locked",
+                    generation
+                );
+                tx.execute(
+                    "UPDATE infra_token_families
+                     SET status = 'compromised_reuse_detected',
+                         current_access_hash = NULL,
+                         current_refresh_hash = NULL,
+                         revoked_at = COALESCE(revoked_at, ?1),
+                         revoked_reason = ?2
+                     WHERE family_id = ?3",
+                    params![now_s, reason, family.family_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO infra_lease_audit_log (id, infra_id, family_id, action, detail, secret_id, created_at)
+                     VALUES (?1, ?2, ?3, 'reuse_detected', ?4, NULL, ?5)",
+                    params![audit_id, family.infra_id, family.family_id, reason, now_s],
+                )?;
+                tx.commit()?;
+
+                family.status = InfraLeaseStatus::CompromisedReuseDetected;
+                family.revoked_at = family.revoked_at.or(Some(now));
+                family.revoked_reason = Some(reason);
+                RotateRefreshOutcome::ReuseDetected { family }
+            } else if family.status != InfraLeaseStatus::Active {
+                tx.commit()?;
+                RotateRefreshOutcome::Revoked { family }
+            } else if parse_dt(&token_expires_s) <= now {
+                tx.commit()?;
+                RotateRefreshOutcome::Expired {
+                    family_id: family.family_id,
+                    infra_id: family.infra_id,
+                }
+            } else {
+                // Valid single-use refresh token! Mark it spent and issue the next generation.
+                let next_gen = generation + 1;
+                let access_exp = now + chrono::Duration::seconds(family.access_ttl_secs as i64);
+                let refresh_exp = now + chrono::Duration::seconds(family.refresh_ttl_secs as i64);
+                let access_exp_s = access_exp.to_rfc3339();
+                let refresh_exp_s = refresh_exp.to_rfc3339();
+
+                tx.execute(
+                    "UPDATE infra_refresh_tokens SET used_at = ?1 WHERE token_hash = ?2",
+                    params![now_s, presented_refresh_hash],
+                )?;
+                tx.execute(
+                    "INSERT INTO infra_refresh_tokens (token_hash, family_id, generation, used_at, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
+                    params![new_refresh_hash, family.family_id, next_gen, refresh_exp_s, now_s],
+                )?;
+                tx.execute(
+                    "UPDATE infra_token_families
+                     SET current_access_hash = ?1,
+                         access_expires_at = ?2,
+                         current_refresh_hash = ?3,
+                         refresh_expires_at = ?4,
+                         rotation_count = rotation_count + 1,
+                         last_rotated_at = ?5,
+                         last_used_at = ?5
+                     WHERE family_id = ?6",
+                    params![
+                        new_access_hash,
+                        access_exp_s,
+                        new_refresh_hash,
+                        refresh_exp_s,
+                        now_s,
+                        family.family_id,
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO infra_lease_audit_log (id, infra_id, family_id, action, detail, secret_id, created_at)
+                     VALUES (?1, ?2, ?3, 'rotated', ?4, NULL, ?5)",
+                    params![
+                        audit_id,
+                        family.infra_id,
+                        family.family_id,
+                        format!("Rotated to generation {}", next_gen),
+                        now_s,
+                    ],
+                )?;
+                tx.commit()?;
+
+                family.rotation_count += 1;
+                family.last_rotated_at = Some(now);
+                family.last_used_at = Some(now);
+                family.access_expires_at = Some(access_exp);
+                family.refresh_expires_at = Some(refresh_exp);
+                RotateRefreshOutcome::Rotated(family)
+            }
+        };
+
+        match &outcome {
+            RotateRefreshOutcome::ReuseDetected { family } => {
+                let _ = self.append_event(
+                    "infra.lease.reuse_detected",
+                    Some(family.infra_id.clone()),
+                    None,
+                    serde_json::json!({
+                        "infra_id": family.infra_id,
+                        "family_id": family.family_id,
+                        "label": family.label,
+                        "reason": family.revoked_reason,
+                    }),
+                );
+            }
+            RotateRefreshOutcome::Rotated(family) => {
+                let _ = self.append_event(
+                    "infra.lease.rotated",
+                    Some(family.infra_id.clone()),
+                    None,
+                    serde_json::json!({
+                        "infra_id": family.infra_id,
+                        "family_id": family.family_id,
+                        "rotation_count": family.rotation_count,
+                    }),
+                );
+            }
+            _ => {}
+        }
+
+        Ok(outcome)
+    }
+
+    /// 1-click revocation of a single token family or ALL active families for an infra.
+    pub fn revoke_infra_leases(
+        &self,
+        infra_id: &str,
+        family_id: Option<&str>,
+        reason: &str,
+    ) -> StoreResult<(usize, Vec<InfraTokenFamilyInfo>)> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let revoked_ids: Vec<String> = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let target_ids: Vec<String> = if let Some(fid) = family_id {
+                let mut stmt = tx.prepare(
+                    "SELECT family_id FROM infra_token_families
+                     WHERE infra_id = ?1 AND family_id = ?2 AND status = 'active'",
+                )?;
+                let rows = stmt.query_map(params![infra_id, fid], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT family_id FROM infra_token_families
+                     WHERE infra_id = ?1 AND status = 'active'",
+                )?;
+                let rows = stmt.query_map(params![infra_id], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+
+            for fid in &target_ids {
+                tx.execute(
+                    "UPDATE infra_token_families
+                     SET status = 'revoked',
+                         current_access_hash = NULL,
+                         current_refresh_hash = NULL,
+                         revoked_at = ?1,
+                         revoked_reason = ?2
+                     WHERE family_id = ?3",
+                    params![now_s, reason, fid],
+                )?;
+                let audit_id = format!("laud-{}", Uuid::now_v7().simple());
+                tx.execute(
+                    "INSERT INTO infra_lease_audit_log (id, infra_id, family_id, action, detail, secret_id, created_at)
+                     VALUES (?1, ?2, ?3, 'revoked', ?4, NULL, ?5)",
+                    params![audit_id, infra_id, fid, reason, now_s],
+                )?;
+            }
+            tx.commit()?;
+            target_ids
+        };
+
+        if !revoked_ids.is_empty() {
+            let _ = self.append_event(
+                "infra.lease.revoked",
+                Some(infra_id.to_string()),
+                None,
+                serde_json::json!({
+                    "infra_id": infra_id,
+                    "revoked_family_ids": revoked_ids,
+                    "reason": reason,
+                }),
+            );
+        }
+
+        let families = self.list_infra_token_families(Some(infra_id))?;
+        Ok((revoked_ids.len(), families))
+    }
+
+    pub fn append_infra_lease_audit(
+        &self,
+        infra_id: &str,
+        family_id: &str,
+        action: InfraLeaseAuditAction,
+        detail: &str,
+        secret_id: Option<&str>,
+    ) -> StoreResult<InfraLeaseAuditEvent> {
+        let now = Utc::now();
+        let id = format!("laud-{}", Uuid::now_v7().simple());
+        let action_s = match action {
+            InfraLeaseAuditAction::Issued => "issued",
+            InfraLeaseAuditAction::Rotated => "rotated",
+            InfraLeaseAuditAction::ReuseDetected => "reuse_detected",
+            InfraLeaseAuditAction::Revoked => "revoked",
+            InfraLeaseAuditAction::SecretResolved => "secret_resolved",
+            InfraLeaseAuditAction::Denied => "denied",
+        };
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO infra_lease_audit_log (id, infra_id, family_id, action, detail, secret_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, infra_id, family_id, action_s, detail, secret_id, now.to_rfc3339()],
+        )?;
+        Ok(InfraLeaseAuditEvent {
+            id,
+            infra_id: infra_id.to_string(),
+            family_id: family_id.to_string(),
+            action,
+            detail: detail.to_string(),
+            secret_id: secret_id.map(String::from),
+            created_at: now,
+        })
+    }
+
+    pub fn list_infra_lease_audit(
+        &self,
+        infra_id: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<InfraLeaseAuditEvent>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let conn = self.lock()?;
+        let mut out = Vec::new();
+        if let Some(iid) = infra_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, infra_id, family_id, action, detail, secret_id, created_at
+                 FROM infra_lease_audit_log
+                 WHERE infra_id = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![iid, limit], row_to_infra_lease_audit)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, infra_id, family_id, action, detail, secret_id, created_at
+                 FROM infra_lease_audit_log
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], row_to_infra_lease_audit)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Result of attempting to rotate a single-use per-infra refresh token.
+#[derive(Debug, Clone)]
+pub enum RotateRefreshOutcome {
+    Rotated(InfraTokenFamilyInfo),
+    ReuseDetected { family: InfraTokenFamilyInfo },
+    Revoked { family: InfraTokenFamilyInfo },
+    Expired { family_id: String, infra_id: String },
+    Unknown,
+}
+
+fn row_to_infra_family(row: &rusqlite::Row<'_>) -> rusqlite::Result<InfraTokenFamilyInfo> {
+    let status_s: String = row.get(3)?;
+    let status = match status_s.as_str() {
+        "active" => InfraLeaseStatus::Active,
+        "compromised_reuse_detected" => InfraLeaseStatus::CompromisedReuseDetected,
+        _ => InfraLeaseStatus::Revoked,
+    };
+    let projects_s: String = row.get(4)?;
+    let secrets_s: String = row.get(5)?;
+    let scopes_s: String = row.get(6)?;
+    let access_ttl: i64 = row.get(7)?;
+    let refresh_ttl: i64 = row.get(8)?;
+    let rotation_count: i64 = row.get(9)?;
+    let created_s: String = row.get(10)?;
+    let last_rotated_s: Option<String> = row.get(11)?;
+    let last_used_s: Option<String> = row.get(12)?;
+    let access_exp_s: Option<String> = row.get(13)?;
+    let refresh_exp_s: Option<String> = row.get(14)?;
+    let revoked_s: Option<String> = row.get(15)?;
+    let revoked_reason: Option<String> = row.get(16)?;
+    Ok(InfraTokenFamilyInfo {
+        family_id: row.get(0)?,
+        infra_id: row.get(1)?,
+        label: row.get(2)?,
+        status,
+        allowed_project_ids: serde_json::from_str(&projects_s).unwrap_or_default(),
+        allowed_secret_ids: serde_json::from_str(&secrets_s).unwrap_or_default(),
+        allowed_scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
+        access_ttl_secs: access_ttl.max(0) as u64,
+        refresh_ttl_secs: refresh_ttl.max(0) as u64,
+        rotation_count: rotation_count.max(0) as u64,
+        created_at: parse_dt(&created_s),
+        last_rotated_at: last_rotated_s.as_deref().map(parse_dt),
+        last_used_at: last_used_s.as_deref().map(parse_dt),
+        access_expires_at: access_exp_s.as_deref().map(parse_dt),
+        refresh_expires_at: refresh_exp_s.as_deref().map(parse_dt),
+        revoked_at: revoked_s.as_deref().map(parse_dt),
+        revoked_reason,
+    })
+}
+
+fn row_to_infra_lease_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<InfraLeaseAuditEvent> {
+    let action_s: String = row.get(3)?;
+    let action = match action_s.as_str() {
+        "issued" => InfraLeaseAuditAction::Issued,
+        "rotated" => InfraLeaseAuditAction::Rotated,
+        "reuse_detected" => InfraLeaseAuditAction::ReuseDetected,
+        "revoked" => InfraLeaseAuditAction::Revoked,
+        "secret_resolved" => InfraLeaseAuditAction::SecretResolved,
+        _ => InfraLeaseAuditAction::Denied,
+    };
+    let created_s: String = row.get(6)?;
+    Ok(InfraLeaseAuditEvent {
+        id: row.get(0)?,
+        infra_id: row.get(1)?,
+        family_id: row.get(2)?,
+        action,
+        detail: row.get(4)?,
+        secret_id: row.get(5)?,
+        created_at: parse_dt(&created_s),
+    })
 }
 
 fn parse_dt(s: &str) -> DateTime<Utc> {
