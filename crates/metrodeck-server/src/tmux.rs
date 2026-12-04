@@ -842,6 +842,38 @@ mod tests {
         assert_eq!(yn_info.kind, "confirmation");
         assert_eq!(yn_info.options, vec!["Yes (y)".to_string(), "No (n)".to_string()]);
 
+        // AGY MCP permission prompt with token telemetry bar and prior collapsed Bash tool above it:
+        // must strip noise, NOT misidentify "Bash" as tool_name, and extract metrodeck/git_list_resources cleanly.
+        let agy_mcp_with_noise = concat!(
+            "3.1k in | 326 out | 172 thinking\n",
+            "○ Bash(git -C /srv/workspaces/metrodeck/main status -sb) (ctrl+o to expand)\n",
+            "MCP\n",
+            "metrodeck/git_list_resources\n",
+            "Allow calling this tool?\n",
+            "❯ 1. Yes\n",
+            "  2. Always allow\n",
+            "  3. No\n",
+            "Esc to cancel\n"
+        );
+        let agy_info = detect_interactive_prompt_in_pane(agy_mcp_with_noise)
+            .expect("should detect AGY MCP permission prompt");
+        assert_eq!(agy_info.kind, "permission");
+        assert_eq!(
+            agy_info.tool_name.as_deref(),
+            Some("metrodeck/git_list_resources")
+        );
+        assert!(
+            !agy_info.prompt_text.contains("3.1k in"),
+            "must strip token telemetry bar from prompt_text: {}",
+            agy_info.prompt_text
+        );
+        assert!(
+            !agy_info.prompt_text.contains("ctrl+o to expand"),
+            "must strip prior collapsed tool history from prompt_text: {}",
+            agy_info.prompt_text
+        );
+        assert!(agy_info.prompt_text.contains("Allow calling this tool?"));
+
         // Claude YOLO initial Bypass Permissions mode acceptance dialog
         let bypass_dialog = concat!(
             "WARNING: Claude Code running in Bypass Permissions mode\n",
@@ -2466,25 +2498,56 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             .to_string()
     };
 
-    let mut clean_lines: Vec<String> = Vec::with_capacity(tail.len());
-    for raw in tail {
-        let cleaned = strip_box_edges(raw);
-        if cleaned.is_empty() || is_tui_rule_line(&cleaned) {
-            continue;
-        }
-        let lower = cleaned.to_ascii_lowercase();
-        // Skip normal Claude/AGY bottom status bars — e.g. `▸▸ bypass permissions on (shift+tab to cycle)`
+    let is_tui_chrome_noise = |line: &str| -> bool {
+        let lower = line.to_ascii_lowercase();
         if lower.contains("shift+tab to cycle")
             || lower.contains("? for shortcuts")
             || lower.contains("esc to interrupt")
             || lower.contains("bypass permissions on")
+            || lower.contains("ctrl+o to expand")
+            || lower.contains("ctrl+e to expand")
         {
+            return true;
+        }
+        if (lower.contains(" in |") || lower.contains(" in ·"))
+            && (lower.contains(" out") || lower.contains(" thinking") || lower.contains(" cached"))
+        {
+            return true;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("○ ")
+            || trimmed.starts_with("✔ ")
+            || trimmed.starts_with("✓ ")
+            || trimmed.starts_with("⎿ ")
+        {
+            return true;
+        }
+        false
+    };
+
+    let mut clean_lines: Vec<String> = Vec::with_capacity(tail.len());
+    for raw in tail {
+        let cleaned = strip_box_edges(raw);
+        if cleaned.is_empty() || is_tui_rule_line(&cleaned) || is_tui_chrome_noise(&cleaned) {
             continue;
         }
         clean_lines.push(cleaned);
     }
     if clean_lines.is_empty() {
         return None;
+    }
+
+    if let Some(dialog_start) = clean_lines.iter().rposition(|l| {
+        let low = l.to_ascii_lowercase();
+        low == "mcp"
+            || low.starts_with("mcp tool")
+            || low.starts_with("tool:")
+            || low == "bash command"
+            || low == "edit file"
+            || low == "write file"
+            || low.starts_with("warning: claude code")
+    }) {
+        clean_lines = clean_lines[dialog_start..].to_vec();
     }
 
     let joined_lower = clean_lines
