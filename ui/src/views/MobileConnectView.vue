@@ -52,6 +52,7 @@ const oidcTokenInput = ref('');
 
 // Standard Browser / Chrome Custom Tabs OAuth sign-in state (no internal username/password forms)
 const oidcSetupOpen = ref(false);
+const manualOptionsOpen = ref(false);
 const oidcIssuerUrl = ref('');
 const oidcClientId = ref('');
 const launchingProvider = ref<SignInProvider | null>(null);
@@ -247,6 +248,9 @@ async function runProbe() {
   try {
     const res = await probeRemoteInfra(url, tokenInput.value || oidcTokenInput.value);
     probeResult.value = res;
+    if (res.authMode === 'pairing_token' || res.authMode === 'oidc') {
+      manualOptionsOpen.value = true;
+    }
     if (res.reachable) {
       triggerHaptic('tick');
       if (!nameInput.value.trim() && res.name) {
@@ -456,7 +460,7 @@ function deleteSaved(id: string) {
       <div class="connect-hero__copy">
         <h1 class="connect-title">MetroDeck</h1>
         <p class="connect-sub">
-          Sign in to sync your projects and connect to your desktop or homelab Machines over Tailscale, NetBird, or LAN.
+          Sign in or pair a Machine over Tailscale, NetBird, or LAN.
         </p>
       </div>
     </header>
@@ -501,7 +505,7 @@ function deleteSaved(id: string) {
             stroke-linejoin="round"
           />
         </svg>
-        Manual Input
+        Connect by URL
       </button>
     </section>
 
@@ -738,46 +742,60 @@ function deleteSaved(id: string) {
         </div>
       </div>
 
-      <div v-if="detectedAuthMode === 'oidc'" class="field-group">
-        <label class="field-label" for="ae-mobile-oidc">
-          OIDC Tenant Access Token
-          <span v-if="probeResult?.oidcIssuer" class="muted">({{ probeResult.oidcIssuer }})</span>
-        </label>
-        <input
-          id="ae-mobile-oidc"
-          v-model="oidcTokenInput"
-          type="password"
-          class="ae-input"
-          placeholder="Paste OIDC JWT / Bearer token"
-        />
-      </div>
+      <div class="manual-options-wrap">
+        <button
+          type="button"
+          class="manual-options-toggle"
+          @click="manualOptionsOpen = !manualOptionsOpen"
+        >
+          <span>{{ manualOptionsOpen ? '▾' : '▸' }}</span>
+          <span>Token &amp; nickname</span>
+          <span class="muted" style="font-weight: 400">(optional)</span>
+        </button>
 
-      <div v-else class="field-group">
-        <label class="field-label" for="ae-mobile-token">
-          Pairing Token
-          <span class="muted">
-            {{ detectedAuthMode === 'disabled' ? '(optional — Machine is open LAN)' : '(if required by Machine)' }}
-          </span>
-        </label>
-        <input
-          id="ae-mobile-token"
-          v-model="tokenInput"
-          type="password"
-          autocomplete="off"
-          class="ae-input"
-          placeholder="aei_..."
-        />
-      </div>
+        <div v-if="manualOptionsOpen" class="manual-options-body">
+          <div v-if="detectedAuthMode === 'oidc'" class="field-group">
+            <label class="field-label" for="ae-mobile-oidc">
+              OIDC Tenant Access Token
+              <span v-if="probeResult?.oidcIssuer" class="muted">({{ probeResult.oidcIssuer }})</span>
+            </label>
+            <input
+              id="ae-mobile-oidc"
+              v-model="oidcTokenInput"
+              type="password"
+              class="ae-input"
+              placeholder="Paste OIDC JWT / Bearer token"
+            />
+          </div>
 
-      <div class="field-group">
-        <label class="field-label" for="ae-mobile-label">Nickname (optional)</label>
-        <input
-          id="ae-mobile-label"
-          v-model="nameInput"
-          type="text"
-          class="ae-input"
-          placeholder="Home PC, Homelab Proxmox, GPU Box..."
-        />
+          <div v-else class="field-group">
+            <label class="field-label" for="ae-mobile-token">
+              Pairing Token
+              <span class="muted">
+                {{ detectedAuthMode === 'disabled' ? '(optional — open LAN)' : '(if required)' }}
+              </span>
+            </label>
+            <input
+              id="ae-mobile-token"
+              v-model="tokenInput"
+              type="password"
+              autocomplete="off"
+              class="ae-input"
+              placeholder="aei_..."
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="ae-mobile-label">Nickname</label>
+            <input
+              id="ae-mobile-label"
+              v-model="nameInput"
+              type="text"
+              class="ae-input"
+              placeholder="Home PC, Homelab, GPU Box…"
+            />
+          </div>
+        </div>
       </div>
 
       <p v-if="connectError" class="connect-error">{{ connectError }}</p>
@@ -837,6 +855,32 @@ function deleteSaved(id: string) {
   max-width: 520px;
   margin: 0 auto;
   padding: 14px 2px 28px;
+}
+
+.manual-options-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.manual-options-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--ae-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.manual-options-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .connect-hero {

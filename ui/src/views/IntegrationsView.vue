@@ -894,6 +894,9 @@ function connectedCount(group: IntegrationGroup): number {
 // Bitwarden / Vaultwarden Secret Manager Integration (Guided Onboarding)
 // --------------------------------------------------------------------------
 const showBitwardenModal = ref(false);
+const bwShowGuide = ref(false);
+const bwShowTest = ref(false);
+const keyAdvancedOpen = ref(false);
 const bwBusy = ref(false);
 const bwInstalling = ref(false);
 const bwTesting = ref(false);
@@ -2015,32 +2018,40 @@ async function runBitwardenRefTest() {
                   </div>
 
                   <div class="bw-test-box">
-                    <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">
-                      Verify resolution (<span class="mono">{{ bwStatus.mode === 'secrets_manager' ? 'bws://KEY_NAME' : 'bw://ItemName#password' }}</span>)
-                    </div>
-                    <div style="display: flex; gap: 6px">
-                      <input
-                        v-model="bwTestRef"
-                        type="text"
-                        class="ae-input mono"
-                        :placeholder="bwStatus.mode === 'secrets_manager' ? 'bws://PROD_VM_SSH_KEY' : 'bw://MyItem#password'"
-                      />
-                      <button
-                        type="button"
-                        class="ae-btn ae-btn--sm"
-                        :disabled="bwTesting || !bwTestRef.trim()"
-                        @click="runBitwardenRefTest"
-                      >
-                        {{ bwTesting ? 'Testing…' : 'Test' }}
-                      </button>
-                    </div>
-                    <div
-                      v-if="bwTestResult"
-                      class="mono"
-                      style="font-size: 11.5px; margin-top: 6px"
-                      :style="{ color: bwTestResult.ok ? 'var(--ae-emerald-fg)' : 'var(--ae-rose-fg)' }"
+                    <button
+                      type="button"
+                      class="bw-link-btn"
+                      style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px"
+                      @click="bwShowTest = !bwShowTest"
                     >
-                      {{ bwTestResult.text }}
+                      <span>{{ bwShowTest ? '▾' : '▸' }}</span>
+                      <span>Test secret resolution</span>
+                    </button>
+                    <div v-if="bwShowTest" style="margin-top: 8px">
+                      <div style="display: flex; gap: 6px">
+                        <input
+                          v-model="bwTestRef"
+                          type="text"
+                          class="ae-input mono"
+                          :placeholder="bwStatus.mode === 'secrets_manager' ? 'bws://PROD_VM_SSH_KEY' : 'bw://MyItem#password'"
+                        />
+                        <button
+                          type="button"
+                          class="ae-btn ae-btn--sm"
+                          :disabled="bwTesting || !bwTestRef.trim()"
+                          @click="runBitwardenRefTest"
+                        >
+                          {{ bwTesting ? 'Testing…' : 'Test' }}
+                        </button>
+                      </div>
+                      <div
+                        v-if="bwTestResult"
+                        class="mono"
+                        style="font-size: 11.5px; margin-top: 6px"
+                        :style="{ color: bwTestResult.ok ? 'var(--ae-emerald-fg)' : 'var(--ae-rose-fg)' }"
+                      >
+                        {{ bwTestResult.text }}
+                      </div>
                     </div>
                   </div>
 
@@ -2074,7 +2085,7 @@ async function runBitwardenRefTest() {
                     :class="{ 'ae-segmented__btn--active': bwForm.mode === 'secrets_manager' }"
                     @click="bwForm.mode = 'secrets_manager'"
                   >
-                    Secrets Manager ★
+                    Secrets Manager
                   </button>
                   <button
                     type="button"
@@ -2275,34 +2286,44 @@ async function runBitwardenRefTest() {
                   </template>
                 </template>
 
-                <!-- Mode 2: Bitwarden Secrets Manager (bws) — 1-Token Auto-Install Flow -->
+                <!-- Mode 2: Bitwarden Secrets Manager (bws) — Clean 1-Field Flow -->
                 <template v-else>
-                  <ol class="bw-steps-ol">
-                    <li>Open Bitwarden → switch to <strong>Secrets Manager</strong>.</li>
-                    <li>Create a <strong>Machine Account</strong> &amp; grant access to your project(s).</li>
-                    <li>Go to <strong>Access Tokens → Create</strong> and paste it below.</li>
-                  </ol>
                   <div class="ae-field">
-                    <label class="ae-label">Machine Account Access Token</label>
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                      <label class="ae-label" style="margin: 0">Machine Account Access Token</label>
+                      <button
+                        type="button"
+                        class="bw-link-btn"
+                        style="font-size: 11px"
+                        @click="bwShowGuide = !bwShowGuide"
+                      >
+                        {{ bwShowGuide ? 'Hide steps' : 'How to get a token' }}
+                      </button>
+                    </div>
                     <input
                       v-model="bwForm.bws_access_token"
                       type="password"
                       class="ae-input mono"
-                      :placeholder="bwStatus?.has_bws_token ? 'Saved in 0600 vault (paste to rotate)' : '0.xxxx.xxxx:xxxx'"
+                      :placeholder="bwStatus?.has_bws_token ? 'Saved (paste new token to rotate)' : '0.xxxx.xxxx:xxxx'"
                       :required="!bwStatus?.has_bws_token"
                     />
                   </div>
+                  <ol v-if="bwShowGuide" class="bw-steps-ol">
+                    <li>Open Bitwarden → switch to <strong>Secrets Manager</strong>.</li>
+                    <li>Create a <strong>Machine Account</strong> and grant access to your project(s).</li>
+                    <li>Go to <strong>Access Tokens → Create</strong> and paste it above.</li>
+                  </ol>
                   <div class="muted" style="font-size: 11.5px">
                     <template v-if="isAndroid || bwStatus?.native_sdk">
-                      Zero CLI needed — decrypts directly on this device over HTTPS. Token stays strictly private on this device.
+                      Decrypts directly on this device over HTTPS. Token stays strictly private on this device.
                     </template>
                     <template v-else>
-                      No master password or 2FA needed. Auto-Entity handles Bitwarden Secrets Manager automatically on Connect.
+                      Connect once on your control plane — remote Machines automatically use rotating leases instead of this token.
                     </template>
                   </div>
                   <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px" class="muted">
                     <input v-model="bwSelfHosted" type="checkbox" />
-                    Self-hosted Bitwarden server
+                    Self-hosted Bitwarden / Vaultwarden server
                   </label>
                   <div v-if="bwSelfHosted" class="ae-field">
                     <input
@@ -2667,7 +2688,7 @@ async function runBitwardenRefTest() {
                   :class="keyForm.sourceMode === 'external_ref' ? 'ae-btn--primary' : 'ae-btn--ghost'"
                   @click="keyForm.sourceMode = 'external_ref'"
                 >
-                  {{ bwStatus?.connected ? 'Bitwarden / Vault ★' : 'External Vault (Zero-disk)' }}
+                  {{ bwStatus?.connected ? 'External Vault' : 'Vault Reference' }}
                 </button>
                 <button
                   v-if="bwsConnected"
@@ -2853,56 +2874,73 @@ async function runBitwardenRefTest() {
                   required
                 />
               </div>
-              <template v-if="apiKeyTargetGroup.category === 'git'">
-                <div class="ae-grid-2">
-                  <div class="ae-field">
-                    <label class="ae-label">Hostname</label>
-                    <input
-                      v-model="keyForm.hostname"
-                      type="text"
-                      class="ae-input mono"
-                      :placeholder="apiKeyTargetGroup.defaultHostname || 'github.com'"
-                    />
+              <div style="border-top: 1px solid var(--ae-border-subtle, var(--ae-border)); padding-top: 8px">
+                <button
+                  type="button"
+                  class="bw-link-btn"
+                  style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px"
+                  @click="keyAdvancedOpen = !keyAdvancedOpen"
+                >
+                  <span>{{ keyAdvancedOpen ? '▾' : '▸' }}</span>
+                  <span>
+                    {{ apiKeyTargetGroup.category === 'git' ? 'Hostname & Git author options' : 'Account label & default model' }}
+                  </span>
+                  <span class="muted" style="font-weight: 400">(optional)</span>
+                </button>
+
+                <div v-if="keyAdvancedOpen" style="display: flex; flex-direction: column; gap: 10px; margin-top: 10px">
+                  <template v-if="apiKeyTargetGroup.category === 'git'">
+                    <div class="ae-grid-2">
+                      <div class="ae-field">
+                        <label class="ae-label">Hostname</label>
+                        <input
+                          v-model="keyForm.hostname"
+                          type="text"
+                          class="ae-input mono"
+                          :placeholder="apiKeyTargetGroup.defaultHostname || 'github.com'"
+                        />
+                      </div>
+                      <div class="ae-field">
+                        <label class="ae-label">Account Label</label>
+                        <input
+                          v-model="keyForm.account_label"
+                          type="text"
+                          class="ae-input"
+                          placeholder="Auto-detected from token"
+                        />
+                      </div>
+                    </div>
+                    <div class="ae-grid-2">
+                      <div class="ae-field">
+                        <label class="ae-label">Git Author Name</label>
+                        <input
+                          v-model="keyForm.git_user_name"
+                          type="text"
+                          class="ae-input"
+                          placeholder="Optional (auto-detected)"
+                        />
+                      </div>
+                      <div class="ae-field">
+                        <label class="ae-label">Git Author Email</label>
+                        <input
+                          v-model="keyForm.git_user_email"
+                          type="email"
+                          class="ae-input"
+                          placeholder="Optional (auto-detected)"
+                        />
+                      </div>
+                    </div>
+                  </template>
+                  <div v-else class="ae-grid-2">
+                    <div class="ae-field">
+                      <label class="ae-label">Account Name</label>
+                      <input v-model="keyForm.account_label" type="text" class="ae-input" placeholder="e.g. Work Key" />
+                    </div>
+                    <div class="ae-field">
+                      <label class="ae-label">Model</label>
+                      <input v-model="keyForm.default_model" type="text" class="ae-input mono" placeholder="Optional" />
+                    </div>
                   </div>
-                  <div class="ae-field">
-                    <label class="ae-label">Account Label</label>
-                    <input
-                      v-model="keyForm.account_label"
-                      type="text"
-                      class="ae-input"
-                      placeholder="Auto-detected from token"
-                    />
-                  </div>
-                </div>
-                <div class="ae-grid-2">
-                  <div class="ae-field">
-                    <label class="ae-label">Git Author Name</label>
-                    <input
-                      v-model="keyForm.git_user_name"
-                      type="text"
-                      class="ae-input"
-                      placeholder="Optional (auto-detected)"
-                    />
-                  </div>
-                  <div class="ae-field">
-                    <label class="ae-label">Git Author Email</label>
-                    <input
-                      v-model="keyForm.git_user_email"
-                      type="email"
-                      class="ae-input"
-                      placeholder="Optional (auto-detected)"
-                    />
-                  </div>
-                </div>
-              </template>
-              <div v-else class="ae-grid-2">
-                <div class="ae-field">
-                  <label class="ae-label">Account Name</label>
-                  <input v-model="keyForm.account_label" type="text" class="ae-input" placeholder="e.g. Work Key" />
-                </div>
-                <div class="ae-field">
-                  <label class="ae-label">Model</label>
-                  <input v-model="keyForm.default_model" type="text" class="ae-input mono" placeholder="Optional" />
                 </div>
               </div>
               <div v-if="keyError" class="err-box">{{ keyError }}</div>
