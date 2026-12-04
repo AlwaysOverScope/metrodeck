@@ -24,7 +24,7 @@ pub struct AppConfig {
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
     /// Isolated root directory for AI provider & Git forge login profiles & credentials.
-    /// Auto-Entity NEVER reads the host OS user's personal `~/.claude`, `~/.gemini`, `~/.codex`,
+    /// MetroDeck NEVER reads the host OS user's personal `~/.claude`, `~/.gemini`, `~/.codex`,
     /// `~/.config/gh`, or `~/.git-credentials`.
     #[serde(default = "default_credentials_dir")]
     pub credentials_dir: PathBuf,
@@ -62,6 +62,12 @@ pub struct AppConfig {
     /// Optional shared pairing bearer token when `auth_mode == PairingToken` (or machine override in OIDC mode).
     #[serde(default)]
     pub pairing_token: Option<String>,
+    /// Optional Control Plane Hub URL for remote Stations running on per-infra auto-rotating leases.
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    /// Optional initial bootstrap refresh token (`mdk_irt_...`) for enrolling with the Control Plane Hub.
+    #[serde(default)]
+    pub hub_refresh_token: Option<String>,
 }
 
 fn default_enable_local_agent_exec() -> bool {
@@ -73,7 +79,7 @@ fn default_bind() -> String {
 }
 
 fn default_db_path() -> PathBuf {
-    PathBuf::from("data/auto-entity.db")
+    PathBuf::from("data/metrodeck.db")
 }
 
 fn default_credentials_dir() -> PathBuf {
@@ -105,6 +111,8 @@ impl Default for AppConfig {
             oidc_allowed_emails: Vec::new(),
             oidc_allowed_subs: Vec::new(),
             pairing_token: None,
+            hub_url: None,
+            hub_refresh_token: None,
         }
     }
 }
@@ -120,6 +128,8 @@ pub struct AppState {
     pub vm_terminals: VmTerminalManager,
     /// Tier 3 Enterprise plugin registry (empty in Tier 1/2 Core; plugins attach at startup).
     pub vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
+    /// Client-side auto-rotating per-infra lease manager (active on remote Stations enrolled with a Control Plane).
+    pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
 }
 
 impl AppState {
@@ -142,6 +152,11 @@ impl AppState {
             .with_daemon_url(daemon_url);
         let vm_terminals = VmTerminalManager::new();
         let vault_plugins = Arc::new(metrodeck_vault::VaultPluginRegistry::new());
+        let hub_lease = Arc::new(crate::infra_leases::HubLeaseClient::new(
+            &config.db_path,
+            config.hub_url.as_deref(),
+            config.hub_refresh_token.as_deref(),
+        ));
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
@@ -149,6 +164,7 @@ impl AppState {
             integrations: integrations.clone(),
             vm_terminals: vm_terminals.clone(),
             vault_plugins: vault_plugins.clone(),
+            hub_lease: hub_lease.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -165,6 +181,7 @@ impl AppState {
             integrations,
             vm_terminals,
             vault_plugins,
+            hub_lease,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         app
@@ -181,6 +198,7 @@ struct GitBuiltinToolDelegate {
     integrations: IntegrationManager,
     vm_terminals: VmTerminalManager,
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
+    hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
 }
 
 #[async_trait]
@@ -229,6 +247,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         integrations: self.integrations.clone(),
                         vm_terminals: self.vm_terminals.clone(),
                         vault_plugins: self.vault_plugins.clone(),
+                        hub_lease: self.hub_lease.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -257,6 +276,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             integrations: self.integrations.clone(),
             vm_terminals: self.vm_terminals.clone(),
             vault_plugins: self.vault_plugins.clone(),
+            hub_lease: self.hub_lease.clone(),
         };
 
         if tool.name.starts_with("notes.") {
@@ -617,7 +637,7 @@ fn seed_builtin_git_tools(store: &Store) {
     for (name, description, args_hint) in specs {
         let def = ToolDefinition {
             name: name.into(),
-            provider_id: "auto-entity-git".into(),
+            provider_id: "metrodeck-git".into(),
             category: "git".into(),
             description: description.into(),
             args_hint: args_hint.into(),
@@ -671,7 +691,7 @@ fn seed_builtin_notes_tools(store: &Store) {
     for (name, description, args_hint) in specs {
         let def = ToolDefinition {
             name: name.into(),
-            provider_id: "auto-entity-notes".into(),
+            provider_id: "metrodeck-notes".into(),
             category: "notes".into(),
             description: description.into(),
             args_hint: args_hint.into(),
@@ -725,7 +745,7 @@ fn seed_builtin_orchestrator_tools(store: &Store) {
     for (name, description, args_hint) in specs {
         let def = ToolDefinition {
             name: name.into(),
-            provider_id: "auto-entity-orchestrator".into(),
+            provider_id: "metrodeck-orchestrator".into(),
             category: "orchestrator".into(),
             description: description.into(),
             args_hint: args_hint.into(),

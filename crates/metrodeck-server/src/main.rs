@@ -34,7 +34,7 @@ struct Args {
     /// Override HTTP bind address (default: 127.0.0.1:8420).
     #[arg(long, env = "AE_BIND_ADDR")]
     bind: Option<String>,
-    /// Override SQLite database path (default: data/auto-entity.db).
+    /// Override SQLite database path (default: data/metrodeck.db).
     #[arg(long, env = "AE_DB_PATH")]
     db: Option<PathBuf>,
     /// Override isolated AI/Git provider credentials directory (default: data/credentials).
@@ -61,6 +61,12 @@ struct Args {
     /// Shared pairing bearer token (used in pairing_token mode, or as machine override in oidc mode).
     #[arg(long, env = "AE_PAIRING_TOKEN")]
     pairing_token: Option<String>,
+    /// Control Plane Hub URL for remote Stations running on per-infra auto-rotating leases.
+    #[arg(long, env = "MDT_HUB_URL")]
+    hub_url: Option<String>,
+    /// Initial single-use bootstrap refresh token (`mdk_irt_...`) for enrolling with the Control Plane Hub.
+    #[arg(long, env = "MDT_HUB_REFRESH_TOKEN")]
+    hub_refresh_token: Option<String>,
     /// Run as a stdio MCP server (used automatically by managed Claude/AGY/Codex sessions).
     #[arg(long)]
     mcp: bool,
@@ -138,13 +144,29 @@ async fn main() -> anyhow::Result<()> {
             config.pairing_token = Some(trimmed);
         }
     }
+    if let Some(hub) = args.hub_url {
+        let trimmed = hub.trim().to_string();
+        if !trimmed.is_empty() {
+            config.hub_url = Some(trimmed);
+        }
+    }
+    if let Some(hub_tok) = args.hub_refresh_token {
+        let trimmed = hub_tok.trim().to_string();
+        if !trimmed.is_empty() {
+            config.hub_refresh_token = Some(trimmed);
+        }
+    }
 
     let store = Store::open(&config.db_path)?;
     metrodeck_server::updater::mark_process_started();
-    // Reset any stale 'working' agent sessions from a prior daemon exit back to 'idle'.
+    // Reset any stale 'working' / 'waiting_on_subagents' agent sessions from a prior daemon exit back to 'idle'.
     if let Ok(sessions) = store.list_agent_sessions() {
         for mut sess in sessions {
-            if sess.status == metrodeck_protocol::EntityStatus::Working {
+            if matches!(
+                sess.status,
+                metrodeck_protocol::EntityStatus::Working
+                    | metrodeck_protocol::EntityStatus::WaitingOnSubagents
+            ) {
                 sess.status = metrodeck_protocol::EntityStatus::Idle;
                 sess.updated_at = chrono::Utc::now();
                 let _ = store.upsert_agent_session(sess.clone());
@@ -159,13 +181,14 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
+    metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!(
         addr = %bind_addr,
         auth_mode = ?auth_mode,
-        "auto-entity daemon listening (least-permissible mode)"
+        "metrodeck daemon listening (least-permissible mode)"
     );
     axum::serve(
         listener,
