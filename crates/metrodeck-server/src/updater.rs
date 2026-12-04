@@ -754,7 +754,7 @@ async fn check_github_releases(
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| format!("http client error: {e}"))?;
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=12");
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
     let mut req = client
         .get(&url)
         .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
