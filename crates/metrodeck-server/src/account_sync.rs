@@ -194,7 +194,7 @@ fn load_oauth_client_config(state: &AppState) -> OAuthClientPublicConfig {
         .unwrap_or_default()
 }
 
-pub const DEFAULT_AUTH_BROKER_URL: &str = "https://metrodeck-auth.alwaysoverscope.com";
+pub const DEFAULT_AUTH_BROKER_URL: &str = "https://auth.metrodeck.app";
 
 fn resolve_auth_broker_url(state: &AppState) -> Option<String> {
     if let Some(u) = load_oauth_client_config(state)
