@@ -619,9 +619,14 @@ onUnmounted(() => {
   <div class="git-view">
     <header class="ae-page-header">
       <div>
-        <h1 class="ae-page-title">Git &amp; Resources</h1>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <h1 class="ae-page-title">Git &amp; Resources</h1>
+          <span v-if="activeProject" class="ae-pill ae-pill--slate mono">
+            {{ activeProject.name }}
+          </span>
+        </div>
         <p class="ae-page-subtitle">
-          Manage repositories, fetch/pull/push, and linked resources per project without cluttering your sessions list.
+          Repositories and linked resources for the active project selected in the top bar.
         </p>
       </div>
       <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
@@ -639,29 +644,12 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <!-- Project Selector Tabs -->
-    <div v-if="app.projects.length > 0" class="project-tabs">
-      <button
-        v-for="p in app.projects"
-        :key="p.id"
-        type="button"
-        class="ptab"
-        :class="{ 'ptab--active': activeProject?.id === p.id }"
-        @click="app.setActiveProject(p.id)"
-      >
-        {{ p.name }}
-        <span v-if="p.resources?.length" class="ptab-count mono">{{ p.resources.length }}</span>
-      </button>
-    </div>
-
     <div v-if="!activeProject" class="ae-empty">
-      No projects yet. Create a project in
-      <RouterLink to="/" style="color: var(--ae-accent-primary)">Workspace</RouterLink>
-      or <RouterLink to="/projects" style="color: var(--ae-accent-primary)">Spec Notepad</RouterLink> first.
+      No active project selected. Choose or create a project from the top bar first.
     </div>
 
-    <div v-else class="git-grid">
-      <!-- Left: Git Repositories Control Card -->
+    <div v-else class="git-stack">
+      <!-- Section 1: Git Repositories (Integrations-style line items) -->
       <section class="ae-card git-card">
         <div class="card-head">
           <div style="min-width: 0">
@@ -676,10 +664,10 @@ onUnmounted(() => {
                 {{ linkedRepoHint ? `Syncing ${linkedRepoHint} on host…` : 'Checking repository status…' }}
               </template>
               <template v-else-if="mergedRepos.length > 0">
-                {{ activeProject.workspace_seed || mergedRepos[0]?.local_path || `${mergedRepos.length} linked repository` }}
+                {{ activeProject.workspace_seed || mergedRepos[0]?.local_path || `${mergedRepos.length} linked repositories` }}
               </template>
               <template v-else>
-                {{ activeProject.workspace_seed || 'Not linked to a local repo yet' }}
+                {{ activeProject.workspace_seed || 'No repositories linked yet' }}
               </template>
             </p>
           </div>
@@ -723,7 +711,7 @@ onUnmounted(() => {
               class="ae-btn ae-btn--sm"
               @click="openHookGit"
             >
-              {{ mergedRepos.length > 0 ? '+ Add / Re-link Git' : '+ Hook up Git' }}
+              {{ mergedRepos.length > 0 ? '+ Add Git Repo' : '+ Hook up Git' }}
             </button>
           </div>
         </div>
@@ -752,14 +740,76 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <template v-else-if="mergedRepos.length > 0">
-          <div class="repo-cards-list">
-            <article v-for="repo in mergedRepos" :key="repo.key" class="repo-card-box">
-              <div class="repo-card-head">
-                <div class="repo-card-title-row">
-                  <span v-if="repo.is_primary" class="ae-pill ae-pill--indigo">Primary</span>
-                  <h3 class="repo-card-label">{{ repo.label }}</h3>
+        <div v-else-if="mergedRepos.length > 0" class="line-list">
+          <div v-for="repo in mergedRepos" :key="repo.key" class="line-item-wrap">
+            <div class="line-item">
+              <div class="line-item__left">
+                <span
+                  class="ae-beacon"
+                  :style="{
+                    background: !repo.configured
+                      ? 'var(--ae-text-muted)'
+                      : repo.dirty
+                        ? 'var(--ae-amber-fg)'
+                        : 'var(--ae-emerald-fg)',
+                  }"
+                />
+                <div class="line-item__copy">
+                  <div class="line-item__title-row">
+                    <span class="line-item__name">{{ repo.label }}</span>
+                    <span v-if="repo.is_primary" class="ae-pill ae-pill--indigo">Primary</span>
+                    <span class="ae-pill ae-pill--cyan mono">{{ repo.branch || 'main' }}</span>
+                    <span v-if="repo.provider" class="cli-chip mono">{{ repo.provider }}</span>
+                    <span v-if="repo.ahead > 0" class="ae-pill ae-pill--indigo mono">+{{ repo.ahead }}</span>
+                    <span v-if="repo.behind > 0" class="ae-pill ae-pill--amber mono">-{{ repo.behind }}</span>
+                    <span
+                      v-if="repo.configured"
+                      class="ae-pill mono"
+                      :class="repo.dirty ? 'ae-pill--amber' : 'ae-pill--emerald'"
+                    >
+                      {{ repo.dirty ? `${repo.changed_files.length} changed` : 'Clean' }}
+                    </span>
+                    <span v-else class="ae-pill ae-pill--amber">Not cloned</span>
+                  </div>
+                  <div
+                    v-if="repo.last_commit || repo.local_path || repo.remote_url"
+                    class="line-item__meta mono"
+                    :title="repo.local_path || repo.remote_url || ''"
+                  >
+                    <span v-if="repo.last_commit">{{ repo.last_commit }}</span>
+                    <span v-else-if="repo.local_path">{{ repo.local_path }}</span>
+                    <span v-else>{{ repo.remote_url }}</span>
+                  </div>
                 </div>
+              </div>
+
+              <div class="line-item__actions">
+                <template v-if="repo.canSync">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="Boolean(busyRepoAction) || busyInit"
+                    @click="runRepoGitAction(repo, 'fetch')"
+                  >
+                    {{ isRepoActionBusy(repo.key, 'fetch') ? 'Fetching…' : 'Fetch' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="Boolean(busyRepoAction) || busyInit"
+                    @click="runRepoGitAction(repo, 'pull')"
+                  >
+                    {{ isRepoActionBusy(repo.key, 'pull') ? 'Pulling…' : 'Pull' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="Boolean(busyRepoAction) || busyInit"
+                    @click="runRepoGitAction(repo, 'push')"
+                  >
+                    {{ isRepoActionBusy(repo.key, 'push') ? 'Pushing…' : 'Push' }}
+                  </button>
+                </template>
                 <button
                   v-if="repo.resource_id && !repo.is_primary"
                   type="button"
@@ -769,80 +819,20 @@ onUnmounted(() => {
                   Unlink
                 </button>
               </div>
+            </div>
 
-              <div class="status-strip">
-                <span class="ae-pill ae-pill--cyan mono">{{ repo.branch || 'main' }}</span>
-                <span v-if="repo.provider" class="ae-pill mono">{{ repo.provider }}</span>
-                <span v-if="repo.ahead > 0" class="ae-pill ae-pill--indigo mono">
-                  +{{ repo.ahead }} ahead
-                </span>
-                <span v-if="repo.behind > 0" class="ae-pill ae-pill--amber mono">
-                  -{{ repo.behind }} behind
-                </span>
-                <span
-                  v-if="repo.configured"
-                  class="ae-pill mono"
-                  :class="repo.dirty ? 'ae-pill--amber' : 'ae-pill--emerald'"
-                >
-                  {{ repo.dirty ? `${repo.changed_files.length} changed` : 'Clean tree' }}
-                </span>
-                <span v-else class="ae-pill ae-pill--amber">Not cloned locally</span>
+            <div v-if="repo.error" class="err-box" style="margin-top: 6px">{{ repo.error }}</div>
+            <div v-if="repo.changed_files.length > 0" class="changed-box" style="margin-top: 6px">
+              <div class="changed-head mono">
+                Working Tree Changes ({{ repo.changed_files.length }})
               </div>
-
-              <div v-if="repo.remote_url" class="info-row">
-                <span class="info-label">Origin</span>
-                <span class="mono info-val">{{ repo.remote_url }}</span>
+              <div v-for="f in repo.changed_files.slice(0, 20)" :key="f" class="changed-file mono">
+                {{ f }}
               </div>
-              <div v-if="repo.local_path" class="info-row">
-                <span class="info-label">Path</span>
-                <span class="mono info-val">{{ repo.local_path }}</span>
-              </div>
-              <div v-if="repo.last_commit" class="info-row">
-                <span class="info-label">HEAD</span>
-                <span class="mono info-val">{{ repo.last_commit }}</span>
-              </div>
-              <div v-if="repo.error" class="err-box">{{ repo.error }}</div>
-
-              <div v-if="repo.canSync" class="action-bar">
-                <button
-                  type="button"
-                  class="ae-btn ae-btn--sm"
-                  :disabled="Boolean(busyRepoAction) || busyInit"
-                  @click="runRepoGitAction(repo, 'fetch')"
-                >
-                  {{ isRepoActionBusy(repo.key, 'fetch') ? 'Fetching…' : 'Fetch' }}
-                </button>
-                <button
-                  type="button"
-                  class="ae-btn ae-btn--sm"
-                  :disabled="Boolean(busyRepoAction) || busyInit"
-                  @click="runRepoGitAction(repo, 'pull')"
-                >
-                  {{ isRepoActionBusy(repo.key, 'pull') ? 'Pulling…' : 'Pull' }}
-                </button>
-                <button
-                  type="button"
-                  class="ae-btn ae-btn--primary ae-btn--sm"
-                  :disabled="Boolean(busyRepoAction) || busyInit"
-                  @click="runRepoGitAction(repo, 'push')"
-                >
-                  {{ isRepoActionBusy(repo.key, 'push') ? 'Pushing…' : 'Push' }}
-                </button>
-              </div>
-
-              <div v-if="repo.changed_files.length > 0" class="changed-box">
-                <div class="changed-head mono">
-                  Working Tree Changes ({{ repo.changed_files.length }})
-                </div>
-                <div v-for="f in repo.changed_files.slice(0, 20)" :key="f" class="changed-file mono">
-                  {{ f }}
-                </div>
-              </div>
-
-              <pre v-if="repoOpOutputs[repo.key]" class="op-output mono">{{ repoOpOutputs[repo.key] }}</pre>
-            </article>
+            </div>
+            <pre v-if="repoOpOutputs[repo.key]" class="op-output mono" style="margin-top: 6px">{{ repoOpOutputs[repo.key] }}</pre>
           </div>
-        </template>
+        </div>
 
         <div v-else class="git-unhooked">
           <div v-if="gitStatus?.error" class="err-box" style="margin-bottom: 10px">
@@ -877,11 +867,16 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <!-- Right: Linked Resources Card (Non-repo resources only) -->
+      <!-- Section 2: Linked Resources (Integrations-style line items) -->
       <section class="ae-card git-card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">Linked Resources</h2>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <h2 class="card-title">Linked Resources</h2>
+              <span v-if="nonRepoResources.length > 0" class="ae-pill ae-pill--slate mono">
+                {{ nonRepoResources.length }}
+              </span>
+            </div>
             <p class="card-sub">
               Stations, <span class="mono">lock-ai</span> sandboxes, tools, and docs
             </p>
@@ -897,26 +892,29 @@ onUnmounted(() => {
 
         <div v-if="nonRepoResources.length === 0" class="git-unhooked">
           <p class="muted" style="margin: 0; font-size: 13px">
-            No additional resources linked to {{ activeProject.name }} yet. Git repositories appear in the Git Repositories panel.
+            No additional resources linked to {{ activeProject.name }} yet.
           </p>
         </div>
 
-        <div v-else class="res-list">
-          <div v-for="res in nonRepoResources" :key="res.id" class="res-item">
-            <div class="res-item__main">
-              <div class="res-item__top">
-                <span class="ae-pill mono">{{ resourceTag(res.kind) }}</span>
-                <span class="res-item__label">{{ res.label }}</span>
-                <span v-if="res.metadata?.branch" class="ae-pill ae-pill--emerald mono">
-                  {{ res.metadata.branch }}
-                </span>
-              </div>
-              <div class="res-item__target mono">{{ res.target }}</div>
-              <div v-if="res.metadata?.local_path" class="res-item__target mono" style="opacity: 0.78">
-                Worktree: {{ res.metadata.local_path }}
+        <div v-else class="line-list">
+          <div v-for="res in nonRepoResources" :key="res.id" class="line-item">
+            <div class="line-item__left">
+              <span class="ae-beacon" style="background: var(--ae-accent-primary)" />
+              <div class="line-item__copy">
+                <div class="line-item__title-row">
+                  <span class="ae-pill mono">{{ resourceTag(res.kind) }}</span>
+                  <span class="line-item__name">{{ res.label }}</span>
+                  <span v-if="res.metadata?.branch" class="ae-pill ae-pill--emerald mono">
+                    {{ res.metadata.branch }}
+                  </span>
+                </div>
+                <div class="line-item__meta mono" :title="res.target">
+                  {{ res.target }}
+                  <template v-if="res.metadata?.local_path"> · {{ res.metadata.local_path }}</template>
+                </div>
               </div>
             </div>
-            <div class="res-item__actions">
+            <div class="line-item__actions">
               <button
                 v-if="formatKind(res.kind) === 'lock_ai_host' || formatKind(res.kind) === 'lock_ai_sandbox'"
                 type="button"
@@ -928,7 +926,7 @@ onUnmounted(() => {
                   })
                 "
               >
-                Open Terminal
+                Terminal
               </button>
               <button
                 type="button"
@@ -1041,58 +1039,19 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  max-width: 1120px;
 }
 
-.project-tabs {
+.git-stack {
   display: flex;
-  gap: 4px;
-  border-bottom: 1px solid var(--ae-border-subtle);
-  padding-bottom: 8px;
-  flex-wrap: wrap;
-}
-
-.ptab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ae-text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-  padding: 5px 11px;
-  border-radius: var(--ae-radius-full);
-  cursor: pointer;
-}
-
-.ptab:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
-}
-
-.ptab--active {
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-border);
-  color: var(--ae-accent-primary);
-  font-weight: 600;
-}
-
-.ptab-count {
-  font-size: 10.5px;
-  opacity: 0.75;
-}
-
-.git-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
-  gap: 16px;
-  align-items: start;
+  flex-direction: column;
+  gap: 14px;
 }
 
 .git-card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   padding: 16px 18px;
 }
 
@@ -1130,44 +1089,89 @@ onUnmounted(() => {
   font-size: 11px;
 }
 
-.repo-cards-list {
+/* Integrations-style compact line items */
+.line-list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 6px;
 }
 
-.repo-card-box {
+.line-item-wrap {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 13px 14px;
-  border-radius: var(--ae-radius-sm);
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
 }
 
-.repo-card-head {
+.line-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.repo-card-title-row {
+.line-item:hover {
+  border-color: var(--ae-border-default);
+  background: var(--ae-bg-surface-hover);
+}
+
+.line-item__left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
+  flex: 1;
+}
+
+.line-item__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.line-item__title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.line-item__name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  word-break: break-word;
+}
+
+.line-item__meta {
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line-item__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
   flex-wrap: wrap;
 }
 
-.repo-card-label {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--ae-text-primary);
-  word-break: break-word;
+.cli-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--ae-radius-xs);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
 }
 
 .card-title {
@@ -1404,10 +1408,6 @@ onUnmounted(() => {
 }
 
 @media (max-width: 760px) {
-  .project-tabs {
-    display: none;
-  }
-
   .git-card {
     padding: 12px;
     gap: 10px;
@@ -1421,14 +1421,15 @@ onUnmounted(() => {
     max-width: 100%;
   }
 
-  .repo-card-box {
-    padding: 10px;
+  .line-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 11px;
   }
 
-  .action-bar {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+  .line-item__actions {
+    justify-content: flex-end;
   }
 }
 </style>

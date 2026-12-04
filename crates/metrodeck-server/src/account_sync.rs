@@ -908,7 +908,7 @@ fn collect_project_notes_for_bundle(
     by_project
 }
 
-fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
+pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
     let projects = state.store.list_projects().unwrap_or_default();
     let tasks = state.store.list_tasks(None).unwrap_or_default();
     let notes = collect_project_notes_for_bundle(&projects);

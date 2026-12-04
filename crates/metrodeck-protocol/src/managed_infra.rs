@@ -290,15 +290,53 @@ impl Default for LocalHostInfraConfig {
     }
 }
 
-/// Supported portable state storage & backup backends (strictly excluding `vault/` credentials).
+/// Unified 3-tier deployment, data sync, and vault model across MetroDeck:
+/// - `Tier1Local`: Local-only client connecting directly to local/remote VMs & Stations; data and secrets stay strictly on this host.
+/// - `Tier2Hosted`: Self-hosted or cloud synced data & E2EE vault (Homelab Peer, Replicated Dir / NAS, Google Drive, opt-in Private Git, BYO vaults) enabling Mobile & multi-device access.
+/// - `Tier3Enterprise`: Pluggable Enterprise / Scale layer (multi-tenant orgs, RBAC, SAML/SCIM, KMS/HSM, HA Postgres/S3, SIEM audit streaming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncTier {
+    Tier1Local,
+    Tier2Hosted,
+    Tier3Enterprise,
+}
+
+impl Default for SyncTier {
+    fn default() -> Self {
+        Self::Tier1Local
+    }
+}
+
+/// Supported portable state storage & backup backends (strictly excluding raw plaintext `vault/` credentials).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageBackendKind {
+    /// Tier 1: Local-only storage on this host (no external data or secret sync).
     Local,
+    /// Tier 2: Replicated directory (Syncthing, NFS, SMB/NAS, iCloud/Dropbox folder).
     ReplicatedDir,
+    /// Tier 2: Private Git repository (Gitea, Forgejo, GitLab, GitHub).
     PrivateGit,
+    /// Tier 2: Google Drive hidden `appDataFolder` for zero-server Desktop <-> Mobile sync.
     GoogleDrive,
+    /// Tier 2: Self-hosted Homelab / Peer MetroDeck daemon over LAN / Tailscale / NetBird.
+    HomelabPeer,
+    /// Tier 3: Enterprise external HA database / plugin-backed storage.
     ExternalDb,
+}
+
+impl StorageBackendKind {
+    /// Maps each storage backend cleanly to its unified 3-tier classification.
+    pub fn tier(self) -> SyncTier {
+        match self {
+            Self::Local => SyncTier::Tier1Local,
+            Self::ReplicatedDir | Self::PrivateGit | Self::GoogleDrive | Self::HomelabPeer => {
+                SyncTier::Tier2Hosted
+            }
+            Self::ExternalDb => SyncTier::Tier3Enterprise,
+        }
+    }
 }
 
 impl Default for StorageBackendKind {
@@ -307,11 +345,14 @@ impl Default for StorageBackendKind {
     }
 }
 
-/// Active storage, backup, and secret-free Git sync configuration.
+/// Active storage, backup, and secret-free / E2EE sync configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageBackendConfig {
     #[serde(default)]
     pub backend: StorageBackendKind,
+    /// Explicit or derived 3-tier classification (`tier1_local`, `tier2_hosted`, `tier3_enterprise`).
+    #[serde(default)]
+    pub sync_tier: SyncTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicated_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +361,9 @@ pub struct StorageBackendConfig {
     pub git_branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_integration_id: Option<String>,
+    /// Tier 2 self-hosted Homelab / Peer daemon URL (e.g. `http://homelab.netbird.cloud:8420`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_db_label: Option<String>,
     /// Google Drive `appDataFolder` file ID (non-secret pointer for Desktop <-> Android discovery).
@@ -327,6 +371,13 @@ pub struct StorageBackendConfig {
     pub google_drive_file_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_drive_email: Option<String>,
+    /// Tier 2 opt-in: sync authenticated E2EE `vault-e2ee/` envelopes alongside portable data.
+    /// Always disabled in Tier 1 (Local-Only).
+    #[serde(default)]
+    pub include_e2ee_vault: bool,
+    /// Optional Tier 3 Enterprise organization/tenant scope (invisible to Tier 1/2 users when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     #[serde(default)]
     pub auto_sync_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,13 +397,17 @@ impl Default for StorageBackendConfig {
     fn default() -> Self {
         Self {
             backend: StorageBackendKind::Local,
+            sync_tier: SyncTier::Tier1Local,
             replicated_dir: None,
             git_repo_url: None,
             git_branch: default_git_branch(),
             git_integration_id: None,
+            peer_endpoint: None,
             external_db_label: None,
             google_drive_file_id: None,
             google_drive_email: None,
+            include_e2ee_vault: false,
+            org_id: None,
             auto_sync_enabled: false,
             last_sync_at: None,
             last_sync_status: None,
@@ -572,6 +627,8 @@ pub struct UpdateProjectInfrasRequest {
 pub struct MigrateStorageRequest {
     pub backend: StorageBackendKind,
     #[serde(default)]
+    pub sync_tier: Option<SyncTier>,
+    #[serde(default)]
     pub replicated_dir: Option<String>,
     #[serde(default)]
     pub git_repo_url: Option<String>,
@@ -579,6 +636,12 @@ pub struct MigrateStorageRequest {
     pub git_branch: Option<String>,
     #[serde(default)]
     pub git_integration_id: Option<String>,
+    /// Optional Tier 2 self-hosted Homelab / Peer daemon URL (e.g. `http://homelab.netbird.cloud:8420`).
+    #[serde(default)]
+    pub peer_endpoint: Option<String>,
+    /// Optional peer pairing/bearer token stored strictly in local `vault/`.
+    #[serde(default)]
+    pub peer_auth_token: Option<String>,
     #[serde(default)]
     pub external_db_label: Option<String>,
     /// Optional DB connection string stored strictly in local `vault/` (never in `portable/`).
@@ -589,6 +652,12 @@ pub struct MigrateStorageRequest {
     pub google_drive_access_token: Option<String>,
     #[serde(default)]
     pub google_drive_email: Option<String>,
+    /// Tier 2 opt-in: sync E2EE `vault-e2ee/` envelopes alongside portable state.
+    #[serde(default)]
+    pub include_e2ee_vault: Option<bool>,
+    /// Optional Tier 3 Enterprise organization/tenant scope.
+    #[serde(default)]
+    pub org_id: Option<String>,
     #[serde(default)]
     pub auto_sync_enabled: bool,
     /// Run an immediate export/sync after updating the backend config.

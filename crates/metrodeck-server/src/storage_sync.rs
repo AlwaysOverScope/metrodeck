@@ -71,12 +71,17 @@ pub fn default_portable_dir(state: &AppState) -> PathBuf {
 }
 
 pub fn get_storage_config(state: &AppState) -> StorageBackendConfig {
-    state
+    let mut cfg = state
         .store
         .get_system_setting::<StorageBackendConfig>(STORAGE_SETTING_KEY)
         .ok()
         .flatten()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.sync_tier = cfg.backend.tier();
+    if cfg.backend == StorageBackendKind::Local {
+        cfg.include_e2ee_vault = false;
+    }
+    cfg
 }
 
 fn sanitize_seg(raw: &str) -> String {
@@ -457,6 +462,16 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
     }
 
     let files = export_portable_tree(state, &sync_dir)?;
+    let e2ee_note = if cfg.include_e2ee_vault {
+        match crate::secrets::sync_e2ee_envelopes_with_dir(state, &sync_dir) {
+            Ok((total, pulled)) if total > 0 => {
+                format!(" + {total} E2EE vault envelope(s) ({pulled} merged)")
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
 
     let mut add = Command::new("git");
     add.args(["add", "-A"]).current_dir(&sync_dir);
@@ -496,14 +511,101 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         .current_dir(&sync_dir);
     let p_out = push.output().await.map_err(|e| e.to_string())?;
     if p_out.status.success() {
-        Ok((files, format!("Synced {files} secret-free files to {repo_url} ({branch})")))
+        Ok((
+            files,
+            format!("Synced {files} portable files{e2ee_note} to {repo_url} ({branch})"),
+        ))
     } else {
         let stderr = String::from_utf8_lossy(&p_out.stderr).trim().to_string();
         Ok((
             files,
-            format!("Exported {files} secret-free files locally (push deferred: {stderr})"),
+            format!("Exported {files} portable files{e2ee_note} locally (push deferred: {stderr})"),
         ))
     }
+}
+
+fn load_peer_sync_token(state: &AppState) -> Option<String> {
+    std::fs::read_to_string(vault_root_dir(state).join("peer-sync.token"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn run_homelab_peer_sync(
+    state: &AppState,
+    cfg: &StorageBackendConfig,
+) -> Result<(usize, String), String> {
+    let peer_url = cfg
+        .peer_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .ok_or_else(|| "peer_endpoint is required for homelab_peer sync".to_string())?;
+
+    let token = load_peer_sync_token(state)
+        .or_else(|| crate::account_sync::load_oidc_id_token(state));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+
+    // 1. Pull remote portable bundle first and merge conflict-free into local SQLite
+    let mut pulled_items = 0usize;
+    let mut get_req = client.get(format!("{peer_url}/api/v1/setup/sync/bundle"));
+    if let Some(ref t) = token {
+        get_req = get_req.bearer_auth(t);
+    }
+    if let Ok(resp) = get_req.send().await {
+        if resp.status().is_success() {
+            if let Ok(raw) = resp.json::<Value>().await {
+                if let Some(bundle_val) = raw.get("bundle").cloned() {
+                    if let Ok(bundle) =
+                        serde_json::from_value::<metrodeck_protocol::SetupSyncBundle>(bundle_val)
+                    {
+                        let (rp, rt, ri, rn) = merge_remote_sync_bundle(state, bundle);
+                        pulled_items = rp + rt + ri + rn;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Push our merged portable bundle to the peer daemon
+    let dir = default_portable_dir(state);
+    let files = export_portable_tree(state, &dir)?;
+    let profile = crate::account_sync::get_or_init_profile(state);
+    let bundle = crate::account_sync::build_sync_bundle(state, profile);
+    let mut post_req = client
+        .post(format!("{peer_url}/api/v1/setup/sync/push"))
+        .json(&json!({ "bundle": bundle }));
+    if let Some(ref t) = token {
+        post_req = post_req.bearer_auth(t);
+    }
+    let push_resp = post_req
+        .send()
+        .await
+        .map_err(|e| format!("Homelab peer '{peer_url}' unreachable: {e}"))?;
+    if !push_resp.status().is_success() {
+        let code = push_resp.status();
+        let body = push_resp.text().await.unwrap_or_default();
+        return Err(format!("Homelab peer sync failed (HTTP {code}): {}", body.trim()));
+    }
+
+    // 3. If Tier 2 E2EE vault sync is enabled, merge opaque ciphertext envelopes with peer!
+    let e2ee_note = if cfg.include_e2ee_vault {
+        match crate::secrets::sync_e2ee_envelopes_with_peer(state, &peer_url, token.as_deref()).await {
+            Ok((total, merged)) => format!(" + {total} E2EE vault envelope(s) ({merged} from peer)"),
+            Err(e) => format!(" (E2EE sync warning: {e})"),
+        }
+    } else {
+        String::new()
+    };
+
+    Ok((
+        files,
+        format!("Synced with Homelab Peer {peer_url} ({pulled_items} pulled, {files} files){e2ee_note}"),
+    ))
 }
 
 const GOOGLE_DRIVE_BUNDLE_NAME: &str = "auto-entity-portable-bundle.json";
@@ -1137,11 +1239,16 @@ pub async fn execute_storage_sync(
     state: &AppState,
     cfg: &mut StorageBackendConfig,
 ) -> Result<String, String> {
+    cfg.sync_tier = cfg.backend.tier();
+    if cfg.backend == StorageBackendKind::Local {
+        cfg.include_e2ee_vault = false;
+    }
+
     let (files, msg) = match cfg.backend {
         StorageBackendKind::Local => {
             let dir = default_portable_dir(state);
             let n = export_portable_tree(state, &dir)?;
-            (n, format!("Exported {n} portable files to {}", dir.display()))
+            (n, format!("Tier 1 Local-Only: exported {n} portable files to {}", dir.display()))
         }
         StorageBackendKind::ReplicatedDir => {
             let target = cfg
@@ -1156,20 +1263,43 @@ pub async fn execute_storage_sync(
                 let dst_db = dir.join("auto-entity-snapshot.db");
                 let _ = std::fs::copy(&state.config.db_path, &dst_db);
             }
+            let e2ee_note = if cfg.include_e2ee_vault {
+                match crate::secrets::sync_e2ee_envelopes_with_dir(state, &dir) {
+                    Ok((total, pulled)) => {
+                        format!(" + {total} E2EE vault envelope(s) ({pulled} merged)")
+                    }
+                    Err(e) => format!(" (E2EE sync warning: {e})"),
+                }
+            } else {
+                String::new()
+            };
             (
                 n,
-                format!("Mirrored {n} secret-free portable files + DB snapshot to {}", dir.display()),
+                format!(
+                    "Tier 2 NAS/Folder: mirrored {n} portable files + DB snapshot{e2ee_note} to {}",
+                    dir.display()
+                ),
             )
         }
         StorageBackendKind::PrivateGit => run_git_sync(state, cfg).await?,
         StorageBackendKind::GoogleDrive => run_google_drive_sync(state, cfg).await?,
+        StorageBackendKind::HomelabPeer => run_homelab_peer_sync(state, cfg).await?,
         StorageBackendKind::ExternalDb => {
             let dir = default_portable_dir(state);
             let n = export_portable_tree(state, &dir)?;
+            let plugin_note = if let Some(transport) = state.vault_plugins.enterprise_sync_transport() {
+                let envelopes = crate::secrets::load_merged_e2ee_envelopes(state);
+                match transport.push_envelopes(&envelopes).await {
+                    Ok(rep) => format!(" + Enterprise plugin synced {} envelope(s)", rep.total_entries),
+                    Err(e) => format!(" (Enterprise plugin warning: {e})"),
+                }
+            } else {
+                String::new()
+            };
             (
                 n,
                 format!(
-                    "Exported {n} portable files (external DB '{}' credentials kept in vault/)",
+                    "Tier 3 Enterprise DB '{}' exported {n} portable files{plugin_note}",
                     cfg.external_db_label.as_deref().unwrap_or("configured")
                 ),
             )
@@ -1539,6 +1669,7 @@ pub async fn api_storage_migrate(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut cfg = get_storage_config(&state);
     cfg.backend = req.backend;
+    cfg.sync_tier = req.sync_tier.unwrap_or_else(|| req.backend.tier());
     if let Some(d) = req.replicated_dir {
         let t = d.trim().to_string();
         cfg.replicated_dir = if t.is_empty() { None } else { Some(t) };
@@ -1556,6 +1687,35 @@ pub async fn api_storage_migrate(
     if let Some(gid) = req.git_integration_id {
         let t = gid.trim().to_string();
         cfg.git_integration_id = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(pe) = req.peer_endpoint {
+        let t = pe.trim().trim_end_matches('/').to_string();
+        cfg.peer_endpoint = if t.is_empty() { None } else { Some(t) };
+    }
+    if let Some(ptok) = req.peer_auth_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        let path = vault_root_dir(&state).join("peer-sync.token");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, ptok.trim());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    if let Some(inc) = req.include_e2ee_vault {
+        cfg.include_e2ee_vault = if req.backend == StorageBackendKind::Local {
+            false
+        } else {
+            inc
+        };
+    } else if req.backend == StorageBackendKind::Local {
+        cfg.include_e2ee_vault = false;
+    }
+    if let Some(oid) = req.org_id {
+        let t = oid.trim().to_string();
+        cfg.org_id = if t.is_empty() { None } else { Some(t) };
     }
     if let Some(lbl) = req.external_db_label {
         let t = lbl.trim().to_string();
@@ -1637,6 +1797,15 @@ pub async fn api_storage_restore(
         restore_from_google_drive(&state, &cfg)
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+    } else if cfg.backend == StorageBackendKind::HomelabPeer {
+        let _ = run_homelab_peer_sync(&state, &cfg)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+        (
+            state.store.list_projects().map(|v| v.len()).unwrap_or(0),
+            state.store.list_tasks(None).map(|v| v.len()).unwrap_or(0),
+            state.store.list_managed_infras().map(|v| v.len()).unwrap_or(0),
+        )
     } else {
         let src_dir = match cfg.backend {
             StorageBackendKind::ReplicatedDir => cfg
@@ -1647,6 +1816,9 @@ pub async fn api_storage_restore(
             StorageBackendKind::PrivateGit => default_portable_dir(&state).join("_git_sync"),
             _ => default_portable_dir(&state),
         };
+        if cfg.include_e2ee_vault && cfg.backend != StorageBackendKind::Local {
+            let _ = crate::secrets::sync_e2ee_envelopes_with_dir(&state, &src_dir);
+        }
         restore_portable_tree(&state, &src_dir)
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
     };

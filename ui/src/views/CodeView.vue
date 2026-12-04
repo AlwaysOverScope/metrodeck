@@ -116,13 +116,17 @@ function reloadVsCodeIframe() {
   void refreshVsCodeStatus();
 }
 
-// --- Files explorer state ---
+// --- Built-in read-only Code View state ---
 const workspaceInfo = ref<ProjectWorkspaceInfo | null>(null);
 const filesLoading = ref(false);
 const fileFilter = ref('');
 const activeFilePath = ref<string | null>(null);
 const filePreview = ref<FilePreviewResponse | null>(null);
 const fileReadLoading = ref(false);
+const codeWrap = ref(false);
+const copiedCode = ref(false);
+const collapsedDirs = ref<Record<string, boolean>>({});
+let copyCodeTimer: ReturnType<typeof setTimeout> | null = null;
 
 const activeProject = computed(() => app.activeProject);
 
@@ -252,6 +256,10 @@ watch(
 watch(
   () => activeProject.value?.id,
   () => {
+    workspaceInfo.value = null;
+    activeFilePath.value = null;
+    filePreview.value = null;
+    mobileFileOpen.value = false;
     if (activeTab.value === 'vscode') void refreshVsCodeStatus();
     if (activeTab.value === 'files') void loadWorkspaceFiles();
   }
@@ -451,6 +459,21 @@ async function loadWorkspaceFiles() {
   filesLoading.value = true;
   try {
     workspaceInfo.value = await app.projectWorkspaceInfo(pid);
+    // On desktop, auto-select a sensible starting file so the review pane is immediately populated
+    if (
+      !activeFilePath.value &&
+      typeof window !== 'undefined' &&
+      window.innerWidth > 900
+    ) {
+      const files = (workspaceInfo.value?.entries ?? []).filter((e) => e.kind === 'file');
+      const preferred =
+        files.find((f) => f.rel_path.toLowerCase() === 'readme.md') ??
+        files.find((f) => /\.(rs|ts|vue|tsx|py|go)$/i.test(f.rel_path)) ??
+        files[0];
+      if (preferred) {
+        void openFilePreview(preferred.rel_path, false);
+      }
+    }
   } finally {
     filesLoading.value = false;
   }
@@ -464,11 +487,234 @@ const filteredFiles = computed(() => {
   return files.filter((e) => e.rel_path.toLowerCase().includes(q));
 });
 
-async function openFilePreview(path: string) {
+function fileExtBadge(relPath: string): { label: string; tone: string } {
+  const ext = relPath.split('.').pop()?.toLowerCase() ?? '';
+  switch (ext) {
+    case 'rs':
+      return { label: 'RS', tone: 'amber' };
+    case 'ts':
+    case 'tsx':
+      return { label: 'TS', tone: 'cyan' };
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+      return { label: 'JS', tone: 'amber' };
+    case 'vue':
+      return { label: 'VUE', tone: 'emerald' };
+    case 'css':
+    case 'scss':
+      return { label: 'CSS', tone: 'violet' };
+    case 'html':
+      return { label: 'HTM', tone: 'amber' };
+    case 'json':
+      return { label: 'JSON', tone: 'cyan' };
+    case 'toml':
+    case 'yaml':
+    case 'yml':
+      return { label: ext.toUpperCase().slice(0, 4), tone: 'violet' };
+    case 'md':
+      return { label: 'MD', tone: 'slate' };
+    case 'sh':
+    case 'bash':
+      return { label: 'SH', tone: 'emerald' };
+    case 'py':
+      return { label: 'PY', tone: 'cyan' };
+    case 'go':
+      return { label: 'GO', tone: 'cyan' };
+    case 'sql':
+      return { label: 'SQL', tone: 'violet' };
+    default:
+      return { label: ext ? ext.slice(0, 4).toUpperCase() : 'TXT', tone: 'slate' };
+  }
+}
+
+function formatByteSize(bytes?: number | null): string {
+  if (bytes == null || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+interface GroupedFileDir {
+  dir: string;
+  files: Array<{
+    rel_path: string;
+    name: string;
+    badge: { label: string; tone: string };
+    sizeLabel: string;
+  }>;
+}
+
+const groupedFiles = computed<GroupedFileDir[]>(() => {
+  const map = new Map<string, GroupedFileDir['files']>();
+  for (const entry of filteredFiles.value) {
+    const clean = entry.rel_path.replace(/\\/g, '/');
+    const slash = clean.lastIndexOf('/');
+    const dir = slash >= 0 ? clean.slice(0, slash) : '.';
+    const name = slash >= 0 ? clean.slice(slash + 1) : clean;
+    if (!map.has(dir)) map.set(dir, []);
+    map.get(dir)!.push({
+      rel_path: entry.rel_path,
+      name,
+      badge: fileExtBadge(entry.rel_path),
+      sizeLabel: formatByteSize(entry.size_bytes),
+    });
+  }
+  const dirs = Array.from(map.entries()).sort(([a], [b]) => {
+    if (a === '.') return -1;
+    if (b === '.') return 1;
+    return a.localeCompare(b);
+  });
+  return dirs.map(([dir, files]) => ({
+    dir,
+    files: files.sort((a, b) => a.name.localeCompare(b.name)),
+  }));
+});
+
+function toggleDir(dir: string) {
+  collapsedDirs.value = {
+    ...collapsedDirs.value,
+    [dir]: !collapsedDirs.value[dir],
+  };
+}
+
+function isDirCollapsed(dir: string): boolean {
+  if (fileFilter.value.trim()) return false;
+  return Boolean(collapsedDirs.value[dir]);
+}
+
+function languageForPath(path?: string | null): string {
+  if (!path) return 'Plain Text';
+  const ext = path.split('.').pop()?.toLowerCase() ?? '';
+  const map: Record<string, string> = {
+    rs: 'Rust',
+    ts: 'TypeScript',
+    tsx: 'TSX',
+    js: 'JavaScript',
+    jsx: 'JSX',
+    mjs: 'JavaScript',
+    vue: 'Vue',
+    css: 'CSS',
+    scss: 'SCSS',
+    html: 'HTML',
+    json: 'JSON',
+    toml: 'TOML',
+    yaml: 'YAML',
+    yml: 'YAML',
+    md: 'Markdown',
+    sh: 'Shell',
+    bash: 'Shell',
+    py: 'Python',
+    go: 'Go',
+    sql: 'SQL',
+    kt: 'Kotlin',
+    java: 'Java',
+    xml: 'XML',
+  };
+  return map[ext] ?? 'Plain Text';
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+const CODE_KEYWORDS = new Set([
+  'fn', 'pub', 'struct', 'enum', 'impl', 'trait', 'let', 'mut', 'const', 'static', 'use', 'mod',
+  'match', 'if', 'else', 'for', 'while', 'loop', 'return', 'async', 'await', 'where', 'type',
+  'true', 'false', 'self', 'Self', 'super', 'crate', 'move', 'ref', 'as', 'in', 'break', 'continue',
+  'import', 'export', 'from', 'default', 'function', 'class', 'interface', 'extends', 'implements',
+  'new', 'var', 'try', 'catch', 'finally', 'throw', 'switch', 'case', 'typeof', 'keyof', 'readonly',
+  'null', 'undefined', 'void', 'def', 'elif', 'pass', 'with', 'lambda', 'yield', 'None', 'True', 'False',
+  'package', 'func', 'go', 'defer', 'chan', 'select', 'range', 'map', 'SELECT', 'FROM', 'WHERE', 'INSERT', 'UPDATE', 'DELETE',
+]);
+
+function highlightCodeLine(rawLine: string, lang: string): string {
+  if (!rawLine) return ' ';
+  const escaped = escapeHtml(rawLine);
+  const trimmed = rawLine.trimStart();
+
+  // Whole-line comments
+  if (
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('#') && !['CSS', 'SCSS', 'Markdown'].includes(lang) ||
+    trimmed.startsWith('--') && lang === 'SQL' ||
+    trimmed.startsWith('/*') ||
+    trimmed.startsWith('* ')
+  ) {
+    return `<span class="tok-comment">${escaped}</span>`;
+  }
+
+  // Markdown headings
+  if (lang === 'Markdown' && /^#{1,6}\s/.test(trimmed)) {
+    return `<span class="tok-keyword">${escaped}</span>`;
+  }
+
+  // Lightweight inline token pass (strings, comments, numbers, keywords, PascalCase types)
+  const tokenRe =
+    /(\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+  return escaped.replace(tokenRe, (tok) => {
+    if (tok.startsWith('//')) return `<span class="tok-comment">${tok}</span>`;
+    if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      return `<span class="tok-string">${tok}</span>`;
+    }
+    if (/^\d/.test(tok)) return `<span class="tok-number">${tok}</span>`;
+    if (CODE_KEYWORDS.has(tok)) return `<span class="tok-keyword">${tok}</span>`;
+    if (/^[A-Z][A-Za-z0-9_]+$/.test(tok)) return `<span class="tok-type">${tok}</span>`;
+    return tok;
+  });
+}
+
+const activeFileLanguage = computed(() => languageForPath(activeFilePath.value));
+
+const activeFileBreadcrumbs = computed(() =>
+  activeFilePath.value ? activeFilePath.value.replace(/\\/g, '/').split('/') : []
+);
+
+const highlightedCodeLines = computed(() => {
+  const content = filePreview.value?.content;
+  if (content == null) return [];
+  const rawLines = content.split('\n');
+  const lang = activeFileLanguage.value;
+  const maxLines = 4000;
+  const slice = rawLines.length > maxLines ? rawLines.slice(0, maxLines) : rawLines;
+  return slice.map((line, idx) => ({
+    num: idx + 1,
+    html: highlightCodeLine(line, lang),
+  }));
+});
+
+const totalCodeLines = computed(() => {
+  const content = filePreview.value?.content;
+  if (content == null) return 0;
+  return content.split('\n').length;
+});
+
+async function copyActiveFileContent() {
+  const txt = filePreview.value?.content;
+  if (!txt || typeof navigator === 'undefined' || !navigator.clipboard) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    copiedCode.value = true;
+    if (copyCodeTimer) clearTimeout(copyCodeTimer);
+    copyCodeTimer = setTimeout(() => {
+      copiedCode.value = false;
+    }, 1800);
+  } catch {
+    app.addToast('warning', 'Copy failed', 'Clipboard access unavailable');
+  }
+}
+
+async function openFilePreview(path: string, openMobileDetail = true) {
   const pid = activeProject.value?.id;
   if (!pid) return;
   activeFilePath.value = path;
-  mobileFileOpen.value = true;
+  if (openMobileDetail) {
+    mobileFileOpen.value = true;
+  }
   fileReadLoading.value = true;
   try {
     filePreview.value = await app.projectReadFile(pid, path);
@@ -526,19 +772,19 @@ function fileStatusClass(st: string): string {
           <button
             type="button"
             class="code-tab"
+            :class="{ 'code-tab--active': activeTab === 'files' }"
+            @click="activeTab = 'files'"
+          >
+            <span>Code View</span>
+          </button>
+          <button
+            type="button"
+            class="code-tab"
             :class="{ 'code-tab--active': activeTab === 'vscode' }"
             @click="activeTab = 'vscode'"
           >
             <span>VS Code</span>
             <span v-if="vsStatus?.web_running" class="live-dot" title="VS Code Web running" />
-          </button>
-          <button
-            type="button"
-            class="code-tab"
-            :class="{ 'code-tab--active': activeTab === 'files' }"
-            @click="activeTab = 'files'"
-          >
-            <span>Files</span>
           </button>
         </div>
 
@@ -993,16 +1239,23 @@ function fileStatusClass(st: string): string {
 
             <div class="vs-cta-row">
               <button
-                v-if="!isAndroid"
                 type="button"
                 class="ae-btn ae-btn--primary"
+                @click="activeTab = 'files'"
+              >
+                Use Built-In Code View
+              </button>
+              <button
+                v-if="!isAndroid"
+                type="button"
+                class="ae-btn"
                 @click="openDesktopVsCode()"
               >
                 Open in Desktop VS Code
               </button>
               <button
                 type="button"
-                class="ae-btn"
+                class="ae-btn ae-btn--ghost"
                 :disabled="vsLoading"
                 @click="refreshVsCodeStatus"
               >
@@ -1032,10 +1285,10 @@ function fileStatusClass(st: string): string {
 
       <div v-else class="vscode-launch-card">
         <div class="vs-logo">VS</div>
-        <h2>Integrated VS Code Workspace</h2>
+        <h2>Visual Studio Code Web (Optional Install)</h2>
         <p class="vs-desc">
-          Inspect code, browse git history, and review agent branches directly inside Auto-Entity or
-          launch Desktop VS Code with one click.
+          Preparing Visual Studio Code downloads and starts a local VS Code Server bundle on demand.
+          For fast, zero-install read-only code inspection on Desktop or Android, use MetroDeck's Built-In Code View instead.
         </p>
 
         <div v-if="vsStatus?.project_path" class="vs-path mono">
@@ -1043,8 +1296,8 @@ function fileStatusClass(st: string): string {
         </div>
         <div v-if="vsError" class="vs-error">{{ vsError }}</div>
         <div v-else-if="vsStatus && !vsStatus.web_available" class="vs-hint">
-          Install VS Code (`code-tunnel` / `code-server` / `openvscode-server`) to embed VS Code
-          directly inside this tab, or use Desktop VS Code below.
+          No VS Code Web server binary detected (`code-tunnel` / `code-server` / `openvscode-server`).
+          Use the Built-In Code View or Desktop VS Code below.
         </div>
 
         <div class="vs-cta-row">
@@ -1055,18 +1308,26 @@ function fileStatusClass(st: string): string {
             :disabled="vsStarting"
             @click="launchVsCodeWeb"
           >
-            {{ vsStarting ? 'Starting VS Code Server…' : 'Launch Integrated VS Code' }}
+            {{ vsStarting ? 'Installing & Preparing VS Code…' : 'Install & Launch VS Code Web' }}
           </button>
-          <button v-if="!isAndroid" type="button" class="ae-btn" @click="openDesktopVsCode()">
-            Open in Desktop VS Code
-          </button>
-          <a
-            v-if="!isAndroid && vsStatus?.vscode_uri"
-            :href="vsStatus.vscode_uri"
+          <button
+            type="button"
             class="ae-btn"
+            :class="{ 'ae-btn--primary': !vsStatus?.web_available }"
+            @click="activeTab = 'files'"
           >
-            vscode:// URI
-          </a>
+            Use Built-In Code View
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost"
+            @click="activeTab = 'reviews'"
+          >
+            PR Reviews
+          </button>
+          <button v-if="!isAndroid" type="button" class="ae-btn ae-btn--ghost" @click="openDesktopVsCode()">
+            Desktop VS Code
+          </button>
         </div>
         <p v-if="vsStatus?.web_backend" class="vs-meta-foot mono">
           Detected web backend: {{ vsStatus.web_backend }}
@@ -1075,50 +1336,171 @@ function fileStatusClass(st: string): string {
       </div>
     </section>
 
-    <!-- TAB 3: FAST PROJECT FILES EXPLORER -->
-    <section v-else class="files-layout">
+    <!-- TAB 2: BUILT-IN READ-ONLY CODE VIEW (Desktop & Android) -->
+    <section
+      v-else
+      class="files-layout"
+      :class="{ 'files-layout--detail': mobileFileOpen && Boolean(activeFilePath) }"
+    >
       <aside class="files-rail">
-        <div class="pane-head">
-          <input
-            v-model="fileFilter"
-            type="text"
-            class="ae-input ae-input--sm"
-            placeholder="Filter files…"
-            style="width: 100%"
-          />
-        </div>
-        <div v-if="filesLoading" class="diff-loading">Scanning workspace…</div>
-        <div v-else class="files-list">
-          <button
-            v-for="entry in filteredFiles"
-            :key="entry.rel_path"
-            type="button"
-            class="file-item mono"
-            :class="{ 'file-item--active': activeFilePath === entry.rel_path }"
-            @click="openFilePreview(entry.rel_path)"
-          >
-            {{ entry.rel_path }}
-          </button>
-        </div>
-      </aside>
-      <div class="file-viewer">
-        <div v-if="!activeFilePath" class="empty-detail">
-          <p class="empty-title">Select a file to inspect</p>
-        </div>
-        <template v-else>
-          <div class="diff-viewer-head mono">
-            <span>{{ activeFilePath }}</span>
+        <div class="files-rail-head">
+          <div class="files-search-wrap">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" class="files-search-icon" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4" />
+              <path d="M10.7 10.7 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <input
+              v-model="fileFilter"
+              type="text"
+              class="ae-input ae-input--sm files-search-input"
+              placeholder="Filter files…"
+            />
+          </div>
+          <div class="files-rail-meta">
+            <span class="mono">{{ filteredFiles.length }} files</span>
             <button
-              v-if="!isAndroid"
               type="button"
               class="link-btn"
-              @click="openDesktopVsCode({ file: activeFilePath })"
+              :disabled="filesLoading"
+              @click="loadWorkspaceFiles"
             >
-              Edit in VS Code ↗
+              Refresh
             </button>
           </div>
+        </div>
+
+        <div v-if="filesLoading" class="diff-loading">Scanning workspace…</div>
+        <div v-else-if="groupedFiles.length === 0" class="empty-rail">
+          <p class="empty-title">No files found</p>
+          <p class="empty-sub">
+            {{
+              fileFilter.trim()
+                ? 'Try clearing your search filter.'
+                : 'Select a project with a cloned repository on the top bar to browse its code.'
+            }}
+          </p>
+        </div>
+        <div v-else class="files-list">
+          <div v-for="group in groupedFiles" :key="group.dir" class="file-dir-group">
+            <button
+              type="button"
+              class="file-dir-row"
+              @click="toggleDir(group.dir)"
+            >
+              <svg
+                viewBox="0 0 12 12"
+                width="10"
+                height="10"
+                fill="none"
+                class="dir-chev"
+                :class="{ 'dir-chev--closed': isDirCollapsed(group.dir) }"
+                aria-hidden="true"
+              >
+                <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" class="dir-icon" aria-hidden="true">
+                <path
+                  d="M2.2 4.2A1.2 1.2 0 0 1 3.4 3h3l1.3 1.5h4.9a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2V4.2Z"
+                  stroke="currentColor"
+                  stroke-width="1.25"
+                />
+              </svg>
+              <span class="dir-name mono" :title="group.dir">
+                {{ group.dir === '.' ? (activeProject?.name || 'root') : group.dir }}
+              </span>
+              <span class="dir-count mono">{{ group.files.length }}</span>
+            </button>
+
+            <div v-if="!isDirCollapsed(group.dir)" class="file-dir-items">
+              <button
+                v-for="f in group.files"
+                :key="f.rel_path"
+                type="button"
+                class="file-item"
+                :class="{ 'file-item--active': activeFilePath === f.rel_path }"
+                @click="openFilePreview(f.rel_path, true)"
+              >
+                <span class="file-ext-tag mono" :class="`file-ext-tag--${f.badge.tone}`">
+                  {{ f.badge.label }}
+                </span>
+                <span class="file-name mono" :title="f.rel_path">{{ f.name }}</span>
+                <span v-if="f.sizeLabel" class="file-size mono">{{ f.sizeLabel }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="file-viewer">
+        <div v-if="!activeFilePath" class="empty-detail">
+          <p class="empty-title">Built-In Code View</p>
+          <p class="empty-sub">
+            Select any file on the left to inspect syntax-highlighted source code in read-only review mode.
+          </p>
+        </div>
+        <template v-else>
+          <div class="code-view-bar">
+            <div class="code-view-bar__left">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm mobile-back-btn"
+                @click="mobileFileOpen = false"
+              >
+                ‹ Files
+              </button>
+              <div class="code-breadcrumbs mono" :title="activeFilePath">
+                <template v-for="(seg, i) in activeFileBreadcrumbs" :key="i">
+                  <span v-if="i > 0" class="crumb-sep">/</span>
+                  <span :class="{ 'crumb-leaf': i === activeFileBreadcrumbs.length - 1 }">{{ seg }}</span>
+                </template>
+              </div>
+            </div>
+            <div class="code-view-bar__right">
+              <span class="ae-pill ae-pill--slate mono">{{ activeFileLanguage }}</span>
+              <span class="ae-pill ae-pill--slate mono">Read-only</span>
+              <span v-if="filePreview" class="code-meta-stat mono">
+                {{ totalCodeLines }} lines
+                <template v-if="filePreview.size_bytes != null"> · {{ formatByteSize(filePreview.size_bytes) }}</template>
+              </span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :class="{ 'code-tool-active': codeWrap }"
+                @click="codeWrap = !codeWrap"
+              >
+                Wrap
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="!filePreview?.content"
+                @click="copyActiveFileContent"
+              >
+                {{ copiedCode ? 'Copied' : 'Copy' }}
+              </button>
+            </div>
+          </div>
+
           <div v-if="fileReadLoading" class="diff-loading">Loading file…</div>
-          <pre v-else-if="filePreview" class="code-readout mono">{{ filePreview.content }}</pre>
+          <div
+            v-else-if="filePreview"
+            class="code-canvas"
+            :class="{ 'code-canvas--wrap': codeWrap }"
+          >
+            <div v-if="filePreview.truncated || totalCodeLines > 4000" class="code-trunc-banner mono">
+              Showing first {{ highlightedCodeLines.length }} lines (read-only preview)
+            </div>
+            <div class="code-table mono" role="region" :aria-label="`Code preview for ${activeFilePath}`">
+              <div v-for="row in highlightedCodeLines" :key="row.num" class="code-row">
+                <span class="code-ln" aria-hidden="true">{{ row.num }}</span>
+                <span class="code-tx" v-html="row.html" />
+              </div>
+            </div>
+          </div>
+          <div v-else class="empty-detail">
+            <p class="empty-title">Unable to preview this file</p>
+            <p class="empty-sub">Binary or unreadable file content.</p>
+          </div>
         </template>
       </div>
     </section>
@@ -2077,10 +2459,10 @@ function fileStatusClass(st: string): string {
   margin: 4px 0 0;
 }
 
-/* Files Tab */
+/* Built-In Read-Only Code View */
 .files-layout {
   display: grid;
-  grid-template-columns: 280px 1fr;
+  grid-template-columns: 292px minmax(0, 1fr);
   flex: 1;
   min-height: 0;
 }
@@ -2093,51 +2475,325 @@ function fileStatusClass(st: string): string {
   background: var(--ae-bg-surface);
 }
 
-.files-list {
-  overflow-y: auto;
-  flex: 1;
+.files-rail-head {
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.file-item {
+.files-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.files-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--ae-text-muted);
+  pointer-events: none;
+}
+
+.files-search-input {
   width: 100%;
-  text-align: left;
+  padding-left: 28px !important;
+}
+
+.files-rail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  padding: 0 2px;
+}
+
+.files-list {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  flex: 1;
+  padding: 6px 0 12px;
+}
+
+.file-dir-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-dir-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   border: none;
   background: transparent;
-  color: var(--ae-text-muted);
-  padding: 6px 12px;
+  color: var(--ae-text-secondary);
+  padding: 6px 10px;
   font-size: 11.5px;
+  font-weight: 600;
   cursor: pointer;
-  display: block;
+  text-align: left;
+}
+
+.file-dir-row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.dir-chev {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+  transition: transform 140ms ease;
+}
+
+.dir-chev--closed {
+  transform: rotate(-90deg);
+}
+
+.dir-icon {
+  flex-shrink: 0;
+  color: var(--ae-accent-primary);
+  opacity: 0.85;
+}
+
+.dir-name {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.dir-count {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.file-dir-items {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  padding: 5px 10px 5px 24px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
 .file-item:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
 }
 
 .file-item--active {
-  background: rgba(59, 130, 246, 0.14);
+  background: var(--ae-accent-primary-soft);
   color: var(--ae-text-primary);
+}
+
+.file-ext-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  min-width: 28px;
+  text-align: center;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-muted);
+}
+
+.file-ext-tag--emerald {
+  color: var(--ae-emerald-fg);
+  border-color: var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+}
+
+.file-ext-tag--cyan {
+  color: var(--ae-cyan-fg);
+  border-color: var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+}
+
+.file-ext-tag--amber {
+  color: var(--ae-amber-fg);
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+}
+
+.file-ext-tag--violet {
+  color: var(--ae-violet-fg);
+  border-color: var(--ae-violet-border);
+  background: var(--ae-violet-bg);
+}
+
+.file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-size {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
 }
 
 .file-viewer {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  background: var(--ae-term-bg, var(--ae-bg-sunken));
 }
 
-.code-readout {
-  margin: 0;
-  padding: 14px;
-  overflow: auto;
+.code-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.code-view-bar__left,
+.code-view-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.code-view-bar__left {
   flex: 1;
+}
+
+.code-breadcrumbs {
   font-size: 12px;
-  line-height: 1.5;
-  background: #0b0f17;
-  color: #e2e8f0;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.crumb-sep {
+  margin: 0 4px;
+  opacity: 0.5;
+}
+
+.crumb-leaf {
+  color: var(--ae-text-primary);
+  font-weight: 600;
+}
+
+.code-meta-stat {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+}
+
+.code-tool-active {
+  color: var(--ae-accent-primary) !important;
+  background: var(--ae-accent-primary-soft) !important;
+}
+
+.code-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--ae-term-bg, var(--ae-bg-sunken));
+}
+
+.code-trunc-banner {
+  padding: 6px 14px;
+  font-size: 11px;
+  color: var(--ae-amber-fg);
+  background: var(--ae-amber-bg);
+  border-bottom: 1px solid var(--ae-amber-border);
+}
+
+.code-table {
+  display: table;
+  width: 100%;
+  padding: 10px 0 24px;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--ae-term-fg, var(--ae-text-primary));
+  tab-size: 2;
+}
+
+.code-row {
+  display: table-row;
+}
+
+.code-row:hover {
+  background: rgba(255, 255, 255, 0.032);
+}
+
+.code-ln {
+  display: table-cell;
+  width: 1%;
+  min-width: 44px;
+  padding: 0 12px 0 10px;
+  text-align: right;
+  color: var(--ae-text-muted);
+  opacity: 0.65;
+  user-select: none;
+  -webkit-user-select: none;
+  vertical-align: top;
+  border-right: 1px solid var(--ae-border-subtle);
+}
+
+.code-tx {
+  display: table-cell;
+  padding: 0 16px 0 14px;
+  white-space: pre;
+  vertical-align: top;
+}
+
+.code-canvas--wrap .code-tx {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.code-canvas :deep(.tok-comment) {
+  color: var(--ae-text-muted);
+  font-style: italic;
+}
+
+.code-canvas :deep(.tok-string) {
+  color: var(--ae-emerald-fg);
+}
+
+.code-canvas :deep(.tok-keyword) {
+  color: var(--ae-accent-primary);
+  font-weight: 560;
+}
+
+.code-canvas :deep(.tok-type) {
+  color: var(--ae-cyan-fg);
+}
+
+.code-canvas :deep(.tok-number) {
+  color: var(--ae-amber-fg);
 }
 
 .empty-rail,
@@ -2309,11 +2965,55 @@ function fileStatusClass(st: string): string {
     flex: 1 1 100%;
   }
 
+  .files-layout:not(.files-layout--detail) .file-viewer {
+    display: none;
+  }
+
+  .files-layout.files-layout--detail .files-rail {
+    display: none;
+  }
+
   .files-rail {
-    max-height: 34dvh;
+    max-height: none;
+    height: 100%;
     overflow-y: auto;
     border-right: none;
-    border-bottom: 1px solid var(--ae-border-subtle);
+    border-bottom: none;
+  }
+
+  .file-dir-row {
+    min-height: 40px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+  }
+
+  .file-item {
+    min-height: 42px;
+    padding: 9px 12px 9px 22px;
+    font-size: 13px;
+  }
+
+  .code-view-bar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .code-meta-stat {
+    display: none;
+  }
+
+  .code-table {
+    font-size: 12px;
+    line-height: 1.55;
+  }
+
+  .code-ln {
+    min-width: 36px;
+    padding: 0 8px 0 6px;
+  }
+
+  .code-tx {
+    padding: 0 12px 0 10px;
   }
 
   .detail-header,

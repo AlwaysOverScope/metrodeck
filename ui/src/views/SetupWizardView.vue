@@ -20,6 +20,7 @@ import type {
   HostSpec,
   StorageBackendKind,
   SyncIdentityProvider,
+  SyncTier,
 } from '@/types/protocol';
 import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
@@ -291,21 +292,44 @@ async function enableSttTool() {
   }
 }
 
-// Step 5: Account & Storage Sync
+// Step 5: Account & 3-Tier Data + Vault Sync
 const storageForm = reactive({
   backend: 'local' as StorageBackendKind,
   replicated_dir: '',
   git_repo_url: '',
   git_branch: 'main',
   git_integration_id: '',
+  peer_endpoint: '',
+  peer_auth_token: '',
   external_db_label: '',
   external_db_uri: '',
   google_drive_email: '',
   google_drive_access_token: '',
+  include_e2ee_vault: false,
+  org_id: '',
   auto_sync_enabled: true,
 });
 const storageBusy = ref(false);
 const storageFeedback = ref<string | null>(null);
+
+const selectedSyncTier = computed<SyncTier>(() => {
+  if (storageForm.backend === 'local') return 'tier1_local';
+  if (storageForm.backend === 'external_db') return 'tier3_enterprise';
+  return 'tier2_hosted';
+});
+
+function selectSyncTier(tier: SyncTier) {
+  if (tier === 'tier1_local') {
+    storageForm.backend = 'local';
+    storageForm.include_e2ee_vault = false;
+  } else if (tier === 'tier2_hosted') {
+    if (storageForm.backend === 'local' || storageForm.backend === 'external_db') {
+      storageForm.backend = 'homelab_peer';
+    }
+  } else {
+    storageForm.backend = 'external_db';
+  }
+}
 
 watch(
   () => app.storageStatus,
@@ -316,9 +340,13 @@ watch(
     storageForm.git_repo_url = st.config.git_repo_url ?? '';
     storageForm.git_branch = st.config.git_branch || 'main';
     storageForm.git_integration_id = st.config.git_integration_id ?? '';
+    storageForm.peer_endpoint = st.config.peer_endpoint ?? '';
     storageForm.external_db_label = st.config.external_db_label ?? '';
     storageForm.google_drive_email = st.config.google_drive_email ?? '';
+    storageForm.include_e2ee_vault = Boolean(st.config.include_e2ee_vault);
+    storageForm.org_id = st.config.org_id ?? '';
     storageForm.auto_sync_enabled = st.config.auto_sync_enabled;
+    void app.refreshTierCapabilities();
   },
   { immediate: true }
 );
@@ -329,19 +357,26 @@ async function saveAndMigrateStorage() {
   try {
     const res = await app.migrateStorage({
       backend: storageForm.backend,
+      sync_tier: selectedSyncTier.value,
       replicated_dir: storageForm.replicated_dir.trim() || null,
       git_repo_url: storageForm.git_repo_url.trim() || null,
       git_branch: storageForm.git_branch.trim() || 'main',
       git_integration_id: storageForm.git_integration_id || null,
+      peer_endpoint: storageForm.peer_endpoint.trim() || null,
+      peer_auth_token: storageForm.peer_auth_token.trim() || null,
       external_db_label: storageForm.external_db_label.trim() || null,
       external_db_uri: storageForm.external_db_uri.trim() || null,
       google_drive_email: storageForm.google_drive_email.trim() || null,
       google_drive_access_token: storageForm.google_drive_access_token.trim() || null,
+      include_e2ee_vault:
+        storageForm.backend === 'local' ? false : storageForm.include_e2ee_vault,
+      org_id: storageForm.org_id.trim() || null,
       auto_sync_enabled: storageForm.auto_sync_enabled,
       sync_now: true,
     });
     storageForm.external_db_uri = '';
     storageForm.google_drive_access_token = '';
+    storageForm.peer_auth_token = '';
     storageFeedback.value = res.message || 'Storage saved.';
   } catch (err) {
     storageFeedback.value = `Error: ${err instanceof Error ? err.message : String(err)}`;
@@ -1102,107 +1137,199 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- Storage backend -->
+        <!-- Unified 3-Tier Data & E2EE Vault Sync -->
         <div class="subform-box stack-sm">
           <div class="card-head">
-            <strong style="font-size: 13px">Where data is saved</strong>
-            <span class="muted" style="font-size: 11.5px">Secrets stay in local Vault</span>
+            <strong style="font-size: 13px">Data &amp; Vault Sync Tier</strong>
+            <span class="ae-pill" :class="selectedSyncTier === 'tier1_local' ? 'ae-pill--slate' : selectedSyncTier === 'tier2_hosted' ? 'ae-pill--cyan' : 'ae-pill--accent'">
+              {{
+                selectedSyncTier === 'tier1_local'
+                  ? 'Tier 1 · Local-Only'
+                  : selectedSyncTier === 'tier2_hosted'
+                    ? 'Tier 2 · Hosted & Mobile Sync'
+                    : 'Tier 3 · Enterprise Plugin'
+              }}
+            </span>
           </div>
 
           <div class="ae-segmented">
             <button
               type="button"
               class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': storageForm.backend === 'google_drive' }"
-              @click="storageForm.backend = 'google_drive'"
+              :class="{ 'ae-segmented__btn--active': selectedSyncTier === 'tier1_local' }"
+              @click="selectSyncTier('tier1_local')"
             >
-              Google Drive
+              Tier 1 · Local-Only
             </button>
             <button
               type="button"
               class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': storageForm.backend === 'local' }"
-              @click="storageForm.backend = 'local'"
+              :class="{ 'ae-segmented__btn--active': selectedSyncTier === 'tier2_hosted' }"
+              @click="selectSyncTier('tier2_hosted')"
             >
-              Local
+              Tier 2 · Hosted &amp; Mobile
             </button>
             <button
               type="button"
               class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': storageForm.backend === 'private_git' }"
-              @click="storageForm.backend = 'private_git'"
+              :class="{ 'ae-segmented__btn--active': selectedSyncTier === 'tier3_enterprise' }"
+              @click="selectSyncTier('tier3_enterprise')"
             >
-              Private Git
-            </button>
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': storageForm.backend === 'replicated_dir' }"
-              @click="storageForm.backend = 'replicated_dir'"
-            >
-              NAS / Folder
-            </button>
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': storageForm.backend === 'external_db' }"
-              @click="storageForm.backend = 'external_db'"
-            >
-              External DB
+              Tier 3 · Enterprise
             </button>
           </div>
 
-          <div v-if="storageForm.backend === 'google_drive'" class="ae-field">
-            <label class="ae-label">Google Account</label>
-            <input
-              v-model="storageForm.google_drive_email"
-              type="email"
-              class="ae-input"
-              placeholder="Auto-filled from Google Sign-In"
-            />
+          <!-- Tier 1: Local-Only explanation -->
+          <div v-if="selectedSyncTier === 'tier1_local'" class="muted" style="font-size: 12px; line-height: 1.45">
+            Local client connecting directly to your local/remote VMs &amp; Stations. State and secrets remain strictly on this host with zero external sync.
           </div>
 
-          <div v-else-if="storageForm.backend === 'replicated_dir'" class="ae-field">
-            <label class="ae-label">Folder Path</label>
-            <input
-              v-model="storageForm.replicated_dir"
-              type="text"
-              class="ae-input mono"
-              placeholder="/mnt/nas/auto-entity"
-            />
-          </div>
+          <!-- Tier 2: Hosted / Synced Backend Picker -->
+          <template v-else-if="selectedSyncTier === 'tier2_hosted'">
+            <div class="ae-segmented">
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': storageForm.backend === 'homelab_peer' }"
+                @click="storageForm.backend = 'homelab_peer'"
+              >
+                Homelab Peer
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': storageForm.backend === 'replicated_dir' }"
+                @click="storageForm.backend = 'replicated_dir'"
+              >
+                NAS / Folder
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': storageForm.backend === 'google_drive' }"
+                @click="storageForm.backend = 'google_drive'"
+              >
+                Google Drive
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': storageForm.backend === 'private_git' }"
+                @click="storageForm.backend = 'private_git'"
+              >
+                Private Git
+              </button>
+            </div>
 
-          <div v-else-if="storageForm.backend === 'private_git'" class="ae-grid-2">
-            <div class="ae-field">
-              <label class="ae-label">Repo URL</label>
+            <div v-if="storageForm.backend === 'homelab_peer'" class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Homelab Peer URL (LAN / Tailscale / NetBird)</label>
+                <input
+                  v-model="storageForm.peer_endpoint"
+                  type="url"
+                  class="ae-input mono"
+                  placeholder="http://homelab.netbird.cloud:8420"
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Peer Pairing Token (Optional, Vault only)</label>
+                <input
+                  v-model="storageForm.peer_auth_token"
+                  type="password"
+                  class="ae-input mono"
+                  placeholder="Optional bearer token (OIDC used if blank)"
+                  autocomplete="off"
+                />
+              </div>
+            </div>
+
+            <div v-else-if="storageForm.backend === 'google_drive'" class="ae-field">
+              <label class="ae-label">Google Account</label>
               <input
-                v-model="storageForm.git_repo_url"
+                v-model="storageForm.google_drive_email"
+                type="email"
+                class="ae-input"
+                placeholder="Auto-filled from Google Sign-In"
+              />
+            </div>
+
+            <div v-else-if="storageForm.backend === 'replicated_dir'" class="ae-field">
+              <label class="ae-label">Replicated Folder Path (Syncthing / NFS / SMB)</label>
+              <input
+                v-model="storageForm.replicated_dir"
                 type="text"
                 class="ae-input mono"
-                placeholder="git@github.com:you/auto-entity-state.git"
+                placeholder="/mnt/nas/metrodeck"
               />
             </div>
-            <div class="ae-field">
-              <label class="ae-label">Branch</label>
-              <input v-model="storageForm.git_branch" type="text" class="ae-input mono" placeholder="main" />
-            </div>
-          </div>
 
-          <div v-else-if="storageForm.backend === 'external_db'" class="ae-grid-2">
-            <div class="ae-field">
-              <label class="ae-label">Label</label>
-              <input v-model="storageForm.external_db_label" type="text" class="ae-input" placeholder="Postgres" />
+            <div v-else-if="storageForm.backend === 'private_git'" class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Repo URL</label>
+                <input
+                  v-model="storageForm.git_repo_url"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="git@github.com:you/metrodeck-state.git"
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Branch</label>
+                <input v-model="storageForm.git_branch" type="text" class="ae-input mono" placeholder="main" />
+              </div>
+            </div>
+
+            <label class="check-inline" style="font-size: 12px">
+              <input v-model="storageForm.include_e2ee_vault" type="checkbox" />
+              <span>
+                Sync E2EE Vault envelopes (Argon2id + ChaCha20-Poly1305) for Mobile &amp; multi-device access
+              </span>
+            </label>
+            <div
+              v-if="storageForm.include_e2ee_vault && storageForm.backend === 'private_git'"
+              class="muted"
+              style="font-size: 11.5px; color: var(--ae-amber-fg)"
+            >
+              Note: Encrypted blobs committed to Git remain in repository history. Use a strong passphrase or prefer Homelab Peer / NAS / BYO Vaults.
+            </div>
+          </template>
+
+          <!-- Tier 3: Enterprise / Scale Plugin Seam -->
+          <template v-else>
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Enterprise Database / Cluster Label</label>
+                <input v-model="storageForm.external_db_label" type="text" class="ae-input" placeholder="HA Postgres" />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Connection URI (Vault only)</label>
+                <input
+                  v-model="storageForm.external_db_uri"
+                  type="password"
+                  class="ae-input mono"
+                  placeholder="postgres://..."
+                />
+              </div>
             </div>
             <div class="ae-field">
-              <label class="ae-label">Connection URI (Vault only)</label>
+              <label class="ae-label">Organization / Tenant Scope (Optional)</label>
               <input
-                v-model="storageForm.external_db_uri"
-                type="password"
+                v-model="storageForm.org_id"
+                type="text"
                 class="ae-input mono"
-                placeholder="postgres://..."
+                placeholder="org_acme (leave blank for single-tenant)"
               />
             </div>
-          </div>
+            <div class="muted" style="font-size: 11.5px">
+              <template v-if="app.tierCapabilities?.enterprise_plugins?.length">
+                Loaded Enterprise Plugins:
+                <span class="mono">{{ app.tierCapabilities.enterprise_plugins.map((p) => `${p.name} v${p.version}`).join(', ') }}</span>
+              </template>
+              <template v-else>
+                Enterprise plugin seam active — attach <code class="mono">metrodeck-enterprise</code> to enable KMS/HSM keys, Org RBAC, SAML/SCIM, S3/Postgres HA sync, and SIEM audit streaming.
+              </template>
+            </div>
+          </template>
 
           <div class="inline-row" style="justify-content: space-between">
             <label class="check-inline">
@@ -1419,8 +1546,10 @@ onMounted(() => {
 
         <div v-if="showSyncAdvanced" class="subform-box stack-sm">
           <div class="inline-row" style="justify-content: space-between">
-            <strong style="font-size: 12.5px">Encrypted Vault (vault.enc)</strong>
-            <span v-if="app.e2eeVaultPresent" class="ae-pill ae-pill--emerald">Present</span>
+            <strong style="font-size: 12.5px">E2EE Vault (Argon2id + ChaCha20-Poly1305)</strong>
+            <span v-if="app.e2eeVaultPresent" class="ae-pill ae-pill--emerald">
+              {{ app.tierCapabilities?.e2ee_envelope_count ? `${app.tierCapabilities.e2ee_envelope_count} envelopes` : 'Present' }}
+            </span>
           </div>
           <div class="ae-field">
             <input

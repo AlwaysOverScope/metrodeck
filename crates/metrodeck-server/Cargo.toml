@@ -13,6 +13,7 @@ metrodeck-clawtree.workspace = true
 metrodeck-host.workspace = true
 metrodeck-policy.workspace = true
 metrodeck-protocol.workspace = true
+metrodeck-vault.workspace = true
 metrodeck-store.workspace = true
 metrodeck-tools-bridge.workspace = true
 anyhow.workspace = true

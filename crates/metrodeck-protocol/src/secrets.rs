@@ -42,6 +42,20 @@ impl Default for SecretSource {
     }
 }
 
+impl SecretSource {
+    /// Unified 3-tier classification for a secret backend:
+    /// - Tier 1 (`LocalVault`, `HostEnv`): strictly local host-to-VM usage.
+    /// - Tier 2 (`OnePassword`, `Bitwarden`, `HashicorpVault`, `Infisical`): hosted/synced vaults for mobile & multi-device.
+    pub fn tier(self) -> crate::SyncTier {
+        match self {
+            Self::LocalVault | Self::HostEnv => crate::SyncTier::Tier1Local,
+            Self::OnePassword | Self::Bitwarden | Self::HashicorpVault | Self::Infisical => {
+                crate::SyncTier::Tier2Hosted
+            }
+        }
+    }
+}
+
 /// How the secret is exposed when a project session or cross-project workflow uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +112,9 @@ pub struct ProjectSecretSpec {
     /// Require human approval on Desktop/Android before an agent uses this secret.
     #[serde(default)]
     pub require_approval: bool,
+    /// Optional Tier 3 Enterprise organization/tenant scope (`None` for single-owner Tier 1/2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     /// Computed live on read: true when local Vault has a stored value OR `external_ref` is configured.
     #[serde(default)]
     pub is_set: bool,

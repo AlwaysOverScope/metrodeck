@@ -118,6 +118,8 @@ pub struct AppState {
     pub clawtree: ClawtreeBridge,
     pub integrations: IntegrationManager,
     pub vm_terminals: VmTerminalManager,
+    /// Tier 3 Enterprise plugin registry (empty in Tier 1/2 Core; plugins attach at startup).
+    pub vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
 }
 
 impl AppState {
@@ -139,12 +141,14 @@ impl AppState {
         let integrations = IntegrationManager::new(store.clone(), config.credentials_dir.clone())
             .with_daemon_url(daemon_url);
         let vm_terminals = VmTerminalManager::new();
+        let vault_plugins = Arc::new(metrodeck_vault::VaultPluginRegistry::new());
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
             hosts: hosts.clone(),
             integrations: integrations.clone(),
             vm_terminals: vm_terminals.clone(),
+            vault_plugins: vault_plugins.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -160,6 +164,7 @@ impl AppState {
             clawtree,
             integrations,
             vm_terminals,
+            vault_plugins,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         app
@@ -175,6 +180,7 @@ struct GitBuiltinToolDelegate {
     hosts: HostManager,
     integrations: IntegrationManager,
     vm_terminals: VmTerminalManager,
+    vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
 }
 
 #[async_trait]
@@ -222,6 +228,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         ),
                         integrations: self.integrations.clone(),
                         vm_terminals: self.vm_terminals.clone(),
+                        vault_plugins: self.vault_plugins.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -249,6 +256,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             clawtree: ClawtreeBridge::new(self.store.clone(), self.config.clawtree_endpoint.clone()),
             integrations: self.integrations.clone(),
             vm_terminals: self.vm_terminals.clone(),
+            vault_plugins: self.vault_plugins.clone(),
         };
 
         if tool.name.starts_with("notes.") {
