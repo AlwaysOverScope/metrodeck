@@ -1,0 +1,37 @@
+[package]
+name = "metrodeck-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "metrodeck-daemon"
+path = "src/main.rs"
+
+[dependencies]
+metrodeck-clawtree.workspace = true
+metrodeck-host.workspace = true
+metrodeck-policy.workspace = true
+metrodeck-protocol.workspace = true
+metrodeck-store.workspace = true
+metrodeck-tools-bridge.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+portable-pty.workspace = true
+reqwest.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+toml.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

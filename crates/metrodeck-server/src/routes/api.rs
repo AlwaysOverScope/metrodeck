@@ -1,0 +1,2251 @@
+//! Primary REST API handlers for `auto-entity-dashboards`, Android app, CLI, and `-tools`.
+
+use metrodeck_protocol::{
+    AgentGoalStatus, ClawtreeSendRequest, CreateProjectRequest, CreateRemoteRepoRequest,
+    CreateTaskRequest, DashboardOverview, DecideApprovalRequest, EntityStatus, GitFetchRequest,
+    GitPullRequest, GitPushRequest, HostSpec, InfraTelemetryIngest, LinkProjectResourceRequest,
+    PermissionRule, ProjectGitSetup, PromptAgentRequest, ProviderLoginInputRequest,
+    RecordUsageRequest, SetAgentIntegrationRequest, SetProviderCredentialsRequest,
+    SpawnAgentRequest, StartProviderLoginRequest, SyncIntegrationSessionsRequest, ToolAllowRule,
+    ToolDefinition, ToolInvokeRequest, UpdateProjectInfrasRequest, UpdateTaskRequest,
+    UpdateUsageConfigRequest, UpsertEntityRequest, UpsertProviderIntegrationRequest,
+};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::engine;
+use crate::state::AppState;
+
+type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+
+fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (code, Json(json!({ "ok": false, "error": msg.into() })))
+}
+
+pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
+    let latest_seq = state.store.latest_seq().unwrap_or(0);
+    let auth_mode = state.config.auth_mode;
+    Ok(Json(json!({
+        "ok": true,
+        "service": "auto-entity",
+        "instance_id": crate::peer_federation::daemon_instance_id(),
+        "auth_mode": auth_mode,
+        "auth_required": auth_mode != metrodeck_protocol::InfraAuthMode::Disabled,
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("AE_GIT_SHA"),
+        "git_branch": env!("AE_GIT_BRANCH"),
+        "build_profile": env!("AE_BUILD_PROFILE"),
+        "build_time": env!("AE_BUILD_TIME"),
+        "protocol_version": 1,
+        "latest_seq": latest_seq,
+        "time": Utc::now(),
+    })))
+}
+
+pub async fn dashboard_overview(State(state): State<AppState>) -> ApiResult<DashboardOverview> {
+    let latest_seq = state
+        .store
+        .latest_seq()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let infra_nodes = state
+        .store
+        .list_infra_snapshots()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let pending_approvals = state
+        .store
+        .list_approvals(true)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .len();
+    let active_agents = state
+        .store
+        .list_agent_sessions()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .filter(|a| !matches!(a.status, EntityStatus::Stopped | EntityStatus::Error))
+        .count();
+    let active_projects = state
+        .store
+        .list_projects()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .len();
+    let open_tasks = state
+        .store
+        .count_open_tasks()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let registered_tools = state
+        .store
+        .list_tools()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .len();
+
+    Ok(Json(DashboardOverview {
+        server_time: Utc::now(),
+        latest_seq,
+        infra_nodes,
+        pending_approvals,
+        active_agents,
+        active_projects,
+        open_tasks,
+        registered_tools,
+    }))
+}
+
+// -----------------------------------------------------------------------------
+// Entities
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct EntityFilter {
+    pub kind: Option<String>,
+}
+
+pub async fn list_entities(
+    State(state): State<AppState>,
+    Query(q): Query<EntityFilter>,
+) -> ApiResult<Value> {
+    let items = state
+        .store
+        .list_entities(q.kind.as_deref())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "entities": items })))
+}
+
+pub async fn get_entity(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let item = state
+        .store
+        .get_entity(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::to_value(item).unwrap_or(Value::Null)))
+}
+
+pub async fn upsert_entity(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertEntityRequest>,
+) -> ApiResult<Value> {
+    let (entity, seq) = state
+        .store
+        .upsert_entity(req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "entity": entity, "seq": seq })))
+}
+
+// -----------------------------------------------------------------------------
+// Projects & Tasks
+// -----------------------------------------------------------------------------
+
+pub async fn list_projects(State(state): State<AppState>) -> ApiResult<Value> {
+    let items = state
+        .store
+        .list_projects()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "projects": items })))
+}
+
+pub async fn create_project(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProjectRequest>,
+) -> ApiResult<Value> {
+    let (project, seq) = engine::create_project(&state, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "project": project, "seq": seq })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProjectBody {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub workspace_seed: Option<String>,
+}
+
+/// `PATCH /api/v1/projects/{id}` — Rename or update a project's display metadata without
+/// changing its unique `<slug>-<randomhash>` ID.
+pub async fn update_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateProjectBody>,
+) -> ApiResult<Value> {
+    let mut project = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    if let Some(name) = body.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, "project name cannot be empty"));
+        }
+        project.name = trimmed.to_string();
+    }
+    if let Some(desc) = body.description {
+        project.description = desc.trim().to_string();
+    }
+    if let Some(cat) = body.category {
+        let trimmed = cat.trim();
+        if !trimmed.is_empty() {
+            project.category = trimmed.to_string();
+        }
+    }
+    if let Some(seed) = body.workspace_seed {
+        let trimmed = seed.trim();
+        project.workspace_seed = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    let (saved, seq) = state
+        .store
+        .update_project(project)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::storage_sync::mark_storage_dirty("project_update");
+    Ok(Json(json!({ "project": saved, "seq": seq })))
+}
+
+/// `PUT /api/v1/projects/{id}/infras` — Bind one or more Managed Infras to a project and set
+/// its default Infra target for new agent sessions.
+pub async fn update_project_infras(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateProjectInfrasRequest>,
+) -> ApiResult<Value> {
+    let (saved, seq) = state
+        .store
+        .set_project_infras(&id, body.default_infra_id, body.infra_bindings)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::storage_sync::mark_storage_dirty("project_infras");
+    Ok(Json(json!({ "project": saved, "seq": seq })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectFsQuery {
+    #[serde(default)]
+    pub subpath: Option<String>,
+}
+
+pub async fn project_workspace_info(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFsQuery>,
+) -> ApiResult<Value> {
+    if let Ok(project) = state.store.get_project(&id) {
+        let _ = crate::git::ensure_project_repo_cloned_for_host(&state, &project).await;
+    }
+    let info = crate::project_fs::inspect_project_workspace(&state, &id, q.subpath.as_deref())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(info).unwrap_or(Value::Null)))
+}
+
+pub async fn project_read_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFsQuery>,
+) -> ApiResult<Value> {
+    let sub = q.subpath.as_deref().unwrap_or("");
+    if sub.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "subpath query parameter is required"));
+    }
+    let preview = crate::project_fs::read_project_file(&state, &id, sub)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(preview).unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotesQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+pub async fn notes_list(
+    State(state): State<AppState>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult<Value> {
+    let tree = crate::notes::list_notes(&state, q.project_id.as_deref())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(tree).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_read_file(
+    State(state): State<AppState>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult<Value> {
+    let path = q.path.as_deref().unwrap_or("Scratchpad.md");
+    let file = crate::notes::read_note(&state, q.project_id.as_deref(), path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_write_file(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::WriteNoteRequest>,
+) -> ApiResult<Value> {
+    let file = crate::notes::write_note_with_meta(&state, &req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_write");
+    Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_history(
+    State(state): State<AppState>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult<Value> {
+    let path = q.path.as_deref().unwrap_or("Scratchpad.md");
+    let history = crate::notes::get_note_history(&state, q.project_id.as_deref(), path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(history).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_checkpoint(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::NoteCheckpointRequest>,
+) -> ApiResult<Value> {
+    let file = crate::notes::checkpoint_for_session(&state, &req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_restore(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::RestoreNoteRequest>,
+) -> ApiResult<Value> {
+    let file = crate::notes::restore_note_version(&state, &req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_undo(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::UndoNoteRequest>,
+) -> ApiResult<Value> {
+    let file = crate::notes::undo_note(&state, &req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_create_folder(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::CreateFolderRequest>,
+) -> ApiResult<Value> {
+    let folder = crate::notes::create_folder(&state, req.project_id.as_deref(), &req.path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(folder).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_check_item(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::CheckNoteItemRequest>,
+) -> ApiResult<Value> {
+    let file = crate::notes::check_note_item(&state, &req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_check");
+    Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
+}
+
+pub async fn notes_delete_entry(
+    State(state): State<AppState>,
+    Query(q): Query<NotesQuery>,
+) -> ApiResult<Value> {
+    let path = q.path.as_deref().unwrap_or("");
+    crate::notes::delete_entry(&state, q.project_id.as_deref(), path)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_delete");
+    Ok(Json(json!({ "deleted": true, "path": path })))
+}
+
+pub async fn notes_move_entry(
+    State(state): State<AppState>,
+    Json(req): Json<crate::notes::MoveNoteEntryRequest>,
+) -> ApiResult<Value> {
+    let entry = crate::notes::move_entry(&state, &req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_move");
+    Ok(Json(serde_json::to_value(entry).unwrap_or(Value::Null)))
+}
+
+// -----------------------------------------------------------------------------
+// Project Orchestrator (Clawtree-style live session routing)
+// -----------------------------------------------------------------------------
+
+pub async fn project_spawn_orchestrator(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<crate::orchestrator::SpawnOrchestratorRequest>>,
+) -> ApiResult<Value> {
+    let req = body.map(|Json(r)| r).unwrap_or(crate::orchestrator::SpawnOrchestratorRequest {
+        runtime: None,
+        name: None,
+        integration_id: None,
+        force_new: false,
+        extra_instructions: None,
+    });
+    let (agent, already_existed, seq) =
+        crate::orchestrator::spawn_project_orchestrator(&state, &id, req)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent": agent,
+        "already_existed": already_existed,
+        "seq": seq,
+    })))
+}
+
+pub async fn project_orchestrator_sessions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let sessions = crate::orchestrator::list_project_orchestrator_sessions(&state, &id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "project_id": id, "sessions": sessions })))
+}
+
+pub async fn project_orchestrator_send(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::orchestrator::OrchestratorSendRequest>,
+) -> ApiResult<Value> {
+    let (routed, seq) = crate::orchestrator::orchestrator_send_to_session(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "routed": routed, "seq": seq })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OrchestratorPeekQuery {
+    pub target: String,
+    #[serde(default)]
+    pub lines: Option<usize>,
+}
+
+pub async fn project_orchestrator_peek(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<OrchestratorPeekQuery>,
+) -> ApiResult<Value> {
+    let res = crate::orchestrator::orchestrator_peek_session(
+        &state,
+        &id,
+        &q.target,
+        q.lines.unwrap_or(40),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+pub async fn project_orchestrator_spawn_worker(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::orchestrator::OrchestratorSpawnWorkerRequest>,
+) -> ApiResult<Value> {
+    let (agent, seq) = crate::orchestrator::orchestrator_spawn_worker(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "agent": agent, "seq": seq })))
+}
+
+pub async fn project_git_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let status = crate::git::project_git_status(&state, &id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(status).unwrap_or(Value::Null)))
+}
+
+pub async fn project_git_init(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ProjectGitSetup>,
+) -> ApiResult<Value> {
+    let (project, operation, seq) = crate::git::project_git_init(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "project": project,
+        "operation": operation,
+        "seq": seq,
+    })))
+}
+
+pub async fn project_git_fetch(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<GitFetchRequest>>,
+) -> ApiResult<Value> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (operation, seq) = crate::git::project_git_fetch(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "operation": operation, "seq": seq })))
+}
+
+pub async fn project_git_pull(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<GitPullRequest>>,
+) -> ApiResult<Value> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (operation, seq) = crate::git::project_git_pull(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "operation": operation, "seq": seq })))
+}
+
+pub async fn project_git_push(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<GitPushRequest>>,
+) -> ApiResult<Value> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (operation, seq) = crate::git::project_git_push(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "operation": operation, "seq": seq })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwitchGitAccountBody {
+    pub integration_id: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub resource_id: Option<String>,
+}
+
+pub async fn project_git_switch_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SwitchGitAccountBody>,
+) -> ApiResult<Value> {
+    let res = crate::git::switch_project_git_account(
+        &state,
+        Some(&id),
+        &req.integration_id,
+        req.scope.as_deref().unwrap_or("project"),
+        req.resource_id.as_deref(),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+pub async fn link_project_resource(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LinkProjectResourceRequest>,
+) -> ApiResult<Value> {
+    let (project, seq) = engine::link_project_resource(&state, &id, req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "project": project, "seq": seq })))
+}
+
+pub async fn unlink_project_resource(
+    State(state): State<AppState>,
+    Path((id, resource_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let (project, seq) = state
+        .store
+        .unlink_project_resource(&id, &resource_id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!({ "project": project, "seq": seq })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskFilter {
+    pub project_id: Option<String>,
+}
+
+pub async fn list_tasks(
+    State(state): State<AppState>,
+    Query(q): Query<TaskFilter>,
+) -> ApiResult<Value> {
+    let items = state
+        .store
+        .list_tasks(q.project_id.as_deref())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "tasks": items })))
+}
+
+pub async fn create_task(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTaskRequest>,
+) -> ApiResult<Value> {
+    let (task, seq) =
+        engine::create_task(&state, req).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "task": task, "seq": seq })))
+}
+
+pub async fn update_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(patch): Json<UpdateTaskRequest>,
+) -> ApiResult<Value> {
+    let (task, seq) = state
+        .store
+        .update_task(&id, patch)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    crate::storage_sync::mark_storage_dirty("task_update");
+    Ok(Json(json!({ "task": task, "seq": seq })))
+}
+
+// -----------------------------------------------------------------------------
+// Managed Hosts (lock-ai Hosting Layer)
+// -----------------------------------------------------------------------------
+
+pub async fn list_hosts(State(state): State<AppState>) -> ApiResult<Value> {
+    let hosts = state
+        .store
+        .list_hosts()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "hosts": hosts })))
+}
+
+pub async fn upsert_host(
+    State(state): State<AppState>,
+    Json(spec): Json<HostSpec>,
+) -> ApiResult<Value> {
+    let saved = state
+        .store
+        .upsert_host(spec)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "host": saved })))
+}
+
+pub async fn host_spin_up(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let spec = state
+        .store
+        .get_host(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let status = state
+        .hosts
+        .spin_up(&spec)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(serde_json::to_value(status).unwrap_or(Value::Null)))
+}
+
+pub async fn host_spin_down(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let spec = state
+        .store
+        .get_host(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let status = state
+        .hosts
+        .spin_down(&spec)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(serde_json::to_value(status).unwrap_or(Value::Null)))
+}
+
+pub async fn host_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let spec = state
+        .store
+        .get_host(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let status = state
+        .hosts
+        .status(&spec)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(serde_json::to_value(status).unwrap_or(Value::Null)))
+}
+
+pub async fn register_lockai_plugin(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let spec = state
+        .store
+        .get_host(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let manifest = state
+        .tools
+        .build_lockai_plugin_manifest(&state.config.spi_base_url, &state.config.spi_auth_token)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let resp = state
+        .hosts
+        .lockai()
+        .register_plugin(&spec.lockai_endpoint, &manifest)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "manifest": manifest, "lockai_response": resp })))
+}
+
+// -----------------------------------------------------------------------------
+// Agent Shells (agy, claude, codex, custom)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FederationQuery {
+    #[serde(default)]
+    pub local_only: Option<bool>,
+}
+
+pub async fn list_agents(
+    State(state): State<AppState>,
+    Query(q): Query<FederationQuery>,
+) -> ApiResult<Value> {
+    let mut agents = state
+        .store
+        .list_agent_sessions()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !q.local_only.unwrap_or(false) {
+        let mut seen: std::collections::HashSet<String> =
+            agents.iter().map(|a| a.entity_id.clone()).collect();
+        for remote in crate::peer_federation::fetch_federated_agents(&state).await {
+            if seen.insert(remote.entity_id.clone()) {
+                agents.push(remote);
+            }
+        }
+    }
+    Ok(Json(json!({ "agents": agents })))
+}
+
+pub async fn shutdown_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_delete(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}"),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        crate::peer_federation::forget_remote_session_route(&id);
+        return Ok(Json(res));
+    }
+    // If this session provisioned a remote `ae-infra` environment, destroy it cleanly too!
+    if let Ok(existing) = state.store.get_agent_session(&id) {
+        if let (Some(infra_id), Some(env_id)) = (existing.infra_id, existing.environment_id) {
+            crate::infra_registry::remote_infra_destroy_environment(&state, &infra_id, &env_id)
+                .await;
+        }
+    }
+
+    // Kill any live persistent tmux session for this agent
+    let sess_name = crate::tmux::tmux_session_name(&id, None);
+    let _ = tokio::process::Command::new("tmux")
+        .args(["kill-session", "-t", &format!("={sess_name}")])
+        .output()
+        .await;
+    crate::recovery::forget_session(&state, &id);
+    engine::cancel_watcher(&id);
+    engine::clear_prompt_queue(&id);
+
+    let seq = state
+        .store
+        .delete_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "shutdown_id": id,
+        "tmux_session_killed": sess_name,
+        "seq": seq,
+    })))
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if ty.is_file() {
+            let _ = std::fs::copy(entry.path(), dst_path);
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/agents/{id}/fork` — Fork an existing agent session into a new unique agent ID
+/// (`<name>-fork-<randomhash>`), cloning its Claude/AGY conversation transcript when available.
+pub async fn fork_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let source = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let source_entity = state.store.get_entity(&id).ok();
+
+    let base_name = if !source.name.trim().is_empty() {
+        source.name.trim().to_string()
+    } else if let Some(ref e) = source_entity {
+        e.name.trim().to_string()
+    } else {
+        source.runtime.default_command().to_string()
+    };
+    let display_name = format!("{base_name} (fork)");
+    let new_entity_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork"), "agent");
+    let new_sandbox_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork-sbx"), "sbx");
+
+    let mut forked_conv_id: Option<String> = None;
+
+    if let Ok((_, env_map)) = state
+        .integrations
+        .resolve_local_exec_env(&source.runtime, source.integration_id.as_deref())
+    {
+        match &source.runtime {
+            metrodeck_protocol::AgentRuntime::Claude => {
+                let new_uuid = uuid::Uuid::new_v4().to_string();
+                if let (Some(src_cid), Some(claude_dir)) = (
+                    source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    env_map.get("CLAUDE_CONFIG_DIR"),
+                ) {
+                    let projects_dir = std::path::Path::new(claude_dir).join("projects");
+                    if let Ok(entries) = std::fs::read_dir(&projects_dir) {
+                        for entry in entries.flatten() {
+                            let src_file = entry.path().join(format!("{src_cid}.jsonl"));
+                            if src_file.is_file() {
+                                if let Ok(raw) = std::fs::read_to_string(&src_file) {
+                                    let rewritten = raw.replace(src_cid, &new_uuid);
+                                    let dst_file = entry.path().join(format!("{new_uuid}.jsonl"));
+                                    let _ = std::fs::write(&dst_file, rewritten);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                forked_conv_id = Some(new_uuid);
+            }
+            metrodeck_protocol::AgentRuntime::Agy => {
+                if let (Some(src_cid), Some(home)) = (
+                    source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    env_map.get("HOME"),
+                ) {
+                    let new_uuid = uuid::Uuid::new_v4().to_string();
+                    let agy_root = std::path::Path::new(home)
+                        .join(".gemini")
+                        .join("antigravity-cli");
+                    let src_db = agy_root.join("conversations").join(format!("{src_cid}.db"));
+                    if src_db.is_file() {
+                        let dst_db = agy_root.join("conversations").join(format!("{new_uuid}.db"));
+                        let _ = std::fs::copy(&src_db, &dst_db);
+                        for suffix in ["-wal", "-shm"] {
+                            let s = agy_root
+                                .join("conversations")
+                                .join(format!("{src_cid}.db{suffix}"));
+                            if s.is_file() {
+                                let d = agy_root
+                                    .join("conversations")
+                                    .join(format!("{new_uuid}.db{suffix}"));
+                                let _ = std::fs::copy(&s, &d);
+                            }
+                        }
+                    }
+                    let src_brain = agy_root.join("brain").join(src_cid);
+                    if src_brain.is_dir() {
+                        let dst_brain = agy_root.join("brain").join(&new_uuid);
+                        let _ = copy_dir_recursive(&src_brain, &dst_brain);
+                    }
+                    forked_conv_id = Some(new_uuid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let workspace_seed = source_entity
+        .as_ref()
+        .and_then(|e| e.attributes.get("workspace_seed"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let mut labels = std::collections::BTreeMap::from([
+        ("role".into(), source.role.clone()),
+        ("runtime".into(), source.runtime.default_command().into()),
+        ("host_id".into(), source.host_id.clone()),
+        ("forked_from".into(), source.entity_id.clone()),
+    ]);
+    if let Some(int_id) = &source.integration_id {
+        labels.insert("integration_id".into(), int_id.clone());
+    }
+
+    let _ = state.store.upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+        id: Some(new_entity_id.clone()),
+        kind: metrodeck_protocol::EntityKind::Agent,
+        name: display_name.clone(),
+        status: metrodeck_protocol::EntityStatus::Idle,
+        parent_id: source.project_id.clone(),
+        labels,
+        attributes: json!({
+            "sandbox_id": new_sandbox_id,
+            "workspace_seed": workspace_seed,
+            "integration_id": source.integration_id,
+            "forked_from": source.entity_id,
+        }),
+    });
+
+    let spec = metrodeck_protocol::AgentSessionSpec {
+        entity_id: new_entity_id.clone(),
+        name: display_name,
+        runtime: source.runtime,
+        role: source.role,
+        host_id: source.host_id,
+        infra_id: source.infra_id,
+        environment_id: None,
+        sandbox_id: new_sandbox_id,
+        lockai_session_id: None,
+        conversation_id: forked_conv_id,
+        project_id: source.project_id.clone(),
+        integration_id: source.integration_id,
+        clawtree_session: Some(new_entity_id.clone()),
+        execution_target: source.execution_target,
+        execution_distro: source.execution_distro,
+        model: source.model,
+        effort: source.effort,
+        yolo: source.yolo,
+        permission_mode: source.permission_mode,
+        active_goal: None,
+        status: metrodeck_protocol::EntityStatus::Idle,
+        updated_at: chrono::Utc::now(),
+    };
+    state
+        .store
+        .upsert_agent_session(spec.clone())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.spawned",
+            Some(new_entity_id),
+            source.project_id,
+            serde_json::to_value(&spec).unwrap_or(Value::Null),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent": spec,
+        "forked_from": id,
+        "seq": ev.seq,
+    })))
+}
+
+pub async fn spawn_agent(
+    State(state): State<AppState>,
+    Json(req): Json<SpawnAgentRequest>,
+) -> ApiResult<Value> {
+    let (agent, seq) = engine::spawn_agent(&state, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "agent": agent, "seq": seq })))
+}
+
+pub async fn prompt_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PromptAgentRequest>,
+) -> ApiResult<Value> {
+    let (res, seq) = engine::prompt_agent(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true, "result": res, "seq": seq })))
+}
+
+/// `GET /api/v1/agents/{id}/queue` — List queued follow-up prompts waiting for this agent
+/// (merging local `waiting_for_infra` items with peer queue items when federated).
+pub async fn list_agent_queue(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let local_items = engine::list_queued_prompts(&id);
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let mut merged: Vec<Value> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        match crate::peer_federation::proxy_peer_get(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/queue"),
+        )
+        .await
+        {
+            Ok(res) => {
+                if let Some(arr) = res.get("items").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(qid) = item.get("id").and_then(|v| v.as_str()) {
+                            seen_ids.insert(qid.to_string());
+                        }
+                        merged.push(item.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                if local_items.is_empty() {
+                    return Err(err(StatusCode::BAD_GATEWAY, e));
+                }
+            }
+        }
+
+        for local in local_items {
+            if seen_ids.insert(local.id.clone()) {
+                merged.push(serde_json::to_value(local).unwrap_or(Value::Null));
+            }
+        }
+
+        return Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "items": merged,
+            "count": merged.len(),
+        })));
+    }
+    if local_items.is_empty() {
+        let _ = state
+            .store
+            .get_agent_session(&id)
+            .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "items": local_items,
+        "count": local_items.len(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateQueuedPromptBody {
+    pub prompt: String,
+}
+
+/// `PATCH /api/v1/agents/{id}/queue/{queue_id}` — Edit the text of a queued prompt in place.
+pub async fn update_queued_prompt(
+    State(state): State<AppState>,
+    Path((id, queue_id)): Path<(String, String)>,
+    Json(req): Json<UpdateQueuedPromptBody>,
+) -> ApiResult<Value> {
+    let exists_locally = engine::list_queued_prompts(&id)
+        .iter()
+        .any(|q| q.id == queue_id);
+    if !exists_locally {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let payload = json!({ "prompt": req.prompt });
+            let res = crate::peer_federation::proxy_peer_patch(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{id}/queue/{queue_id}"),
+                Some(&payload),
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            return Ok(Json(res));
+        }
+    }
+    let (item, items, seq) = engine::update_queued_prompt(&state, &id, &queue_id, req.prompt)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "item": item,
+        "items": items,
+        "count": items.len(),
+        "seq": seq,
+    })))
+}
+
+/// `POST /api/v1/agents/{id}/queue/{queue_id}/send_now` — Quick-send a queued prompt immediately
+/// (interrupts the active turn if working, pops the item from the queue, and sends it now).
+pub async fn send_queued_prompt_now(
+    State(state): State<AppState>,
+    Path((id, queue_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/queue/{queue_id}/send_now"),
+            None,
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let (item, remaining, seq) = engine::send_queued_prompt_now(&state, &id, &queue_id)
+        .await
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "sent_item": item,
+        "items": remaining,
+        "count": remaining.len(),
+        "seq": seq,
+    })))
+}
+
+/// `DELETE /api/v1/agents/{id}/queue/{queue_id}` — Cancel/remove a queued prompt.
+pub async fn delete_queued_prompt(
+    State(state): State<AppState>,
+    Path((id, queue_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    let exists_locally = engine::list_queued_prompts(&id)
+        .iter()
+        .any(|q| q.id == queue_id);
+    if !exists_locally {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let res = crate::peer_federation::proxy_peer_delete(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{id}/queue/{queue_id}"),
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            return Ok(Json(res));
+        }
+    }
+    let (remaining, seq) = engine::remove_queued_prompt(&state, &id, &queue_id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "items": remaining,
+        "count": remaining.len(),
+        "seq": seq,
+    })))
+}
+
+/// `GET /api/v1/agents/{id}/goal` — Get the active `/goal` state attached to an agent session.
+pub async fn get_agent_goal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_get(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/goal"),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "goal": spec.active_goal,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentGoalBody {
+    pub objective: String,
+    #[serde(default)]
+    pub criteria: Option<String>,
+    #[serde(default)]
+    pub max_iterations: Option<u32>,
+}
+
+/// `POST /api/v1/agents/{id}/goal` — Start or update an autonomous `/goal` continuation loop.
+pub async fn set_agent_goal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAgentGoalBody>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({
+            "objective": req.objective,
+            "criteria": req.criteria,
+            "max_iterations": req.max_iterations,
+        });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/goal"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let (goal, seq) =
+        engine::set_agent_goal(&state, &id, req.objective, req.criteria, req.max_iterations)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "goal": goal,
+        "seq": seq,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct StopAgentGoalQuery {
+    #[serde(default)]
+    pub status: Option<AgentGoalStatus>,
+}
+
+/// `DELETE /api/v1/agents/{id}/goal` — Cancel, pause, or mark completed the active `/goal` loop.
+pub async fn delete_agent_goal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<StopAgentGoalQuery>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_delete(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/goal"),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let status = q.status.unwrap_or(AgentGoalStatus::Cancelled);
+    let (goal, seq) = engine::stop_agent_goal(&state, &id, status)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "goal": goal,
+        "seq": seq,
+    })))
+}
+
+/// `GET /api/v1/agents/{id}/background` — Collect live background shells & subagents for an agent session.
+pub async fn get_agent_background(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_get(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/background"),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let activity = crate::tmux::collect_agent_background_activity(&state, &id).await;
+    Ok(Json(serde_json::to_value(activity).unwrap_or(Value::Null)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentApprovalResponseBody {
+    pub choice: String,
+    #[serde(default)]
+    pub always_allow: bool,
+    #[serde(default)]
+    pub tool_pattern: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+}
+
+/// `POST /api/v1/agents/{id}/approval-response` — Deliver an interactive approval choice into an
+/// agent's tmux pane, optionally saving a persistent always-allow `ToolAllowRule`.
+pub async fn send_agent_approval_response(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AgentApprovalResponseBody>,
+) -> ApiResult<Value> {
+    let mut saved_rule: Option<ToolAllowRule> = None;
+    if req.always_allow {
+        if let Some(pattern) = req
+            .tool_pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut rules = state.store.list_tool_allow_rules().unwrap_or_default();
+            let scope = req
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    state
+                        .store
+                        .get_agent_session(&id)
+                        .ok()
+                        .and_then(|s| s.project_id)
+                        .map(|pid| format!("project:{pid}"))
+                })
+                .unwrap_or_else(|| "global".to_string());
+            let runtime = req
+                .runtime
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    state
+                        .store
+                        .get_agent_session(&id)
+                        .ok()
+                        .map(|s| s.runtime.default_command().to_string())
+                })
+                .unwrap_or_else(|| "all".to_string());
+            if !rules.iter().any(|r| {
+                r.scope == scope && r.runtime == runtime && r.tool_pattern == pattern
+            }) {
+                let rule = ToolAllowRule {
+                    id: format!("tar_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                    scope,
+                    runtime,
+                    tool_pattern: pattern.to_string(),
+                    created_at: Utc::now(),
+                };
+                rules.push(rule.clone());
+                let _ = state.store.save_tool_allow_rules(&rules);
+                crate::tmux::sync_tool_allow_rules_to_profiles(&state);
+                crate::storage_sync::mark_storage_dirty("tool_permissions");
+                saved_rule = Some(rule);
+            }
+        }
+    }
+
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({
+            "choice": req.choice,
+            "always_allow": req.always_allow,
+            "tool_pattern": req.tool_pattern,
+            "scope": req.scope,
+            "runtime": req.runtime,
+        });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/approval-response"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let delivered = crate::tmux::send_approval_response_to_tmux(&state, &id, &req.choice)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "choice": req.choice,
+        "delivered": delivered,
+        "saved_rule": saved_rule,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadAttachmentBody {
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default = "default_png_mime")]
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+fn default_png_mime() -> String {
+    "image/png".into()
+}
+
+fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let raw = input
+        .trim()
+        .split_once(";base64,")
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| input.trim());
+
+    let mut out = Vec::with_capacity((raw.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("invalid base64 byte: {b}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_path_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('.')
+        .to_string()
+}
+
+fn ext_for_mime(mime: &str, filename: Option<&str>) -> &'static str {
+    let lower = mime.to_lowercase();
+    if lower.contains("jpeg") || lower.contains("jpg") {
+        return "jpg";
+    }
+    if lower.contains("webp") {
+        return "webp";
+    }
+    if lower.contains("gif") {
+        return "gif";
+    }
+    if lower.contains("bmp") {
+        return "bmp";
+    }
+    if lower.contains("svg") {
+        return "svg";
+    }
+    if let Some(name) = filename {
+        let lower_name = name.to_lowercase();
+        if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
+            return "jpg";
+        }
+        if lower_name.ends_with(".webp") {
+            return "webp";
+        }
+        if lower_name.ends_with(".gif") {
+            return "gif";
+        }
+        if lower_name.ends_with(".bmp") {
+            return "bmp";
+        }
+    }
+    "png"
+}
+
+fn mime_for_ext(filename: &str) -> &'static str {
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "image/png"
+    }
+}
+
+pub fn uploads_root_dir(state: &AppState) -> std::path::PathBuf {
+    let base = state
+        .config
+        .workspaces_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("data"));
+    let dir = base.join("uploads");
+    if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(dir)
+    }
+}
+
+/// `POST /api/v1/agents/{id}/attachments` — Save a pasted/dropped image to disk so both
+/// Chat previews and live AGY/Claude/Codex CLI agents can inspect it directly.
+pub async fn upload_agent_attachment(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UploadAttachmentBody>,
+) -> ApiResult<Value> {
+    let safe_agent = sanitize_path_segment(&id);
+    if safe_agent.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid agent id"));
+    }
+
+    let bytes = decode_base64_bytes(&body.data_base64)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid image data: {e}")))?;
+    if bytes.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "empty attachment payload"));
+    }
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "image exceeds 20 MB limit"));
+    }
+
+    let ext = ext_for_mime(&body.mime_type, body.filename.as_deref());
+    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..12];
+    let ts = chrono::Utc::now().timestamp();
+    let filename = format!("img-{ts}-{short_id}.{ext}");
+
+    let agent_dir = uploads_root_dir(&state).join(&safe_agent);
+    tokio::fs::create_dir_all(&agent_dir)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}")))?;
+
+    let file_path = agent_dir.join(&filename);
+    tokio::fs::write(&file_path, &bytes)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("write image: {e}")))?;
+
+    let abs_path = std::fs::canonicalize(&file_path).unwrap_or(file_path);
+    let url = format!("/api/v1/attachments/{safe_agent}/{filename}");
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "filename": filename,
+        "path": abs_path.to_string_lossy(),
+        "url": url,
+        "mime_type": mime_for_ext(&filename),
+        "size_bytes": bytes.len(),
+    })))
+}
+
+/// `GET /api/v1/attachments/{agent_id}/{filename}` — Serve a previously uploaded image preview.
+pub async fn get_agent_attachment(
+    State(state): State<AppState>,
+    Path((agent_id, filename)): Path<(String, String)>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let safe_agent = sanitize_path_segment(&agent_id);
+    let safe_file = sanitize_path_segment(&filename);
+    if safe_agent.is_empty()
+        || safe_file.is_empty()
+        || safe_agent != agent_id
+        || safe_file != filename
+        || filename.contains("..")
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid attachment path"));
+    }
+
+    let path = uploads_root_dir(&state).join(&safe_agent).join(&safe_file);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
+
+    let mime = mime_for_ext(&safe_file);
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaFileQuery {
+    pub path: String,
+}
+
+/// `GET /api/v1/agents/{id}/media?path=...` — Safely serve image files attached natively by
+/// AGY (`.user_uploaded/uploaded_media_*`) or uploaded into `data/uploads/` for Chat previews.
+pub async fn get_agent_media(
+    State(state): State<AppState>,
+    Path(_id): Path<String>,
+    Query(q): Query<MediaFileQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let requested = std::path::PathBuf::from(q.path.trim());
+    let canonical = std::fs::canonicalize(&requested)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "media file not found"))?;
+    if !canonical.is_file() {
+        return Err(err(StatusCode::NOT_FOUND, "media file not found"));
+    }
+
+    let uploads_canon = std::fs::canonicalize(uploads_root_dir(&state))
+        .unwrap_or_else(|_| uploads_root_dir(&state));
+    let creds_canon = std::fs::canonicalize(state.integrations.credentials_dir())
+        .unwrap_or_else(|_| state.integrations.credentials_dir().to_path_buf());
+
+    let in_uploads = canonical.starts_with(&uploads_canon);
+    let in_agy_uploaded = canonical.starts_with(&creds_canon)
+        && canonical
+            .to_string_lossy()
+            .contains(".user_uploaded");
+
+    if !in_uploads && !in_agy_uploaded {
+        return Err(err(StatusCode::FORBIDDEN, "media path outside allowed attachment directories"));
+    }
+
+    let fname = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image.png");
+    let mime = mime_for_ext(fname);
+    let bytes = tokio::fs::read(&canonical)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "failed to read media file"))?;
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/agents/{id}/interrupt` — Gracefully interrupt an in-flight agent turn
+/// (`Escape` for AGY/Claude, `Ctrl+C` for Codex/custom) without killing the session.
+pub async fn interrupt_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/interrupt"),
+            None,
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let mut spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    engine::cancel_watcher(&id);
+    let sent_to_tmux = crate::tmux::interrupt_tmux_session(&state, &id)
+        .await
+        .unwrap_or(false);
+
+    spec.status = metrodeck_protocol::EntityStatus::Idle;
+    spec.updated_at = chrono::Utc::now();
+    let _ = state.store.upsert_agent_session(spec.clone());
+    let _ = state
+        .store
+        .update_entity_status(&id, metrodeck_protocol::EntityStatus::Idle);
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.status_changed",
+            Some(id.clone()),
+            spec.project_id,
+            json!({
+                "agent_id": id,
+                "status": metrodeck_protocol::EntityStatus::Idle,
+                "interrupted": true,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "interrupted": true,
+        "sent_to_tmux": sent_to_tmux,
+        "seq": ev.seq,
+    })))
+}
+
+pub async fn set_agent_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAgentIntegrationRequest>,
+) -> ApiResult<Value> {
+    let (agent, seq) = engine::set_agent_integration(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "agent": agent, "seq": seq })))
+}
+
+// -----------------------------------------------------------------------------
+// Approvals & Notifications
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalFilter {
+    #[serde(default)]
+    pub pending_only: bool,
+    #[serde(default)]
+    pub local_only: bool,
+}
+
+pub async fn list_approvals(
+    State(state): State<AppState>,
+    Query(q): Query<ApprovalFilter>,
+) -> ApiResult<Value> {
+    let mut items = state
+        .store
+        .list_approvals(q.pending_only)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !q.local_only {
+        let mut seen: std::collections::HashSet<String> =
+            items.iter().map(|a| a.id.clone()).collect();
+        for remote in crate::peer_federation::fetch_federated_approvals(&state, q.pending_only).await
+        {
+            if seen.insert(remote.id.clone()) {
+                items.push(remote);
+            }
+        }
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    }
+    Ok(Json(json!({ "approvals": items })))
+}
+
+pub async fn decide_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<DecideApprovalRequest>,
+) -> ApiResult<Value> {
+    let (item, seq) = engine::decide_approval(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "approval": item, "seq": seq })))
+}
+
+pub async fn list_notifications(State(state): State<AppState>) -> ApiResult<Value> {
+    let items = state
+        .store
+        .list_notifications(false)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "notifications": items })))
+}
+
+// -----------------------------------------------------------------------------
+// Infra & UPS Monitoring
+// -----------------------------------------------------------------------------
+
+pub async fn list_infra(State(state): State<AppState>) -> ApiResult<Value> {
+    let nodes = state
+        .store
+        .list_infra_snapshots()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "nodes": nodes })))
+}
+
+pub async fn ingest_infra(
+    State(state): State<AppState>,
+    Json(ingest): Json<InfraTelemetryIngest>,
+) -> ApiResult<Value> {
+    let (snapshot, seq) = state
+        .store
+        .ingest_infra(ingest)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "snapshot": snapshot, "seq": seq })))
+}
+
+// -----------------------------------------------------------------------------
+// Tools (-tools) & Permissions
+// -----------------------------------------------------------------------------
+
+pub async fn list_tools(State(state): State<AppState>) -> ApiResult<Value> {
+    let tools = state
+        .store
+        .list_tools()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "tools": tools })))
+}
+
+pub async fn register_tool(
+    State(state): State<AppState>,
+    Json(tool): Json<ToolDefinition>,
+) -> ApiResult<Value> {
+    let saved = state
+        .tools
+        .register_tool(tool)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "tool": saved })))
+}
+
+pub async fn invoke_tool(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(mut req): Json<ToolInvokeRequest>,
+) -> ApiResult<Value> {
+    req.tool_name = name;
+    match state.tools.invoke(req).await {
+        Ok(resp) => Ok(Json(serde_json::to_value(resp).unwrap_or(Value::Null))),
+        Err(metrodeck_tools_bridge::ToolBridgeError::PolicyDenied(msg)) => {
+            Err(err(StatusCode::FORBIDDEN, msg))
+        }
+        Err(e) => Err(err(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+pub async fn list_permissions(State(state): State<AppState>) -> ApiResult<Value> {
+    let rules = state
+        .store
+        .list_permission_rules()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "rules": rules })))
+}
+
+pub async fn upsert_permission(
+    State(state): State<AppState>,
+    Json(rule): Json<PermissionRule>,
+) -> ApiResult<Value> {
+    let saved = state
+        .store
+        .upsert_permission_rule(rule)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "rule": saved })))
+}
+
+pub async fn delete_tool(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Value> {
+    let seq = state
+        .store
+        .delete_tool(&name)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "deleted": name, "seq": seq })))
+}
+
+pub async fn delete_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let seq = state
+        .store
+        .delete_permission_rule(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "deleted": id, "seq": seq })))
+}
+
+/// `GET /api/v1/tool-permissions` — List persistent always-allow tool rules synced into agent profiles.
+pub async fn list_tool_permissions(State(state): State<AppState>) -> ApiResult<Value> {
+    let rules = state
+        .store
+        .list_tool_allow_rules()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "rules": rules })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateToolPermissionBody {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    pub tool_pattern: String,
+}
+
+/// `POST /api/v1/tool-permissions` — Add or update a persistent always-allow tool rule & sync to profiles.
+pub async fn create_tool_permission(
+    State(state): State<AppState>,
+    Json(req): Json<CreateToolPermissionBody>,
+) -> ApiResult<Value> {
+    let pattern = req.tool_pattern.trim().to_string();
+    if pattern.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "tool_pattern is required"));
+    }
+    let scope = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global")
+        .to_string();
+    let runtime = req
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all")
+        .to_string();
+
+    let mut rules = state
+        .store
+        .list_tool_allow_rules()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let rule = if let Some(existing) = rules
+        .iter_mut()
+        .find(|r| r.scope == scope && r.runtime == runtime && r.tool_pattern == pattern)
+    {
+        existing.clone()
+    } else {
+        let new_rule = ToolAllowRule {
+            id: req
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    format!("tar_{}", &uuid::Uuid::now_v7().simple().to_string()[..12])
+                }),
+            scope,
+            runtime,
+            tool_pattern: pattern,
+            created_at: Utc::now(),
+        };
+        rules.retain(|r| r.id != new_rule.id);
+        rules.push(new_rule.clone());
+        state
+            .store
+            .save_tool_allow_rules(&rules)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        crate::tmux::sync_tool_allow_rules_to_profiles(&state);
+        crate::storage_sync::mark_storage_dirty("tool_permissions");
+        new_rule
+    };
+
+    Ok(Json(json!({ "ok": true, "rule": rule, "rules": rules })))
+}
+
+/// `DELETE /api/v1/tool-permissions/{id}` — Remove a persistent always-allow tool rule & re-sync profiles.
+pub async fn delete_tool_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let mut rules = state
+        .store
+        .list_tool_allow_rules()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let before = rules.len();
+    rules.retain(|r| r.id != id);
+    if rules.len() == before {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            format!("tool permission rule '{id}' not found"),
+        ));
+    }
+    state
+        .store
+        .save_tool_allow_rules(&rules)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::tmux::sync_tool_allow_rules_to_profiles(&state);
+    crate::storage_sync::mark_storage_dirty("tool_permissions");
+    Ok(Json(json!({ "ok": true, "deleted": id, "rules": rules })))
+}
+
+// -----------------------------------------------------------------------------
+// Clawtree Alternative View
+// -----------------------------------------------------------------------------
+
+pub async fn clawtree_sessions(
+    State(state): State<AppState>,
+    Query(q): Query<FederationQuery>,
+) -> ApiResult<Value> {
+    let mut sessions = state.clawtree.list_sessions().await;
+    if !q.local_only.unwrap_or(false) {
+        let mut seen: std::collections::HashSet<String> = sessions
+            .iter()
+            .filter_map(|s| s.entity_id.clone())
+            .collect();
+        for remote in crate::peer_federation::fetch_federated_clawtree_sessions(&state).await {
+            let is_new = remote
+                .entity_id
+                .as_ref()
+                .map(|eid| seen.insert(eid.clone()))
+                .unwrap_or(true);
+            if is_new {
+                sessions.push(remote);
+            }
+        }
+    }
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+pub async fn clawtree_send(
+    State(state): State<AppState>,
+    Json(req): Json<ClawtreeSendRequest>,
+) -> ApiResult<Value> {
+    let resp = state.clawtree.send_message(req).await;
+    Ok(Json(serde_json::to_value(resp).unwrap_or(Value::Null)))
+}
+
+// -----------------------------------------------------------------------------
+// AI Provider Integrations (Isolated Login & Credentials: Anthropic, Gemini/AGY, OpenAI)
+// -----------------------------------------------------------------------------
+
+pub async fn list_integrations(State(state): State<AppState>) -> ApiResult<Value> {
+    let items = state
+        .integrations
+        .list()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let active_logins: Vec<_> = items
+        .iter()
+        .filter_map(|i| state.integrations.get_login_session(&i.id))
+        .collect();
+    Ok(Json(json!({
+        "integrations": items,
+        "active_logins": active_logins,
+        "isolated_from_host_user": true,
+    })))
+}
+
+pub async fn get_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let item = state
+        .integrations
+        .get(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    let login = state.integrations.get_login_session(&id);
+    Ok(Json(json!({
+        "integration": item,
+        "login": login,
+    })))
+}
+
+pub async fn upsert_integration(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertProviderIntegrationRequest>,
+) -> ApiResult<Value> {
+    let (item, seq) = state
+        .integrations
+        .upsert(req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "integration": item, "seq": seq })))
+}
+
+pub async fn delete_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let seq = state
+        .integrations
+        .delete(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true, "deleted_id": id, "seq": seq })))
+}
+
+pub async fn start_integration_login(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<StartProviderLoginRequest>>,
+) -> ApiResult<Value> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let login = state
+        .integrations
+        .start_login(&id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "login": login })))
+}
+
+pub async fn get_integration_login(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let item = state
+        .integrations
+        .get(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    let login = state.integrations.get_login_session(&id);
+    Ok(Json(json!({
+        "integration": item,
+        "login": login,
+    })))
+}
+
+pub async fn send_integration_login_input(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ProviderLoginInputRequest>,
+) -> ApiResult<Value> {
+    state
+        .integrations
+        .send_login_input(&id, req.input)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn cancel_integration_login(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    state
+        .integrations
+        .cancel_login(&id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn open_integration_login_browser(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let url = state
+        .integrations
+        .open_login_browser(&id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "url": url })))
+}
+
+pub async fn set_integration_credentials(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetProviderCredentialsRequest>,
+) -> ApiResult<Value> {
+    let (item, seq) = state
+        .integrations
+        .set_credentials_with_state(Some(&state), &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "integration": item, "seq": seq })))
+}
+
+pub async fn list_integration_repos(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let repos = crate::git::list_remote_repos(&state, &id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "repos": repos })))
+}
+
+pub async fn create_integration_repo(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateRemoteRepoRequest>,
+) -> ApiResult<Value> {
+    let repo = crate::git::create_remote_repo(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "repo": repo })))
+}
+
+pub async fn verify_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let (item, seq) = state
+        .integrations
+        .verify_with_state(Some(&state), &id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "integration": item, "seq": seq })))
+}
+
+pub async fn logout_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let (item, seq) = state
+        .integrations
+        .logout(&id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "integration": item, "seq": seq })))
+}
+
+pub async fn apply_integration_to_sessions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<SyncIntegrationSessionsRequest>>,
+) -> ApiResult<Value> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (integration, updated_agent_ids, seq) = engine::sync_integration_sessions(&state, &id, req)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "ok": true,
+        "integration": integration,
+        "updated_count": updated_agent_ids.len(),
+        "updated_agent_ids": updated_agent_ids,
+        "seq": seq,
+    })))
+}
+
+// -----------------------------------------------------------------------------
+// Session Limits (Subscriptions) & Unified API Spend Bar
+// -----------------------------------------------------------------------------
+
+pub async fn get_usage_summary(State(state): State<AppState>) -> ApiResult<Value> {
+    let summary = crate::usage::build_usage_summary_live(&state, false)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+pub async fn refresh_usage_summary(State(state): State<AppState>) -> ApiResult<Value> {
+    let summary = crate::usage::build_usage_summary_live(&state, true)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+pub async fn record_usage_event(
+    State(state): State<AppState>,
+    Json(req): Json<RecordUsageRequest>,
+) -> ApiResult<Value> {
+    let (record, seq) = crate::usage::record_usage(&state, req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let summary = crate::usage::build_usage_summary_live(&state, false)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({
+        "record": record,
+        "summary": summary,
+        "seq": seq,
+    })))
+}
+
+pub async fn update_usage_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateUsageConfigRequest>,
+) -> ApiResult<Value> {
+    let _ = crate::usage::update_usage_config(&state, req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let summary = crate::usage::build_usage_summary_live(&state, false)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}

@@ -1,0 +1,993 @@
+use mdt_sdk::{
+    DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect, ReviewWorkflow, ToolManifest,
+    ToolTransport, health_router, verify_bearer_token,
+};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use chrono::Utc;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::render::{render_preview_text, render_receipt_markdown};
+use crate::store::{InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_currency};
+
+pub const DEFAULT_BIND: &str = "127.0.0.1:7830";
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7830";
+pub const PROVIDER_ID: &str = "auto-entity-tools-invoice";
+
+/// Host-side runtime configuration for `aet-invoice`.
+///
+/// External API credentials (`webhook_url`, `webhook_api_key`) live strictly on the trusted host
+/// and are never exposed inside `lock-ai` agent sandboxes.
+#[derive(Debug, Clone, Default)]
+pub struct InvoiceServiceConfig {
+    /// Optional bearer token expected on `POST /invoke` calls from `auto-entity`.
+    pub auth_token: Option<String>,
+    /// Optional external invoicing webhook URL (`INVOICE_WEBHOOK_URL`).
+    pub webhook_url: Option<String>,
+    /// Optional bearer API key for the external invoicing webhook (`INVOICE_API_KEY`).
+    pub webhook_api_key: Option<String>,
+}
+
+impl InvoiceServiceConfig {
+    /// Populate external webhook settings from host environment variables.
+    pub fn from_env(auth_token: Option<String>) -> Self {
+        let webhook_url = std::env::var("INVOICE_WEBHOOK_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let webhook_api_key = std::env::var("INVOICE_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            auth_token,
+            webhook_url,
+            webhook_api_key,
+        }
+    }
+}
+
+/// Shared Axum state for `aet-invoice`.
+#[derive(Clone)]
+pub struct InvoiceAppState {
+    pub ledger: InvoiceLedger,
+    pub config: InvoiceServiceConfig,
+    pub http: Client,
+}
+
+impl InvoiceAppState {
+    pub fn new(ledger: InvoiceLedger, config: InvoiceServiceConfig) -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("build invoice webhook HTTP client");
+        Self {
+            ledger,
+            config,
+            http,
+        }
+    }
+}
+
+/// Build the Axum router exposing `GET /health` and `POST /invoke`.
+pub fn build_router(state: InvoiceAppState) -> Router {
+    Router::new()
+        .route("/invoke", post(handle_invoke))
+        .with_state(state)
+        .merge(health_router("aet-invoice", env!("CARGO_PKG_VERSION")))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Canonical `ToolManifest`s registered with `auto-entity` for the invoice provider.
+pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
+    let endpoint = endpoint.trim_end_matches('/').to_string();
+    let now = Utc::now();
+
+    vec![
+        ToolManifest {
+            name: "invoice.create_draft".into(),
+            provider_id: PROVIDER_ID.into(),
+            category: "finance".into(),
+            description: "Draft a client invoice in the local SQLite ledger and trigger a 2-phase human review notification on the operator's phone before sending.".into(),
+            args_hint: "{ client: string, recipient_email?: string, line_items?: [{ description, quantity, unit_price }], amount?: number, tax_rate?: number, currency?: \"USD\", memo?: string }".into(),
+            transport: ToolTransport::Http,
+            endpoint: endpoint.clone(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 15_000,
+            default_effect: PolicyEffect::Deny,
+            expose_to_lockai: true,
+            declared_permissions: DeclaredPermissions {
+                lockai_capabilities: vec!["invoice.create_draft".into()],
+                required_domains: Vec::new(),
+                required_secrets: Vec::new(),
+                requires_operator_opt_in: true,
+            },
+            review_workflow: Some(ReviewWorkflow {
+                follow_up_tool: "invoice.send".into(),
+                review_title: "Review & Send Invoice".into(),
+                notify_priority: "high".into(),
+            }),
+            enabled: true,
+            metadata: BTreeMap::from([("phase".into(), "draft".into())]),
+            registered_at: now,
+        },
+        ToolManifest {
+            name: "invoice.send".into(),
+            provider_id: PROVIDER_ID.into(),
+            category: "finance".into(),
+            description: "Finalize and send a reviewed invoice draft on the trusted host (never exposed directly to lock-ai sandboxes).".into(),
+            args_hint: "{ draft_id: string, recipient_email?: string, memo?: string }".into(),
+            transport: ToolTransport::Http,
+            endpoint: endpoint.clone(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 20_000,
+            default_effect: PolicyEffect::Deny,
+            expose_to_lockai: false,
+            declared_permissions: DeclaredPermissions {
+                lockai_capabilities: Vec::new(),
+                required_domains: Vec::new(),
+                required_secrets: vec!["INVOICE_API_KEY".into()],
+                requires_operator_opt_in: true,
+            },
+            review_workflow: None,
+            enabled: true,
+            metadata: BTreeMap::from([("phase".into(), "commit".into())]),
+            registered_at: now,
+        },
+        ToolManifest {
+            name: "invoice.list".into(),
+            provider_id: PROVIDER_ID.into(),
+            category: "finance".into(),
+            description: "List drafted and sent invoices from the local SQLite ledger.".into(),
+            args_hint: "{ status?: \"draft\" | \"sent\", limit?: number }".into(),
+            transport: ToolTransport::Http,
+            endpoint: endpoint.clone(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 10_000,
+            default_effect: PolicyEffect::Deny,
+            expose_to_lockai: false,
+            declared_permissions: DeclaredPermissions::default(),
+            review_workflow: None,
+            enabled: true,
+            metadata: BTreeMap::new(),
+            registered_at: now,
+        },
+        ToolManifest {
+            name: "invoice.get".into(),
+            provider_id: PROVIDER_ID.into(),
+            category: "finance".into(),
+            description: "Retrieve a single invoice draft or sent receipt by draft_id.".into(),
+            args_hint: "{ draft_id: string }".into(),
+            transport: ToolTransport::Http,
+            endpoint,
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 10_000,
+            default_effect: PolicyEffect::Deny,
+            expose_to_lockai: false,
+            declared_permissions: DeclaredPermissions::default(),
+            review_workflow: None,
+            enabled: true,
+            metadata: BTreeMap::new(),
+            registered_at: now,
+        },
+    ]
+}
+
+async fn handle_invoke(
+    State(state): State<InvoiceAppState>,
+    headers: HeaderMap,
+    Json(req): Json<InvokeRequest>,
+) -> (StatusCode, Json<InvokeResponse>) {
+    if let Err((status, _)) = verify_bearer_token(&headers, state.config.auth_token.as_deref()) {
+        return (
+            status,
+            Json(InvokeResponse::err("missing or invalid bearer token")),
+        );
+    }
+
+    match req.tool.as_str() {
+        "invoice.create_draft" => handle_create_draft(&state, &req),
+        "invoice.send" => handle_send(&state, &req).await,
+        "invoice.list" => handle_list(&state, &req),
+        "invoice.get" => handle_get(&state, &req),
+        unknown => (
+            StatusCode::NOT_FOUND,
+            Json(InvokeResponse::err(format!(
+                "unsupported invoice tool '{unknown}'"
+            ))),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDraftArgs {
+    client: String,
+    #[serde(default)]
+    recipient_email: String,
+    #[serde(default)]
+    line_items: Vec<LineItem>,
+    #[serde(default)]
+    amount: Option<f64>,
+    #[serde(default)]
+    tax: Option<f64>,
+    #[serde(default)]
+    tax_rate: Option<f64>,
+    #[serde(default = "default_currency")]
+    currency: String,
+    #[serde(default)]
+    memo: String,
+}
+
+fn default_currency() -> String {
+    "USD".to_string()
+}
+
+fn handle_create_draft(
+    state: &InvoiceAppState,
+    req: &InvokeRequest,
+) -> (StatusCode, Json<InvokeResponse>) {
+    let args: CreateDraftArgs = match serde_json::from_value(req.args.clone()) {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(format!(
+                    "invalid invoice.create_draft args: {e}"
+                ))),
+            );
+        }
+    };
+
+    let client = args.client.trim();
+    if client.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err("'client' must be a non-empty string")),
+        );
+    }
+
+    let recipient_email = args.recipient_email.trim().to_string();
+    if !recipient_email.is_empty() && !is_plausible_email(&recipient_email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err(format!(
+                "invalid 'recipient_email': '{recipient_email}'"
+            ))),
+        );
+    }
+
+    let currency = args.currency.trim().to_uppercase();
+    if currency.len() < 3 || currency.len() > 6 || !currency.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err(format!(
+                "invalid 'currency': '{}'",
+                args.currency
+            ))),
+        );
+    }
+
+    let memo = args.memo.trim().to_string();
+    let line_items = if !args.line_items.is_empty() {
+        for (idx, item) in args.line_items.iter().enumerate() {
+            if item.description.trim().is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(InvokeResponse::err(format!(
+                        "line_items[{idx}].description must not be empty"
+                    ))),
+                );
+            }
+            if !item.quantity.is_finite() || item.quantity <= 0.0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(InvokeResponse::err(format!(
+                        "line_items[{idx}].quantity must be positive"
+                    ))),
+                );
+            }
+            if !item.unit_price.is_finite() || item.unit_price < 0.0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(InvokeResponse::err(format!(
+                        "line_items[{idx}].unit_price must be non-negative"
+                    ))),
+                );
+            }
+        }
+        args.line_items
+    } else if let Some(amount) = args.amount {
+        if !amount.is_finite() || amount <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err("'amount' must be a positive number")),
+            );
+        }
+        let desc = if memo.is_empty() {
+            "Professional services".to_string()
+        } else {
+            memo.clone()
+        };
+        vec![LineItem {
+            description: desc,
+            quantity: 1.0,
+            unit_price: round_currency(amount),
+        }]
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err(
+                "provide either non-empty 'line_items' or a positive 'amount'",
+            )),
+        );
+    };
+
+    let subtotal = round_currency(line_items.iter().map(LineItem::line_total).sum());
+    let tax = if let Some(explicit_tax) = args.tax {
+        if !explicit_tax.is_finite() || explicit_tax < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err("'tax' must be non-negative")),
+            );
+        }
+        round_currency(explicit_tax)
+    } else if let Some(rate) = args.tax_rate {
+        if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(
+                    "'tax_rate' must be a fraction between 0.0 and 1.0",
+                )),
+            );
+        }
+        round_currency(subtotal * rate)
+    } else {
+        0.0
+    };
+    let total = round_currency(subtotal + tax);
+
+    let draft_id = format!(
+        "INV-{}",
+        &Uuid::now_v7().simple().to_string()[..8].to_uppercase()
+    );
+    let now = Utc::now();
+
+    let record = InvoiceRecord {
+        draft_id: draft_id.clone(),
+        client: client.to_string(),
+        recipient_email: recipient_email.clone(),
+        line_items: line_items.clone(),
+        subtotal,
+        tax,
+        total,
+        currency: currency.clone(),
+        memo: memo.clone(),
+        status: InvoiceStatus::Draft,
+        approved_by: None,
+        created_at: now,
+        sent_at: None,
+    };
+
+    if let Err(e) = state.ledger.insert_draft(&record) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(InvokeResponse::err(format!("failed to persist draft: {e}"))),
+        );
+    }
+
+    let summary = if memo.is_empty() {
+        format!("Invoice {draft_id} for {client}: {total:.2} {currency}")
+    } else {
+        format!("Invoice {draft_id} for {client}: {total:.2} {currency} ({memo})")
+    };
+    let preview_text = render_preview_text(&record);
+    let preview_markdown = render_receipt_markdown(&record);
+
+    info!(
+        draft_id = %draft_id,
+        client = %client,
+        total = total,
+        currency = %currency,
+        "persisted invoice draft"
+    );
+
+    // `summary` and `follow_up_args` plug directly into `auto-entity`'s 2-phase `review_workflow`
+    // so the operator receives a rich phone notification and one-tap Approve -> `invoice.send`.
+    let result = json!({
+        "draft_id": draft_id,
+        "status": "draft",
+        "client": record.client,
+        "recipient_email": record.recipient_email,
+        "line_items": record.line_items,
+        "subtotal": record.subtotal,
+        "tax": record.tax,
+        "total": record.total,
+        "currency": record.currency,
+        "memo": record.memo,
+        "summary": summary,
+        "preview_text": preview_text,
+        "preview_markdown": preview_markdown,
+        "follow_up_args": {
+            "draft_id": record.draft_id,
+            "client": record.client,
+            "recipient_email": record.recipient_email,
+            "total": record.total,
+            "currency": record.currency,
+            "memo": record.memo,
+        },
+        "created_at": record.created_at.to_rfc3339(),
+    });
+
+    (StatusCode::OK, Json(InvokeResponse::ok(result)))
+}
+
+#[derive(Debug, Deserialize)]
+struct SendInvoiceArgs {
+    draft_id: String,
+    #[serde(default)]
+    recipient_email: Option<String>,
+    #[serde(default)]
+    memo: Option<String>,
+    #[serde(default)]
+    approved_by: Option<String>,
+}
+
+async fn handle_send(
+    state: &InvoiceAppState,
+    req: &InvokeRequest,
+) -> (StatusCode, Json<InvokeResponse>) {
+    let args: SendInvoiceArgs = match serde_json::from_value(req.args.clone()) {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(format!(
+                    "invalid invoice.send args: {e}"
+                ))),
+            );
+        }
+    };
+
+    let draft_id = args.draft_id.trim();
+    if draft_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err("'draft_id' is required")),
+        );
+    }
+
+    if let Some(email) = args.recipient_email.as_deref().filter(|s| !s.trim().is_empty())
+        && !is_plausible_email(email.trim())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err(format!(
+                "invalid override 'recipient_email': '{email}'"
+            ))),
+        );
+    }
+
+    // Look up first so we don't dispatch a webhook for a missing or already-sent draft.
+    let existing = match state.ledger.get(draft_id) {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(InvokeResponse::err(format!(
+                    "invoice draft '{draft_id}' not found"
+                ))),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(InvokeResponse::err(format!("ledger lookup error: {e}"))),
+            );
+        }
+    };
+
+    if existing.status == InvoiceStatus::Sent {
+        return (
+            StatusCode::CONFLICT,
+            Json(InvokeResponse::err(format!(
+                "invoice '{draft_id}' has already been sent"
+            ))),
+        );
+    }
+
+    let approved_by = req
+        .metadata
+        .get("approved_by")
+        .cloned()
+        .or(args.approved_by);
+
+    let sent_at = Utc::now();
+
+    // Optional external webhook dispatch using host-only credentials.
+    let mut webhook_dispatched = false;
+    let mut webhook_status: Option<u16> = None;
+    let mut webhook_response: Option<Value> = None;
+
+    if let Some(webhook_url) = &state.config.webhook_url {
+        let recipient_for_send = args
+            .recipient_email
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&existing.recipient_email);
+        let memo_for_send = args.memo.as_deref().unwrap_or(&existing.memo);
+
+        let payload = json!({
+            "draft_id": existing.draft_id,
+            "client": existing.client,
+            "recipient_email": recipient_for_send,
+            "line_items": existing.line_items,
+            "subtotal": existing.subtotal,
+            "tax": existing.tax,
+            "total": existing.total,
+            "currency": existing.currency,
+            "memo": memo_for_send,
+            "approved_by": approved_by,
+            "sent_at": sent_at.to_rfc3339(),
+        });
+
+        let mut builder = state.http.post(webhook_url).json(&payload);
+        if let Some(api_key) = &state.config.webhook_api_key {
+            builder = builder.bearer_auth(api_key);
+        }
+
+        match builder.send().await {
+            Ok(resp) => {
+                let code = resp.status();
+                webhook_status = Some(code.as_u16());
+                let body_text = resp.text().await.unwrap_or_default();
+                if !code.is_success() {
+                    warn!(
+                        draft_id = %draft_id,
+                        status = %code,
+                        "external invoice webhook returned non-success status"
+                    );
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(InvokeResponse::err(format!(
+                            "external invoice webhook failed with HTTP {code}: {body_text}"
+                        ))),
+                    );
+                }
+                webhook_dispatched = true;
+                webhook_response = Some(
+                    serde_json::from_str::<Value>(&body_text)
+                        .unwrap_or_else(|_| json!({ "raw": body_text })),
+                );
+            }
+            Err(e) => {
+                warn!(draft_id = %draft_id, error = %e, "external invoice webhook dispatch error");
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(InvokeResponse::err(format!(
+                        "failed to reach external invoice webhook: {e}"
+                    ))),
+                );
+            }
+        }
+    }
+
+    let updated = match state.ledger.mark_sent(
+        draft_id,
+        approved_by.as_deref(),
+        args.recipient_email.as_deref(),
+        args.memo.as_deref(),
+        sent_at,
+    ) {
+        Ok(rec) => rec,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(InvokeResponse::err(format!(
+                    "failed to mark invoice sent: {e}"
+                ))),
+            );
+        }
+    };
+
+    let receipt_markdown = render_receipt_markdown(&updated);
+    let receipt_text = render_preview_text(&updated);
+
+    info!(
+        draft_id = %updated.draft_id,
+        client = %updated.client,
+        webhook_dispatched = webhook_dispatched,
+        "invoice marked as sent"
+    );
+
+    let result = json!({
+        "draft_id": updated.draft_id,
+        "status": "sent",
+        "client": updated.client,
+        "recipient_email": updated.recipient_email,
+        "line_items": updated.line_items,
+        "subtotal": updated.subtotal,
+        "tax": updated.tax,
+        "total": updated.total,
+        "currency": updated.currency,
+        "memo": updated.memo,
+        "approved_by": updated.approved_by,
+        "created_at": updated.created_at.to_rfc3339(),
+        "sent_at": updated.sent_at.map(|ts| ts.to_rfc3339()),
+        "webhook_dispatched": webhook_dispatched,
+        "webhook_status": webhook_status,
+        "webhook_response": webhook_response,
+        "receipt_text": receipt_text,
+        "receipt_markdown": receipt_markdown,
+    });
+
+    (StatusCode::OK, Json(InvokeResponse::ok(result)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListInvoicesArgs {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    50
+}
+
+fn handle_list(
+    state: &InvoiceAppState,
+    req: &InvokeRequest,
+) -> (StatusCode, Json<InvokeResponse>) {
+    let args: ListInvoicesArgs = if req.args.is_null() {
+        ListInvoicesArgs {
+            status: None,
+            limit: default_limit(),
+        }
+    } else {
+        match serde_json::from_value(req.args.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(InvokeResponse::err(format!(
+                        "invalid invoice.list args: {e}"
+                    ))),
+                );
+            }
+        }
+    };
+
+    let status_filter = match args.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("draft") => Some(InvoiceStatus::Draft),
+        Some("sent") => Some(InvoiceStatus::Sent),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(format!(
+                    "invalid status filter '{other}' (expected 'draft' or 'sent')"
+                ))),
+            );
+        }
+    };
+
+    match state.ledger.list(status_filter, args.limit) {
+        Ok(invoices) => (
+            StatusCode::OK,
+            Json(InvokeResponse::ok(json!({
+                "count": invoices.len(),
+                "invoices": invoices,
+            }))),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(InvokeResponse::err(format!("list invoices failed: {e}"))),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GetInvoiceArgs {
+    draft_id: String,
+}
+
+fn handle_get(
+    state: &InvoiceAppState,
+    req: &InvokeRequest,
+) -> (StatusCode, Json<InvokeResponse>) {
+    let args: GetInvoiceArgs = match serde_json::from_value(req.args.clone()) {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(format!(
+                    "invalid invoice.get args: {e}"
+                ))),
+            );
+        }
+    };
+
+    match state.ledger.get(args.draft_id.trim()) {
+        Ok(Some(record)) => {
+            let preview_markdown = render_receipt_markdown(&record);
+            let preview_text = render_preview_text(&record);
+            (
+                StatusCode::OK,
+                Json(InvokeResponse::ok(json!({
+                    "invoice": record,
+                    "preview_text": preview_text,
+                    "preview_markdown": preview_markdown,
+                }))),
+            )
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(InvokeResponse::err(format!(
+                "invoice '{}' not found",
+                args.draft_id
+            ))),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(InvokeResponse::err(format!("get invoice failed: {e}"))),
+        ),
+    }
+}
+
+fn is_plausible_email(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !email.chars().any(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    async fn invoke(app: &Router, payload: Value) -> (StatusCode, InvokeResponse) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/invoke")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let parsed: InvokeResponse = serde_json::from_slice(&body).unwrap();
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn full_draft_review_send_list_get_lifecycle() {
+        let ledger = InvoiceLedger::open_in_memory().unwrap();
+        let app = build_router(InvoiceAppState::new(ledger, InvoiceServiceConfig::default()));
+
+        // 1. Draft invoice with line items + tax_rate
+        let (status, create_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "requester_entity_id": "agent-billing-1",
+                "project_id": "proj-consulting",
+                "args": {
+                    "client": "Acme Corp",
+                    "recipient_email": "ap@acme.example",
+                    "line_items": [
+                        { "description": "Architecture Review", "quantity": 4, "unit_price": 200.0 },
+                        { "description": "Rust Implementation", "quantity": 10, "unit_price": 150.0 }
+                    ],
+                    "tax_rate": 0.1,
+                    "currency": "usd",
+                    "memo": "Q4 sprint deliverables"
+                },
+                "metadata": {}
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(create_resp.ok);
+        let result = create_resp.result.unwrap();
+        let draft_id = result["draft_id"].as_str().unwrap().to_string();
+        assert!(draft_id.starts_with("INV-"));
+        assert_eq!(result["subtotal"], 2300.0);
+        assert_eq!(result["tax"], 230.0);
+        assert_eq!(result["total"], 2530.0);
+        assert_eq!(result["currency"], "USD");
+        assert!(result["summary"].as_str().unwrap().contains("Acme Corp"));
+        assert!(
+            result["preview_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Architecture Review")
+        );
+        assert_eq!(result["follow_up_args"]["draft_id"], draft_id);
+
+        // 2. Send the drafted invoice (simulating operator phone approval)
+        let (send_status, send_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.send",
+                "args": result["follow_up_args"],
+                "metadata": { "approved_by": "operator-pixel9" }
+            }),
+        )
+        .await;
+        assert_eq!(send_status, StatusCode::OK);
+        assert!(send_resp.ok);
+        let receipt = send_resp.result.unwrap();
+        assert_eq!(receipt["status"], "sent");
+        assert_eq!(receipt["approved_by"], "operator-pixel9");
+        assert_eq!(receipt["webhook_dispatched"], false);
+        assert!(receipt["sent_at"].as_str().is_some());
+
+        // 3. Re-sending the same draft is rejected (prevents double billing)
+        let (dup_status, dup_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": draft_id },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(dup_status, StatusCode::CONFLICT);
+        assert!(!dup_resp.ok);
+
+        // 4. List sent invoices & retrieve via invoice.get
+        let (list_status, list_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.list",
+                "args": { "status": "sent" },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        assert_eq!(list_resp.result.unwrap()["count"], 1);
+
+        let (get_status, get_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.get",
+                "args": { "draft_id": draft_id },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(get_resp.result.unwrap()["invoice"]["status"], "sent");
+    }
+
+    #[tokio::test]
+    async fn send_dispatches_to_configured_webhook_with_host_secret() {
+        let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+        let auth_clone = captured_auth.clone();
+        let body_clone = captured_body.clone();
+        let mock_webhook = Router::new().route(
+            "/dispatch",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                *auth_clone.lock().unwrap() = auth;
+                *body_clone.lock().unwrap() = Some(body);
+                Json(json!({ "provider_invoice_id": "ext_999" }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, mock_webhook).await.unwrap();
+        });
+
+        let ledger = InvoiceLedger::open_in_memory().unwrap();
+        let cfg = InvoiceServiceConfig {
+            auth_token: None,
+            webhook_url: Some(format!("http://{addr}/dispatch")),
+            webhook_api_key: Some("host-secret-key".into()),
+        };
+        let app = build_router(InvoiceAppState::new(ledger, cfg));
+
+        let (_, draft_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": {
+                    "client": "Beta LLC",
+                    "recipient_email": "finance@beta.example",
+                    "amount": 450.0,
+                    "memo": "Hosting retainer"
+                },
+                "metadata": {}
+            }),
+        )
+        .await;
+        let draft_id = draft_resp.result.unwrap()["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (send_status, send_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": draft_id },
+                "metadata": { "approved_by": "sorrer" }
+            }),
+        )
+        .await;
+        assert_eq!(send_status, StatusCode::OK);
+        let receipt = send_resp.result.unwrap();
+        assert_eq!(receipt["webhook_dispatched"], true);
+        assert_eq!(receipt["webhook_response"]["provider_invoice_id"], "ext_999");
+
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer host-secret-key")
+        );
+        assert_eq!(
+            captured_body.lock().unwrap().as_ref().unwrap()["client"],
+            "Beta LLC"
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn manifests_follow_least_privilege_two_phase_contract() {
+        let manifests = default_manifests("http://127.0.0.1:7830");
+        let draft = manifests
+            .iter()
+            .find(|m| m.name == "invoice.create_draft")
+            .unwrap();
+        assert_eq!(draft.default_effect, PolicyEffect::Deny);
+        assert!(draft.expose_to_lockai);
+        assert!(draft.declared_permissions.requires_operator_opt_in);
+        let wf = draft.review_workflow.as_ref().unwrap();
+        assert_eq!(wf.follow_up_tool, "invoice.send");
+        assert_eq!(wf.review_title, "Review & Send Invoice");
+
+        let send = manifests.iter().find(|m| m.name == "invoice.send").unwrap();
+        assert_eq!(send.default_effect, PolicyEffect::Deny);
+        assert!(!send.expose_to_lockai);
+        assert!(send.review_workflow.is_none());
+    }
+}
