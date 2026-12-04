@@ -392,6 +392,15 @@ pub fn router(state: AppState) -> Router {
             post(crate::secrets::api_import_e2ee_vault),
         )
         .route(
+            "/api/v1/secrets/vault/e2ee/envelopes",
+            get(crate::secrets::api_list_e2ee_envelopes)
+                .post(crate::secrets::api_push_e2ee_envelopes),
+        )
+        .route(
+            "/api/v1/tiers/capabilities",
+            get(crate::secrets::api_tiers_capabilities),
+        )
+        .route(
             "/api/v1/secrets/bitwarden/status",
             get(crate::secrets::api_bitwarden_status),
         )

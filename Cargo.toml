@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     # Core control plane & CLI
     "crates/metrodeck-protocol",
+    "crates/metrodeck-vault",
     "crates/metrodeck-store",
     "crates/metrodeck-policy",
     "crates/metrodeck-host",
@@ -32,6 +33,7 @@ repository = "https://github.com/AlwaysOverScope/metrodeck"
 
 [workspace.dependencies]
 metrodeck-protocol = { path = "crates/metrodeck-protocol" }
+metrodeck-vault = { path = "crates/metrodeck-vault" }
 metrodeck-store = { path = "crates/metrodeck-store" }
 metrodeck-policy = { path = "crates/metrodeck-policy" }
 metrodeck-host = { path = "crates/metrodeck-host" }

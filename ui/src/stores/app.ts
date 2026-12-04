@@ -73,6 +73,7 @@ import type {
   SystemUpdateStatusResponse,
   TaskItem,
   TestExtensionActionRequest,
+  TierCapabilitiesResponse,
   ToolAllowRule,
   ToolDefinition,
   UpdateConfigPatch,
@@ -232,6 +233,7 @@ export const useAppStore = defineStore('app', () => {
     infisical: false,
   });
   const e2eeVaultPresent = ref<boolean>(false);
+  const tierCapabilities = ref<TierCapabilitiesResponse | null>(null);
 
   // Sync & Outbox state
   const syncState = ref<SyncConnectionState>('offline');
@@ -2826,6 +2828,14 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  async function refreshTierCapabilities() {
+    try {
+      tierCapabilities.value = await api.getTierCapabilities();
+    } catch {
+      // optional on older daemons
+    }
+  }
+
   async function migrateStorage(req: MigrateStorageRequest) {
     const res = await api.migrateStorage(req);
     if (storageStatus.value) {
@@ -2833,10 +2843,11 @@ export const useAppStore = defineStore('app', () => {
     } else {
       await refreshStorageStatus();
     }
+    await refreshTierCapabilities();
     addToast(
       'success',
       `Storage migrated to ${req.backend}`,
-      res.message ?? `Exported ${res.config.last_exported_files} secret-free files`
+      res.message ?? `Exported ${res.config.last_exported_files} portable files`
     );
     return res;
   }
@@ -3921,6 +3932,8 @@ export const useAppStore = defineStore('app', () => {
     projectSecrets,
     externalSecretClis,
     e2eeVaultPresent,
+    tierCapabilities,
+    refreshTierCapabilities,
     // Sync state
     syncState,
     lastSeenSeq,

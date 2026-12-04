@@ -1436,27 +1436,56 @@ export interface UpdateLocalInfraRequest {
   ups_policy_enabled?: boolean;
 }
 
+export type SyncTier = 'tier1_local' | 'tier2_hosted' | 'tier3_enterprise';
+
 export type StorageBackendKind =
   | 'local'
   | 'replicated_dir'
   | 'private_git'
   | 'google_drive'
+  | 'homelab_peer'
   | 'external_db';
 
 export interface StorageBackendConfig {
   backend: StorageBackendKind;
+  sync_tier?: SyncTier;
   replicated_dir?: string | null;
   git_repo_url?: string | null;
   git_branch: string;
   git_integration_id?: string | null;
+  peer_endpoint?: string | null;
   external_db_label?: string | null;
   google_drive_file_id?: string | null;
   google_drive_email?: string | null;
+  include_e2ee_vault?: boolean;
+  org_id?: string | null;
   auto_sync_enabled: boolean;
   last_sync_at?: string | null;
   last_sync_status?: string | null;
   last_exported_files: number;
   updated_at: string;
+}
+
+export interface PluginCapabilityDescriptor {
+  id: string;
+  name: string;
+  version: string;
+  tier: SyncTier;
+  capabilities: string[];
+}
+
+export interface TierCapabilitiesResponse {
+  ok: boolean;
+  data_sync_tier: SyncTier;
+  vault_tier: SyncTier;
+  storage_backend: StorageBackendKind;
+  include_e2ee_vault: boolean;
+  peer_endpoint?: string | null;
+  e2ee_vault_present: boolean;
+  e2ee_envelope_count: number;
+  default_secret_vault?: string | null;
+  org_id?: string | null;
+  enterprise_plugins: PluginCapabilityDescriptor[];
 }
 
 export interface StorageStatusResponse {
@@ -1557,14 +1586,19 @@ export interface UpdateProjectInfrasRequest {
 
 export interface MigrateStorageRequest {
   backend: StorageBackendKind;
+  sync_tier?: SyncTier;
   replicated_dir?: string | null;
   git_repo_url?: string | null;
   git_branch?: string | null;
   git_integration_id?: string | null;
+  peer_endpoint?: string | null;
+  peer_auth_token?: string | null;
   external_db_label?: string | null;
   external_db_uri?: string | null;
   google_drive_access_token?: string | null;
   google_drive_email?: string | null;
+  include_e2ee_vault?: boolean;
+  org_id?: string | null;
   auto_sync_enabled: boolean;
   sync_now?: boolean;
 }
