@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -14,6 +14,8 @@ import {
   type NativeSshSessionInfo,
 } from '@/services/tauriBridge';
 import type {
+  AgentRuntime,
+  AgentSessionSpec,
   HostProviderKind,
   ManagedInfraSpec,
   ProjectVmRelation,
@@ -138,6 +140,14 @@ const filteredOtherHosts = computed(() => {
   );
 });
 
+interface VmFolderAgent {
+  entityId: string;
+  label: string;
+  runtime: string;
+  status: 'working' | 'needs_input' | 'idle' | 'error';
+  projectId?: string | null;
+}
+
 interface VmFolderGroup {
   id: string;
   name: string;
@@ -145,52 +155,247 @@ interface VmFolderGroup {
   provider: HostProviderKind;
   vm: ProjectVmTarget | null;
   shells: VmTerminalSession[];
+  agents: VmFolderAgent[];
   online?: boolean;
 }
+
+function formatRuntimeName(rt: AgentRuntime): string {
+  if (typeof rt === 'string') return rt;
+  if (rt && typeof rt === 'object' && 'custom' in rt) return String(rt.custom || 'agent');
+  return 'agent';
+}
+
+function normalizeAgentStatus(status: AgentSessionSpec['status']): VmFolderAgent['status'] {
+  if (status === 'working' || status === 'provisioning' || status === 'waiting_on_subagents') {
+    return 'working';
+  }
+  if (status === 'needs_input') return 'needs_input';
+  if (status === 'error' || status === 'degraded') return 'error';
+  return 'idle';
+}
+
+const LOCAL_HOST_IDS = new Set(['local-default', 'local-workspace', 'local-pc', 'windows-host']);
 
 const vmFolderGroups = computed<VmFolderGroup[]>(() => {
   const groups: VmFolderGroup[] = [];
   const byHostId = new Map<string, VmFolderGroup>();
 
-  // 1. Seed folders for VMs attached to the active project
-  for (const vm of projectVms.value) {
-    const probe = infraProbes.value[vm.host_id];
+  function ensureFolder(
+    id: string,
+    name: string,
+    hint: string,
+    provider: HostProviderKind,
+    vm: ProjectVmTarget | null
+  ): VmFolderGroup {
+    const existing = byHostId.get(id);
+    if (existing) return existing;
+    const probe = infraProbes.value[id];
     const group: VmFolderGroup = {
-      id: vm.host_id,
-      name: vm.name,
-      hint: vm.connect_hint,
-      provider: vm.provider,
+      id,
+      name,
+      hint,
+      provider,
       vm,
       shells: [],
+      agents: [],
       online: probe?.online,
     };
     groups.push(group);
-    byHostId.set(vm.host_id, group);
+    byHostId.set(id, group);
+    return group;
+  }
+
+  // 1. Seed folders for all VMs attached/linked to the active project (even when empty)
+  for (const vm of projectVms.value) {
+    ensureFolder(vm.host_id, vm.name, vm.connect_hint, vm.provider, vm);
+  }
+
+  // Also ensure any linked managed infra binding on activeProject appears even before daemon VM list hydrates
+  const proj = activeProject.value;
+  if (proj) {
+    const boundIds = new Set<string>([
+      ...(proj.default_infra_id ? [proj.default_infra_id] : []),
+      ...(proj.infra_bindings ?? []).map((b) => b.infra_id),
+    ]);
+    for (const infId of boundIds) {
+      if (!infId || infId === 'local-pc' || byHostId.has(infId)) continue;
+      const inf = app.managedInfras.find((m) => m.id === infId);
+      const matchedVm = vms.value.find((v) => v.host_id === infId) ?? null;
+      if (inf || matchedVm) {
+        ensureFolder(
+          infId,
+          matchedVm?.name ?? inf?.name ?? infId,
+          matchedVm?.connect_hint ?? inf?.endpoint ?? infId,
+          matchedVm?.provider ?? 'ssh',
+          matchedVm
+        );
+      }
+    }
   }
 
   // 2. Place visible SSH terminals into their VM folder (creating folders for ad-hoc / other hosts)
   for (const term of visibleTabs.value) {
-    let group = byHostId.get(term.host_id);
-    if (!group) {
-      const matchedVm = vms.value.find((v) => v.host_id === term.host_id) ?? null;
-      const probe = matchedVm ? infraProbes.value[matchedVm.host_id] : undefined;
-      group = {
-        id: term.host_id,
-        name: matchedVm?.name ?? term.host_name ?? term.label,
-        hint: matchedVm?.connect_hint ?? term.target_summary,
-        provider: matchedVm?.provider ?? term.provider,
-        vm: matchedVm,
-        shells: [],
-        online: probe?.online,
-      };
-      groups.push(group);
-      byHostId.set(term.host_id, group);
-    }
+    const matchedVm = vms.value.find((v) => v.host_id === term.host_id) ?? null;
+    const group = ensureFolder(
+      term.host_id,
+      matchedVm?.name ?? term.host_name ?? term.label,
+      matchedVm?.connect_hint ?? term.target_summary,
+      matchedVm?.provider ?? term.provider,
+      matchedVm
+    );
     group.shells.push(term);
+  }
+
+  // 3. Place agentic sessions into their matching VM folder
+  const pid = activeProject.value?.id ?? null;
+  for (const a of app.agents) {
+    if (scopeMode.value === 'project' && pid && a.project_id !== pid) continue;
+    const ct = app.clawtreeSessions.find((c) => c.entity_id === a.entity_id);
+    const label = a.name?.trim() || ct?.nickname || a.clawtree_session || a.entity_id;
+    const rawTarget =
+      (a.infra_id && a.infra_id !== 'local-pc' ? a.infra_id : null) ??
+      (a.host_id && !LOCAL_HOST_IDS.has(a.host_id) ? a.host_id : null);
+
+    let group: VmFolderGroup | undefined;
+    if (rawTarget) {
+      group = byHostId.get(rawTarget);
+      if (!group) {
+        const matchedVm =
+          vms.value.find(
+            (v) => v.host_id === rawTarget || v.name.toLowerCase() === rawTarget.toLowerCase()
+          ) ?? null;
+        if (matchedVm && byHostId.has(matchedVm.host_id)) {
+          group = byHostId.get(matchedVm.host_id);
+        } else {
+          const inf = app.managedInfras.find((m) => m.id === rawTarget);
+          const host = app.hosts.find((h) => h.id === rawTarget);
+          group = ensureFolder(
+            matchedVm?.host_id ?? rawTarget,
+            matchedVm?.name ?? inf?.name ?? host?.name ?? rawTarget,
+            matchedVm?.connect_hint ?? inf?.endpoint ?? host?.lockai_endpoint ?? rawTarget,
+            matchedVm?.provider ?? host?.provider ?? 'ssh',
+            matchedVm
+          );
+        }
+      }
+    } else {
+      // Local session -> match local-workspace folder if present, else create a Local folder
+      const localVm =
+        vms.value.find((v) => v.host_id === 'local-workspace' || v.relation === 'local_workspace') ??
+        null;
+      const localId = localVm?.host_id ?? 'local-workspace';
+      group = ensureFolder(
+        localId,
+        localVm?.name ?? 'Local',
+        localVm?.connect_hint ?? 'Local workspace',
+        localVm?.provider ?? 'local',
+        localVm
+      );
+    }
+
+    group?.agents.push({
+      entityId: a.entity_id,
+      label,
+      runtime: formatRuntimeName(a.runtime),
+      status: normalizeAgentStatus(a.status),
+      projectId: a.project_id,
+    });
   }
 
   return groups;
 });
+
+function openAgentSessionInWork(agent: VmFolderAgent) {
+  void router.push({
+    path: '/',
+    query: {
+      agent: agent.entityId,
+      ...(agent.projectId ? { project: agent.projectId } : {}),
+    },
+  });
+}
+
+function openNewAgentSessionForVm(folder: VmFolderGroup) {
+  void router.push({
+    path: '/',
+    query: {
+      newSessionHost: folder.id,
+      ...(activeProject.value?.id ? { project: activeProject.value.id } : {}),
+    },
+  });
+}
+
+function openNewAgentSessionForHost(hostId: string) {
+  void router.push({
+    path: '/',
+    query: {
+      newSessionHost: hostId,
+      ...(activeProject.value?.id ? { project: activeProject.value.id } : {}),
+    },
+  });
+}
+
+function openVmTerminalInWorkspace(vm: ProjectVmTarget) {
+  if (!vm.can_connect) {
+    openSshModal(vm);
+    return;
+  }
+  void router.push({
+    path: '/',
+    query: {
+      openVmTerminal: vm.host_id,
+      ...(activeProject.value?.id ? { project: activeProject.value.id } : {}),
+    },
+  });
+}
+
+function openExistingTerminalInWorkspace(term: VmTerminalSession) {
+  void router.push({
+    path: '/',
+    query: {
+      terminal: term.id,
+      ...(activeProject.value?.id ? { project: activeProject.value.id } : {}),
+    },
+  });
+}
+
+function agentsForHost(hostId: string): VmFolderAgent[] {
+  return vmFolderGroups.value.find((g) => g.id === hostId)?.agents ?? [];
+}
+
+async function setDefaultVmForProject(vm: ProjectVmTarget) {
+  const proj = activeProject.value;
+  if (!proj || linkingHostId.value) return;
+  const matchedInfra = app.managedInfras.find((m) => m.id === vm.host_id);
+  if (!matchedInfra) return;
+  linkingHostId.value = vm.host_id;
+  try {
+    const existingBindings = proj.infra_bindings ?? [];
+    const alreadyBound = existingBindings.some((b) => b.infra_id === matchedInfra.id);
+    const nextBindings = alreadyBound
+      ? existingBindings
+      : [
+          ...existingBindings,
+          {
+            infra_id: matchedInfra.id,
+            label: matchedInfra.name,
+            workspace_path: null,
+            allocation_mode: matchedInfra.allocation_mode ?? null,
+            tags: [],
+          },
+        ];
+    await app.updateProjectInfras(proj.id, {
+      default_infra_id: matchedInfra.id,
+      infra_bindings: nextBindings,
+    });
+    app.addToast('success', `Default VM updated`, `${vm.name} is now the default for ${proj.name}`);
+    await refreshData();
+  } catch (err) {
+    app.addToast('danger', 'Could not update default VM', err instanceof Error ? err.message : String(err));
+  } finally {
+    linkingHostId.value = null;
+  }
+}
 
 function openNewShellModal() {
   newShellSearch.value = '';
@@ -199,6 +404,10 @@ function openNewShellModal() {
 
 async function pickVmForNewShell(vm: ProjectVmTarget) {
   showNewShellModal.value = false;
+  if (!isMobile.value) {
+    openVmTerminalInWorkspace(vm);
+    return;
+  }
   expandFolder(vm.host_id);
   await openTerminalForVm(vm);
 }
@@ -777,6 +986,8 @@ async function submitSshConnect() {
         }
         mobileView.value = 'terminal';
         triggerHaptic('tick');
+      } else {
+        openExistingTerminalInWorkspace(session);
       }
       return;
     }
@@ -798,6 +1009,8 @@ async function submitSshConnect() {
       }
       mobileView.value = 'terminal';
       triggerHaptic('tick');
+    } else {
+      openExistingTerminalInWorkspace(created);
     }
     if (activeProject.value?.id) {
       vms.value = await app.listProjectVms(activeProject.value.id).catch(() => vms.value);
@@ -964,6 +1177,10 @@ function handleTerminalsAndroidBack(ev: Event) {
     ev.preventDefault();
   }
 }
+
+onActivated(() => {
+  void refreshData(false);
+});
 
 onMounted(async () => {
   window.addEventListener('resize', handleResize);
@@ -1375,446 +1592,421 @@ onUnmounted(() => {
     </div>
 
     <!-- ======================================================================
-         DESKTOP MULTI-TAB / SPLIT-PANE LAYOUT (Unchanged)
+         DESKTOP PROJECT VM MANAGER (Terminals & Sessions live unified in Workspace)
          ====================================================================== -->
-    <template v-else>
-    <!-- Left VM / Host Sidebar Rail -->
-    <aside v-if="railOpen" class="vm-rail">
-      <div class="vm-rail__head">
-        <div class="vm-rail__title-wrap">
-          <span class="vm-rail__title">Project VMs</span>
-          <span v-if="activeProject" class="ae-pill ae-pill--cyan vm-proj-pill">
-            {{ activeProject.name }}
-          </span>
+    <div v-else class="vm-mgr-page">
+      <header class="vm-mgr-head">
+        <div class="vm-mgr-head__left">
+          <div class="vm-mgr-head__title-row">
+            <h1 class="vm-mgr-title">Project VMs</h1>
+            <span v-if="activeProject" class="ae-pill ae-pill--indigo">
+              {{ activeProject.name }}
+            </span>
+          </div>
+          <p class="vm-mgr-sub muted">
+            Attach VMs, configure SSH access, and set default hosts for this project. Live SSH terminals and agentic sessions appear together inside Workspace.
+          </p>
         </div>
-        <div class="vm-rail__head-actions">
+
+        <div class="vm-mgr-head__actions">
           <button
             type="button"
-            class="ae-icon-btn"
-            title="Refresh VMs & terminals"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            @click="openNewShellModal"
+          >
+            + Attach / Connect VM
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            @click="openSshModal(null)"
+          >
+            Custom SSH
+          </button>
+          <button
+            type="button"
+            class="ae-icon-btn vm-rail__icon-btn"
+            title="Refresh VMs"
+            aria-label="Refresh VMs"
             :disabled="loadingVms"
             @click="refreshData(true)"
           >
-            ↻
-          </button>
-          <button
-            type="button"
-            class="ae-icon-btn"
-            title="Hide VM panel"
-            @click="railOpen = false"
-          >
-            ⟨
-          </button>
-        </div>
-      </div>
-
-      <div class="vm-rail__scroll">
-        <!-- Project VMs -->
-        <div class="vm-section">
-          <div class="vm-section__label">
-            <span>Attached to Project</span>
-            <span class="mono muted">{{ projectVms.length }}</span>
-          </div>
-
-          <div v-if="projectVms.length === 0 && !loadingVms" class="vm-empty muted">
-            No VMs linked to this project yet. Link a host below or add one in Machines.
-          </div>
-
-          <div v-for="vm in projectVms" :key="vm.host_id" class="vm-card">
-            <div class="vm-card__top">
-              <div class="vm-card__name-wrap">
-                <span class="vm-card__name">{{ vm.name }}</span>
-                <div class="vm-card__badges">
-                  <span class="ae-pill ae-pill--indigo vm-pill">{{ providerLabel(vm.provider) }}</span>
-                  <span class="ae-pill ae-pill--neutral vm-pill">{{ relationLabel(vm.relation) }}</span>
-                  <span v-if="vm.active_terminals > 0" class="ae-pill ae-pill--emerald vm-pill mono">
-                    {{ vm.active_terminals }} live
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                class="ae-btn ae-btn--primary ae-btn--xs"
-                :disabled="spawningHostId === vm.host_id"
-                @click="openTerminalForVm(vm)"
-              >
-                {{
-                  spawningHostId === vm.host_id
-                    ? '…'
-                    : vm.can_connect
-                      ? '+ Shell'
-                      : 'SSH'
-                }}
-              </button>
-            </div>
-
-            <div class="vm-card__hint mono" :title="vm.connect_hint">
-              {{ vm.connect_hint }}
-            </div>
-
-            <div v-if="vm.config_hint" class="vm-card__warn">
-              {{ vm.config_hint }}
-            </div>
-
-            <div v-if="vm.agent_count > 0 || vm.sandbox_ids.length > 0" class="vm-card__meta">
-              <span v-if="vm.agent_count > 0" class="muted">
-                {{ vm.agent_count }} agent{{ vm.agent_count === 1 ? '' : 's' }}
-              </span>
-              <span v-for="sb in vm.sandbox_ids" :key="sb" class="vm-sb-chip mono">
-                {{ sb }}
-              </span>
-            </div>
-
-            <div
-              v-if="(vm.provider !== 'local' && vm.provider !== 'docker') || vm.relation === 'linked_resource'"
-              class="vm-card__foot"
-              style="display: flex; align-items: center; justify-content: space-between; gap: 6px"
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              :class="{ 'vm-spin': loadingVms }"
+              aria-hidden="true"
             >
-              <button
-                v-if="vm.provider !== 'local' && vm.provider !== 'docker'"
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--xs"
-                @click="openSshModal(vm)"
-              >
-                Configure SSH…
-              </button>
-              <button
-                v-if="activeProject && vm.relation === 'linked_resource'"
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--xs"
-                :disabled="linkingHostId === vm.host_id"
-                title="Unlink this VM from the active project"
-                @click="unlinkVmFromProject(vm)"
-              >
-                {{ linkingHostId === vm.host_id ? '…' : 'Unlink' }}
-              </button>
-            </div>
-          </div>
+              <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 3.5V6.5H10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <RouterLink to="/infra" class="ae-btn ae-btn--ghost ae-btn--sm">
+            All Machines →
+          </RouterLink>
+        </div>
+      </header>
+
+      <div class="vm-mgr-scroll">
+        <div v-if="daemonUnavailable" class="vm-mgr-banner">
+          Host daemon is offline. Direct SSH connections are still available via Custom SSH.
         </div>
 
-        <!-- Other Registered Fleet Hosts -->
-        <div v-if="otherHosts.length > 0" class="vm-section">
-          <div class="vm-section__label">
-            <span>Other Registered VMs</span>
-            <span class="mono muted">{{ otherHosts.length }}</span>
+        <!-- Section 1: Attached Project VMs -->
+        <section class="vm-mgr-section">
+          <div class="vm-mgr-section__head">
+            <h2 class="vm-mgr-section__title">Attached to Project</h2>
+            <span class="vm-mgr-section__count mono muted">{{ projectVms.length }}</span>
           </div>
 
-          <div v-for="vm in otherHosts" :key="vm.host_id" class="vm-card vm-card--subtle">
-            <div class="vm-card__top">
-              <div class="vm-card__name-wrap">
-                <span class="vm-card__name">{{ vm.name }}</span>
-                <div class="vm-card__badges">
-                  <span class="ae-pill ae-pill--neutral vm-pill">{{ providerLabel(vm.provider) }}</span>
-                  <span v-if="vm.active_terminals > 0" class="ae-pill ae-pill--emerald vm-pill mono">
-                    {{ vm.active_terminals }} live
+          <div v-if="projectVms.length > 0" class="vm-mgr-grid">
+            <article v-for="vm in projectVms" :key="vm.host_id" class="vm-mgr-card">
+              <div class="vm-mgr-card__top">
+                <div class="vm-mgr-card__identity">
+                  <span
+                    v-if="infraProbes[vm.host_id]"
+                    class="vm-shell-row__dot"
+                    :class="infraProbes[vm.host_id].online ? 'vm-shell-row__dot--live' : 'vm-shell-row__dot--dead'"
+                  />
+                  <h3 class="vm-mgr-card__name">{{ vm.name }}</h3>
+                </div>
+                <div class="vm-mgr-card__pills">
+                  <span class="ae-pill ae-pill--indigo vm-pill">{{ providerLabel(vm.provider) }}</span>
+                  <span
+                    class="ae-pill vm-pill"
+                    :class="vm.relation === 'default_host' ? 'ae-pill--emerald' : 'ae-pill--neutral'"
+                  >
+                    {{ relationLabel(vm.relation) }}
                   </span>
                 </div>
               </div>
-              <div class="vm-card__btn-group">
+
+              <div class="vm-mgr-card__hint mono" :title="vm.connect_hint">
+                {{ vm.connect_hint }}
+              </div>
+
+              <div v-if="vm.config_hint" class="vm-mgr-card__note">
+                {{ vm.config_hint }}
+              </div>
+
+              <!-- Live Agentic Sessions & SSH Terminals on this VM (1-click jump into Workspace) -->
+              <div
+                v-if="agentsForHost(vm.host_id).length > 0 || terminalsForHost(vm.host_id).length > 0"
+                class="vm-mgr-activity"
+              >
                 <button
-                  v-if="activeProject"
+                  v-for="ag in agentsForHost(vm.host_id)"
+                  :key="ag.entityId"
                   type="button"
-                  class="ae-btn ae-btn--ghost ae-btn--xs"
-                  :disabled="linkingHostId === vm.host_id"
-                  title="Link this VM to the active project"
-                  @click="linkVmToProject(vm)"
+                  class="vm-mgr-chip"
+                  :title="`Open agentic session ${ag.label} in Workspace`"
+                  @click="openAgentSessionInWork(ag)"
                 >
-                  Link
+                  <span class="vm-shell-row__dot" :class="`vm-agent-dot--${ag.status}`" />
+                  <span>{{ ag.label }}</span>
+                  <span class="muted mono">{{ ag.runtime }}</span>
+                </button>
+                <button
+                  v-for="term in terminalsForHost(vm.host_id)"
+                  :key="term.id"
+                  type="button"
+                  class="vm-mgr-chip"
+                  :title="`Open SSH terminal ${term.label} in Workspace`"
+                  @click="openExistingTerminalInWorkspace(term)"
+                >
+                  <span
+                    class="vm-shell-row__dot"
+                    :class="term.status === 'running' ? 'vm-shell-row__dot--live' : 'vm-shell-row__dot--dead'"
+                  />
+                  <span class="mono">&gt;_</span>
+                  <span>{{ term.label }}</span>
+                </button>
+              </div>
+
+              <div class="vm-mgr-card__actions">
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--xs"
+                  :disabled="spawningHostId === vm.host_id"
+                  @click="openVmTerminalInWorkspace(vm)"
+                >
+                  {{ vm.can_connect ? 'Open Terminal' : 'Set SSH' }}
                 </button>
                 <button
                   type="button"
                   class="ae-btn ae-btn--xs"
-                  :disabled="spawningHostId === vm.host_id"
-                  @click="openTerminalForVm(vm)"
+                  @click="openNewAgentSessionForHost(vm.host_id)"
                 >
-                  + Shell
+                  + Session
+                </button>
+                <button
+                  v-if="
+                    activeProject &&
+                    vm.relation !== 'default_host' &&
+                    vm.provider !== 'local' &&
+                    app.managedInfras.some((m) => m.id === vm.host_id)
+                  "
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--xs"
+                  :disabled="linkingHostId === vm.host_id"
+                  @click="setDefaultVmForProject(vm)"
+                >
+                  Set Default
+                </button>
+                <button
+                  v-if="vm.provider !== 'local' && vm.provider !== 'docker'"
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--xs"
+                  @click="openSshModal(vm)"
+                >
+                  SSH
+                </button>
+                <button
+                  v-if="activeProject && (vm.relation === 'linked_resource' || vm.relation === 'default_host')"
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--xs vm-mgr-unlink-btn"
+                  :disabled="linkingHostId === vm.host_id"
+                  @click="unlinkVmFromProject(vm)"
+                >
+                  {{ linkingHostId === vm.host_id ? '…' : 'Unlink' }}
                 </button>
               </div>
-            </div>
-            <div class="vm-card__hint mono" :title="vm.connect_hint">
-              {{ vm.connect_hint }}
-            </div>
+            </article>
           </div>
-        </div>
-      </div>
 
-      <div class="vm-rail__foot">
-        <button type="button" class="ae-btn ae-btn--sm" style="flex: 1" @click="openSshModal(null)">
-          + Custom SSH
-        </button>
-        <RouterLink to="/infra" class="ae-btn ae-btn--ghost ae-btn--sm">
-          Hosts →
-        </RouterLink>
-      </div>
-    </aside>
-
-    <!-- Main Multi-Tab / Split-Pane Terminal Stage -->
-    <section class="term-stage">
-      <div class="term-tabbar">
-        <div class="term-tabbar__left">
-          <button
-            v-if="!railOpen || isMobile"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--xs term-vms-btn"
-            title="Show Project VMs panel"
-            @click="railOpen = !railOpen"
-          >
-            {{ isMobile ? `VMs${vms.length > 0 ? ` (${vms.length})` : ''}` : '⟩ VMs' }}
-          </button>
-
-          <div class="term-tabs" role="tablist">
-            <div
-              v-for="tab in visibleTabs"
-              :key="tab.id"
-              role="tab"
-              :aria-selected="activeTerminalId === tab.id"
-              class="term-tab"
-              :class="{ 'term-tab--active': activeTerminalId === tab.id }"
-              @click="activeTerminalId = tab.id"
-            >
-              <span
-                class="term-tab__dot"
-                :class="tab.status === 'running' ? 'term-tab__dot--live' : 'term-tab__dot--dead'"
-              />
-              <span class="term-tab__label">{{ tab.label }}</span>
-              <button
-                type="button"
-                class="term-tab__close"
-                aria-label="Close terminal"
-                @click.stop="closeTerminal(tab.id)"
-              >
-                ×
+          <div v-else-if="!loadingVms" class="vm-mgr-empty">
+            <div class="vm-mgr-empty__title">No VMs attached to {{ activeProject?.name || 'this project' }} yet</div>
+            <p class="vm-mgr-empty__sub muted">
+              Attach a registered machine below or register a homelab / Proxmox host in Machines.
+            </p>
+            <div class="vm-mgr-empty__btns">
+              <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="openNewShellModal">
+                + Attach VM
               </button>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--xs term-new-btn"
-            title="Open a new terminal shell"
-            @click="openDefaultOrNextTerminal"
-          >
-            {{ isMobile ? '+' : '+ New' }}
-          </button>
-        </div>
-
-        <div v-if="!isMobile || terminals.length > 0" class="term-tabbar__right">
-          <div class="ae-segmented">
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': scopeMode === 'project' }"
-              @click="scopeMode = 'project'"
-            >
-              Project
-            </button>
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': scopeMode === 'all' }"
-              @click="scopeMode = 'all'"
-            >
-              All ({{ terminals.length }})
-            </button>
-          </div>
-
-          <div v-if="!isMobile" class="ae-segmented" title="Terminal pane layout">
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': layoutMode === 'single' }"
-              @click="layoutMode = 'single'"
-            >
-              1×
-            </button>
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': layoutMode === 'split' }"
-              @click="layoutMode = 'split'"
-            >
-              Split
-            </button>
-            <button
-              type="button"
-              class="ae-segmented__btn"
-              :class="{ 'ae-segmented__btn--active': layoutMode === 'grid' }"
-              @click="layoutMode = 'grid'"
-            >
-              Grid
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Active Terminal Pane(s) -->
-      <div
-        v-if="displayedTerminals.length > 0"
-        class="term-grid"
-        :class="{
-          'term-grid--single': layoutMode === 'single' || displayedTerminals.length === 1,
-          'term-grid--split': layoutMode === 'split' && displayedTerminals.length > 1,
-          'term-grid--grid': layoutMode === 'grid' && displayedTerminals.length > 1,
-        }"
-      >
-        <AeVmTerminalPane
-          v-for="t in displayedTerminals"
-          :key="t.id"
-          :terminal="t"
-          :active="activeTerminalId === t.id"
-          @focus="activeTerminalId = $event"
-          @close="closeTerminal"
-          @status="handleTerminalStatus"
-        />
-      </div>
-
-      <!-- Empty Launchpad -->
-      <div v-else class="term-launchpad" :class="{ 'term-launchpad--mobile': isMobile }">
-        <!-- Mobile Flat Native-Style Launchpad -->
-        <div v-if="isMobile" class="m-term-launch">
-          <div v-if="daemonUnavailable" class="m-term-notice">
-            <div class="m-term-notice__title">No Machine online</div>
-            <div class="m-term-notice__sub">
-              Connect to your desktop daemon or a homelab Machine to open live VM terminals.
-            </div>
-            <div class="m-term-notice__actions">
-              <button type="button" class="ae-btn ae-btn--sm" @click="refreshData(true)">
-                Retry
-              </button>
-              <RouterLink to="/infra" class="ae-btn ae-btn--ghost ae-btn--sm">
+              <RouterLink to="/infra" class="ae-btn ae-btn--sm">
                 Manage Machines →
               </RouterLink>
             </div>
           </div>
+        </section>
 
-          <section v-if="projectVms.length > 0" class="m-term-section">
-            <h3 class="m-term-section__title">
-              {{ activeProject?.name ? `${activeProject.name} VMs` : 'Project VMs' }}
-            </h3>
-            <div class="m-term-list">
+        <!-- Section 2: Available Registered Fleet Machines -->
+        <section v-if="otherHosts.length > 0" class="vm-mgr-section">
+          <div class="vm-mgr-section__head">
+            <h2 class="vm-mgr-section__title">Available Fleet Machines</h2>
+            <span class="vm-mgr-section__count mono muted">{{ otherHosts.length }}</span>
+          </div>
+
+          <div class="vm-mgr-fleet-list">
+            <div v-for="vm in otherHosts" :key="vm.host_id" class="vm-mgr-fleet-row">
+              <div class="vm-mgr-fleet-row__info">
+                <div class="vm-mgr-card__identity">
+                  <span
+                    v-if="infraProbes[vm.host_id]"
+                    class="vm-shell-row__dot"
+                    :class="infraProbes[vm.host_id].online ? 'vm-shell-row__dot--live' : 'vm-shell-row__dot--dead'"
+                  />
+                  <span class="vm-mgr-fleet-row__name">{{ vm.name }}</span>
+                  <span class="ae-pill ae-pill--neutral vm-pill">{{ providerLabel(vm.provider) }}</span>
+                </div>
+                <span class="vm-mgr-card__hint mono">{{ vm.connect_hint }}</span>
+              </div>
+              <div class="vm-mgr-fleet-row__actions">
+                <button
+                  v-if="activeProject"
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--xs"
+                  :disabled="linkingHostId === vm.host_id"
+                  @click="linkVmToProject(vm)"
+                >
+                  {{ linkingHostId === vm.host_id ? 'Linking…' : '+ Attach' }}
+                </button>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--xs"
+                  @click="openVmTerminalInWorkspace(vm)"
+                >
+                  Open Terminal
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- New VM Shell Picker Modal -->
+    <Teleport to="body">
+      <Transition name="ae-modal">
+        <div v-if="showNewShellModal" class="ae-scrim" @click.self="showNewShellModal = false">
+          <div class="ae-modal new-shell-modal" role="dialog" aria-modal="true" aria-label="New VM Shell">
+            <div class="new-shell-modal__head">
+              <div class="new-shell-modal__title-wrap">
+                <h3 class="ae-section-title">New VM Shell</h3>
+                <p class="new-shell-modal__sub muted">
+                  Select a VM or machine to open a new SSH terminal.
+                </p>
+              </div>
               <button
-                v-for="vm in projectVms"
-                :key="vm.host_id"
                 type="button"
-                class="m-term-row"
-                :disabled="spawningHostId === vm.host_id"
-                @click="openTerminalForVm(vm)"
+                class="ae-icon-btn new-shell-modal__close"
+                aria-label="Close"
+                @click="showNewShellModal = false"
               >
-                <div class="m-term-row__body">
-                  <div class="m-term-row__top">
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
+
+            <div v-if="vms.length >= 5" class="new-shell-modal__search">
+              <input
+                v-model="newShellSearch"
+                type="text"
+                class="ae-input"
+                placeholder="Filter VMs & machines…"
+                autofocus
+              />
+            </div>
+
+            <div class="new-shell-modal__list">
+              <!-- Project VMs -->
+              <div v-if="filteredProjectVms.length > 0" class="new-shell-group">
+                <div class="new-shell-group__label">
+                  <span>{{ activeProject?.name ? `${activeProject.name} VMs` : 'Project VMs' }}</span>
+                  <span class="mono">{{ filteredProjectVms.length }}</span>
+                </div>
+                <div
+                  v-for="vm in filteredProjectVms"
+                  :key="vm.host_id"
+                  class="new-shell-item"
+                  role="button"
+                  tabindex="0"
+                  @click="pickVmForNewShell(vm)"
+                  @keydown.enter.prevent="pickVmForNewShell(vm)"
+                >
+                  <div class="new-shell-item__icon">
                     <span
                       v-if="infraProbes[vm.host_id]"
-                      class="m-term-status-dot"
-                      :class="infraProbes[vm.host_id].online ? 'm-term-status-dot--live' : 'm-term-status-dot--off'"
+                      class="vm-shell-row__dot"
+                      :class="infraProbes[vm.host_id].online ? 'vm-shell-row__dot--live' : 'vm-shell-row__dot--dead'"
                     />
-                    <span class="m-term-row__name">{{ vm.name }}</span>
-                    <span class="ae-pill ae-pill--indigo vm-pill">{{ providerLabel(vm.provider) }}</span>
+                    <svg v-else width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="2" y="3" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+                      <rect x="2" y="9" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+                      <circle cx="4.5" cy="5.25" r="0.75" fill="currentColor"/>
+                      <circle cx="4.5" cy="11.25" r="0.75" fill="currentColor"/>
+                    </svg>
                   </div>
-                  <div class="m-term-row__hint mono">{{ vm.connect_hint }}</div>
+                  <div class="new-shell-item__body">
+                    <div class="new-shell-item__top">
+                      <span class="new-shell-item__name">{{ vm.name }}</span>
+                      <span class="ae-pill ae-pill--indigo vm-pill">{{ providerLabel(vm.provider) }}</span>
+                      <span
+                        v-if="terminalsForHost(vm.host_id).length > 0"
+                        class="ae-pill ae-pill--emerald vm-pill mono"
+                      >
+                        {{ terminalsForHost(vm.host_id).length }} open
+                      </span>
+                    </div>
+                    <div class="new-shell-item__hint mono">{{ vm.connect_hint }}</div>
+                  </div>
+                  <div class="new-shell-item__right" @click.stop>
+                    <button
+                      v-if="vm.provider !== 'local' && vm.provider !== 'docker'"
+                      type="button"
+                      class="ae-icon-btn new-shell-item__gear"
+                      title="Configure SSH target"
+                      aria-label="Configure SSH target"
+                      @click="showNewShellModal = false; openSshModal(vm)"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/>
+                        <path d="M8 2.2V3.6M8 12.4V13.8M2.2 8H3.6M12.4 8H13.8M3.9 3.9L4.9 4.9M11.1 11.1L12.1 12.1M12.1 3.9L11.1 4.9M4.9 11.1L3.9 12.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                    <svg class="new-shell-item__chev" width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M4.25 2.75L7.75 6L4.25 9.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </div>
                 </div>
-                <span class="m-term-row__cta">
-                  {{
-                    spawningHostId === vm.host_id
-                      ? '…'
-                      : vm.can_connect
-                        ? 'Open ›'
-                        : 'SSH ›'
-                  }}
-                </span>
-              </button>
-            </div>
-          </section>
+              </div>
 
-          <section v-if="otherHosts.length > 0" class="m-term-section">
-            <h3 class="m-term-section__title">Other Registered VMs</h3>
-            <div class="m-term-list">
-              <button
-                v-for="vm in otherHosts"
-                :key="vm.host_id"
-                type="button"
-                class="m-term-row"
-                :disabled="spawningHostId === vm.host_id"
-                @click="openTerminalForVm(vm)"
+              <!-- Other Registered Machines -->
+              <div v-if="filteredOtherHosts.length > 0" class="new-shell-group">
+                <div class="new-shell-group__label">
+                  <span>Other Machines</span>
+                  <span class="mono">{{ filteredOtherHosts.length }}</span>
+                </div>
+                <div
+                  v-for="vm in filteredOtherHosts"
+                  :key="vm.host_id"
+                  class="new-shell-item"
+                  role="button"
+                  tabindex="0"
+                  @click="pickVmForNewShell(vm)"
+                  @keydown.enter.prevent="pickVmForNewShell(vm)"
+                >
+                  <div class="new-shell-item__icon">
+                    <span
+                      v-if="infraProbes[vm.host_id]"
+                      class="vm-shell-row__dot"
+                      :class="infraProbes[vm.host_id].online ? 'vm-shell-row__dot--live' : 'vm-shell-row__dot--dead'"
+                    />
+                    <svg v-else width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="2" y="3" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+                      <rect x="2" y="9" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+                      <circle cx="4.5" cy="5.25" r="0.75" fill="currentColor"/>
+                      <circle cx="4.5" cy="11.25" r="0.75" fill="currentColor"/>
+                    </svg>
+                  </div>
+                  <div class="new-shell-item__body">
+                    <div class="new-shell-item__top">
+                      <span class="new-shell-item__name">{{ vm.name }}</span>
+                      <span class="ae-pill ae-pill--neutral vm-pill">{{ providerLabel(vm.provider) }}</span>
+                    </div>
+                    <div class="new-shell-item__hint mono">{{ vm.connect_hint }}</div>
+                  </div>
+                  <div class="new-shell-item__right" @click.stop>
+                    <button
+                      v-if="activeProject"
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--xs"
+                      :disabled="linkingHostId === vm.host_id"
+                      title="Attach this machine to the active project"
+                      @click="linkVmToProject(vm)"
+                    >
+                      {{ linkingHostId === vm.host_id ? '…' : 'Link' }}
+                    </button>
+                    <svg class="new-shell-item__chev" width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M4.25 2.75L7.75 6L4.25 9.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </div>
+                </div>
+              </div>
+
+              <div
+                v-if="filteredProjectVms.length === 0 && filteredOtherHosts.length === 0"
+                class="new-shell-empty muted"
               >
-                <div class="m-term-row__body">
-                  <div class="m-term-row__top">
-                    <span class="m-term-row__name">{{ vm.name }}</span>
-                    <span class="ae-pill ae-pill--neutral vm-pill">{{ providerLabel(vm.provider) }}</span>
-                  </div>
-                  <div class="m-term-row__hint mono">{{ vm.connect_hint }}</div>
-                </div>
-                <span class="m-term-row__cta">
-                  {{ spawningHostId === vm.host_id ? '…' : 'Open ›' }}
-                </span>
-              </button>
+                {{ newShellSearch.trim() ? 'No VMs match your search.' : 'No registered VMs found yet.' }}
+              </div>
             </div>
-          </section>
 
-          <section v-if="!daemonUnavailable && projectVms.length === 0 && otherHosts.length === 0" class="m-term-empty">
-            <div class="m-term-empty__icon mono">&gt;_</div>
-            <div class="m-term-empty__title">No active terminals</div>
-            <div class="m-term-empty__sub muted">
-              Open a persistent SSH shell or register a Proxmox / Cloud host in Machines.
+            <div class="new-shell-modal__foot">
+              <RouterLink
+                to="/infra"
+                class="ae-btn ae-btn--primary ae-btn--sm new-shell-newvm-btn"
+                @click="showNewShellModal = false"
+              >
+                + New VM
+              </RouterLink>
             </div>
-          </section>
-
-          <div class="m-term-actions">
-            <button
-              type="button"
-              class="ae-btn ae-btn--primary m-term-action-btn"
-              :disabled="daemonUnavailable && !canUseNativeSsh"
-              @click="openSshModal(null)"
-            >
-              + Connect via SSH
-            </button>
-            <RouterLink to="/infra" class="ae-btn ae-btn--ghost m-term-action-btn">
-              Manage Hosts in Machines
-            </RouterLink>
           </div>
         </div>
-
-        <!-- Desktop Launchpad -->
-        <div v-else class="term-launchpad__inner">
-          <div class="term-launchpad__icon mono">&gt;_</div>
-          <h2 class="term-launchpad__title">VM &amp; Host Terminals</h2>
-          <p class="term-launchpad__desc muted">
-            Open persistent interactive shells into the VMs, containers, or workspace that
-            <strong>{{ activeProject?.name || 'this project' }}</strong> uses. Sessions stay alive
-            while you switch between Workspace, Notepad, and Git.
-          </p>
-
-          <div v-if="projectVms.length > 0" class="launchpad-grid">
-            <button
-              v-for="vm in projectVms"
-              :key="vm.host_id"
-              type="button"
-              class="launchpad-card"
-              :disabled="spawningHostId === vm.host_id"
-              @click="openTerminalForVm(vm)"
-            >
-              <div class="launchpad-card__head">
-                <span class="launchpad-card__name">{{ vm.name }}</span>
-                <span class="ae-pill ae-pill--indigo">{{ providerLabel(vm.provider) }}</span>
-              </div>
-              <div class="launchpad-card__hint mono">{{ vm.connect_hint }}</div>
-              <div class="launchpad-card__cta">
-                {{ vm.can_connect ? 'Open Terminal →' : 'Set SSH & Connect →' }}
-              </div>
-            </button>
-          </div>
-
-          <div class="launchpad-actions">
-            <button type="button" class="ae-btn ae-btn--primary" @click="openSshModal(null)">
-              + Connect via SSH
-            </button>
-            <RouterLink to="/infra" class="ae-btn">
-              Register Proxmox / Cloud VM
-            </RouterLink>
-          </div>
-        </div>
-      </div>
-    </section>
-    </template>
+      </Transition>
+    </Teleport>
 
     <!-- Custom / Configure SSH Modal -->
     <Teleport to="body">
@@ -1956,14 +2148,308 @@ onUnmounted(() => {
   background: var(--ae-bg-canvas);
 }
 
+/* ============================================================================
+ * Desktop Project VM Manager View
+ * ============================================================================ */
+.vm-mgr-page {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ae-bg-canvas);
+}
+
+.vm-mgr-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 24px 16px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.vm-mgr-head__left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.vm-mgr-head__title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.vm-mgr-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--ae-text-primary);
+}
+
+.vm-mgr-sub {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  max-width: 640px;
+}
+
+.vm-mgr-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vm-mgr-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  max-width: 1280px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.vm-mgr-banner {
+  padding: 10px 14px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-amber-bg);
+  border: 1px solid var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+  font-size: 12.5px;
+}
+
+.vm-mgr-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vm-mgr-section__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vm-mgr-section__title {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+}
+
+.vm-mgr-section__count {
+  font-size: 11px;
+}
+
+.vm-mgr-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 12px;
+}
+
+.vm-mgr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--ae-radius-md, 10px);
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  box-shadow: var(--ae-shadow-card);
+  transition: border-color 140ms ease;
+}
+
+.vm-mgr-card:hover {
+  border-color: var(--ae-border-default);
+}
+
+.vm-mgr-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vm-mgr-card__identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vm-mgr-card__name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-mgr-card__pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.vm-mgr-card__hint {
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-mgr-card__note {
+  font-size: 11.5px;
+  color: var(--ae-emerald-fg);
+}
+
+.vm-mgr-activity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.vm-mgr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.vm-mgr-chip:hover {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
+}
+
+.vm-mgr-card__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: auto;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.vm-mgr-unlink-btn {
+  margin-left: auto;
+  color: var(--ae-text-muted);
+}
+
+.vm-mgr-unlink-btn:hover {
+  color: var(--ae-rose-fg);
+}
+
+.vm-mgr-empty {
+  padding: 28px 20px;
+  border-radius: var(--ae-radius-md, 10px);
+  border: 1px dashed var(--ae-border-default);
+  background: var(--ae-bg-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.vm-mgr-empty__title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.vm-mgr-empty__sub {
+  margin: 0;
+  font-size: 12.5px;
+  max-width: 440px;
+}
+
+.vm-mgr-empty__btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.vm-mgr-fleet-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-md, 10px);
+  background: var(--ae-bg-surface);
+  overflow: hidden;
+}
+
+.vm-mgr-fleet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.vm-mgr-fleet-row:last-child {
+  border-bottom: none;
+}
+
+.vm-mgr-fleet-row:hover {
+  background: var(--ae-bg-hover);
+}
+
+.vm-mgr-fleet-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.vm-mgr-fleet-row__name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.vm-mgr-fleet-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .vm-rail {
-  width: 280px;
-  min-width: 250px;
-  max-width: 310px;
+  width: 256px;
+  min-width: 224px;
+  max-width: 290px;
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-surface);
+  background: var(--ae-bg-rail, var(--ae-bg-surface));
   min-height: 0;
 }
 
@@ -1972,8 +2458,9 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 10px 10px 10px 14px;
   border-bottom: 1px solid var(--ae-border-subtle);
+  flex-shrink: 0;
 }
 
 .vm-rail__title-wrap {
@@ -1987,39 +2474,422 @@ onUnmounted(() => {
   font-size: 12.5px;
   font-weight: 700;
   letter-spacing: 0.01em;
-  white-space: nowrap;
-}
-
-.vm-proj-pill {
-  font-size: 10.5px;
-  max-width: 115px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--ae-text-primary);
   white-space: nowrap;
 }
 
 .vm-rail__head-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
+}
+
+.vm-rail__add-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--ae-radius-xs, 5px);
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.vm-rail__add-btn:hover {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+  color: var(--ae-text-inverse, #fff);
+}
+
+.vm-rail__icon-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@keyframes vmSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vm-spin {
+  animation: vmSpin 0.8s linear infinite;
 }
 
 .vm-rail__scroll {
   flex: 1 1 auto;
   overflow-y: auto;
-  padding: 10px;
+  padding: 8px 6px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
 }
 
-.vm-section {
+.vm-tree {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
 }
 
-.vm-section__label {
+.vm-folder {
+  display: flex;
+  flex-direction: column;
+}
+
+.vm-folder__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 6px;
+  border-radius: var(--ae-radius-xs, 5px);
+  cursor: pointer;
+  user-select: none;
+  color: var(--ae-text-secondary);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.vm-folder__row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.vm-folder__chev {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+  transition: transform 140ms ease;
+}
+
+.vm-folder__chev--open {
+  transform: rotate(90deg);
+}
+
+.vm-folder__icon {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+}
+
+.vm-folder__icon--active {
+  color: var(--ae-accent-primary);
+}
+
+.vm-folder__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-folder__count {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  padding: 0 4px;
+  flex-shrink: 0;
+}
+
+.vm-folder__actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.vm-folder__row:hover .vm-folder__count {
+  display: none;
+}
+
+.vm-folder__row:hover .vm-folder__actions {
+  display: flex;
+}
+
+.vm-folder__act-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.vm-folder__act-btn:hover {
+  background: var(--ae-bg-surface-hover, rgba(255, 255, 255, 0.08));
+  color: var(--ae-text-primary);
+}
+
+.vm-folder__children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-left: 11px;
+  padding-left: 9px;
+  border-left: 1px solid var(--ae-border-subtle);
+  margin-bottom: 4px;
+}
+
+.vm-shell-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--ae-radius-xs, 5px);
+  cursor: pointer;
+  user-select: none;
+  color: var(--ae-text-secondary);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.vm-shell-row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.vm-shell-row--active {
+  background: var(--ae-bg-active);
+  color: var(--ae-text-primary);
+}
+
+.vm-shell-row--active::before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 99px;
+  background: var(--ae-accent-primary);
+}
+
+.vm-shell-row__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.vm-shell-row__dot--live {
+  background: var(--ae-emerald-fg);
+}
+
+.vm-shell-row__dot--dead {
+  background: var(--ae-rose-fg);
+}
+
+.vm-shell-row__icon {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+}
+
+.vm-shell-row--active .vm-shell-row__icon {
+  color: var(--ae-accent-primary);
+}
+
+.vm-shell-row__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-shell-row__close {
+  opacity: 0;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.vm-shell-row:hover .vm-shell-row__close,
+.vm-shell-row--active .vm-shell-row__close {
+  opacity: 1;
+}
+
+.vm-shell-row__close:hover {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.vm-agent-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--ae-radius-xs, 5px);
+  cursor: pointer;
+  text-align: left;
+  color: var(--ae-text-secondary);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.vm-agent-row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.vm-agent-row__icon {
+  flex-shrink: 0;
+  color: var(--ae-accent-voice, var(--ae-accent-primary));
+  opacity: 0.85;
+}
+
+.vm-agent-row__meta {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.vm-agent-dot--working {
+  background: var(--ae-accent-primary);
+}
+
+.vm-agent-dot--needs_input {
+  background: var(--ae-amber-fg);
+}
+
+.vm-agent-dot--error {
+  background: var(--ae-rose-fg);
+}
+
+.vm-agent-dot--idle {
+  background: var(--ae-text-muted);
+  opacity: 0.65;
+}
+
+.vm-tree-empty {
+  margin: 12px 6px;
+  padding: 16px 12px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px dashed var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.vm-tree-empty__text {
+  font-size: 12px;
+}
+
+.vm-pill {
+  font-size: 10px;
+  padding: 1px 5px;
+}
+
+.vm-rail__foot {
+  display: flex;
+  align-items: center;
+  padding: 8px 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+  flex-shrink: 0;
+}
+
+.vm-rail__foot-link {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border-radius: var(--ae-radius-xs, 5px);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ae-text-muted);
+  text-decoration: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.vm-rail__foot-link:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+/* New VM Shell Picker Modal */
+.new-shell-modal {
+  max-width: 460px;
+  width: min(460px, 94vw);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.new-shell-modal__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.new-shell-modal__title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.new-shell-modal__close {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.new-shell-modal__sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+}
+
+.new-shell-modal__search {
+  display: flex;
+}
+
+.new-shell-modal__list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.new-shell-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.new-shell-group__label {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2031,43 +2901,60 @@ onUnmounted(() => {
   padding: 0 2px;
 }
 
-.vm-empty {
-  font-size: 12px;
-  padding: 10px;
-  border-radius: var(--ae-radius-sm);
-  border: 1px dashed var(--ae-border-subtle);
-}
-
-.vm-card {
+.new-shell-item {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 10px;
   padding: 9px 10px;
   border-radius: var(--ae-radius-sm);
-  background: var(--ae-bg-elevated, var(--ae-bg-sunken));
+  background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
 }
 
-.vm-card--subtle {
-  opacity: 0.88;
+.new-shell-item:hover,
+.new-shell-item:focus-visible {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-bg-elevated);
+  outline: none;
 }
 
-.vm-card__top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
+.new-shell-item__icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.vm-card__name-wrap {
+.new-shell-item:hover .new-shell-item__icon {
+  color: var(--ae-accent-primary);
+  border-color: var(--ae-accent-border);
+}
+
+.new-shell-item__body {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+}
+
+.new-shell-item__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 
-.vm-card__name {
-  font-size: 12.5px;
+.new-shell-item__name {
+  font-size: 13px;
   font-weight: 600;
   color: var(--ae-text-primary);
   overflow: hidden;
@@ -2075,25 +2962,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.vm-card__badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.vm-pill {
-  font-size: 10px;
-  padding: 1px 5px;
-}
-
-.vm-card__btn-group {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.vm-card__hint {
+.new-shell-item__hint {
   font-size: 11px;
   color: var(--ae-text-muted);
   overflow: hidden;
@@ -2101,41 +2970,45 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.vm-card__warn {
-  font-size: 11px;
-  color: var(--ae-amber-fg, #f5b025);
-  line-height: 1.35;
-}
-
-.vm-card__meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-}
-
-.vm-sb-chip {
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-  color: var(--ae-text-secondary);
-}
-
-.vm-card__foot {
-  display: flex;
-  justify-content: flex-start;
-  padding-top: 2px;
-}
-
-.vm-rail__foot {
+.new-shell-item__right {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 10px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.new-shell-item__gear {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.new-shell-item:hover .new-shell-item__gear {
+  opacity: 1;
+}
+
+.new-shell-item__chev {
+  color: var(--ae-text-muted);
+}
+
+.new-shell-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px dashed var(--ae-border-subtle);
+}
+
+.new-shell-modal__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--ae-border-subtle);
+}
+
+.new-shell-newvm-btn {
+  text-decoration: none;
 }
 
 .term-stage {
@@ -2202,8 +3075,8 @@ onUnmounted(() => {
 }
 
 .term-tab--active {
-  background: rgba(0, 111, 255, 0.14);
-  border-color: rgba(0, 111, 255, 0.45);
+  background: var(--ae-accent-primary-soft);
+  border-color: var(--ae-accent-border);
   color: var(--ae-text-primary);
 }
 
@@ -2303,8 +3176,8 @@ onUnmounted(() => {
   justify-content: center;
   font-size: 18px;
   font-weight: 800;
-  background: rgba(0, 111, 255, 0.14);
-  border: 1px solid rgba(0, 111, 255, 0.35);
+  background: var(--ae-accent-primary-soft);
+  border: 1px solid var(--ae-accent-border);
   color: var(--ae-accent-primary);
 }
 
@@ -2387,6 +3260,13 @@ onUnmounted(() => {
   width: min(440px, 94vw);
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.ssh-modal .ae-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
 }
 

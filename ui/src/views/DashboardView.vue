@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { useSettingsStore } from '@/stores/settings';
 import {
   formatKind,
   type AgentRuntime,
@@ -25,7 +24,6 @@ import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeDrawer from '@/components/AeDrawer.vue';
 
 const app = useAppStore();
-const settings = useSettingsStore();
 const router = useRouter();
 
 // ============================================================================
@@ -759,13 +757,7 @@ function onQuickPromptKeydown(e: KeyboardEvent, agent: FleetAgent) {
 }
 
 function jumpToAgent(agent: FleetAgent, mode: 'chat' | 'tmux') {
-  const targetProjectId = agent.projectId ?? app.activeProject?.id ?? null;
   if (agent.projectId) app.setActiveProject(agent.projectId);
-  settings.setSelectedSessionForProject(
-    targetProjectId,
-    agent.entityId ? `agent:${agent.entityId}` : agent.key
-  );
-  settings.setLastWorkMode(mode);
   void router.push({
     path: '/',
     query: {
@@ -1254,23 +1246,52 @@ function onDocClick() {
 let clockTimer: number | null = null;
 let snippetTimer: number | null = null;
 
+function startDashboardTimers() {
+  if (!clockTimer) {
+    clockTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      nowTick.value = Date.now();
+    }, 15_000);
+  }
+  if (!snippetTimer) {
+    snippetTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshVisibleSnippets(false);
+    }, 15_000);
+  }
+}
+
+function stopDashboardTimers() {
+  if (clockTimer) {
+    window.clearInterval(clockTimer);
+    clockTimer = null;
+  }
+  if (snippetTimer) {
+    window.clearInterval(snippetTimer);
+    snippetTimer = null;
+  }
+}
+
 onMounted(() => {
   void refreshVisibleSnippets(false);
   void fetchAllGitStatuses();
   void app.refreshUsage().catch(() => null);
-  clockTimer = window.setInterval(() => {
-    nowTick.value = Date.now();
-  }, 15_000);
-  snippetTimer = window.setInterval(() => {
-    void refreshVisibleSnippets(false);
-  }, 15_000);
+  startDashboardTimers();
   window.addEventListener('keydown', onGlobalKeydown);
   window.addEventListener('click', onDocClick);
 });
 
+onActivated(() => {
+  startDashboardTimers();
+  void refreshVisibleSnippets(false);
+});
+
+onDeactivated(() => {
+  stopDashboardTimers();
+});
+
 onUnmounted(() => {
-  if (clockTimer) window.clearInterval(clockTimer);
-  if (snippetTimer) window.clearInterval(snippetTimer);
+  stopDashboardTimers();
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('click', onDocClick);
 });
@@ -1732,7 +1753,8 @@ const criticalBannerItems = computed(() => {
                 class="agent-row"
                 :class="{
                   'agent-row--amber': agent.status === 'needs_input',
-                  'agent-row--blue': agent.status === 'working' || agent.status === 'waiting_on_subagents',
+                  'agent-row--blue': agent.status === 'working',
+                  'agent-row--violet': agent.status === 'waiting_on_subagents',
                 }"
               >
                 <div class="agent-row__top">
@@ -1753,12 +1775,22 @@ const criticalBannerItems = computed(() => {
                       :class="
                         agent.status === 'needs_input'
                           ? 'state-pill--amber'
-                          : agent.status === 'working' || agent.status === 'waiting_on_subagents'
+                          : agent.status === 'working'
                             ? 'state-pill--blue'
-                            : ''
+                            : agent.status === 'waiting_on_subagents'
+                              ? 'state-pill--violet'
+                              : ''
                       "
                     >
-                      {{ agent.status === 'needs_input' ? 'INPUT' : agent.status === 'working' ? 'WORKING' : 'IDLE' }}
+                      {{
+                        agent.status === 'needs_input'
+                          ? 'INPUT'
+                          : agent.status === 'working'
+                            ? 'WORKING'
+                            : agent.status === 'waiting_on_subagents'
+                              ? 'WAITING'
+                              : 'IDLE'
+                      }}
                     </span>
 
                     <button
@@ -2932,6 +2964,10 @@ button.kpi-chip:hover {
   border-color: rgba(59, 130, 246, 0.35);
 }
 
+.agent-row--violet {
+  border-color: var(--ae-violet-border, rgba(167, 139, 250, 0.38));
+}
+
 .agent-row__top {
   display: flex;
   align-items: center;
@@ -2986,6 +3022,11 @@ button.kpi-chip:hover {
 .state-pill--blue {
   background: rgba(59, 130, 246, 0.16);
   color: var(--ae-accent-primary, #3b82f6);
+}
+
+.state-pill--violet {
+  background: var(--ae-violet-bg, rgba(167, 139, 250, 0.16));
+  color: var(--ae-violet-fg, #ae9bff);
 }
 
 .agent-snippet {

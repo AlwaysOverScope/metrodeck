@@ -21,6 +21,7 @@ import {
   triggerHaptic,
   updateAndroidLiveStatus,
 } from '@/services/androidBridge';
+import { installAndroidSelectionAutoScroll } from '@/services/selectionAutoScroll';
 import { parsePairingPayload, saveInfraProfile } from '@/services/pairing';
 import {
   bootstrapFromGoogleDrive,
@@ -204,13 +205,17 @@ watch(
 
 let unsubDeepLinks: (() => void) | null = null;
 let unsubBackHandler: (() => void) | null = null;
+let unsubSelectionAutoScroll: (() => void) | null = null;
 let driveAutoSyncTimer: ReturnType<typeof setInterval> | null = null;
 const notifiedApprovalIds = new Set<string>();
 const lastInfraHealth = new Map<string, string>();
 let lastUpsEmergency = false;
 
 async function handleVisibilityOrOnlineSync() {
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.toggle('ae-app-hidden', document.hidden);
+    if (document.visibilityState === 'hidden') return;
+  }
   if (needsMobileLogin.value || !app.initialSyncDone) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   if (app.isCloudSyncMode && !app.cloudSyncing) {
@@ -283,6 +288,7 @@ onMounted(async () => {
     mobileKeyboardOpen.value = true;
   }
   driveAutoSyncTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (needsMobileLogin.value) return;
     if (app.isCloudSyncMode && !app.cloudSyncing) {
       void app.syncFromGoogleDrive(true);
@@ -297,6 +303,9 @@ onMounted(async () => {
     settings.theme === 'dark' ? activePreset.darkBg : activePreset.lightBg
   );
 
+  if (isMobileShell.value) {
+    unsubSelectionAutoScroll = installAndroidSelectionAutoScroll();
+  }
   if (isAndroidNativeApp()) {
     unsubBackHandler = registerAndroidBackHandler(() => {
       // Allow active prompt composers to clear drafted text before closing modals/navigating
@@ -691,6 +700,7 @@ onBeforeUnmount(() => {
   if (driveAutoSyncTimer) clearInterval(driveAutoSyncTimer);
   if (unsubDeepLinks) unsubDeepLinks();
   if (unsubBackHandler) unsubBackHandler();
+  if (unsubSelectionAutoScroll) unsubSelectionAutoScroll();
 });
 
 watch(
@@ -770,7 +780,9 @@ watch(
   [liveRunningCount, liveUnreadCount, liveActiveGoalText],
   ([running, unread, goalText]) => {
     if (!isAndroidNativeApp()) return;
-    const active = running > 0 || unread > 0 || goalText.length > 0;
+    // Battery efficiency: only keep the foreground dataSync service active while agents or goals
+    // are actively running (do not prevent Android Doze indefinitely just for static unread badges).
+    const active = running > 0 || goalText.length > 0;
     updateAndroidLiveStatus({
       running,
       unread,
@@ -836,6 +848,18 @@ function toggleSettings() {
   }
 }
 
+watch(
+  () => app.pendingFocusBrowserTabId,
+  (tabId) => {
+    if (!tabId || isMobileShell.value) return;
+    if (route.path !== '/' && route.path !== '/work') {
+      lastMainArea.value = 'work';
+      lastWorkPath.value = '/';
+      void router.push('/');
+    }
+  }
+);
+
 const workNavItems = computed(() => [
   {
     path: '/',
@@ -867,7 +891,7 @@ const workNavItems = computed(() => [
   },
   {
     path: '/terminals',
-    label: 'VM Terminals',
+    label: 'Project VMs',
     key: 'terminals',
     badge: 0,
     alert: false,
@@ -1096,7 +1120,30 @@ const hasLowBatteryEmergency = computed(() =>
 
         <!-- WORK MODE: Persistent Project Tab List across project screens + slim 52px icon rail -->
         <div v-else-if="activeArea === 'work'" class="work-area-wrap">
-      <AeProjectTabsBar v-if="!isMobileShell" />
+      <AeProjectTabsBar v-if="!isMobileShell && settings.projectSwitcherMode !== 'dropdown'" />
+      <!-- Ghost landing preview when hovering "Show tabs" in the compact top-bar dropdown -->
+      <Transition name="ghost-tabbar">
+        <div
+          v-if="
+            !isMobileShell &&
+            settings.projectSwitcherMode === 'dropdown' &&
+            settings.projectSwitcherPreview === 'tabs'
+          "
+          class="project-tabbar-ghost"
+          aria-hidden="true"
+        >
+          <span class="project-tabbar-ghost__pill">Projects ▾</span>
+          <span
+            v-for="p in app.projects.slice(0, 4)"
+            :key="p.id"
+            class="project-tabbar-ghost__tab"
+            :class="{ 'project-tabbar-ghost__tab--active': app.activeProject?.id === p.id }"
+          >
+            {{ p.name }}
+          </span>
+          <span class="project-tabbar-ghost__add">+</span>
+        </div>
+      </Transition>
       <div class="work-shell">
       <aside class="work-icon-rail" aria-label="Work Navigation">
         <RouterLink
@@ -1163,9 +1210,12 @@ const hasLowBatteryEmergency = computed(() =>
       <main class="ae-content" :class="{ 'ae-content--flush': isFullBleedWork }">
         <div :class="isFullBleedWork ? 'flush-inner' : 'ae-content-inner'">
           <RouterView v-slot="{ Component, route: viewRoute }">
-            <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+            <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
               <component :is="Component" :key="viewRoute.path" />
             </Transition>
+            <KeepAlive v-else :max="8">
+              <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
+            </KeepAlive>
           </RouterView>
         </div>
       </main>
@@ -1288,9 +1338,12 @@ const hasLowBatteryEmergency = computed(() =>
       <main class="ae-content">
         <div class="ae-content-inner">
           <RouterView v-slot="{ Component, route: viewRoute }">
-            <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+            <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
               <component :is="Component" :key="viewRoute.path" />
             </Transition>
+            <KeepAlive v-else :max="8">
+              <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
+            </KeepAlive>
           </RouterView>
         </div>
       </main>
@@ -1533,11 +1586,61 @@ const hasLowBatteryEmergency = computed(() =>
 
 /* ---- WORK SHELL (Persistent Project Tabs + Maximum FOV slim 52px icon rail) ---- */
 .work-area-wrap {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.project-tabbar-ghost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--ae-accent-primary-soft);
+  border-bottom: 1.5px dashed var(--ae-accent-primary);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  z-index: 45;
+}
+
+.project-tabbar-ghost__pill,
+.project-tabbar-ghost__tab,
+.project-tabbar-ghost__add {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--ae-accent-border);
+  background: rgba(16, 17, 22, 0.55);
+  color: var(--ae-accent-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+}
+
+.project-tabbar-ghost__tab--active {
+  border-style: solid;
+  border-color: var(--ae-accent-primary);
+  background: rgba(139, 125, 255, 0.2);
+}
+
+.ghost-tabbar-enter-active,
+.ghost-tabbar-leave-active {
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.ghost-tabbar-enter-from,
+.ghost-tabbar-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .work-shell {

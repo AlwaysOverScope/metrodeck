@@ -1857,25 +1857,29 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
     })
 }
 
-/// Reconcile a session stuck in `EntityStatus::Working` or `EntityStatus::NeedsInput` against
-/// its live tmux pane & JSONL state. Returns the authoritative status (updating SQLite and
-/// emitting `agent.status_changed` / `agent.interactive_prompt_cleared` if healed).
-pub async fn reconcile_working_status_from_tmux(
+/// Reconcile a session stuck in `EntityStatus::Working`, `EntityStatus::WaitingOnSubagents`,
+/// or `EntityStatus::NeedsInput` against its live tmux pane, background activity & JSONL state.
+/// Returns `(authoritative_status, live_interactive_prompt)` and updates SQLite + SSE if healed.
+pub async fn reconcile_status_and_prompt_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
-) -> EntityStatus {
-    if !matches!(spec.status, EntityStatus::Working | EntityStatus::NeedsInput) {
-        return spec.status;
+) -> (EntityStatus, Option<metrodeck_protocol::InteractivePromptInfo>) {
+    if !matches!(
+        spec.status,
+        EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
+    ) {
+        return (spec.status, None);
     }
 
     let age_secs = Utc::now().signed_duration_since(spec.updated_at).num_seconds();
 
-    // Handle `NeedsInput`: if no MCP ask_user/access_request is pending and the live tmux pane
-    // no longer shows an interactive permission prompt (e.g., it timed out or was resolved in
-    // terminal), self-heal back to `Working` (if busy) or `Idle` and clear stale UI prompts.
+    // Handle `NeedsInput`: verify whether an MCP ask_user/access_request is still pending OR
+    // whether a live interactive permission dialog is still present in the tmux pane.
+    // If the CLI prompt timed out, was answered in terminal, or disappeared, self-heal back
+    // to `Working` (if busy) or `Idle` and notify clients to clear stale permission cards!
     if spec.status == EntityStatus::NeedsInput {
         if has_pending_agent_question_or_access(state, &spec.entity_id) {
-            return EntityStatus::NeedsInput;
+            return (EntityStatus::NeedsInput, None);
         }
         let sess_name =
             crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
@@ -1887,16 +1891,17 @@ pub async fn reconcile_working_status_from_tmux(
         .await
         .ok();
         if let Some(ref pane) = pane_opt {
-            if crate::tmux::detect_interactive_prompt_in_pane(pane).is_some() {
-                return EntityStatus::NeedsInput;
+            if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(pane) {
+                return (EntityStatus::NeedsInput, Some(prompt_info));
             }
         }
+        // Grace window right after status flipped to NeedsInput unless pane is clearly idle.
         let clearly_idle = pane_opt
             .as_deref()
             .map(pane_looks_idle_prompt)
             .unwrap_or(false);
         if age_secs < 2 && !clearly_idle {
-            return EntityStatus::NeedsInput;
+            return (EntityStatus::NeedsInput, None);
         }
         let next_status = match pane_opt.as_deref() {
             Some(p) if pane_looks_busy(p) && !pane_looks_idle_prompt(p) => EntityStatus::Working,
@@ -1929,15 +1934,61 @@ pub async fn reconcile_working_status_from_tmux(
                 "reason": "interactive_prompt_cleared",
             }),
         );
-        return next_status;
+        return (next_status, None);
+    }
+
+    // Handle `WaitingOnSubagents`: verify whether any real background shells or direct child
+    // subagents are still active. If not, heal cleanly back to `NeedsInput` or `Idle`.
+    if spec.status == EntityStatus::WaitingOnSubagents {
+        if age_secs < 3 {
+            return (EntityStatus::WaitingOnSubagents, None);
+        }
+        let act = crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
+        if act.active_count > 0 {
+            return (EntityStatus::WaitingOnSubagents, None);
+        }
+        let sess_name =
+            crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+        let (next_status, live_prompt) = match crate::tmux::capture_pane_plain_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        {
+            Ok(pane) => match crate::tmux::detect_interactive_prompt_in_pane(&pane) {
+                Some(info) => (EntityStatus::NeedsInput, Some(info)),
+                None => (EntityStatus::Idle, None),
+            },
+            _ => (EntityStatus::Idle, None),
+        };
+        cancel_watcher(&spec.entity_id);
+        let mut updated = spec.clone();
+        updated.status = next_status;
+        updated.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_entity_status(&spec.entity_id, next_status);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "status": next_status,
+                "reconciled_from_tmux": true,
+                "background_activity": serde_json::Value::Null,
+            }),
+        );
+        return (next_status, live_prompt);
     }
 
     // Grace window right after a prompt is submitted so tmux has time to render busy chrome.
     if age_secs < 4 {
-        return EntityStatus::Working;
+        return (EntityStatus::Working, None);
     }
     if !list_queued_prompts(&spec.entity_id).is_empty() {
-        return EntityStatus::Working;
+        return (EntityStatus::Working, None);
     }
 
     let sess_name =
@@ -1949,7 +2000,29 @@ pub async fn reconcile_working_status_from_tmux(
     )
     .await
     else {
-        return EntityStatus::Working;
+        // If tmux is completely gone/dormant and this Working state is stale, self-heal to Idle.
+        if age_secs >= 15 {
+            cancel_watcher(&spec.entity_id);
+            let mut updated = spec.clone();
+            updated.status = EntityStatus::Idle;
+            updated.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_entity_status(&spec.entity_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(spec.entity_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "status": EntityStatus::Idle,
+                    "reconciled_from_tmux": true,
+                    "reason": "tmux_unavailable",
+                }),
+            );
+            return (EntityStatus::Idle, None);
+        }
+        return (EntityStatus::Working, None);
     };
 
     if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
@@ -1962,25 +2035,12 @@ pub async fn reconcile_working_status_from_tmux(
             .store
             .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
         let _ = state.store.append_event(
-            "agent.interactive_prompt",
-            Some(spec.entity_id.clone()),
-            spec.project_id.clone(),
-            json!({
-                "agent_id": spec.entity_id,
-                "prompt": prompt_info,
-                "kind": prompt_info.kind,
-                "prompt_text": prompt_info.prompt_text,
-                "options": prompt_info.options,
-                "tool_name": prompt_info.tool_name,
-            }),
-        );
-        let _ = state.store.append_event(
             "agent.status_changed",
             Some(spec.entity_id.clone()),
             spec.project_id.clone(),
             json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
         );
-        return EntityStatus::NeedsInput;
+        return (EntityStatus::NeedsInput, Some(prompt_info));
     }
 
     if pane_looks_idle_prompt(&pane) {
@@ -2004,11 +2064,49 @@ pub async fn reconcile_working_status_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": EntityStatus::Idle, "reconciled_from_tmux": true }),
             );
-            return EntityStatus::Idle;
+            return (EntityStatus::Idle, None);
         }
     }
 
-    EntityStatus::Working
+    (EntityStatus::Working, None)
+}
+
+/// Reconcile a session stuck in `EntityStatus::Working`, `EntityStatus::WaitingOnSubagents`,
+/// or `EntityStatus::NeedsInput` against its live tmux pane, background activity & JSONL state.
+/// Returns the authoritative status (updating SQLite and emitting `agent.status_changed` if healed).
+pub async fn reconcile_working_status_from_tmux(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> EntityStatus {
+    reconcile_status_and_prompt_from_tmux(state, spec).await.0
+}
+
+/// Poll an agent in `EntityStatus::WaitingOnSubagents` every few seconds until its background
+/// shells / direct child subagents exit, then automatically heal its status back to `Idle`
+/// (or `NeedsInput`). Stops immediately if superseded by a new prompt/interrupt (`gen_id`).
+fn spawn_bg_completion_watcher(state: AppState, agent_id: String, expected_gen: u64) {
+    tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if current_watcher_gen(&agent_id) != expected_gen {
+                return;
+            }
+            let Ok(spec) = state.store.get_agent_session(&agent_id) else {
+                return;
+            };
+            if spec.status != EntityStatus::WaitingOnSubagents {
+                return;
+            }
+            let next = reconcile_working_status_from_tmux(&state, &spec).await;
+            if next != EntityStatus::WaitingOnSubagents {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+        }
+    });
 }
 
 /// Normalize pane snapshots for stability comparison while preserving elapsed timers and token
@@ -2260,7 +2358,6 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         let fallback_needs_input = lower.contains("[y/n]")
             || lower.contains("(y/n)")
             || lower.contains("do you want to proceed")
-            || lower.contains("allow calling this tool")
             || lower.contains("allow once");
         let has_pending_question = has_pending_agent_question_or_access(&state, &agent_id);
         let needs_input = detected_prompt.is_some() || fallback_needs_input || has_pending_question;
@@ -2547,13 +2644,16 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
         let _ = state.store.append_event(
             "agent.status_changed",
-            Some(agent_id),
+            Some(agent_id.clone()),
             spec.project_id,
             json!({
                 "status": next_status,
                 "background_activity": bg_activity,
             }),
         );
+        if next_status == EntityStatus::WaitingOnSubagents {
+            spawn_bg_completion_watcher(state.clone(), agent_id, gen_id);
+        }
         return;
     }
 }
@@ -3808,6 +3908,8 @@ fn extension_package_from_catalog_item(item: ExtensionCatalogItem) -> ExtensionP
         id: item.id,
         name: item.name,
         version: item.version,
+        available_version: None,
+        update_available: false,
         description: item.description,
         kind: item.kind,
         runtime: item.runtime,
@@ -3912,6 +4014,8 @@ async fn execute_approved_extension_install(
                     .unwrap_or_else(|| metrodeck_protocol::unique_id(&ext_name, "ext")),
                 name: ext_name,
                 version: "1.0.0".into(),
+                available_version: None,
+                update_available: false,
                 description: item.summary.clone(),
                 kind: ExtensionKind::Custom,
                 runtime: ExtensionRuntime::Builtin,

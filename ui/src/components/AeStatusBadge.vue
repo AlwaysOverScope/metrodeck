@@ -103,6 +103,8 @@ const spec = computed<BadgeSpec>(() => {
     return { tone: 'ae-pill--emerald', dotColor: 'var(--ae-emerald-fg)', label: 'Active', icon: 'dot' };
   if (v === 'working')
     return { tone: 'ae-pill--indigo', dotColor: 'var(--ae-indigo-fg)', label: 'Working', live: true, icon: 'dot' };
+  if (v === 'waiting_on_subagents')
+    return { tone: 'ae-pill--violet', dotColor: 'var(--ae-violet-fg)', label: 'Waiting (BG)', live: true, icon: 'dot' };
   if (v === 'idle')
     return { tone: 'ae-pill--cyan', dotColor: 'var(--ae-cyan-fg)', label: 'Idle', icon: 'dot' };
   if (v === 'needs_input')

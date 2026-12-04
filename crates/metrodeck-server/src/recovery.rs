@@ -1110,9 +1110,6 @@ pub fn spawn_tmux_recovery_supervisor(state: AppState) {
 
 async fn run_supervisor_pass(state: &AppState) {
     let live_map = list_live_tmux_sessions().await;
-    if live_map.is_empty() {
-        return;
-    }
     let Ok(sessions) = state.store.list_agent_sessions() else {
         return;
     };
@@ -1120,23 +1117,27 @@ async fn run_supervisor_pass(state: &AppState) {
     let reap_secs = idle_reap_timeout_secs();
     let now = now_secs();
 
-    for spec in sessions {
+    for mut spec in sessions {
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-        let Some(live) = live_map.get(&sess_name) else {
-            continue;
-        };
+        let live_opt = live_map.get(&sess_name);
 
-        // Always harvest latest conversation ID & mode while tmux is alive.
-        harvest_live_session(state, &spec, &sess_name).await;
+        if live_opt.is_some() {
+            // Always harvest latest conversation ID & mode while tmux is alive.
+            harvest_live_session(state, &spec, &sess_name).await;
+        }
 
-        // Self-heal any session stuck in `Working` whose live tmux pane is cleanly back at its idle prompt.
-        let mut spec = spec;
+        // Self-heal any session stuck in `Working` or `WaitingOnSubagents` (even if its tmux
+        // session already exited/became dormant).
         if matches!(
             spec.status,
-            EntityStatus::Working | EntityStatus::NeedsInput
+            EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
         ) {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
         }
+
+        let Some(live) = live_opt else {
+            continue;
+        };
 
         // Reap unattached idle tmux sessions into dormant state so tmux processes don't linger
         // forever — transcripts & recovery metadata were just harvested above so rebuild is seamless.

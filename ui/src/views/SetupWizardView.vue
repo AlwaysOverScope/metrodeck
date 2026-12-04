@@ -464,6 +464,9 @@ async function startOAuthLinkFromSetup(provider: SyncIdentityProvider) {
   if (accountBusy.value) return;
   accountBusy.value = true;
   try {
+    // On desktop Tauri, when signing into a remote OIDC daemon (or when the current session is
+    // expired/401), use the native loopback PKCE broker flow directly so we never hit a 401
+    // chicken-and-egg error calling `/api/v1/account/oauth/start` on the remote daemon!
     if (
       inTauri &&
       (provider === 'google' || provider === 'github' || provider === 'gitlab') &&
@@ -855,7 +858,17 @@ onMounted(() => {
             <div class="ae-field">
               <label class="ae-label">Runtime</label>
               <select v-model="supervisorBackend" class="ae-select" @change="saveSupervisorSettings">
-                <option value="wsl2">WSL2</option>
+                <option
+                  v-if="supervisorStatus.os === 'windows'"
+                  value="wsl2"
+                  :disabled="supervisorStatus.available_wsl_distros.length === 0"
+                >
+                  {{
+                    supervisorStatus.available_wsl_distros.length > 0
+                      ? 'WSL2'
+                      : 'WSL2 (WSL not enabled)'
+                  }}
+                </option>
                 <option value="native">Native OS</option>
               </select>
             </div>

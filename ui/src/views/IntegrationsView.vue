@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -251,25 +251,60 @@ async function copyCodeAndOpenBrowser() {
 }
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let viewActive = true;
 
-function startPolling() {
+function collectActiveLoginIds(): Set<string> {
+  const activeIds = new Set<string>();
+  if (loginModalId.value) activeIds.add(loginModalId.value);
+  for (const item of app.integrations) {
+    if (item.status === 'logging_in') activeIds.add(item.id);
+  }
+  for (const [id, sess] of Object.entries(app.activeLogins)) {
+    if (sess.status === 'starting' || sess.status === 'awaiting_user') {
+      activeIds.add(id);
+    }
+  }
+  return activeIds;
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function syncLoginPolling() {
+  const hasActive = viewActive && collectActiveLoginIds().size > 0;
+  if (!hasActive) {
+    stopPolling();
+    return;
+  }
   if (pollTimer) return;
   pollTimer = setInterval(() => {
-    const activeIds = new Set<string>();
-    if (loginModalId.value) activeIds.add(loginModalId.value);
-    for (const item of app.integrations) {
-      if (item.status === 'logging_in') activeIds.add(item.id);
-    }
-    for (const [id, sess] of Object.entries(app.activeLogins)) {
-      if (sess.status === 'starting' || sess.status === 'awaiting_user') {
-        activeIds.add(id);
-      }
+    if (!viewActive || (typeof document !== 'undefined' && document.hidden)) return;
+    const activeIds = collectActiveLoginIds();
+    if (activeIds.size === 0) {
+      stopPolling();
+      return;
     }
     for (const id of activeIds) {
       void app.pollIntegrationLogin(id).catch(() => {});
     }
-  }, 800);
+  }, 1000);
 }
+
+watch(
+  [
+    loginModalId,
+    () => app.integrations.some((i) => i.status === 'logging_in'),
+    () =>
+      Object.values(app.activeLogins).some(
+        (s) => s.status === 'starting' || s.status === 'awaiting_user'
+      ),
+  ],
+  () => syncLoginPolling()
+);
 
 function onIntegrationsKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return;
@@ -312,22 +347,31 @@ watch(
 );
 
 onMounted(() => {
+  viewActive = true;
   window.addEventListener('keydown', onIntegrationsKeydown);
   document.addEventListener('visibilitychange', handleVisibilityReturn);
   void app.refreshIntegrations().catch(() => {});
   void app.refreshBitwardenStatus().catch(() => {});
   void app.refreshDefaultSecretVault().catch(() => {});
-  startPolling();
+  syncLoginPolling();
   applyIntegrationsRouteAction();
 });
 
+onActivated(() => {
+  viewActive = true;
+  syncLoginPolling();
+});
+
+onDeactivated(() => {
+  viewActive = false;
+  stopPolling();
+});
+
 onUnmounted(() => {
+  viewActive = false;
   window.removeEventListener('keydown', onIntegrationsKeydown);
   document.removeEventListener('visibilitychange', handleVisibilityReturn);
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
+  stopPolling();
 });
 
 function defaultLoginModeFor(p: AiProviderKind): string {
@@ -830,8 +874,34 @@ async function openActiveLoginBrowser() {
 }
 
 function isAccountExpired(acc: ProviderIntegration): boolean {
-  return acc.status === 'expired' || acc.metadata?.auth_expired === 'true';
+  if (acc.status === 'expired' || acc.metadata?.auth_expired === 'true') {
+    return true;
+  }
+  // Cross-check live subscription quota probe for OAuth AI accounts: if the server ran an
+  // authoritative quota check and returned zero windows (re-auth state), surface it here too.
+  if (acc.status === 'connected' && acc.auth_method === 'cli_oauth') {
+    const prov = formatKind(acc.provider);
+    if (prov === 'anthropic' || prov === 'gemini') {
+      const sub = app.usageSummary?.subscriptions?.find((s) => s.integration_id === acc.id);
+      if (sub) {
+        const hasAnyWindow =
+          (sub.windows && sub.windows.length > 0) ||
+          Boolean(sub.session_window) ||
+          Boolean(sub.weekly_window);
+        if (!hasAnyWindow) return true;
+      }
+    }
+  }
+  return false;
 }
+
+function expiredCount(group: IntegrationGroup): number {
+  return group.accounts.filter((a) => isAccountExpired(a)).length;
+}
+
+const expiredAccounts = computed(() =>
+  app.integrations.filter((i) => isAccountExpired(i))
+);
 
 function brandAccentVars(providerKey: string, title = ''): Record<string, string> {
   const hay = `${providerKey} ${title}`.toLowerCase();
@@ -906,7 +976,7 @@ function brandAccentVars(providerKey: string, title = ''): Record<string, string
 }
 
 function connectedCount(group: IntegrationGroup): number {
-  return group.accounts.filter((a) => a.status === 'connected').length;
+  return group.accounts.filter((a) => a.status === 'connected' && !isAccountExpired(a)).length;
 }
 
 // --------------------------------------------------------------------------
@@ -1269,6 +1339,18 @@ async function runBitwardenRefTest() {
       </button>
     </header>
 
+    <div v-if="expiredAccounts.length > 0" class="ae-card expired-banner">
+      <div class="expired-banner__copy">
+        <strong>
+          {{ expiredAccounts.length }}
+          {{ expiredAccounts.length === 1 ? 'account login expired' : 'account logins expired' }}
+        </strong>
+        <span class="muted">
+          {{ expiredAccounts.map((a) => accountDisplay(a)).join(', ') }} — sign in again to restore sessions and live usage.
+        </span>
+      </div>
+    </div>
+
     <div class="integrations-usage-desktop">
       <AeUsageLimitsPanel :show-empty-cta="false" />
     </div>
@@ -1344,7 +1426,12 @@ async function runBitwardenRefTest() {
           tag="div"
           class="account-list"
         >
-          <div v-for="acc in group.accounts" :key="acc.id" class="account-row">
+          <div
+            v-for="acc in group.accounts"
+            :key="acc.id"
+            class="account-row"
+            :class="{ 'account-row--expired': isAccountExpired(acc) }"
+          >
             <div class="account-row__left">
               <span
                 class="ae-beacon"
@@ -1352,8 +1439,9 @@ async function runBitwardenRefTest() {
                   'ae-beacon--live': acc.status === 'logging_in',
                 }"
                 :style="{
-                  background:
-                    acc.status === 'connected'
+                  background: isAccountExpired(acc)
+                    ? 'var(--ae-amber-fg)'
+                    : acc.status === 'connected'
                       ? 'var(--ae-emerald-fg)'
                       : acc.status === 'logging_in'
                         ? 'var(--ae-accent-primary)'
@@ -1378,7 +1466,7 @@ async function runBitwardenRefTest() {
                 Vault · Zero-disk
               </span>
               <span v-if="isAccountExpired(acc)" class="ae-pill ae-pill--amber">
-                Session Expired
+                Login Expired
               </span>
               <span v-if="acc.status === 'logging_in'" class="muted" style="font-size: 11.5px">
                 Signing in…
@@ -1471,8 +1559,12 @@ async function runBitwardenRefTest() {
                 <span>
                   {{
                     connectedCount(group) > 0
-                      ? `${connectedCount(group)} account${connectedCount(group) > 1 ? 's' : ''} connected`
-                      : 'Not connected'
+                      ? expiredCount(group) > 0
+                        ? `${connectedCount(group)} connected · ${expiredCount(group)} login expired`
+                        : `${connectedCount(group)} account${connectedCount(group) > 1 ? 's' : ''} connected`
+                      : expiredCount(group) > 0
+                        ? `${expiredCount(group)} login expired · Sign in again`
+                        : 'Not connected'
                   }}
                 </span>
               </div>
@@ -1505,7 +1597,12 @@ async function runBitwardenRefTest() {
           tag="div"
           class="account-list"
         >
-          <div v-for="acc in group.accounts" :key="acc.id" class="account-row">
+          <div
+            v-for="acc in group.accounts"
+            :key="acc.id"
+            class="account-row"
+            :class="{ 'account-row--expired': isAccountExpired(acc) }"
+          >
             <div class="account-row__left">
               <span
                 class="ae-beacon"
@@ -1513,8 +1610,9 @@ async function runBitwardenRefTest() {
                   'ae-beacon--live': acc.status === 'logging_in',
                 }"
                 :style="{
-                  background:
-                    acc.status === 'connected'
+                  background: isAccountExpired(acc)
+                    ? 'var(--ae-amber-fg)'
+                    : acc.status === 'connected'
                       ? 'var(--ae-emerald-fg)'
                       : acc.status === 'logging_in'
                         ? 'var(--ae-accent-primary)'
@@ -1533,7 +1631,7 @@ async function runBitwardenRefTest() {
                 Vault · Zero-disk
               </span>
               <span v-if="isAccountExpired(acc)" class="ae-pill ae-pill--amber">
-                Session Expired
+                Login Expired
               </span>
               <span v-if="acc.status === 'logging_in'" class="muted" style="font-size: 11.5px">
                 Signing in…
@@ -3056,6 +3154,22 @@ async function runBitwardenRefTest() {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.expired-banner {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  padding: 12px 16px;
+}
+
+.expired-banner__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
 }
 
 .section-label {
@@ -3180,6 +3294,10 @@ async function runBitwardenRefTest() {
 
 .account-row:hover {
   background: var(--ae-bg-hover);
+}
+
+.account-row--expired {
+  background: var(--ae-amber-bg);
 }
 
 .account-row:last-child {
