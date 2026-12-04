@@ -5,13 +5,83 @@ import { syncAndroidStatusBar } from '@/services/androidBridge';
 
 export type ThemeMode = 'dark' | 'light';
 export type ThemePreference = 'system' | 'dark' | 'light';
+export type ThemePresetId =
+  | 'oled-ink'
+  | 'obsidian-glass'
+  | 'metro-signal'
+  | 'warm-carbon'
+  | 'nordic-slate'
+  | 'tactical-phosphor';
 export type VoiceHotkeyMode = 'hold' | 'toggle';
+
+export interface ThemePresetMeta {
+  id: ThemePresetId;
+  name: string;
+  tagline: string;
+  darkBg: string;
+  lightBg: string;
+  swatches: [string, string, string];
+}
+
+export const THEME_PRESET_OPTIONS: ThemePresetMeta[] = [
+  {
+    id: 'oled-ink',
+    name: 'OLED Ink',
+    tagline: 'Readable near-black ink & soft stone daylight',
+    darkBg: '#060608',
+    lightBg: '#F4F4F7',
+    swatches: ['#060608', '#171820', '#8B7DFF'],
+  },
+  {
+    id: 'obsidian-glass',
+    name: 'Obsidian Glass',
+    tagline: 'Deep navy-charcoal with electric blue',
+    darkBg: '#090B10',
+    lightBg: '#F5F6F9',
+    swatches: ['#090B10', '#171C28', '#2E8BFF'],
+  },
+  {
+    id: 'metro-signal',
+    name: 'Metro Signal',
+    tagline: 'Matte transit graphite with signal orange',
+    darkBg: '#0A0B0D',
+    lightBg: '#ECECE8',
+    swatches: ['#0A0B0D', '#1B1E24', '#FF6B2B'],
+  },
+  {
+    id: 'warm-carbon',
+    name: 'Warm Carbon',
+    tagline: 'Warm editorial charcoal & archival paper',
+    darkBg: '#131210',
+    lightBg: '#F7F4EE',
+    swatches: ['#131210', '#25221E', '#DF7B4B'],
+  },
+  {
+    id: 'nordic-slate',
+    name: 'Nordic Slate',
+    tagline: 'Calm steel-slate with precision teal',
+    darkBg: '#0D1217',
+    lightBg: '#F3F7FA',
+    swatches: ['#0D1217', '#1C2632', '#14B8A6'],
+  },
+  {
+    id: 'tactical-phosphor',
+    name: 'Tactical Phosphor',
+    tagline: 'Sharp terminal frames with phosphor emerald',
+    darkBg: '#070A09',
+    lightBg: '#F2F6F4',
+    swatches: ['#070A09', '#15201C', '#22E58A'],
+  },
+];
+
+const VALID_PRESETS = new Set<ThemePresetId>(THEME_PRESET_OPTIONS.map((p) => p.id));
 
 interface PersistedSettings {
   serverUrl: string;
   authToken: string;
   theme: ThemeMode;
   themePreference?: ThemePreference;
+  themePreset?: ThemePresetId;
   setupComplete: boolean;
   simulatedOffline: boolean;
   clientId: string;
@@ -44,6 +114,7 @@ function loadInitialSettings(): PersistedSettings {
     authToken: '',
     theme: detectDefaultTheme(),
     themePreference: 'system',
+    themePreset: 'oled-ink',
     setupComplete: false,
     simulatedOffline: false,
     clientId: defaultClient,
@@ -71,6 +142,10 @@ function loadInitialSettings(): PersistedSettings {
         : 'system';
     const resolvedTheme: ThemeMode =
       pref === 'system' ? detectDefaultTheme() : pref;
+    const preset: ThemePresetId =
+      parsed.themePreset && VALID_PRESETS.has(parsed.themePreset)
+        ? parsed.themePreset
+        : 'oled-ink';
     return {
       ...defaults,
       ...parsed,
@@ -78,6 +153,7 @@ function loadInitialSettings(): PersistedSettings {
       clientId: parsed.clientId?.trim() || defaults.clientId,
       theme: resolvedTheme,
       themePreference: pref,
+      themePreset: preset,
       pinnedProjectTabs:
         parsed.pinnedProjectTabs === undefined ? true : Boolean(parsed.pinnedProjectTabs),
       projectTabOrder: Array.isArray(parsed.projectTabOrder)
@@ -103,6 +179,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const authToken = ref<string>(initial.authToken);
   const themePreference = ref<ThemePreference>(initial.themePreference ?? 'system');
   const theme = ref<ThemeMode>(initial.theme);
+  const themePreset = ref<ThemePresetId>(initial.themePreset ?? 'oled-ink');
   const setupComplete = ref<boolean>(initial.setupComplete);
   const simulatedOffline = ref<boolean>(false);
   const clientId = ref<string>(initial.clientId);
@@ -118,12 +195,15 @@ export const useSettingsStore = defineStore('settings', () => {
   const voiceMode = ref<VoiceHotkeyMode>(initial.voiceMode);
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
 
-  function applyTheme(mode: ThemeMode) {
+  function applyTheme(mode: ThemeMode, preset: ThemePresetId = themePreset.value) {
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', mode);
+      document.documentElement.setAttribute('data-theme-preset', preset);
+      const presetMeta =
+        THEME_PRESET_OPTIONS.find((p) => p.id === preset) ?? THEME_PRESET_OPTIONS[0];
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) {
-        meta.setAttribute('content', mode === 'dark' ? '#090B10' : '#F5F6F9');
+        meta.setAttribute('content', mode === 'dark' ? presetMeta.darkBg : presetMeta.lightBg);
       }
     }
     syncAndroidStatusBar(mode);
@@ -136,6 +216,7 @@ export const useSettingsStore = defineStore('settings', () => {
         authToken: authToken.value,
         theme: theme.value,
         themePreference: themePreference.value,
+        themePreset: themePreset.value,
         setupComplete: setupComplete.value,
         simulatedOffline: simulatedOffline.value,
         clientId: clientId.value,
@@ -157,7 +238,7 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  applyTheme(theme.value);
+  applyTheme(theme.value, themePreset.value);
 
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     const mq = window.matchMedia('(prefers-color-scheme: light)');
@@ -171,8 +252,8 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  watch(theme, (t) => {
-    applyTheme(t);
+  watch([theme, themePreset], ([t, p]) => {
+    applyTheme(t, p);
   });
 
   watch(
@@ -181,6 +262,7 @@ export const useSettingsStore = defineStore('settings', () => {
       authToken,
       theme,
       themePreference,
+      themePreset,
       setupComplete,
       simulatedOffline,
       clientId,
@@ -205,6 +287,11 @@ export const useSettingsStore = defineStore('settings', () => {
   function setThemePreference(pref: ThemePreference) {
     themePreference.value = pref;
     theme.value = pref === 'system' ? detectDefaultTheme() : pref;
+  }
+
+  function setThemePreset(preset: ThemePresetId) {
+    if (!VALID_PRESETS.has(preset)) return;
+    themePreset.value = preset;
   }
 
   function toggleTheme() {
@@ -282,7 +369,9 @@ export const useSettingsStore = defineStore('settings', () => {
     authToken,
     theme,
     themePreference,
+    themePreset,
     setThemePreference,
+    setThemePreset,
     setupComplete,
     simulatedOffline,
     clientId,

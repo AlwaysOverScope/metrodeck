@@ -2,8 +2,9 @@
 import { computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { useSettingsStore, type ThemePreference } from '@/stores/settings';
+import { useSettingsStore } from '@/stores/settings';
 import { triggerHaptic } from '@/services/androidBridge';
+import AeThemePicker from '@/components/AeThemePicker.vue';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -15,12 +16,6 @@ const expiredIntegrationsCount = computed(
       (i) => i.status === 'expired' || i.metadata?.auth_expired === 'true'
     ).length
 );
-
-const themeOptions: Array<{ id: ThemePreference; label: string }> = [
-  { id: 'system', label: 'System' },
-  { id: 'dark', label: 'Dark' },
-  { id: 'light', label: 'Light' },
-];
 
 const configItems = computed(() => [
   {
@@ -75,11 +70,6 @@ const lastSyncedLabel = computed(() => {
   }
 });
 
-function pickTheme(pref: ThemePreference) {
-  triggerHaptic('tick');
-  settings.setThemePreference(pref);
-}
-
 function go(path: string) {
   triggerHaptic('tick');
   void router.push(path);
@@ -110,24 +100,8 @@ function handleSignOut() {
     <!-- Appearance -->
     <section class="settings-group">
       <h2 class="group-header">Appearance</h2>
-      <div class="group-list">
-        <div class="settings-row settings-row--static">
-          <div class="row-body">
-            <span class="row-label">Theme</span>
-          </div>
-          <div class="theme-pills" role="radiogroup" aria-label="Theme">
-            <button
-              v-for="opt in themeOptions"
-              :key="opt.id"
-              type="button"
-              class="theme-pill"
-              :class="{ 'theme-pill--active': settings.themePreference === opt.id }"
-              @click="pickTheme(opt.id)"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-        </div>
+      <div class="group-list appearance-card">
+        <AeThemePicker />
       </div>
     </section>
 
@@ -247,6 +221,10 @@ function handleSignOut() {
   background: var(--ae-bg-surface);
   border-radius: var(--ae-radius-md);
   overflow: hidden;
+}
+
+.appearance-card {
+  padding: 12px 14px;
 }
 
 .settings-row {

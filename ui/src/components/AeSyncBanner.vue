@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import AeThemePicker from '@/components/AeThemePicker.vue';
 
 defineProps<{
   compact?: boolean;
@@ -9,6 +10,32 @@ defineProps<{
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const themePopoverOpen = ref(false);
+const themeTriggerWrap = ref<HTMLElement | null>(null);
+
+function handleDocClick(e: MouseEvent) {
+  if (!themePopoverOpen.value) return;
+  const target = e.target as Node | null;
+  if (themeTriggerWrap.value && target && !themeTriggerWrap.value.contains(target)) {
+    themePopoverOpen.value = false;
+  }
+}
+
+function handleDocKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && themePopoverOpen.value) {
+    themePopoverOpen.value = false;
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', handleDocClick);
+  document.addEventListener('keydown', handleDocKeydown);
+});
+
+onUnmounted(() => {
+  document.removeEventListener('mousedown', handleDocClick);
+  document.removeEventListener('keydown', handleDocKeydown);
+});
 
 const stateMeta = computed(() => {
   switch (app.syncState) {
@@ -72,31 +99,39 @@ const outboxTotal = computed(() => app.outbox.length);
       <span v-if="outboxTotal > 0" class="outbox-badge mono">{{ outboxTotal }}</span>
     </button>
 
-    <button
-      type="button"
-      class="ae-icon-btn"
-      :title="settings.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'"
-      aria-label="Toggle theme"
-      @click="settings.toggleTheme()"
-    >
-      <svg v-if="settings.theme === 'dark'" viewBox="0 0 16 16" width="14" height="14" fill="none">
-        <circle cx="8" cy="8" r="2.9" stroke="currentColor" stroke-width="1.4" />
-        <path
-          d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"
-          stroke="currentColor"
-          stroke-width="1.3"
-          stroke-linecap="round"
-        />
-      </svg>
-      <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
-        <path
-          d="M13 9.7A5.3 5.3 0 0 1 6.3 3a5.5 5.5 0 1 0 6.7 6.7Z"
-          stroke="currentColor"
-          stroke-width="1.4"
-          stroke-linejoin="round"
-        />
-      </svg>
-    </button>
+    <div ref="themeTriggerWrap" class="theme-popover-anchor">
+      <button
+        type="button"
+        class="ae-icon-btn"
+        :class="{ 'theme-btn--open': themePopoverOpen }"
+        title="Appearance & Theme"
+        aria-label="Appearance and theme selector"
+        :aria-expanded="themePopoverOpen"
+        @click="themePopoverOpen = !themePopoverOpen"
+      >
+        <svg v-if="settings.theme === 'dark'" viewBox="0 0 16 16" width="14" height="14" fill="none">
+          <circle cx="8" cy="8" r="2.9" stroke="currentColor" stroke-width="1.4" />
+          <path
+            d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"
+            stroke="currentColor"
+            stroke-width="1.3"
+            stroke-linecap="round"
+          />
+        </svg>
+        <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+          <path
+            d="M13 9.7A5.3 5.3 0 0 1 6.3 3a5.5 5.5 0 1 0 6.7 6.7Z"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
+
+      <div v-if="themePopoverOpen" class="theme-popover" role="dialog" aria-label="Appearance">
+        <AeThemePicker compact />
+      </div>
+    </div>
   </div>
 </template>
 
@@ -157,5 +192,29 @@ const outboxTotal = computed(() => app.outbox.length);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+.theme-popover-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.theme-btn--open {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.theme-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 268px;
+  padding: 12px;
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+  z-index: 420;
 }
 </style>
