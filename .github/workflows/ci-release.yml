@@ -407,8 +407,10 @@ jobs:
         run: |
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             npm run tauri:build -- --bundles deb,appimage
+          elif [[ "${RUNNER_OS}" == "Windows" ]]; then
+            npm run tauri:build -- --bundles nsis
           else
-            npm run tauri:build
+            npm run tauri:build -- --bundles dmg
           fi
         shell: bash
 
@@ -422,7 +424,6 @@ jobs:
             ui/src-tauri/target/release/bundle/deb/*.deb \
             ui/src-tauri/target/release/bundle/appimage/*.AppImage \
             ui/src-tauri/target/release/bundle/dmg/*.dmg \
-            ui/src-tauri/target/release/bundle/msi/*.msi \
             ui/src-tauri/target/release/bundle/nsis/*.exe; do
             BASE="$(basename "$f" | tr ' ' '-')"
             cp "$f" "dist-ui-desktop/${BASE}"
@@ -664,9 +665,7 @@ jobs:
               for fname in a_files:
                   low = fname.lower()
                   if low.endswith("-setup.exe"):
-                      plat = "Windows (x64 — NSIS Installer)"
-                  elif low.endswith(".msi"):
-                      plat = "Windows (x64 — MSI Installer)"
+                      plat = "Windows (x64 Installer)"
                   elif low.endswith(".dmg"):
                       plat = "macOS (Apple Silicon — DMG)"
                   elif low.endswith(".deb"):
@@ -809,6 +808,14 @@ jobs:
           CORE_LATEST="true"
           [[ "${TAG}" == *-* ]] && CORE_LATEST="false"
           publish_group "${TAG}"       "MetroDeck Core Server & CLI ${TAG}"  "out/core"  "${CORE_LATEST}"
+
+          # Clean up any legacy .msi from App release tag (Windows uses NSIS .exe only)
+          STALE_APP="$(gh release view "app-${TAG}" --json assets --jq '.assets[].name | select(endswith(".msi"))' || true)"
+          if [ -n "${STALE_APP}" ]; then
+            while IFS= read -r asset; do
+              [ -n "${asset}" ] && gh release delete-asset "app-${TAG}" "${asset}" --yes || true
+            done <<< "${STALE_APP}"
+          fi
 
           # Clean up any legacy individual .sha256 or non-core assets on Core release tag
           STALE_CORE="$(gh release view "${TAG}" --json assets --jq '.assets[].name | select(endswith(".sha256") or startswith("mdt-") or startswith("MetroDeck_") or startswith("metrodeck-ui-") or startswith("metrodeck-site") or startswith("metrodeck-tools-"))' || true)"
