@@ -90,6 +90,8 @@ import type {
   CreateProjectSecretRequest,
   ExternalSecretClis,
   ProjectSecretSpec,
+  SetupNetbirdRequest,
+  SetupNetbirdResponse,
   SetupSyncBundle,
   SetupTailscaleRequest,
   SetupTailscaleResponse,
@@ -2560,6 +2562,42 @@ export const useAppStore = defineStore('app', () => {
     return res;
   }
 
+  async function setupLocalNetbird(
+    req: SetupNetbirdRequest = {}
+  ): Promise<SetupNetbirdResponse> {
+    const res = await api.setupLocalNetbird(req);
+    if (res.active) {
+      addToast('success', 'NetBird active on this PC', res.fqdn ?? res.ip ?? undefined);
+    } else if (res.auth_url) {
+      addToast('info', 'NetBird installed — authorize in browser', res.auth_url);
+    } else if (res.needs_sudo_password) {
+      addToast('warning', 'Sudo password required', 'Enter your host sudo password to install NetBird.');
+    }
+    await refreshLocalInfra();
+    await refreshAll(true);
+    return res;
+  }
+
+  async function setupInfraNetbird(
+    id: string,
+    req: SetupNetbirdRequest = {}
+  ): Promise<SetupNetbirdResponse> {
+    const res = await api.setupInfraNetbird(id, req);
+    if (res.active) {
+      addToast(
+        'success',
+        'NetBird active on Station',
+        res.fqdn ?? res.ip ?? 'Endpoints updated'
+      );
+    } else if (res.auth_url) {
+      addToast('info', 'NetBird installed — authorize link ready', res.auth_url);
+    } else if (res.needs_sudo_password) {
+      addToast('warning', 'Sudo password required on remote host', 'Enter sudo password to continue.');
+    }
+    await refreshAll(true);
+    return res;
+  }
+
   async function connectInfra(req: ConnectInfraRequest) {
     const res = await api.connectInfra(req);
     addToast('success', `Connected Infra "${res.infra.name}"`, res.infra.endpoint);
@@ -4027,6 +4065,8 @@ export const useAppStore = defineStore('app', () => {
     updateLocalInfra,
     setupLocalTailscale,
     setupInfraTailscale,
+    setupLocalNetbird,
+    setupInfraNetbird,
     connectInfra,
     installInfraSsh,
     installInfraProvider,

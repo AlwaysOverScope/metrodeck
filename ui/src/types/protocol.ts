@@ -1315,9 +1315,9 @@ export type InfraAuthMode = 'disabled' | 'pairing_token' | 'oidc';
 
 export type SessionAllocationMode = 'shared_host' | 'vm_per_tenant' | 'vm_per_session';
 
-export type InfraEndpointKind = 'localhost' | 'lan' | 'tailscale' | 'public';
+export type InfraEndpointKind = 'localhost' | 'lan' | 'tailscale' | 'netbird' | 'public';
 
-export type InfraConnectivityMode = 'lan_only' | 'tailscale' | 'public_port';
+export type InfraConnectivityMode = 'lan_only' | 'tailscale' | 'netbird' | 'public_port';
 
 export interface InfraEndpointCandidate {
   kind: InfraEndpointKind;
@@ -1330,6 +1330,14 @@ export interface TailscaleSummary {
   active: boolean;
   dns_name?: string | null;
   ip?: string | null;
+}
+
+export interface NetbirdSummary {
+  installed: boolean;
+  active: boolean;
+  fqdn?: string | null;
+  ip?: string | null;
+  management_url?: string | null;
 }
 
 export interface FirewallPortHelp {
@@ -1407,6 +1415,7 @@ export interface LocalInfraStatusResponse {
   detected_urls: string[];
   endpoints?: InfraEndpointCandidate[];
   tailscale?: TailscaleSummary;
+  netbird?: NetbirdSummary;
   firewall_help?: FirewallPortHelp;
   account_oidc_available?: boolean;
   pairing_url?: string | null;
@@ -1494,14 +1503,19 @@ export interface InstallInfraSshRequest {
   oidc?: InfraOidcSettings | null;
   infra_port?: number;
   connectivity?: InfraConnectivityMode;
-  connectivity_methods?: Array<'tailscale' | 'lan' | 'public_port'>;
-  preferred_connectivity?: 'tailscale' | 'lan' | 'public_port' | null;
+  connectivity_methods?: Array<'tailscale' | 'netbird' | 'lan' | 'public_port'>;
+  preferred_connectivity?: 'tailscale' | 'netbird' | 'lan' | 'public_port' | null;
   tailscale_endpoint?: string | null;
+  netbird_endpoint?: string | null;
   lan_endpoint?: string | null;
   enable_tailscale?: boolean;
   tailscale_auto_install?: boolean;
   tailscale_advertise_subnet?: boolean;
   tailscale_auth_key?: string | null;
+  enable_netbird?: boolean;
+  netbird_auto_install?: boolean;
+  netbird_setup_key?: string | null;
+  netbird_management_url?: string | null;
   sudo_password?: string | null;
   open_firewall_port?: boolean;
   public_url?: string | null;
@@ -1522,6 +1536,9 @@ export interface InstallInfraProviderRequest {
   tailscale_auto_install?: boolean;
   tailscale_advertise_subnet?: boolean;
   tailscale_auth_key?: string | null;
+  enable_netbird?: boolean;
+  netbird_setup_key?: string | null;
+  netbird_management_url?: string | null;
   sudo_password?: string | null;
   open_firewall_port?: boolean;
   public_url?: string | null;
@@ -1570,6 +1587,28 @@ export interface SetupTailscaleResponse {
   dns_name?: string | null;
   auth_url?: string | null;
   advertised_subnet?: string | null;
+  needs_sudo_password: boolean;
+  admin_console_url: string;
+  output: string;
+  infra?: ManagedInfraSpec | null;
+}
+
+export interface SetupNetbirdRequest {
+  setup_key?: string | null;
+  management_url?: string | null;
+  sudo_password?: string | null;
+  ssh_password?: string | null;
+  install_windows_client?: boolean;
+}
+
+export interface SetupNetbirdResponse {
+  ok: boolean;
+  installed: boolean;
+  active: boolean;
+  ip?: string | null;
+  fqdn?: string | null;
+  management_url?: string | null;
+  auth_url?: string | null;
   needs_sudo_password: boolean;
   admin_console_url: string;
   output: string;

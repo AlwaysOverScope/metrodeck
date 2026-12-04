@@ -5,6 +5,7 @@ import { useAppStore } from '@/stores/app';
 import { isTauriRuntime } from '@/services/tauriBridge';
 import AeSyncBanner from './AeSyncBanner.vue';
 import AeAccountPopover from './AeAccountPopover.vue';
+import AeBrandLogo from './AeBrandLogo.vue';
 
 const router = useRouter();
 const app = useAppStore();
@@ -139,22 +140,7 @@ async function handleDragMouseDown(e: MouseEvent) {
         @click="emit('toggle-brand-mode')"
       >
         <span class="unifi-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none">
-            <circle cx="12" cy="12" r="9.25" stroke="currentColor" stroke-width="1.75" opacity="0.35" />
-            <path
-              d="M7.5 12a4.5 4.5 0 0 1 9 0"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-            />
-            <circle cx="12" cy="12" r="2.2" fill="currentColor" />
-            <path
-              d="M12 14.2v4.3"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-            />
-          </svg>
+          <AeBrandLogo :size="18" />
         </span>
         <span class="titlebar-brand">METRODECK</span>
         <span class="brand-mode-sep" aria-hidden="true">/</span>

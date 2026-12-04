@@ -40,13 +40,14 @@ impl Default for InfraAuthMode {
     }
 }
 
-/// Network transport kind for an Infra endpoint candidate (used for automatic LAN -> Tailscale -> Public racing).
+/// Network transport kind for an Infra endpoint candidate (used for automatic LAN -> Tailscale/NetBird -> Public racing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InfraEndpointKind {
     Localhost,
     Lan,
     Tailscale,
+    Netbird,
     Public,
 }
 
@@ -68,10 +69,12 @@ fn default_endpoint_priority() -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InfraConnectivityMode {
-    /// Local Wi-Fi / LAN only (no Tailscale or public port opening).
+    /// Local Wi-Fi / LAN only (no Tailscale, NetBird, or public port opening).
     LanOnly,
     /// Private Tailscale mesh (recommended — zero open firewall/router ports).
     Tailscale,
+    /// Private NetBird WireGuard mesh (cloud or self-hosted management server — zero open ports).
+    Netbird,
     /// Public IP / domain / reverse proxy (requires opening TCP port in firewall/router).
     PublicPort,
 }
@@ -471,6 +474,21 @@ pub struct InstallInfraSshRequest {
     /// Optional transient Tailscale auth key (`tskey-auth-...`) for unattended join (never persisted or logged).
     #[serde(default)]
     pub tailscale_auth_key: Option<String>,
+    /// Optional explicit NetBird endpoint URL (e.g. `http://100.x.y.z:8430` or `http://node.netbird.cloud:8430`).
+    #[serde(default)]
+    pub netbird_endpoint: Option<String>,
+    /// Configure NetBird WireGuard mesh access on the host (zero open firewall ports).
+    #[serde(default)]
+    pub enable_netbird: bool,
+    /// Automatically install NetBird and join peer network over SSH during 1-click install.
+    #[serde(default)]
+    pub netbird_auto_install: bool,
+    /// Optional transient NetBird setup key for unattended join (never persisted or logged).
+    #[serde(default)]
+    pub netbird_setup_key: Option<String>,
+    /// Optional self-hosted NetBird management URL (e.g. `https://netbird.example.com:443`).
+    #[serde(default)]
+    pub netbird_management_url: Option<String>,
     /// Optional transient sudo password for root steps like installing Tailscale (piped strictly via stdin, never stored).
     #[serde(default)]
     pub sudo_password: Option<String>,
@@ -514,6 +532,12 @@ pub struct InstallInfraProviderRequest {
     pub connectivity: InfraConnectivityMode,
     #[serde(default)]
     pub enable_tailscale: bool,
+    #[serde(default)]
+    pub enable_netbird: bool,
+    #[serde(default)]
+    pub netbird_setup_key: Option<String>,
+    #[serde(default)]
+    pub netbird_management_url: Option<String>,
     #[serde(default)]
     pub open_firewall_port: bool,
     #[serde(default)]
@@ -576,11 +600,11 @@ pub struct MigrateStorageRequest {
 /// (used for both the local host PC and SSH-managed remote Infras).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SetupTailscaleRequest {
-    /// Advertise the host's primary LAN CIDR (e.g. `192.0.2.0/24`) as a Tailscale subnet router
+    /// Advertise the host's primary LAN CIDR (e.g. `192.168.1.0/24`) as a Tailscale subnet router
     /// and persist IPv4/IPv6 forwarding + UDP GRO tuning.
     #[serde(default = "default_true_flag")]
     pub advertise_lan_subnet: bool,
-    /// Optional explicit comma-separated subnet routes override (e.g. `192.0.2.0/24`).
+    /// Optional explicit comma-separated subnet routes override (e.g. `192.168.1.0/24`).
     #[serde(default)]
     pub custom_routes: Option<String>,
     /// Optional transient Tailscale auth key (`tskey-auth-...`) for unattended login (never persisted).
@@ -613,10 +637,54 @@ pub struct SetupTailscaleResponse {
     /// Interactive browser login URL (`https://login.tailscale.com/a/...`) when no auth key was provided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_url: Option<String>,
-    /// LAN subnet CIDR advertised by the host (e.g. `192.0.2.0/24`).
+    /// LAN subnet CIDR advertised by the host (e.g. `192.168.1.0/24`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertised_subnet: Option<String>,
     /// True when the remote/local host requires a `sudo` password to complete installation.
+    #[serde(default)]
+    pub needs_sudo_password: bool,
+    pub admin_console_url: String,
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra: Option<ManagedInfraSpec>,
+}
+
+/// Request for 1-click NetBird installation and mesh join (local host PC or SSH-managed remote Station).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetupNetbirdRequest {
+    /// Optional transient NetBird setup key for unattended login (never persisted or logged).
+    #[serde(default)]
+    pub setup_key: Option<String>,
+    /// Optional self-hosted NetBird management server URL (defaults to NetBird Cloud when omitted).
+    #[serde(default)]
+    pub management_url: Option<String>,
+    /// Optional transient `sudo` password (piped strictly via stdin to `sudo -S`, never stored/logged).
+    #[serde(default)]
+    pub sudo_password: Option<String>,
+    /// Optional SSH login override when setting up a remote Station whose SSH key isn't linked yet.
+    #[serde(default)]
+    pub ssh_password: Option<String>,
+    /// On WSL2 hosts, install the Windows NetBird desktop client via `winget.exe` instead of Linux netbird.
+    #[serde(default)]
+    pub install_windows_client: bool,
+}
+
+/// Result of a 1-click NetBird setup attempt (local or remote Station).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupNetbirdResponse {
+    pub ok: bool,
+    pub installed: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fqdn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_url: Option<String>,
+    /// Interactive browser SSO login URL when no setup key was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    /// True when the host requires a `sudo` password to complete installation.
     #[serde(default)]
     pub needs_sudo_password: bool,
     pub admin_console_url: String,

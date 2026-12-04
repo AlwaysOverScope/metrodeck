@@ -66,6 +66,8 @@ import type {
   RecordUsageRequest,
   SessionAllocationMode,
   SetProviderCredentialsRequest,
+  SetupNetbirdRequest,
+  SetupNetbirdResponse,
   SetupSyncBundle,
   SetupSyncProfile,
   SetupTailscaleRequest,
@@ -1248,6 +1250,26 @@ export class AeApiClient {
     );
   }
 
+  async setupLocalNetbird(req: SetupNetbirdRequest = {}): Promise<SetupNetbirdResponse> {
+    return this.request<SetupNetbirdResponse>('/api/v1/local-infra/netbird/setup', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async setupInfraNetbird(
+    id: string,
+    req: SetupNetbirdRequest = {}
+  ): Promise<SetupNetbirdResponse> {
+    return this.request<SetupNetbirdResponse>(
+      `/api/v1/infras/${encodeURIComponent(id)}/netbird/setup`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      }
+    );
+  }
+
   async listManagedInfras(): Promise<ManagedInfraSpec[]> {
     const data = await this.request<{ infras: ManagedInfraSpec[] }>('/api/v1/infras');
     return data.infras ?? [];
@@ -1271,6 +1293,8 @@ export class AeApiClient {
     tailscale_auth_url?: string | null;
     tailscale_advertised_subnet?: string | null;
     tailscale_needs_sudo_password?: boolean;
+    netbird_auth_url?: string | null;
+    netbird_needs_sudo_password?: boolean;
     probe?: Record<string, unknown>;
     seq: number;
   }> {

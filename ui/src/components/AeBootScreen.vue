@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
+import AeBrandLogo from './AeBrandLogo.vue';
 
 const props = defineProps<{
   status: string;
@@ -35,29 +36,7 @@ onBeforeUnmount(() => {
         <span class="ae-boot__ring ae-boot__ring--outer" />
         <span class="ae-boot__ring ae-boot__ring--spinner" />
         <div class="ae-boot__mark">
-          <svg viewBox="0 0 24 24" width="24" height="24" fill="none">
-            <circle
-              cx="12"
-              cy="12"
-              r="9.25"
-              stroke="currentColor"
-              stroke-width="1.65"
-              opacity="0.32"
-            />
-            <path
-              d="M7.5 12a4.5 4.5 0 0 1 9 0"
-              stroke="currentColor"
-              stroke-width="1.9"
-              stroke-linecap="round"
-            />
-            <circle cx="12" cy="12" r="2.2" fill="currentColor" />
-            <path
-              d="M12 14.2v4.3"
-              stroke="currentColor"
-              stroke-width="1.75"
-              stroke-linecap="round"
-            />
-          </svg>
+          <AeBrandLogo :size="32" />
         </div>
       </div>
 

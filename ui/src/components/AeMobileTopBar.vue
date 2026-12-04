@@ -4,6 +4,7 @@ import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { triggerHaptic } from '@/services/androidBridge';
 import type { ClawtreeStatus, Project } from '@/types/protocol';
+import AeBrandLogo from '@/components/AeBrandLogo.vue';
 import AeProjectGitFields, {
   buildProjectGitSetup,
   createDefaultGitFormState,
@@ -393,12 +394,7 @@ onBeforeUnmount(() => {
         @click="flipMode"
       >
         <span class="mobile-brand__icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
-            <circle cx="12" cy="12" r="9.25" stroke="currentColor" stroke-width="1.75" opacity="0.35" />
-            <path d="M7.5 12a4.5 4.5 0 0 1 9 0" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-            <circle cx="12" cy="12" r="2.2" fill="currentColor" />
-            <path d="M12 14.2v4.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
+          <AeBrandLogo :size="19" />
         </span>
         <span class="mobile-brand__text">
           <span class="mobile-brand__title">METRODECK</span>

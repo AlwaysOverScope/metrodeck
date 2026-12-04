@@ -6,6 +6,7 @@ import { useSettingsStore } from '@/stores/settings';
 import type { AiProviderKind, SecretSource, SyncIdentityProvider } from '@/types/protocol';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import AeBrandLogo from './AeBrandLogo.vue';
 
 const isAndroid = isAndroidNativeApp();
 
@@ -685,15 +686,7 @@ async function finishStartWorkingLocally() {
               />
               <circle cx="12" cy="12" r="2.6" fill="currentColor" />
             </svg>
-            <svg v-else viewBox="0 0 28 28" width="22" height="22" fill="none">
-              <path
-                d="M14 3.5L23.5 9v10L14 24.5 4.5 19V9L14 3.5Z"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linejoin="round"
-              />
-              <circle cx="14" cy="14" r="3.4" fill="currentColor" />
-            </svg>
+            <AeBrandLogo v-else :size="28" />
           </div>
 
           <h1 class="login-title">

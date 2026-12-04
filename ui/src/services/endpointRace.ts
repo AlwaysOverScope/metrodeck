@@ -173,14 +173,15 @@ export async function raceInfraEndpoints(
 
   const effectivePriority = (c: InfraEndpointCandidate): number => {
     const isDaemonTier = c.priority < 10;
+    const isMeshVpn = c.kind === 'tailscale' || c.kind === 'netbird';
     if (opts.preferTailscale) {
       if (isDaemonTier) {
-        if (c.kind === 'tailscale') return 1;
+        if (isMeshVpn) return 1;
         if (c.kind === 'public') return 3;
         if (c.kind === 'lan') return 5;
         return c.priority;
       }
-      if (c.kind === 'tailscale') return c.priority <= 20 ? 11 : 12;
+      if (isMeshVpn) return c.priority <= 20 ? 11 : 12;
       if (c.kind === 'public') return 15;
       if (c.kind === 'lan') return 25;
     }
@@ -316,10 +317,10 @@ export function resolveSshTargetForDevice(
   let chosenHost = hostFromUrl(winningEndpointUrl);
 
   if (!chosenHost && preferTailscale) {
-    const tsCand = collectInfraCandidates(infra)
-      .filter((c) => c.kind === 'tailscale')
+    const vpnCand = collectInfraCandidates(infra)
+      .filter((c) => c.kind === 'tailscale' || c.kind === 'netbird')
       .sort((a, b) => a.priority - b.priority)[0];
-    chosenHost = hostFromUrl(tsCand?.url);
+    chosenHost = hostFromUrl(vpnCand?.url);
   }
 
   if (!chosenHost) {
@@ -361,6 +362,13 @@ function classifyEndpointKind(url: string): InfraEndpointKind {
     const parsed = new URL(url.includes('://') ? url : `http://${url}`);
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (
+      host.endsWith('.netbird.cloud') ||
+      host.endsWith('.netbird.selfhosted') ||
+      host.includes('.netbird.')
+    ) {
+      return 'netbird';
+    }
+    if (
       host.endsWith('.ts.net') ||
       isTailscaleCgnatIp(host) ||
       host.startsWith('fd7a:115c:a1e0:')
@@ -370,6 +378,7 @@ function classifyEndpointKind(url: string): InfraEndpointKind {
     if (parsed.protocol === 'https:') return 'public';
     return 'lan';
   } catch {
+    if (url.includes('.netbird.')) return 'netbird';
     if (url.includes('.ts.net')) return 'tailscale';
     if (url.startsWith('https://')) return 'public';
     return 'lan';
@@ -398,7 +407,14 @@ export function collectDaemonCandidates(infra: ManagedInfraSpec): InfraEndpointC
     if (seen.has(u)) continue;
     seen.add(u);
     const kind = classifyEndpointKind(u);
-    const priority = kind === 'lan' ? 4 : kind === 'tailscale' ? 5 : kind === 'public' ? 7 : 9;
+    const priority =
+      kind === 'lan'
+        ? 4
+        : kind === 'tailscale' || kind === 'netbird'
+          ? 5
+          : kind === 'public'
+            ? 7
+            : 9;
     out.push({ kind, url: u, priority });
   }
   return out;
