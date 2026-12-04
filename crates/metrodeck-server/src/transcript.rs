@@ -59,6 +59,10 @@ pub struct TranscriptResponse {
     pub queued_prompts: Vec<crate::engine::QueuedPromptItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<metrodeck_protocol::EntityStatus>,
+    /// Live interactive permission/choice dialog detected directly in the agent's tmux pane.
+    /// Explicitly serialized as `null` when absent so clients clear resolved prompts immediately.
+    #[serde(default)]
+    pub interactive_prompt: Option<metrodeck_protocol::InteractivePromptInfo>,
 }
 
 /// Discover or confirm the canonical `conversation_id` for `spec` inside its isolated profile
@@ -239,6 +243,39 @@ pub async fn api_agent_transcript(
         spec.status = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
     }
 
+    // Always inspect the live tmux pane for an active interactive approval/permission dialog
+    // (e.g., AGY `Allow calling this tool?`, Claude `Do you want to proceed?`, `[y/n]`) so Chat
+    // surfaces it immediately even after reloads, session switches, or mid-turn tool calls.
+    let live_sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    let interactive_prompt = crate::tmux::capture_pane_plain_for(
+        &live_sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    .ok()
+    .and_then(|pane| crate::tmux::detect_interactive_prompt_in_pane(&pane));
+
+    if interactive_prompt.is_some() && spec.status != metrodeck_protocol::EntityStatus::NeedsInput {
+        spec.status = metrodeck_protocol::EntityStatus::NeedsInput;
+        let mut updated = spec.clone();
+        updated.updated_at = chrono::Utc::now();
+        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_entity_status(&spec.entity_id, metrodeck_protocol::EntityStatus::NeedsInput);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "status": metrodeck_protocol::EntityStatus::NeedsInput,
+                "reconciled_from_tmux": true,
+            }),
+        );
+    }
+
     let resolved_env = state
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
@@ -331,6 +368,7 @@ pub async fn api_agent_transcript(
                         messages,
                         queued_prompts,
                         status: Some(spec.status),
+                        interactive_prompt,
                     }));
                 }
             } else if home_dir.is_some() {
@@ -343,6 +381,7 @@ pub async fn api_agent_transcript(
                     messages,
                     queued_prompts,
                     status: Some(spec.status),
+                    interactive_prompt,
                 }));
             }
         }
@@ -382,6 +421,7 @@ pub async fn api_agent_transcript(
                         messages,
                         queued_prompts,
                         status: Some(spec.status),
+                        interactive_prompt,
                     }));
                 }
             } else if spec.conversation_id.is_some() {
@@ -394,6 +434,7 @@ pub async fn api_agent_transcript(
                     messages,
                     queued_prompts,
                     status: Some(spec.status),
+                    interactive_prompt,
                 }));
             }
         }
@@ -442,6 +483,7 @@ pub async fn api_agent_transcript(
                             messages,
                             queued_prompts,
                             status: Some(spec.status),
+                            interactive_prompt,
                         }));
                     }
                 }
@@ -459,6 +501,7 @@ pub async fn api_agent_transcript(
         messages,
         queued_prompts,
         status: Some(spec.status),
+        interactive_prompt,
     }))
 }
 
