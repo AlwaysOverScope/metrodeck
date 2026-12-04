@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import {
@@ -27,6 +27,7 @@ import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const route = useRoute();
 const router = useRouter();
 const isAndroid = isAndroidNativeApp();
 
@@ -1419,7 +1420,7 @@ const providerInstallForm = reactive({
   allocation_mode: 'vm_per_session' as SessionAllocationMode,
   endpoint: 'https://proxmox.lan:8006/api2/json',
   region: 'nyc3',
-  template_or_image: 'ubuntu-24.04-ae-infra',
+  template_or_image: 'ubuntu-24.04-metrodeck-infra',
   api_token: '',
   oidc_issuer: '',
   oidc_client_id: '',
@@ -2195,9 +2196,50 @@ function handleInfraKeydown(ev: KeyboardEvent) {
   else if (inspectingNodeId.value) inspectingNodeId.value = null;
 }
 
+function applyInfraRouteAction() {
+  const action = typeof route.query.action === 'string' ? route.query.action : '';
+  const inspectId = typeof route.query.inspect === 'string' ? route.query.inspect : '';
+  const focus = typeof route.query.focus === 'string' ? route.query.focus : '';
+
+  if (action === 'add-machine') {
+    addInfraOutput.value = null;
+    openAddInfraWizard();
+    void router.replace({ path: route.path, query: {} });
+    return;
+  }
+  if (action === 'host-machine' && !isAndroid) {
+    showHostMachineModal.value = true;
+    void router.replace({ path: route.path, query: {} });
+    return;
+  }
+  if (inspectId) {
+    const target = app.managedInfras.find((i) => i.id === inspectId);
+    if (target) {
+      void openInfraInspector(target).then(() => {
+        if (focus === 'leases') {
+          void nextTick(() => {
+            document
+              .getElementById('ae-infra-leases-anchor')
+              ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        }
+      });
+      void router.replace({ path: route.path, query: {} });
+    }
+  }
+}
+
+watch(
+  () => [route.query.action, route.query.inspect, app.managedInfras.length],
+  () => {
+    applyInfraRouteAction();
+  }
+);
+
 onMounted(() => {
   window.addEventListener('keydown', handleInfraKeydown);
   void app.refreshHostEnvironments().catch(() => {});
+  applyInfraRouteAction();
 });
 
 onUnmounted(() => {
@@ -3539,10 +3581,12 @@ onUnmounted(() => {
             </div>
 
             <!-- Per-Infra Rotating Auth & Multi-Vault Secret Broker Leases -->
-            <AeInfraLeasesPanel
-              :infra-id="inspectingInfra.id"
-              :infra-name="inspectingInfra.name"
-            />
+            <div id="ae-infra-leases-anchor">
+              <AeInfraLeasesPanel
+                :infra-id="inspectingInfra.id"
+                :infra-name="inspectingInfra.name"
+              />
+            </div>
 
             <!-- Collapsible Station Audit Log -->
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
@@ -3645,7 +3689,7 @@ onUnmounted(() => {
               <div class="node-service-row">
                 <div class="node-service-head">
                   <div>
-                    <div class="node-service-title">Machine Agent <span class="mono muted">(ae-infra)</span></div>
+                    <div class="node-service-title">Machine Agent <span class="mono muted">(metrodeck-infra)</span></div>
                     <div class="muted" style="font-size: 11px">Host telemetry, VM/Docker provisioning &amp; Tailscale routing</div>
                   </div>
                   <AeStatusBadge :value="inspectingInfra.health" variant="health" />
@@ -3669,7 +3713,7 @@ onUnmounted(() => {
               <div v-if="getDaemonEndpoints(inspectingInfra).length > 0" class="node-service-row">
                 <div class="node-service-head">
                   <div>
-                    <div class="node-service-title">Core Daemon <span class="mono muted">(ae-daemon)</span></div>
+                    <div class="node-service-title">Core Daemon <span class="mono muted">(metrodeck-daemon)</span></div>
                     <div class="muted" style="font-size: 11px">Live agent sessions (Claude / AGY / Codex), transcripts &amp; tmux</div>
                   </div>
                   <span class="ae-pill ae-pill--emerald">
@@ -4097,7 +4141,7 @@ onUnmounted(() => {
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--sm"
                     :disabled="infraUpdateBusy"
-                    title="Push locally compiled ae-infra binary over SSH with automatic .bak rollback"
+                    title="Push locally compiled metrodeck-infra binary over SSH with automatic .bak rollback"
                     @click="runInfraUpdateNow(inspectingInfra.id, true)"
                   >
                     Push Local Build (SSH)

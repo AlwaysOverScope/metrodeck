@@ -19,6 +19,8 @@ import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const route = useRoute();
+const router = useRouter();
 
 const isAndroid = computed(() => isAndroidNativeApp());
 const isRemoteClient = computed(() => {

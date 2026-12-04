@@ -91,7 +91,7 @@ const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
       label: 'Daemon',
       value: daemonOnline ? 'Connected' : 'Offline',
       ready: daemonOnline,
-      route: '/setup',
+      route: '/setup?step=1',
     },
     {
       label: 'AI / Git Providers',
@@ -106,6 +106,8 @@ const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
 
   // 2. Machines — VMs & servers
   const hasHealthyMachine = externalHealthyMachines.value.length > 0;
+  const primaryExternalMachine =
+    externalHealthyMachines.value[0] ?? externalMachines.value[0] ?? null;
   const hasAnyMachineOrSsh = hasHealthyMachine || vaultSshKeyCount.value > 0;
   const machineChecks: TierCheckItem[] = [
     {
@@ -116,7 +118,9 @@ const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
           ? `${externalMachines.value.length} offline`
           : 'None yet',
       ready: hasHealthyMachine,
-      route: '/infra',
+      route: primaryExternalMachine
+        ? `/infra?inspect=${encodeURIComponent(primaryExternalMachine.id)}`
+        : '/infra?action=add-machine',
     },
     {
       label: 'SSH / Rotating Leases',
@@ -127,7 +131,9 @@ const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
             ? 'Ready'
             : 'Add machine',
       ready: hasAnyMachineOrSsh,
-      route: '/infra',
+      route: primaryExternalMachine
+        ? `/infra?inspect=${encodeURIComponent(primaryExternalMachine.id)}&focus=leases`
+        : '/infra?action=add-machine',
     },
   ];
   const machinesReady = machineChecks.filter((c) => c.ready).length;
@@ -174,19 +180,21 @@ const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
       label: 'Data Sync',
       value: formatStorageBackend(syncBackend),
       ready: dataSyncReady,
-      route: '/setup',
+      route: '/setup?step=5&sync=remote',
     },
     {
       label: 'Hosted / E2EE Vault',
       value: vaultLabel,
       ready: vaultReady,
-      route: '/integrations',
+      route: '/integrations?action=bitwarden',
     },
     {
       label: 'Reachable Host',
       value: reachableHostLabel,
       ready: reachableHostReady,
-      route: '/infra',
+      route: hasHealthyMachine
+        ? `/infra?inspect=${encodeURIComponent(externalHealthyMachines.value[0].id)}`
+        : '/infra?action=host-machine',
     },
   ];
   const remoteReady = remoteChecks.filter((c) => c.ready).length;
@@ -200,14 +208,14 @@ const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
       value: pluginCount > 0 ? `${pluginCount} plugin${pluginCount === 1 ? '' : 's'}` : 'Coming soon',
       ready: pluginCount > 0,
       optional: true,
-      route: '/setup',
+      route: '/setup?step=5&sync=teams',
     },
     {
       label: 'Org / SSO Scope',
       value: hasOrg ? cap?.org_id || 'Configured' : 'Single-owner',
       ready: hasOrg,
       optional: true,
-      route: '/setup',
+      route: '/setup?step=5&sync=teams',
     },
   ];
   const teamsReady = teamsChecks.filter((c) => c.ready).length;
@@ -548,7 +556,10 @@ function formatTime(iso: string) {
                 </svg>
                 <span class="tier-check-label">{{ chk.label }}</span>
               </span>
-              <span class="tier-check-val mono">{{ chk.value }}</span>
+              <span class="tier-check-right">
+                <span class="tier-check-val mono">{{ chk.value }}</span>
+                <span class="tier-check-arrow" aria-hidden="true">→</span>
+              </span>
             </button>
           </div>
         </div>
@@ -1092,11 +1103,31 @@ function formatTime(iso: string) {
   white-space: nowrap;
 }
 
+.tier-check-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
 .tier-check-val {
   font-size: 11px;
   color: var(--ae-text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.tier-check-arrow {
+  font-size: 11px;
+  color: var(--ae-accent-primary);
+  opacity: 0.45;
+  transition: opacity var(--ae-duration-fast) var(--ae-ease-standard),
+    transform var(--ae-duration-fast) var(--ae-ease-out-expo);
+}
+
+.tier-check-row:hover .tier-check-arrow {
+  opacity: 1;
+  transform: translateX(2px);
 }
 
 @media (max-width: 1120px) {
