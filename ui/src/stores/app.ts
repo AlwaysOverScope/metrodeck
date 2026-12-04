@@ -244,6 +244,7 @@ export const useAppStore = defineStore('app', () => {
   const lastSyncedAt = ref<string | null>(null);
   const serverTime = ref<string | undefined>(undefined);
   const reconnectInSec = ref<number | undefined>(undefined);
+  const syncError = ref<string | null>(null);
   const outbox = ref<OutboxEntry[]>([]);
   const recentAcks = ref<CommandAck[]>([]);
   const outboxDrawerOpen = ref<boolean>(false);
@@ -447,9 +448,10 @@ export const useAppStore = defineStore('app', () => {
     onRefreshAuthToken: refreshOidcAuthToken,
     getClientId: () => settings.clientId,
     isSimulatedOffline: () => settings.simulatedOffline,
-    onStateChange: (state, retrySec) => {
+    onStateChange: (state, retrySec, errMsg) => {
       syncState.value = state;
       reconnectInSec.value = retrySec;
+      syncError.value = errMsg ?? null;
     },
     onSyncSnapshot: (snap) => {
       lastSeenSeq.value = snap.lastSeenSeq;
@@ -3960,6 +3962,7 @@ export const useAppStore = defineStore('app', () => {
     lastSyncedAt,
     serverTime,
     reconnectInSec,
+    syncError,
     outbox,
     recentAcks,
     outboxDrawerOpen,

@@ -2624,9 +2624,9 @@ const offlineBannerText = computed(() => {
   if (settings.simulatedOffline) return 'Simulated offline mode';
   if (app.syncState === 'reconnecting') {
     const sec = app.reconnectInSec;
-    return sec && sec > 0
-      ? `Reconnecting to daemon in ${sec}s…`
-      : 'Reconnecting to daemon…';
+    const base =
+      sec && sec > 0 ? `Reconnecting to daemon in ${sec}s…` : 'Reconnecting to daemon…';
+    return app.syncError ? `${base} (${app.syncError})` : base;
   }
   if (app.syncState === 'ambiguous_retry') return 'Verifying message delivery…';
   return 'Offline — messages queue safely until reconnected';
@@ -8830,8 +8830,8 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-bg-elevated);
   border: 1px solid var(--ae-border-subtle);
   color: var(--ae-text-primary);
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: 15px;
+  line-height: 1.58;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -8844,7 +8844,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-turn-meta {
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--ae-text-muted);
   opacity: 0;
   transition: opacity 0.14s ease;
@@ -8872,7 +8872,7 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ae-text-muted);
 }
 
@@ -8894,14 +8894,14 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-agent-model {
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--ae-text-muted);
-  opacity: 0.8;
+  opacity: 0.9;
 }
 
 .t3-agent-ts {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--ae-text-muted);
   opacity: 0;
   transition: opacity 0.14s ease;
@@ -8980,8 +8980,8 @@ async function quickApproveSessionReview(approvalId: string) {
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: var(--ae-text-muted);
-  font-size: 12px;
+  color: var(--ae-text-secondary);
+  font-size: 13px;
   cursor: pointer;
   text-align: left;
   transition: background 0.12s ease, color 0.12s ease;
@@ -9011,9 +9011,9 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-worklog-latest {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ae-text-muted);
-  opacity: 0.72;
+  opacity: 0.88;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9032,9 +9032,9 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-thought {
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ae-text-muted);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ae-text-secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -9043,7 +9043,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-note {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ae-text-secondary);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -9482,8 +9482,8 @@ async function quickApproveSessionReview(approvalId: string) {
   background: transparent;
   color: var(--ae-text-primary);
   font-family: inherit;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 15px;
+  line-height: 1.54;
   resize: none;
   outline: none;
 }
@@ -9786,9 +9786,9 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .activity-thought {
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ae-text-muted);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ae-text-secondary);
   white-space: pre-wrap;
   padding: 6px 8px;
   border-radius: 5px;

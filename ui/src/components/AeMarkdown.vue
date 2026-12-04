@@ -523,8 +523,8 @@ watch(renderedHtml, () => {
 .ae-md {
   min-width: 0;
   max-width: 100%;
-  font-size: 14px;
-  line-height: 1.68;
+  font-size: 15px;
+  line-height: 1.65;
   color: var(--ae-text-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -546,9 +546,9 @@ watch(renderedHtml, () => {
   color: var(--ae-text-primary);
 }
 
-.ae-md :deep(.md-h1) { font-size: 15.5px; }
-.ae-md :deep(.md-h2) { font-size: 14.5px; }
-.ae-md :deep(.md-h3) { font-size: 13.5px; }
+.ae-md :deep(.md-h1) { font-size: 17.5px; }
+.ae-md :deep(.md-h2) { font-size: 16px; }
+.ae-md :deep(.md-h3) { font-size: 15px; }
 
 .ae-md :deep(.md-list) {
   margin: 4px 0 10px;
@@ -581,7 +581,7 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 12px;
+  font-size: 13.5px;
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--ae-bg-sunken);
@@ -604,7 +604,7 @@ watch(renderedHtml, () => {
 .ae-md :deep(.md-code-lang) {
   padding: 4px 10px;
   font-family: var(--ae-font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--ae-text-muted);
   border-bottom: 1px solid var(--ae-border-subtle);
   background: var(--ae-bg-elevated);
@@ -621,13 +621,13 @@ watch(renderedHtml, () => {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   font-family: var(--ae-font-mono);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.55;
 }
 
 .ae-md :deep(.md-pre--ascii) {
-  line-height: 1.3;
-  font-size: 11.5px;
+  line-height: 1.32;
+  font-size: 12.5px;
 }
 
 .ae-md :deep(.md-quote) {
