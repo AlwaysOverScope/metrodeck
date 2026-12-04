@@ -1886,7 +1886,7 @@ pub async fn reconcile_working_status_from_tmux(
         return EntityStatus::Working;
     };
 
-    if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some() {
+    if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
         cancel_watcher(&spec.entity_id);
         let mut updated = spec.clone();
         updated.status = EntityStatus::NeedsInput;
@@ -1895,6 +1895,19 @@ pub async fn reconcile_working_status_from_tmux(
         let _ = state
             .store
             .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
+        let _ = state.store.append_event(
+            "agent.interactive_prompt",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": spec.entity_id,
+                "prompt": prompt_info,
+                "kind": prompt_info.kind,
+                "prompt_text": prompt_info.prompt_text,
+                "options": prompt_info.options,
+                "tool_name": prompt_info.tool_name,
+            }),
+        );
         let _ = state.store.append_event(
             "agent.status_changed",
             Some(spec.entity_id.clone()),
@@ -2181,6 +2194,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         let fallback_needs_input = lower.contains("[y/n]")
             || lower.contains("(y/n)")
             || lower.contains("do you want to proceed")
+            || lower.contains("allow calling this tool")
             || lower.contains("allow once");
         let has_pending_question = has_pending_agent_question_or_access(&state, &agent_id);
         let needs_input = detected_prompt.is_some() || fallback_needs_input || has_pending_question;
