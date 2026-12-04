@@ -1,5 +1,5 @@
 /* ============================================================================
- * auto-entity — Android / Mobile Responsive Ergonomics & Safe-Area Layer
+ * metrodeck — Android / Mobile Responsive Ergonomics & Safe-Area Layer
  * ============================================================================ */
 
 :root {
@@ -87,6 +87,22 @@
 
   .ae-mobile-shell .ae-content:not(.ae-content--flush) {
     overflow-x: hidden;
+  }
+
+  /* Guarantee crisp native Android long-press text selection on all readable surfaces */
+  .ae-mobile-shell .stage-stream,
+  .ae-mobile-shell .t3-user-bubble,
+  .ae-mobile-shell .t3-agent-body,
+  .ae-mobile-shell .t3-worklog,
+  .ae-mobile-shell .ae-md,
+  .ae-mobile-shell .md-pre,
+  .ae-mobile-shell .obsidian-page,
+  .ae-mobile-shell .diff-code,
+  .ae-mobile-shell .code-tx,
+  .ae-mobile-shell .file-pre {
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
   }
 
   /* Push toasts above the bottom nav & FAB */

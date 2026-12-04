@@ -2,7 +2,7 @@
 //!
 //! Instead of scraping raw terminal cells (`tmux capture-pane`) which suffers from hard column
 //! wrapping, TUI chrome, and duplicate snapshots, this module reads the canonical structured
-//! JSONL transcripts written directly by `agy` and `claude` inside their isolated Auto-Entity
+//! JSONL transcripts written directly by `agy` and `claude` inside their isolated MetroDeck
 //! profile directories (`HOME/.gemini/antigravity-cli/brain/.../transcript.jsonl` and
 //! `CLAUDE_CONFIG_DIR/projects/.../*.jsonl`).
 
@@ -1980,7 +1980,7 @@ fn compute_unconsumed_queued_prompts(
     queued_out
 }
 
-/// Overlay prompts sent through Auto-Entity that are queued in the live CLI (not yet written to
+/// Overlay prompts sent through MetroDeck that are queued in the live CLI (not yet written to
 /// AGY's `transcript.jsonl` or Claude's `.jsonl`) so Chat immediately displays queued turns.
 fn overlay_unconsumed_prompted_events(
     state: &AppState,

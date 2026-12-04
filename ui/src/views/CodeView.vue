@@ -361,7 +361,7 @@ async function decideSelected(approve: boolean) {
     app.addToast(
       'warning',
       'Add review feedback',
-      'Enter what changes you want so Auto-Entity can forward your feedback to the session.'
+      'Enter what changes you want so MetroDeck can forward your feedback to the session.'
     );
     return;
   }
@@ -1510,7 +1510,7 @@ function fileStatusClass(st: string): string {
       <div class="modal-card">
         <h3>Submit Branch for Code Review</h3>
         <p class="modal-sub">
-          Auto-Entity will isolate your edits onto a feature branch (if on main/master), commit
+          MetroDeck will isolate your edits onto a feature branch (if on main/master), commit
           uncommitted changes, generate the diff, and queue an Approval item.
         </p>
 

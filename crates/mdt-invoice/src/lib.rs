@@ -1,7 +1,7 @@
-//! `aet-invoice`: Trusted host-side invoicing tool provider for `auto-entity`.
+//! `mdt-invoice`: Trusted host-side invoicing tool provider for `metrodeck`.
 //!
 //! Stores invoice drafts and sent invoices in a local SQLite WAL ledger and implements
-//! `auto-entity`'s 2-phase human review workflow (`invoice.create_draft` -> Android phone
+//! `metrodeck`'s 2-phase human review workflow (`invoice.create_draft` -> Android phone
 //! review -> `invoice.send`).
 
 pub mod handlers;

@@ -1,4 +1,4 @@
-//! Unified Versioning, Release Checking, Self-Update & Rollback Engine (`ae-daemon`).
+//! Unified Versioning, Release Checking, Self-Update & Rollback Engine (`metrodeck-daemon`).
 //!
 //! Supports three update paths out of the box:
 //! 1. **GitHub Releases** (`stable`, `beta`, `nightly`) — strict SemVer comparison, release notes,
@@ -6,7 +6,7 @@
 //! 2. **Custom Release Manifest URL** — self-hosted homelab/LAN `releases.json` support.
 //! 3. **Local Git / Source Workspace (`git` channel)** — tracks repo commit/branch/remote behind
 //!    count, detects newer compiled binaries on disk (`restart_required`), pulls & rebuilds
-//!    `ae-daemon` (and optionally the sibling `auto-entity-dashboards` frontend).
+//!    `metrodeck-daemon` and the integrated `ui/` frontend.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -318,19 +318,11 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<UpdateConfig>(&raw) {
             let mut migrated = false;
-            if matches!(
-                cfg.release_repo.trim(),
-                "" | "auto-entity/auto-entity" | "AOS-Alex/auto-entity"
-            ) {
+            if cfg.release_repo.trim().is_empty() {
                 cfg.release_repo = default_release_repo();
                 migrated = true;
             }
-            if matches!(
-                cfg.dashboard_repo.trim(),
-                "" | "auto-entity/auto-entity"
-                    | "auto-entity/auto-entity-dashboards"
-                    | "AOS-Alex/auto-entity-dashboards"
-            ) {
+            if cfg.dashboard_repo.trim().is_empty() {
                 cfg.dashboard_repo = default_dashboard_repo();
                 migrated = true;
             }
@@ -373,8 +365,7 @@ fn detect_source_repo_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
             if anc.join("Cargo.toml").is_file()
-                && (anc.join("crates").join("metrodeck-server").is_dir()
-                    || anc.join("crates").join("ae-server").is_dir())
+                && anc.join("crates").join("metrodeck-server").is_dir()
             {
                 return Some(anc.to_path_buf());
             }
@@ -383,8 +374,7 @@ fn detect_source_repo_dir() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors() {
             if anc.join("Cargo.toml").is_file()
-                && (anc.join("crates").join("metrodeck-server").is_dir()
-                    || anc.join("crates").join("ae-server").is_dir())
+                && anc.join("crates").join("metrodeck-server").is_dir()
             {
                 return Some(anc.to_path_buf());
             }
@@ -403,17 +393,8 @@ fn detect_dashboard_repo_dir() -> Option<PathBuf> {
         }
     }
     let src = detect_source_repo_dir()?;
-    // 1. Monorepo layout (preferred): <repo>/ui or <repo>/dashboard
-    let mut candidates = vec![src.join("ui"), src.join("dashboard")];
-    // 2. Legacy sibling layout fallback: <root>/auto-entity/main -> <root>/auto-entity-dashboards/main
-    if let Some(parent) = src.parent() {
-        candidates.push(parent.join("auto-entity-dashboards"));
-        candidates.push(parent.join("auto-entity-dashboards").join("main"));
-        if let Some(gp) = parent.parent() {
-            candidates.push(gp.join("auto-entity-dashboards").join("main"));
-            candidates.push(gp.join("auto-entity-dashboards"));
-        }
-    }
+    // Monorepo layout: <repo>/ui or <repo>/dashboard
+    let candidates = vec![src.join("ui"), src.join("dashboard")];
     for cand in candidates {
         if cand.join("package.json").is_file() {
             return Some(cand);
@@ -594,7 +575,7 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         });
 
     BuildVersionInfo {
-        service: "auto-entity".to_string(),
+        service: "metrodeck".to_string(),
         version: DAEMON_VERSION.to_string(),
         git_sha: DAEMON_GIT_SHA.to_string(),
         git_full_sha: DAEMON_GIT_FULL_SHA.to_string(),
@@ -657,36 +638,28 @@ fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
         "linux"
     };
 
-    // Pass 1: Prefer MetroDeck daemon assets (`metrodeck-daemon-*` or exact target triple)
-    // Pass 2: Fall back to legacy `ae-daemon-*` assets for older releases
-    for prefer_metrodeck in [true, false] {
-        for a in assets {
-            let name = a
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let url = a
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if url.is_empty() || name.ends_with(".sha256") || name.ends_with(".sig") {
-                continue;
-            }
-            let matched = if prefer_metrodeck {
-                (name.contains("metrodeck-daemon")
-                    && (name.contains(&target)
-                        || (name.contains(os_hint) && name.contains(arch_hint))))
-                    || (name.contains(&target) && !name.contains("ae-daemon"))
-            } else {
-                name.contains("ae-daemon") && name.contains(os_hint) && name.contains(arch_hint)
-            };
-            if matched {
-                return (
-                    Some(url.to_string()),
-                    a.get("name").and_then(|v| v.as_str()).map(String::from),
-                );
-            }
+    // Match MetroDeck daemon release assets (`metrodeck-daemon-*` or exact target triple)
+    for a in assets {
+        let name = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let url = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if url.is_empty() || name.ends_with(".sha256") || name.ends_with(".sig") {
+            continue;
+        }
+        let matched = (name.contains("metrodeck-daemon")
+            && (name.contains(&target) || (name.contains(os_hint) && name.contains(arch_hint))))
+            || name.contains(&target);
+        if matched {
+            return (
+                Some(url.to_string()),
+                a.get("name").and_then(|v| v.as_str()).map(String::from),
+            );
         }
     }
     (None, None)
@@ -699,7 +672,7 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         .map_err(|e| format!("http client error: {e}"))?;
     let resp = client
         .get(url)
-        .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
+        .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
         .map_err(|e| format!("failed to fetch manifest {url}: {e}"))?;
@@ -757,10 +730,10 @@ async fn check_github_releases(
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
     let mut req = client
         .get(&url)
-        .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
+        .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .header("Accept", "application/vnd.github+json");
 
-    // Optionally authenticate with isolated Auto-Entity GitHub integration if connected
+    // Optionally authenticate with isolated MetroDeck GitHub integration if connected
     // so private forks/releases work seamlessly.
     if let Ok(list) = state.integrations.list() {
         if let Some(gh) = list.into_iter().find(|i| {
@@ -959,7 +932,7 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
 
     let update_available = behind > 0 || manifest_bump || source_sha_differs;
     let status_message = if drift {
-        "Newer compiled ae-daemon binary is already on disk — restart daemon to activate.".into()
+        "Newer compiled metrodeck-daemon binary is already on disk — restart daemon to activate.".into()
     } else if behind > 0 {
         format!("{behind} new commit(s) available on upstream git branch.")
     } else if manifest_bump {
@@ -1222,7 +1195,7 @@ async fn apply_git_source_update(
         }
     }
 
-    Ok("Rebuild complete. Restart ae-daemon to activate the new version.".to_string())
+    Ok("Rebuild complete. Restart metrodeck-daemon to activate the new version.".to_string())
 }
 
 async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String, String> {
@@ -1240,7 +1213,7 @@ async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String
     let exe_name = exe
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("ae-daemon");
+        .unwrap_or("metrodeck-daemon");
 
     set_job_phase("downloading", format!("Downloading {url}…"));
     let client = reqwest::Client::builder()
@@ -1249,7 +1222,7 @@ async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String
         .map_err(|e| format!("http client error: {e}"))?;
     let resp = client
         .get(url)
-        .header("User-Agent", format!("auto-entity/{DAEMON_VERSION}"))
+        .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
         .map_err(|e| format!("download failed: {e}"))?;
@@ -1306,7 +1279,7 @@ async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String
 
     let target_ver = check.available_version.as_deref().unwrap_or("latest");
     Ok(format!(
-        "Installed v{target_ver} (backup saved to {}). Restart ae-daemon to activate.",
+        "Installed v{target_ver} (backup saved to {}). Restart metrodeck-daemon to activate.",
         backup_path.display()
     ))
 }
@@ -1334,12 +1307,12 @@ pub fn rollback_to_backup() -> Result<String, String> {
         guard.job.message = Some(format!("Rolled back to v{}", latest.version_label));
     }
     Ok(format!(
-        "Restored backup v{}. Restart ae-daemon to activate.",
+        "Restored backup v{}. Restart metrodeck-daemon to activate.",
         latest.version_label
     ))
 }
 
-/// Spawn a detached replacement `ae-daemon` with the same CLI args and exit cleanly so the new
+/// Spawn a detached replacement `metrodeck-daemon` with the same CLI args and exit cleanly so the new
 /// binary binds the same port immediately.
 pub fn schedule_self_restart() -> Result<(), String> {
     let exe = std::env::current_exe()
@@ -1586,7 +1559,7 @@ pub async fn api_system_restart() -> Result<Json<Value>, (StatusCode, Json<Value
         Ok(()) => Ok(Json(json!({
             "ok": true,
             "restarting": true,
-            "message": "ae-daemon is restarting and will reconnect automatically.",
+            "message": "metrodeck-daemon is restarting and will reconnect automatically.",
         }))),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,

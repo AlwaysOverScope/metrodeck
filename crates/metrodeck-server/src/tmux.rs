@@ -775,11 +775,11 @@ mod tests {
         assert!(pane_looks_ready_for_input("Claude Code v2\n────────\n❯ \n? for shortcuts"));
         assert!(pane_looks_ready_for_input("Antigravity\n> Type your message"));
 
-        let prompt = "[Auto-Entity Project Orchestrator]\nAcknowledge briefly.";
+        let prompt = "[MetroDeck Project Orchestrator]\nAcknowledge briefly.";
         let stuck_pasted = "────────\n❯ [Pasted text #1 +22 lines]\n────────\n? for shortcuts";
         assert!(pane_still_has_unsent_draft(stuck_pasted, prompt));
 
-        let stuck_inline = "────────\n❯ [Auto-Entity Project Orchestrator]\n────────";
+        let stuck_inline = "────────\n❯ [MetroDeck Project Orchestrator]\n────────";
         assert!(pane_still_has_unsent_draft(stuck_inline, prompt));
 
         let submitted_working = "❯ [Pasted text #1 +22 lines]\n✻ Thinking… (esc to interrupt)";
@@ -843,7 +843,7 @@ mod tests {
 
 const AE_QNA_POLICY_START: &str = "<!-- AE_QNA_POLICY_START -->";
 const AE_QNA_POLICY_END: &str = "<!-- AE_QNA_POLICY_END -->";
-const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## Auto-Entity Interaction Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the Auto-Entity MCP `ask_user` tool (Claude: `mcp__auto-entity__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"auto-entity\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use Auto-Entity MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n<!-- AE_QNA_POLICY_END -->";
+const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## MetroDeck Interaction Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the MetroDeck MCP `ask_user` tool (Claude: `mcp__metrodeck__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"metrodeck\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use MetroDeck MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n<!-- AE_QNA_POLICY_END -->";
 
 fn upsert_qna_policy_markdown(path: &Path) {
     if let Some(parent) = path.parent() {
@@ -905,28 +905,28 @@ fn project_claude_settings_rules(
             let allow = pobj.entry("allow").or_insert_with(|| json!([]));
             if let Some(arr) = allow.as_array_mut() {
                 let required_allows = [
-                    "mcp__auto-entity__list_sessions",
-                    "mcp__auto-entity__send_message",
-                    "mcp__auto-entity__peek_session",
-                    "mcp__auto-entity__spawn_worker",
-                    "mcp__auto-entity__notes_list",
-                    "mcp__auto-entity__notes_read",
-                    "mcp__auto-entity__notes_write",
-                    "mcp__auto-entity__notes_check",
-                    "mcp__auto-entity__submit_code_review",
-                    "mcp__auto-entity__get_review_status",
-                    "mcp__auto-entity__git_list_resources",
-                    "mcp__auto-entity__git_link_resource",
-                    "mcp__auto-entity__git_add_repo",
-                    "mcp__auto-entity__git_unlink_resource",
-                    "mcp__auto-entity__git_list_remote_repos",
-                    "mcp__auto-entity__ask_user",
-                    "mcp__auto-entity__submit_suggestion",
-                    "mcp__auto-entity__request_access",
-                    "mcp__auto-entity__get_stack_topology",
+                    "mcp__metrodeck__list_sessions",
+                    "mcp__metrodeck__send_message",
+                    "mcp__metrodeck__peek_session",
+                    "mcp__metrodeck__spawn_worker",
+                    "mcp__metrodeck__notes_list",
+                    "mcp__metrodeck__notes_read",
+                    "mcp__metrodeck__notes_write",
+                    "mcp__metrodeck__notes_check",
+                    "mcp__metrodeck__submit_code_review",
+                    "mcp__metrodeck__get_review_status",
+                    "mcp__metrodeck__git_list_resources",
+                    "mcp__metrodeck__git_link_resource",
+                    "mcp__metrodeck__git_add_repo",
+                    "mcp__metrodeck__git_unlink_resource",
+                    "mcp__metrodeck__git_list_remote_repos",
+                    "mcp__metrodeck__ask_user",
+                    "mcp__metrodeck__submit_suggestion",
+                    "mcp__metrodeck__request_access",
+                    "mcp__metrodeck__get_stack_topology",
                     "Read",
-                    "Edit(**/.auto-entity/notes/**)",
-                    "Write(**/.auto-entity/notes/**)",
+                    "Edit(**/.metrodeck/notes/**)",
+                    "Write(**/.metrodeck/notes/**)",
                     "WebSearch",
                     "WebFetch",
                 ];
@@ -1057,7 +1057,7 @@ fn project_codex_config_rules(
             base.push('\n');
         }
         base.push_str(&format!(
-            "\n{START_MARK}\n[auto_entity]\nallowed_commands = [{}]\n{END_MARK}\n",
+            "\n{START_MARK}\n[metrodeck]\nallowed_commands = [{}]\n{END_MARK}\n",
             quoted.join(", ")
         ));
     }
@@ -1104,7 +1104,7 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
 }
 
 /// Seed clean first-run CLI onboarding defaults (dark theme, completed onboarding flag,
-/// trusted project workspace, tool allow rules, and Auto-Entity Q&A policy) inside the agent's
+/// trusted project workspace, tool allow rules, and MetroDeck Q&A policy) inside the agent's
 /// ISOLATED profile directory so interactive tmux sessions launch directly into the ready agent
 /// prompt without repetitive welcome wizards.
 /// Never touches the host user's personal `~/.gemini`, `~/.claude`, or `~/.codex`.
@@ -1256,7 +1256,7 @@ fn seed_runtime_onboarding_defaults(
             }
 
             // Seed isolated Claude profile `settings.json` with `skipDangerousModePermissionPrompt`,
-            // safe SDD notes vault, Auto-Entity MCP tools, and user tool allow rules.
+            // safe SDD notes vault, MetroDeck MCP tools, and user tool allow rules.
             project_claude_settings_rules(dir, &rules, project_id);
             upsert_qna_policy_markdown(&dir.join("CLAUDE.md"));
         }
@@ -1288,7 +1288,7 @@ fn local_daemon_http_url(state: &AppState) -> String {
     }
 }
 
-/// Register Auto-Entity's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
+/// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
 ///
@@ -1337,7 +1337,7 @@ fn seed_session_mcp_config(
             let session_mcp_path = sessions_dir.join(format!("{safe_id}.json"));
             let session_cfg = json!({
                 "mcpServers": {
-                    "auto-entity": {
+                    "metrodeck": {
                         "command": daemon_exe,
                         "args": ["--mcp"],
                         "env": Value::Object(mcp_env.clone())
@@ -1365,7 +1365,7 @@ fn seed_session_mcp_config(
                     // (`AE_DAEMON_URL`, `AE_PROJECT_ID`, `AE_AGENT_ID`, `AE_AGENT_NAME`, `AE_AGENT_ROLE`)
                     // so multiple AGY sessions sharing a profile each get their own identity!
                     smap.insert(
-                        "auto-entity".into(),
+                        "metrodeck".into(),
                         json!({
                             "command": daemon_exe,
                             "args": ["--mcp"],
@@ -1389,13 +1389,13 @@ fn seed_session_mcp_config(
             let _ = std::fs::create_dir_all(&codex_dir);
             let cfg_path = codex_dir.join("config.toml");
             let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            if !existing.contains("[mcp_servers.auto-entity]") {
+            if !existing.contains("[mcp_servers.metrodeck]") {
                 let mut next = existing;
                 if !next.is_empty() && !next.ends_with('\n') {
                     next.push('\n');
                 }
                 next.push_str(&format!(
-                    "\n[mcp_servers.auto-entity]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
+                    "\n[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
                     daemon_exe
                 ));
                 let _ = std::fs::write(&cfg_path, next);
@@ -1417,7 +1417,7 @@ const CONFLICTING_PROVIDER_ENV_KEYS: &[&str] = &[
     "GITLAB_ACCESS_TOKEN",
 ];
 
-/// Apply isolated Auto-Entity integration & Git env vars to `tmux new-session`, returning the
+/// Apply isolated MetroDeck integration & Git env vars to `tmux new-session`, returning the
 /// list of ambient provider/forge keys that must be **unset** via `env -u <KEY>` in the launch
 /// command rather than passed as `-e KEY=` (an empty string still triggers key-presence checks!).
 /// Translates env vars & `WSLENV` automatically when crossing the WSL ↔ Windows boundary.
@@ -1530,13 +1530,13 @@ fn configure_windows_powershell_fallback(
             "-NoLogo",
             "-NoExit",
             "-Command",
-            r#"if ($env:AE_WIN_CWD) { Set-Location -LiteralPath $env:AE_WIN_CWD }; Write-Host "[auto-entity windows] $env:AE_TMUX_NOTICE" -ForegroundColor Yellow; Write-Host "Running native Windows PowerShell in $(Get-Location). Install '$env:AE_TMUX_RT' on Windows or use this shell directly." -ForegroundColor DarkGray"#,
+            r#"if ($env:AE_WIN_CWD) { Set-Location -LiteralPath $env:AE_WIN_CWD }; Write-Host "[metrodeck windows] $env:AE_TMUX_NOTICE" -ForegroundColor Yellow; Write-Host "Running native Windows PowerShell in $(Get-Location). Install '$env:AE_TMUX_RT' on Windows or use this shell directly." -ForegroundColor DarkGray"#,
         ]);
     } else {
         create.args([
             "bash",
             "-lc",
-            r#"printf '\033[33m[auto-entity windows]\033[0m %s\n\nWindows interop shell (pwsh.exe/powershell.exe) was not found.\n\n' "$AE_TMUX_NOTICE"; exec bash -l"#,
+            r#"printf '\033[33m[metrodeck windows]\033[0m %s\n\nWindows interop shell (pwsh.exe/powershell.exe) was not found.\n\n' "$AE_TMUX_NOTICE"; exec bash -l"#,
         ]);
     }
 }
@@ -1795,7 +1795,7 @@ pub async fn ensure_tmux_session_detailed(
         if let Some(ref gb) = git_bundle {
             merged.extend(gb.env.clone());
         }
-        // Inject Auto-Entity session identity, daemon URL, and Branch-Approval Git push guard.
+        // Inject MetroDeck session identity, daemon URL, and Branch-Approval Git push guard.
         merged.insert("AE_DAEMON_URL".into(), daemon_url.clone());
         merged.insert("AE_AGENT_ID".into(), spec.entity_id.clone());
         merged.insert("AE_AGENT_NAME".into(), spec.name.clone());
@@ -2155,7 +2155,7 @@ pub async fn ensure_tmux_session_detailed(
                 create.args([
                     "bash",
                     "-lc",
-                    r#"printf '\033[33m[auto-entity tmux]\033[0m %s\n\nConnect %s under Configuration -> Integrations, or use this interactive shell directly.\n\n' "$AE_TMUX_NOTICE" "$AE_TMUX_RT"; exec bash -l"#,
+                    r#"printf '\033[33m[metrodeck tmux]\033[0m %s\n\nConnect %s under Configuration -> Integrations, or use this interactive shell directly.\n\n' "$AE_TMUX_NOTICE" "$AE_TMUX_RT"; exec bash -l"#,
                 ]);
             }
         }

@@ -2622,7 +2622,12 @@ const showOfflineBanner = computed(
 
 const offlineBannerText = computed(() => {
   if (settings.simulatedOffline) return 'Simulated offline mode';
-  if (app.syncState === 'reconnecting') return 'Reconnecting to daemon…';
+  if (app.syncState === 'reconnecting') {
+    const sec = app.reconnectInSec;
+    return sec && sec > 0
+      ? `Reconnecting to daemon in ${sec}s…`
+      : 'Reconnecting to daemon…';
+  }
   if (app.syncState === 'ambiguous_retry') return 'Verifying message delivery…';
   return 'Offline — messages queue safely until reconnected';
 });
@@ -7016,7 +7021,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-model="projectForm.name"
                 type="text"
                 class="ae-input"
-                placeholder="e.g. Auto-Entity"
+                placeholder="e.g. MetroDeck"
                 required
               />
             </div>

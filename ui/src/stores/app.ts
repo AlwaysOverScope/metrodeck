@@ -166,19 +166,22 @@ export const useAppStore = defineStore('app', () => {
   async function refreshOidcAuthToken(): Promise<string | null> {
     if (!cloudSession.value?.refreshToken) return null;
     if (!inflightOidcRefresh) {
-      inflightOidcRefresh = getFreshCloudSession(true)
-        .then((updated) => {
-          if (updated?.idToken) {
-            syncOidcAuthTokenFromSession(updated, cloudSession.value?.idToken);
-            cloudSession.value = updated;
-            return updated.idToken;
-          }
-          return null;
-        })
-        .catch(() => null)
-        .finally(() => {
-          inflightOidcRefresh = null;
-        });
+      inflightOidcRefresh = withTimeout(
+        getFreshCloudSession(true)
+          .then((updated) => {
+            if (updated?.idToken) {
+              syncOidcAuthTokenFromSession(updated, cloudSession.value?.idToken);
+              cloudSession.value = updated;
+              return updated.idToken;
+            }
+            return null;
+          })
+          .catch(() => null),
+        6_000,
+        null
+      ).finally(() => {
+        inflightOidcRefresh = null;
+      });
     }
     return inflightOidcRefresh;
   }
@@ -1072,6 +1075,8 @@ export const useAppStore = defineStore('app', () => {
         managedInfras: managedInfras.value,
         integrations: integrations.value,
       });
+      // Self-heal: if HTTP refresh succeeded, wake syncEngine out of any backoff/reconnecting state
+      syncEngine.notifyDaemonReachable();
       return true;
     } catch (err) {
       lastRefreshError.value = err instanceof Error ? err.message : String(err);
@@ -1730,7 +1735,7 @@ export const useAppStore = defineStore('app', () => {
     const now = new Date().toISOString();
     const createDraftTool: ToolDefinition = {
       name: 'invoice.create_draft',
-      provider_id: 'auto-entity-tools-invoice',
+      provider_id: 'metrodeck-tools-invoice',
       category: 'billing',
       description: 'Generate a structured invoice draft for operator phone review before sending.',
       args_hint: '{"client": "XYZ Corp", "amount": 4250, "currency": "USD", "memo": "Q4 Sprint"}',
@@ -1758,7 +1763,7 @@ export const useAppStore = defineStore('app', () => {
 
     const sendTool: ToolDefinition = {
       name: 'invoice.send',
-      provider_id: 'auto-entity-tools-invoice',
+      provider_id: 'metrodeck-tools-invoice',
       category: 'billing',
       description: 'Trusted host-only follow-up tool that dispatches an approved invoice.',
       args_hint: '{"draft_id": "INV-...", "client": "XYZ Corp", "amount": 4250, "memo": "..."}',
@@ -1802,7 +1807,7 @@ export const useAppStore = defineStore('app', () => {
     const now = new Date().toISOString();
     await api.registerTool({
       name: 'stt.transcribe',
-      provider_id: 'auto-entity-tools-stt',
+      provider_id: 'metrodeck-tools-stt',
       category: 'voice',
       description: 'Speech-to-text transcription for commuter mobile voice prompts.',
       args_hint: '{"audio_b64": "...", "language": "en"}',
@@ -3274,7 +3279,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function restartSystemDaemon() {
     const res = await api.restartSystemDaemon();
-    addToast('info', 'Restarting ae-daemon…', 'Dashboard will reconnect automatically.');
+    addToast('info', 'Restarting metrodeck-daemon…', 'MetroDeck will reconnect automatically.');
     setTimeout(() => {
       void refreshAll(true);
       void refreshUpdateStatus(true);
@@ -3305,7 +3310,7 @@ export const useAppStore = defineStore('app', () => {
     req: import('@/types/protocol').PushExternalSecretRequest
   ) {
     // If saving to Bitwarden while using native Tauri BWS SDK, create via native SDK first
-    // and then link the secret-free `bws://` reference in Auto-Entity.
+    // and then link the secret-free `bws://` reference in MetroDeck.
     if (
       req.source === 'bitwarden' &&
       (shouldUseNativeBws() || bitwardenStatus.value?.native_sdk)

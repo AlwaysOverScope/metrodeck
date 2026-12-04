@@ -1306,7 +1306,7 @@ export interface CreateVmTerminalRequest {
 }
 
 // ----------------------------------------------------------------------------
-// managed_infra.rs (auto-entity-infra, Local PC Host Mode, Multi-Infra, Storage)
+// managed_infra.rs (metrodeck-infra, Local PC Host Mode, Multi-Infra, Storage)
 // ----------------------------------------------------------------------------
 
 export type ManagedInfraMode = 'host_node' | 'control_plane' | 'local_hosted';

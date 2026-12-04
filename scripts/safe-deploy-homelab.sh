@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Safe atomic self-hosting deploy for MetroDeck / Auto-Entity daemon on homelab.
+# Safe atomic self-hosting deploy for MetroDeck daemon on homelab.
 # Runs a staging smoke check on an ephemeral port + temp DB before replacing the live binary,
 # backs up the current live binary to `.prev`, restarts systemd, verifies `/healthz`,
 # and automatically rolls back to `.prev` if anything fails.

@@ -47,11 +47,11 @@ struct Cli {
     #[arg(long, env = "STT_API_KEY")]
     openai_api_key: Option<String>,
 
-    /// Base URL of the core `auto-entity` daemon for `--register`.
-    #[arg(long, env = "AUTO_ENTITY_URL", default_value = DEFAULT_CORE_URL)]
+    /// Base URL of the core `metrodeck` daemon for `--register`.
+    #[arg(long, env = "METRODECK_URL", default_value = DEFAULT_CORE_URL)]
     core: String,
 
-    /// Public/local endpoint URL advertised to `auto-entity` (defaults to `http://<bind>`).
+    /// Public/local endpoint URL advertised to `metrodeck` (defaults to `http://<bind>`).
     #[arg(long, env = "AET_STT_ENDPOINT")]
     endpoint: Option<String>,
 
@@ -59,11 +59,11 @@ struct Cli {
     #[arg(long, env = "AET_STT_AUTH_TOKEN")]
     auth_token: Option<String>,
 
-    /// Hot-register `stt.transcribe` with `auto-entity` (least-privilege `default_effect=deny`).
+    /// Hot-register `stt.transcribe` with `metrodeck` (least-privilege `default_effect=deny`).
     #[arg(long)]
     register: bool,
 
-    /// Register manifests with `auto-entity` and exit without starting the HTTP server.
+    /// Register manifests with `metrodeck` and exit without starting the HTTP server.
     #[arg(long)]
     register_only: bool,
 }
@@ -88,7 +88,7 @@ async fn main() -> Result<()> {
                 m.auth_token = Some(tok.clone());
             }
         }
-        info!(core = %cli.core, "registering stt.transcribe with auto-entity");
+        info!(core = %cli.core, "registering stt.transcribe with metrodeck");
         register_tools(&cli.core, &manifests).await?;
         info!("stt.transcribe registered (expose_to_lockai=false, default_effect=deny)");
         if cli.register_only {
@@ -111,16 +111,16 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
-        .with_context(|| format!("bind aet-stt on {}", cli.bind))?;
+        .with_context(|| format!("bind mdt-stt on {}", cli.bind))?;
 
     info!(
         bind = %cli.bind,
         backend = backend_name,
-        "aet-stt tool server listening"
+        "mdt-stt tool server listening"
     );
 
     axum::serve(listener, app)
         .await
-        .context("aet-stt server exited unexpectedly")?;
+        .context("mdt-stt server exited unexpectedly")?;
     Ok(())
 }

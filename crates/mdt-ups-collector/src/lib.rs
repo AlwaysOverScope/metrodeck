@@ -1,8 +1,8 @@
-//! `aet-ups-collector`: Homelab host & NUT UPS telemetry collector for `auto-entity`.
+//! `mdt-ups-collector`: Homelab host & NUT UPS telemetry collector for `metrodeck`.
 //!
 //! Reads Linux `/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, and `/sys/class/thermal`,
 //! optionally queries NUT `upsc <ups_name>`, and pushes `InfraTelemetryIngest` payloads
-//! to `auto-entity`'s `POST /api/v1/infra/telemetry`.
+//! to `metrodeck`'s `POST /api/v1/infra/telemetry`.
 
 pub mod collector;
 pub mod host;

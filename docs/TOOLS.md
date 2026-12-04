@@ -2,7 +2,7 @@
 
 External tool providers, telemetry collectors, and custom tool manifest utilities for [**MetroDeck**](https://github.com/AlwaysOverScope/metrodeck).
 
-All providers in this repository run on the **trusted host side** and register with `auto-entity` (`http://127.0.0.1:8420` by default) using strict **least-privilege defaults** (`default_effect: "deny"`, `requires_operator_opt_in: true`). Secrets such as invoicing webhooks or STT API keys stay exclusively in host environment variables and are **never** injected into `lock-ai` agent sandboxes.
+All providers in this repository run on the **trusted host side** and register with `metrodeck` (`http://127.0.0.1:8420` by default) using strict **least-privilege defaults** (`default_effect: "deny"`, `requires_operator_opt_in: true`). Secrets such as invoicing webhooks or STT API keys stay exclusively in host environment variables and are **never** injected into `lock-ai` agent sandboxes.
 
 ---
 
@@ -10,7 +10,7 @@ All providers in this repository run on the **trusted host side** and register w
 
 ```text
 ┌────────────────────────┐      SPI / HTTP       ┌──────────────────────────┐
-│  lock-ai Sandbox Agent │ ────────────────────► │   auto-entity daemon     │
+│  lock-ai Sandbox Agent │ ────────────────────► │   metrodeck daemon     │
 │  (untrusted, isolated) │                       │   127.0.0.1:8420         │
 └────────────────────────┘                       │  - Policy Prover (deny)  │
                                                  │  - 2-Phase Phone Review  │
@@ -31,14 +31,14 @@ All providers in this repository run on the **trusted host side** and register w
 | Crate | Binary | Default Bind | Purpose |
 | --- | --- | --- | --- |
 | [`crates/mdt-sdk`](crates/mdt-sdk) | *(library)* | — | Wire-compatible types matching `metrodeck-protocol` (`ToolManifest`, `InvokeRequest`, `InvokeResponse`, `DeclaredPermissions`, `ReviewWorkflow`, `InfraTelemetryIngest`), `register_tools`, and shared Axum `/health` handler. |
-| [`crates/mdt-invoice`](crates/mdt-invoice) | `mdt-invoice` | `127.0.0.1:7830` | SQLite WAL invoice ledger implementing `invoice.create_draft`, `invoice.send`, `invoice.list`, and `invoice.get` with `auto-entity` 2-phase human review. |
+| [`crates/mdt-invoice`](crates/mdt-invoice) | `mdt-invoice` | `127.0.0.1:7830` | SQLite WAL invoice ledger implementing `invoice.create_draft`, `invoice.send`, `invoice.list`, and `invoice.get` with `metrodeck` 2-phase human review. |
 | [`crates/mdt-stt`](crates/mdt-stt) | `mdt-stt` | `127.0.0.1:7840` | Speech-to-Text provider (`stt.transcribe`) supporting `mock`, `whisper_cli`, and `openai_compat` (`faster-whisper-server` / `speaches` / OpenAI). |
 | [`crates/mdt-ups-collector`](crates/mdt-ups-collector) | `mdt-ups-collector` | — | Linux homelab (`/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, `/sys/class/thermal`) and NUT `upsc` telemetry collector. |
 | [`crates/mdt-cli`](crates/mdt-cli) | `mdt` | — | Unified CLI to register built-in manifests, load custom manifest directories (`custom-tools/`), and check service health. |
 
 ---
 
-## Least-Privilege Opt-In (`auto-entity` + `lock-ai`)
+## Least-Privilege Opt-In (`metrodeck` + `lock-ai`)
 
 Registering a tool provider **never** automatically grants an agent permission to call it:
 
@@ -46,8 +46,8 @@ Registering a tool provider **never** automatically grants an agent permission t
 2. **Sandbox isolation:** High-impact commit tools (`invoice.send`, `stt.transcribe`, `homelab.wol_wake`) set `"expose_to_lockai": false` so sandboxed agents cannot invoke them directly.
 3. **2-phase human review:** `invoice.create_draft` sets `"expose_to_lockai": true` and declares a `review_workflow` targeting `invoice.send`. Once an operator explicitly adds an `allow` rule for an agent to draft invoices:
    - Agent calls `invoice.create_draft` -> `mdt-invoice` validates inputs, saves the draft in SQLite WAL, renders a human-readable preview & Markdown receipt, and returns `summary` + `follow_up_args`.
-   - `auto-entity` automatically creates a durable `ApprovalItem` and pushes a review card to the operator's Android phone.
-   - When the operator taps **Approve** on their phone, `auto-entity` executes `invoice.send` directly on the trusted host (passing `metadata.approved_by`), marking the invoice `sent` and optionally calling your external invoicing webhook using host-only secrets.
+   - `metrodeck` automatically creates a durable `ApprovalItem` and pushes a review card to the operator's Android phone.
+   - When the operator taps **Approve** on their phone, `metrodeck` executes `invoice.send` directly on the trusted host (passing `metadata.approved_by`), marking the invoice `sent` and optionally calling your external invoicing webhook using host-only secrets.
 
 ---
 
@@ -66,14 +66,14 @@ cargo test --workspace
 export INVOICE_WEBHOOK_URL="https://billing.internal.example/hooks/invoices"
 export INVOICE_API_KEY="host-secret-token"
 
-# Start on 127.0.0.1:7830 and hot-register with auto-entity at 127.0.0.1:8420
+# Start on 127.0.0.1:7830 and hot-register with metrodeck at 127.0.0.1:8420
 cargo run -p mdt-invoice -- --register
 ```
 
 CLI flags:
 - `--bind 127.0.0.1:7830` (`AET_INVOICE_BIND`)
 - `--db ./data/invoices.db` (`AET_INVOICE_DB`)
-- `--core http://127.0.0.1:8420` (`AUTO_ENTITY_URL`)
+- `--core http://127.0.0.1:8420` (`METRODECK_URL`)
 - `--register` (register manifests on startup) / `--register-only`
 
 ### 2. Speech-to-Text Provider (`mdt-stt`)
@@ -126,10 +126,10 @@ cargo run -p mdt-cli -- register --core http://127.0.0.1:8420
 # Register custom user tool manifests from a directory:
 cargo run -p mdt-cli -- register-dir custom-tools/ --core http://127.0.0.1:8420
 
-# Validate custom manifests without contacting auto-entity:
+# Validate custom manifests without contacting metrodeck:
 cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
 
-# Check health of auto-entity core and local tool services:
+# Check health of metrodeck core and local tool services:
 cargo run -p mdt-cli -- status
 ```
 
@@ -140,7 +140,7 @@ cargo run -p mdt-cli -- status
 Drop `.json` or `.toml` manifest files into `custom-tools/` (see [`custom-tools/example-custom-tool.json`](custom-tools/example-custom-tool.json)) and register them with `mdt register-dir custom-tools/`.
 
 A custom manifest supports:
-- **`transport: "http"`** — `auto-entity` sends `POST <endpoint>/invoke` with `{ tool, requester_entity_id, project_id, args, metadata }` and expects `{ ok: true, result: { ... } }`.
-- **`transport: "exec"`** — `auto-entity` spawns `endpoint` with `args`, writes `{ tool, args, metadata }` JSON to `stdin`, and reads `{ ok, result }` JSON from `stdout`.
+- **`transport: "http"`** — `metrodeck` sends `POST <endpoint>/invoke` with `{ tool, requester_entity_id, project_id, args, metadata }` and expects `{ ok: true, result: { ... } }`.
+- **`transport: "exec"`** — `metrodeck` spawns `endpoint` with `args`, writes `{ tool, args, metadata }` JSON to `stdin`, and reads `{ ok, result }` JSON from `stdout`.
 - **`review_workflow`** — optional 2-phase human review card on your phone before executing `follow_up_tool`.
 - **`declared_permissions`** — explicitly lists any `lockai_capabilities`, `required_domains`, and `required_secrets` so operators can review and opt in safely.

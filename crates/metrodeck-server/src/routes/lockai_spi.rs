@@ -188,7 +188,7 @@ pub async fn spi_request(
     Ok(Json(LockAiPluginRequestDecision {
         action: "defer".into(),
         note: format!(
-            "Queued in auto-entity approval inbox ({approval_id}) and pushed to operator phone."
+            "Queued in metrodeck approval inbox ({approval_id}) and pushed to operator phone."
         ),
         ttl_seconds: None,
         metadata: [("approval_id".into(), approval_id)].into_iter().collect(),

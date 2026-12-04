@@ -6,14 +6,10 @@ set -euo pipefail
 #   ./scripts/bump-version.sh patch|minor|major|beta|<X.Y.Z[-pre]> [--tag] [--dry-run]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [ -n "${AE_UI_DIR:-}" ]; then
-  UI_DIR="$AE_UI_DIR"
-elif [ -n "${AE_DASHBOARD_DIR:-}" ]; then
-  UI_DIR="$AE_DASHBOARD_DIR"
-elif [ -d "$ROOT_DIR/ui" ]; then
-  UI_DIR="$ROOT_DIR/ui"
+if [ -n "${METRODECK_UI_DIR:-}" ]; then
+  UI_DIR="$METRODECK_UI_DIR"
 else
-  UI_DIR="$(cd "$ROOT_DIR/../.." 2>/dev/null && pwd)/auto-entity-dashboards/main"
+  UI_DIR="$ROOT_DIR/ui"
 fi
 SITE_DIR="$ROOT_DIR/site"
 
@@ -112,22 +108,66 @@ elif mode == "json":
         text,
         count=1,
     )
+elif mode == "npm_lock":
+    import json
+    data = json.loads(text)
+    if "version" in data:
+        data["version"] = nxt
+    if isinstance(data.get("packages"), dict) and "" in data["packages"]:
+        data["packages"][""]["version"] = nxt
+    text = json.dumps(data, indent=2) + "\n"
+elif mode.startswith("cargo_lock:"):
+    pkg_names = set(mode.split(":", 1)[1].split(","))
+    def repl_pkg(m):
+        block = m.group(0)
+        name_m = re.search(r'^name\s*=\s*"([^"]+)"', block, flags=re.MULTILINE)
+        if name_m and name_m.group(1) in pkg_names:
+            return re.sub(
+                r'^(version\s*=\s*")[^"]+(")',
+                lambda vm: vm.group(1) + nxt + vm.group(2),
+                block,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        return block
+    text = re.sub(r'\[\[package\]\][\s\S]*?(?=\n\[\[package\]\]|\Z)', repl_pkg, text)
+elif mode == "tauri_props":
+    def bump_code(m):
+        return f"{m.group(1)}{int(m.group(2)) + 1}"
+    text = re.sub(r'^(tauri\.android\.versionCode\s*=\s*)(\d+)', bump_code, text, count=1, flags=re.MULTILINE)
+    text = re.sub(r'^(tauri\.android\.versionName\s*=\s*).*$', lambda m: m.group(1) + nxt, text, count=1, flags=re.MULTILINE)
+elif mode == "android_gradle":
+    text = re.sub(
+        r'(tauriProperties\.getProperty\("tauri\.android\.versionName",\s*")[^"]+("\))',
+        lambda m: m.group(1) + nxt + m.group(2),
+        text,
+        count=1,
+    )
 pathlib.Path(path).write_text(text, encoding="utf-8")
 PY
   fi
 }
 
+WORKSPACE_CRATES="metrodeck-protocol,metrodeck-vault,metrodeck-store,metrodeck-policy,metrodeck-host,metrodeck-tools-bridge,metrodeck-clawtree,metrodeck-server,metrodeck-cli,mdt-sdk,mdt-invoice,mdt-stt,mdt-ups-collector,mdt-cli"
+
 update_file "$CARGO_TOML" "cargo_workspace"
+update_file "$ROOT_DIR/Cargo.lock" "cargo_lock:$WORKSPACE_CRATES"
 if [ -d "$UI_DIR" ]; then
   update_file "$UI_DIR/package.json" "json"
+  update_file "$UI_DIR/package-lock.json" "npm_lock"
   update_file "$UI_DIR/src-tauri/tauri.conf.json" "json"
   update_file "$UI_DIR/src-tauri/Cargo.toml" "cargo_pkg"
+  update_file "$UI_DIR/src-tauri/Cargo.lock" "cargo_lock:metrodeck-app"
   update_file "$UI_DIR/win-installer/Cargo.toml" "cargo_pkg"
+  update_file "$UI_DIR/win-installer/Cargo.lock" "cargo_lock:metrodeck-win-installer"
+  update_file "$UI_DIR/src-tauri/gen/android/app/tauri.properties" "tauri_props"
+  update_file "$UI_DIR/src-tauri/gen/android/app/build.gradle.kts" "android_gradle"
 else
   echo "  (UI directory not found at $UI_DIR — skipping UI manifests)"
 fi
 if [ -f "$SITE_DIR/package.json" ]; then
   update_file "$SITE_DIR/package.json" "json"
+  update_file "$SITE_DIR/package-lock.json" "npm_lock"
 fi
 
 CHANGELOG="$ROOT_DIR/CHANGELOG.md"

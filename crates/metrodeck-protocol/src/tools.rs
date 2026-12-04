@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::PolicyEffect;
 
-/// Transport used by `auto-entity` to invoke external tool providers (from `auto-entity-tools`
+/// Transport used by `metrodeck` to invoke external tool providers (from `metrodeck-tools`
 /// or user-defined custom scripts/services). Mirrors `lock-ai`'s clean 3-transport SPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,9 +17,9 @@ pub enum ToolTransport {
     Builtin,
 }
 
-/// Permissions a tool declares it needs in `lock-ai` or `auto-entity` to function.
+/// Permissions a tool declares it needs in `lock-ai` or `metrodeck` to function.
 ///
-/// Because `auto-entity` starts least-permissible, registering a tool does NOT automatically
+/// Because `metrodeck` starts least-permissible, registering a tool does NOT automatically
 /// grant these permissions—operators explicitly approve or policy-allow them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeclaredToolPermissions {
@@ -45,8 +45,8 @@ fn default_true() -> bool {
 ///
 /// Example ("create an invoice for XYZ"):
 /// 1. Agent invokes `invoice.create_draft` -> tool returns `{draft_id, preview, summary}`.
-/// 2. `auto-entity` automatically creates a durable `ApprovalItem` and pings the user's Android phone.
-/// 3. User reviews the invoice on their phone and taps Approve -> `auto-entity` invokes
+/// 2. `metrodeck` automatically creates a durable `ApprovalItem` and pings the user's Android phone.
+/// 3. User reviews the invoice on their phone and taps Approve -> `metrodeck` invokes
 ///    `follow_up_tool` (`invoice.send`) on the trusted host side!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewWorkflowSpec {
@@ -63,13 +63,13 @@ fn default_high() -> String {
     "high".to_string()
 }
 
-/// Definition of an external or user-defined tool registered with `auto-entity`
-/// (typically supplied by `auto-entity-tools` such as STT, invoicing, home automation bridges).
+/// Definition of an external or user-defined tool registered with `metrodeck`
+/// (typically supplied by `metrodeck-tools` such as STT, invoicing, home automation bridges).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
     /// Canonical tool name, e.g. `"invoice.create_draft"`, `"invoice.send"`, `"stt.transcribe"`.
     pub name: String,
-    /// Owning provider/package ID, e.g. `"auto-entity-tools-invoice"`, `"auto-entity-tools-stt"`.
+    /// Owning provider/package ID, e.g. `"metrodeck-tools-invoice"`, `"metrodeck-tools-stt"`.
     pub provider_id: String,
     #[serde(default)]
     pub category: String,
@@ -90,7 +90,7 @@ pub struct ToolDefinition {
     /// Default policy effect for invoking this tool (`Deny` or `RequireApproval` recommended).
     #[serde(default)]
     pub default_effect: PolicyEffect,
-    /// Whether this tool should be exposed to `lock-ai` sandboxes via the `auto-entity` SPI bridge.
+    /// Whether this tool should be exposed to `lock-ai` sandboxes via the `metrodeck` SPI bridge.
     #[serde(default)]
     pub expose_to_lockai: bool,
     /// Required permissions declared by this tool.
@@ -111,7 +111,7 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
-/// Request to invoke a registered tool through `auto-entity`.
+/// Request to invoke a registered tool through `metrodeck`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolInvokeRequest {
     pub tool_name: String,

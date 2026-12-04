@@ -1,4 +1,4 @@
-//! Auto-Entity MCP Server (Clawtree-style inter-session communication & SDD Notes Vault).
+//! MetroDeck MCP Server (Clawtree-style inter-session communication & SDD Notes Vault).
 //!
 //! Supports BOTH:
 //! 1. Stdio JSON-RPC 2.0 transport (`ae-daemon --mcp`) — auto-registered in every isolated
@@ -10,7 +10,7 @@
 //! - `send_message`  — type/feed a prompt directly into another session's live terminal
 //! - `peek_session`  — read recent terminal output of another session for context
 //! - `spawn_worker`  — spin up a new project-scoped worker session
-//! - `notes_list`, `notes_read`, `notes_write`, `notes_check` — read/edit `.auto-entity/notes/`
+//! - `notes_list`, `notes_read`, `notes_write`, `notes_check` — read/edit `.metrodeck/notes/`
 
 use std::io::{self, BufRead, Write};
 
@@ -35,7 +35,7 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "list_sessions",
-            "description": "List all Auto-Entity sessions in the current project (or all projects), including each session's entity_id, name, role, runtime, status, tmux_session, and recent terminal preview. Use this to see what other sessions are running and what they are working on before sending messages.",
+            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's entity_id, name, role, runtime, status, tmux_session, and recent terminal preview. Use this to see what other sessions are running and what they are working on before sending messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -131,7 +131,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_list",
-            "description": "List all Markdown spec notes, folders, and FigJam .board.json canvases in the project's .auto-entity/notes/ vault.",
+            "description": "List all Markdown spec notes, folders, and FigJam .board.json canvases in the project's .metrodeck/notes/ vault.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -141,7 +141,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_read",
-            "description": "Read a spec note or board file from the project's .auto-entity/notes/ vault for broader context.",
+            "description": "Read a spec note or board file from the project's .metrodeck/notes/ vault for broader context.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -152,7 +152,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_write",
-            "description": "Update or create a Markdown spec note in the project's .auto-entity/notes/ vault (automatically versioned and attributed to this session).",
+            "description": "Update or create a Markdown spec note in the project's .metrodeck/notes/ vault (automatically versioned and attributed to this session).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -248,7 +248,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "git_link_resource",
-            "description": "Link another GitHub, GitLab, or generic Git repository (or local repo path) as a resource on the current project. Set clone=true to also clone it into a Clawtree-style .bare worktree using Auto-Entity's isolated Git credentials.",
+            "description": "Link another GitHub, GitLab, or generic Git repository (or local repo path) as a resource on the current project. Set clone=true to also clone it into a Clawtree-style .bare worktree using MetroDeck's isolated Git credentials.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -358,7 +358,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "Ask the user a structured question surfaced directly in Auto-Entity chat & mobile/desktop Inbox. Supports quick-pick options and optional free-text answers. Wait or poll get_approval_status after calling.",
+            "description": "Ask the user a structured question surfaced directly in MetroDeck chat & mobile/desktop Inbox. Supports quick-pick options and optional free-text answers. Wait or poll get_approval_status after calling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -410,7 +410,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "git_switch_account",
-            "description": "Switch the active GitHub or GitLab integration for the current project, a linked repository resource, or as the global provider default, and regenerate Auto-Entity's isolated Git credential bundle.",
+            "description": "Switch the active GitHub or GitLab integration for the current project, a linked repository resource, or as the global provider default, and regenerate MetroDeck's isolated Git credential bundle.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -434,7 +434,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "submit_suggestion",
-            "description": "Submit a product, architecture, or code improvement idea (with optional patch/script) to the user's Suggestion Box in Auto-Entity Inbox so 1-click approval creates a GitHub PR.",
+            "description": "Submit a product, architecture, or code improvement idea (with optional patch/script) to the user's Suggestion Box in MetroDeck Inbox so 1-click approval creates a GitHub PR.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -505,7 +505,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "search_extensions",
-            "description": "Search Auto-Entity's built-in core extension catalog and currently installed extensions by keyword across ID, name, description, and actions.",
+            "description": "Search MetroDeck's built-in core extension catalog and currently installed extensions by keyword across ID, name, description, and actions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -518,7 +518,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "request_extension",
-            "description": "Request installing and enabling an Auto-Entity extension (from the built-in catalog or a manifest URL) via operator Inbox approval.",
+            "description": "Request installing and enabling an MetroDeck extension (from the built-in catalog or a manifest URL) via operator Inbox approval.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -545,7 +545,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "get_stack_topology",
-            "description": "Inspect the full Auto-Entity compute topology: local station CPU/RAM/disk telemetry, all Managed Stations, drivers, connectivity, active agent counts, HostSpecs, and free/available VMs so you can spot hardware headroom or OOM relief.",
+            "description": "Inspect the full MetroDeck compute topology: local machine CPU/RAM/disk telemetry, all Managed Machines, drivers, connectivity, active agent counts, HostSpecs, and free/available VMs so you can spot hardware headroom or OOM relief.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -581,10 +581,10 @@ fn initialize_result() -> Value {
             "tools": {}
         },
         "serverInfo": {
-            "name": "auto-entity",
+            "name": "metrodeck",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "Auto-Entity inter-session, SDD vault, Git resource, and Code Review MCP server. Use list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, git_list_resources/git_link_resource/git_add_repo/git_unlink_resource/git_list_remote_repos to link or clone additional Git repositories into the project, and submit_code_review/get_review_status to submit branches for operator review & approval (mandatory instead of direct `git push` when the project is in Branch Approval mode)."
+        "instructions": "MetroDeck inter-session, SDD vault, Git resource, and Code Review MCP server. Use list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, git_list_resources/git_link_resource/git_add_repo/git_unlink_resource/git_list_remote_repos to link or clone additional Git repositories into the project, and submit_code_review/get_review_status to submit branches for operator review & approval (mandatory instead of direct `git push` when the project is in Branch Approval mode)."
     })
 }
 
@@ -1133,7 +1133,7 @@ async fn execute_mcp_tool_direct(
                     "approval_id": saved.id,
                     "status": "pending",
                     "seq": seq,
-                    "note": "User will answer in Auto-Entity chat/inbox; wait or poll get_approval_status",
+                    "note": "User will answer in MetroDeck chat/inbox; wait or poll get_approval_status",
                 })),
                 Err(e) => mcp_tool_err(format!("failed to create user question approval: {e}")),
             }
@@ -1318,7 +1318,7 @@ async fn execute_mcp_tool_direct(
                     "approval_id": saved.id,
                     "status": "pending",
                     "seq": seq,
-                    "note": "Suggestion submitted to Auto-Entity Suggestion Box; 1-click approval will create a PR.",
+                    "note": "Suggestion submitted to MetroDeck Suggestion Box; 1-click approval will create a PR.",
                 })),
                 Err(e) => mcp_tool_err(format!("failed to create suggestion approval: {e}")),
             }

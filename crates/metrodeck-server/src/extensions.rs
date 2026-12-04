@@ -1,4 +1,4 @@
-//! Auto-Entity Extensions v2 Manager, Core Catalog, Vault Secrets, MCP Discovery,
+//! MetroDeck Extensions v2 Manager, Core Catalog, Vault Secrets, MCP Discovery,
 //! and Execution Engine.
 //!
 //! - **Core Extensions**: First-party extensions (`core.github`, `core.gitlab`, `core.git`,
@@ -709,7 +709,7 @@ async fn mcp_stdio_call(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "auto-entity", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "metrodeck", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     let init_notif = json!({
@@ -923,12 +923,12 @@ pub async fn execute_extension_action(
             }
             let mut cmd = Command::new(ext.endpoint.trim());
             cmd.args(&ext.args)
-                .env("AUTO_ENTITY_EXTENSION_ID", &ext.id)
-                .env("AUTO_ENTITY_TOOL", &req.tool_name)
-                .env("AUTO_ENTITY_API_URL", format!("http://{}", state.config.bind_addr))
-                .env("AUTO_ENTITY_CORE_EXTS", ext.extends_core.join(","))
+                .env("METRODECK_EXTENSION_ID", &ext.id)
+                .env("METRODECK_TOOL", &req.tool_name)
+                .env("METRODECK_API_URL", format!("http://{}", state.config.bind_addr))
+                .env("METRODECK_CORE_EXTS", ext.extends_core.join(","))
                 .env(
-                    "AUTO_ENTITY_CORE_CONTEXT",
+                    "METRODECK_CORE_CONTEXT",
                     serde_json::to_string(&core_context).unwrap_or_else(|_| "{}".into()),
                 )
                 .stdin(std::process::Stdio::piped())
@@ -938,7 +938,7 @@ pub async fn execute_extension_action(
             // Inject ONLY this extension's host-side Vault secrets into the child process env.
             for (k, v) in &secrets {
                 cmd.env(k, v);
-                cmd.env(format!("AUTO_ENTITY_SECRET_{k}"), v);
+                cmd.env(format!("METRODECK_SECRET_{k}"), v);
             }
 
             let mut child = cmd
@@ -1804,7 +1804,7 @@ mod tests {
             endpoint: "sh".into(),
             args: vec![
                 "-c".into(),
-                r#"printf '{"ok":true,"result":{"got_secret":"%s","extends":"%s"}}' "$DEMO_API_KEY" "$AUTO_ENTITY_CORE_EXTS""#.into(),
+                r#"printf '{"ok":true,"result":{"got_secret":"%s","extends":"%s"}}' "$DEMO_API_KEY" "$METRODECK_CORE_EXTS""#.into(),
             ],
             target_infra_id: None,
             enabled: true,

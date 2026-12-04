@@ -17,7 +17,7 @@ use crate::{HostError, HostProvider, HostResult, LockAiClient};
 /// - `vmid`: target VMID (integer), e.g. `201`
 /// - `template_vmid`: optional template VMID to clone if VM doesn't exist yet (e.g. `9100`)
 /// - `vm_type`: `"qemu"` (default, KVM VM with nested virt) or `"lxc"`
-/// - `token_id`: e.g. `"auto-entity@pve!controller"`
+/// - `token_id`: e.g. `"metrodeck@pve!controller"`
 /// - `token_secret_env`: env var holding the PVE API token secret (never stored plaintext in SQLite!)
 /// - `insecure_tls`: bool (optional for self-signed homelab certs)
 pub struct ProxmoxProvider {

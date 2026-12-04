@@ -20,9 +20,9 @@ function toggleTheme() {
 }
 
 const QUICKSTART_SNIPPET = `cargo test
-cargo run --bin metrodeck-daemon -- --config configs/auto-entity.example.toml
-cargo run --bin ae -- --offline project-create "Contract A" --category contract
-cargo run --bin ae -- sync`;
+cargo run --bin metrodeck-daemon -- --config configs/metrodeck.example.toml
+cargo run --bin metrodeck -- --offline project-create "Contract A" --category contract
+cargo run --bin metrodeck -- sync`;
 </script>
 
 <template>

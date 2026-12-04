@@ -321,7 +321,7 @@ fn vscode_web_data_dir(state: &AppState) -> PathBuf {
     }
 }
 
-/// Write Auto-Entity's Obsidian Glass (dark) or Porcelain Crisp (light) color tokens into the
+/// Write MetroDeck's Obsidian Glass (dark) or Porcelain Crisp (light) color tokens into the
 /// managed VS Code Web server's `Machine/settings.json` & `User/settings.json` so the embedded
 /// VS Code workbench seamlessly matches the dashboard UI theme.
 fn sync_vscode_web_theme(state: &AppState, theme: Option<&str>) -> PathBuf {

@@ -1,8 +1,8 @@
 {
   "name": "stt.transcribe",
-  "provider_id": "auto-entity-tools-stt",
+  "provider_id": "metrodeck-tools-stt",
   "category": "voice",
-  "description": "Speech-to-text wrapper (Whisper/faster-whisper/local STT) provided by auto-entity-tools.",
+  "description": "Speech-to-text wrapper (Whisper/faster-whisper/local STT) provided by metrodeck-tools.",
   "args_hint": "{\"audio_base64\":\"...\",\"language\":\"en\"}",
   "transport": "http",
   "endpoint": "http://127.0.0.1:7840",

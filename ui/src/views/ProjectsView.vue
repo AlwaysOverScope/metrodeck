@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -2392,8 +2392,8 @@ function buildSddPrompt(
   if (dispatchForm.includeContext) {
     lines.push(
       isOrchestrator
-        ? '[Orchestrator Dispatch — Auto-Entity Notes Vault]'
-        : '[Spec Context — Auto-Entity Notes Vault]'
+        ? '[Orchestrator Dispatch — MetroDeck Notes Vault]'
+        : '[Spec Context — MetroDeck Notes Vault]'
     );
     lines.push(
       isUpdatingExisting
@@ -3043,27 +3043,67 @@ async function handleExportGoogleKeep(mode: 'auto' | 'download' = 'auto') {
   }
 }
 
+function startNotesTimers() {
+  if (!syncPollTimer) {
+    syncPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void pollExternalDiskEdits();
+    }, 5000);
+  }
+  if (!bubblePollTimer) {
+    bubblePollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!dispatches.value.some((d) => d.status === 'chewing' || d.status === 'needs_input')) {
+        return;
+      }
+      void pollActiveBubbles();
+    }, 2000);
+  }
+  if (!elapsedTickTimer) {
+    elapsedTickTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (dispatches.value.some((d) => d.status === 'chewing')) {
+        nowTickMs.value = Date.now();
+      }
+    }, 1000);
+  }
+}
+
+function stopNotesTimers() {
+  if (syncPollTimer) {
+    clearInterval(syncPollTimer);
+    syncPollTimer = null;
+  }
+  if (bubblePollTimer) {
+    clearInterval(bubblePollTimer);
+    bubblePollTimer = null;
+  }
+  if (elapsedTickTimer) {
+    clearInterval(elapsedTickTimer);
+    elapsedTickTimer = null;
+  }
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('mouseup', handleWindowMouseUp);
   window.addEventListener('resize', recomputeBubbleLayout);
   document.addEventListener('selectionchange', handleDocumentSelectionChange);
-  syncPollTimer = setInterval(() => {
-    void pollExternalDiskEdits();
-  }, 2500);
-  bubblePollTimer = setInterval(() => {
-    void pollActiveBubbles();
-  }, 2000);
-  elapsedTickTimer = setInterval(() => {
-    if (dispatches.value.some((d) => d.status === 'chewing')) {
-      nowTickMs.value = Date.now();
-    }
-  }, 1000);
+  startNotesTimers();
   if (typeof ResizeObserver !== 'undefined') {
     stageResizeObserver = new ResizeObserver(() => recomputeBubbleLayout());
     if (stageRef.value) stageResizeObserver.observe(stageRef.value);
   }
   void nextTick(recomputeBubbleLayout);
+});
+
+onActivated(() => {
+  startNotesTimers();
+  void pollExternalDiskEdits();
+});
+
+onDeactivated(() => {
+  stopNotesTimers();
 });
 
 onUnmounted(() => {
@@ -3074,9 +3114,7 @@ onUnmounted(() => {
   if (stageResizeObserver) stageResizeObserver.disconnect();
   if (selectionChangeRaf !== null) cancelAnimationFrame(selectionChangeRaf);
   if (saveTimer) clearTimeout(saveTimer);
-  if (syncPollTimer) clearInterval(syncPollTimer);
-  if (bubblePollTimer) clearInterval(bubblePollTimer);
-  if (elapsedTickTimer) clearInterval(elapsedTickTimer);
+  stopNotesTimers();
   if (syncExportNoticeTimer) clearTimeout(syncExportNoticeTimer);
 });
 
@@ -3267,7 +3305,7 @@ const selectedWordCount = computed(() =>
         >
           <span class="ae-beacon" style="background: var(--ae-emerald-fg); width: 6px; height: 6px" />
           <span class="vault-path-text">
-            {{ copiedVaultPath ? 'Copied path!' : '.auto-entity/notes' }}
+            {{ copiedVaultPath ? 'Copied path!' : '.metrodeck/notes' }}
           </span>
         </button>
       </div>
@@ -3636,7 +3674,8 @@ const selectedWordCount = computed(() =>
                   class="sel-primary-btn"
                   :disabled="quickSending"
                   :title="`Send immediately to ${defaultTargetLabel} (Ctrl+Space)`"
-                  @mousedown.prevent.stop="quickSendToDefaultSession()"
+                  @mousedown.prevent
+                  @click.stop="quickSendToDefaultSession()"
                 >
                   <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
                     <path
@@ -3656,7 +3695,8 @@ const selectedWordCount = computed(() =>
                   type="button"
                   class="sel-secondary-btn"
                   title="Add an extra note before sending to default session (Space)"
-                  @mousedown.prevent.stop="openQuickNote()"
+                  @mousedown.prevent
+                  @click.stop="openQuickNote()"
                 >
                   <span>+ Note</span>
                   <span class="sel-kbd sel-kbd--subtle mono">Space</span>
@@ -3668,7 +3708,8 @@ const selectedWordCount = computed(() =>
                   type="button"
                   class="sel-secondary-btn"
                   title="Choose session or start new (⌘↵)"
-                  @mousedown.prevent.stop="openDispatchModal()"
+                  @mousedown.prevent
+                  @click.stop="openDispatchModal()"
                 >
                   <span>Route…</span>
                   <span class="sel-kbd sel-kbd--subtle mono">⌘↵</span>
@@ -3681,7 +3722,8 @@ const selectedWordCount = computed(() =>
                     type="button"
                     class="sel-provider-btn"
                     :title="`Send to ${rt.label}`"
-                    @mousedown.prevent.stop="openDispatchModal(rt.id)"
+                    @mousedown.prevent
+                    @click.stop="openDispatchModal(rt.id)"
                   >
                     <AeProviderLogo :provider="rt.provider" :name="rt.label" size="sm" :framed="false" />
                   </button>
@@ -4613,12 +4655,20 @@ const selectedWordCount = computed(() =>
   }
 
   .selection-bar {
-    max-width: calc(100vw - 20px);
+    position: fixed;
+    left: 10px !important;
+    right: 10px;
+    top: auto !important;
+    bottom: calc(var(--ae-bottom-nav-height) + var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px)) + 10px);
+    transform: none !important;
+    max-width: none;
     flex-wrap: wrap;
     justify-content: center;
+    z-index: 65;
   }
 
   .selection-bar kbd,
+  .selection-bar .sel-kbd,
   .selection-bar .kbd-hint {
     display: none;
   }

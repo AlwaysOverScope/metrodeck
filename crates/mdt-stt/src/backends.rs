@@ -34,7 +34,7 @@ impl SttBackend {
     }
 }
 
-/// Runtime backend configuration for `aet-stt`.
+/// Runtime backend configuration for `mdt-stt`.
 #[derive(Debug, Clone)]
 pub struct SttConfig {
     pub backend: SttBackend,
@@ -48,7 +48,7 @@ pub struct SttConfig {
     pub openai_model: String,
     /// Optional API key sent as `Authorization: Bearer <key>` to `openai_compat` endpoints (host-only).
     pub openai_api_key: Option<String>,
-    /// Optional bearer token required on incoming `POST /invoke` calls from `auto-entity`.
+    /// Optional bearer token required on incoming `POST /invoke` calls from `metrodeck`.
     pub auth_token: Option<String>,
 }
 
@@ -152,7 +152,7 @@ async fn transcribe_whisper_cli(
                 .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
                 .unwrap_or("wav");
             let temp_path =
-                std::env::temp_dir().join(format!("aet-stt-{}.{ext}", Uuid::now_v7().simple()));
+                std::env::temp_dir().join(format!("mdt-stt-{}.{ext}", Uuid::now_v7().simple()));
             tokio::fs::write(&temp_path, &input.audio_bytes)
                 .await
                 .with_context(|| format!("write temp audio file {}", temp_path.display()))?;

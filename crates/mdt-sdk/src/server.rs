@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Standard `/health` payload returned by `auto-entity-tools` HTTP services.
+/// Standard `/health` payload returned by `metrodeck-tools` HTTP services.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthPayload {
     pub ok: bool,
@@ -111,7 +111,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_router_returns_expected_json() {
-        let app = health_router("aet-test", "0.1.0");
+        let app = health_router("mdt-test", "0.1.0");
         let resp = app
             .oneshot(
                 Request::builder()
@@ -128,7 +128,7 @@ mod tests {
             .unwrap();
         let payload: HealthPayload = serde_json::from_slice(&bytes).unwrap();
         assert!(payload.ok);
-        assert_eq!(payload.service, "aet-test");
+        assert_eq!(payload.service, "mdt-test");
         assert_eq!(payload.version, "0.1.0");
     }
 

@@ -249,7 +249,7 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     // Register invoice.create_draft (2-phase review workflow) and invoice.send (host-only)
     let draft_tool = ToolDefinition {
         name: "invoice.create_draft".into(),
-        provider_id: "auto-entity-tools-invoice".into(),
+        provider_id: "metrodeck-tools-invoice".into(),
         category: "billing".into(),
         description: "Generate a draft invoice and ping operator phone to review & send".into(),
         args_hint: r#"{"client":"Acme","amount":2500,"currency":"USD","memo":"Nov milestone"}"#
@@ -279,7 +279,7 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
 
     let send_tool = ToolDefinition {
         name: "invoice.send".into(),
-        provider_id: "auto-entity-tools-invoice".into(),
+        provider_id: "metrodeck-tools-invoice".into(),
         category: "billing".into(),
         description: "Send an approved invoice using host-side credentials".into(),
         args_hint: r#"{"draft_id":"INV-123"}"#.into(),
@@ -731,14 +731,14 @@ async fn isolated_provider_integrations_wire_credentials_to_lockai_sessions() {
     let sb_body = captured_sandbox.lock().unwrap().clone().expect("lock-ai create_sandbox called");
     let mounts = sb_body["read_only_mounts"].as_array().expect("read_only_mounts sent");
     assert_eq!(mounts.len(), 1);
-    assert_eq!(mounts[0]["target"], "/etc/auto-entity/creds/int_anthropic");
+    assert_eq!(mounts[0]["target"], "/etc/metrodeck/creds/int_anthropic");
     assert!(mounts[0]["source"].as_str().unwrap().contains("int_anthropic"));
 
     let sess_body = captured_session.lock().unwrap().clone().expect("lock-ai create_session called");
-    assert_eq!(sess_body["env"]["CLAUDE_CONFIG_DIR"], "/etc/auto-entity/creds/int_anthropic/claude");
+    assert_eq!(sess_body["env"]["CLAUDE_CONFIG_DIR"], "/etc/metrodeck/creds/int_anthropic/claude");
     assert_eq!(sess_body["env"]["ANTHROPIC_API_KEY"], raw_secret);
     assert_eq!(sess_body["env"]["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
-    assert_eq!(sess_body["env"]["AUTO_ENTITY_INTEGRATION_ID"], "int_anthropic");
+    assert_eq!(sess_body["env"]["METRODECK_INTEGRATION_ID"], "int_anthropic");
 
     // 5. Logout wipes isolated credentials and returns status to disconnected.
     let (st_out, ov) = json_req(&app, "POST", "/api/v1/integrations/int_anthropic/logout", None).await;
@@ -1247,8 +1247,8 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
     assert_eq!(sb_body["seed_dir"], local_ws);
     let mounts = sb_body["read_only_mounts"].as_array().unwrap();
     assert!(mounts.iter().any(|m| m["target"].as_str().unwrap().contains("git-bundle")));
-    assert!(mounts.iter().any(|m| m["target"] == "/etc/auto-entity/creds/int_github"));
-    assert!(mounts.iter().any(|m| m["target"] == "/etc/auto-entity/creds/int_gitlab"));
+    assert!(mounts.iter().any(|m| m["target"] == "/etc/metrodeck/creds/int_github"));
+    assert!(mounts.iter().any(|m| m["target"] == "/etc/metrodeck/creds/int_gitlab"));
 
     let sess_body = captured_session.lock().unwrap().clone().unwrap();
     assert_eq!(sess_body["env"]["GH_TOKEN"], gh_secret);

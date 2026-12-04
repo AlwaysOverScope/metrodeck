@@ -1,10 +1,10 @@
 //! AI Provider Integrations & Isolated Credential Contracts.
 //!
-//! `auto-entity` NEVER inherits or reuses the host OS user's personal CLI login files
+//! `metrodeck` NEVER inherits or reuses the host OS user's personal CLI login files
 //! (`~/.claude`, `~/.gemini`, `~/.codex`) or ambient shell API keys. Instead, operators
 //! explicitly authenticate each AI provider integration (via interactive login such as
 //! `claude auth login`, `codex login`, or Gemini/AGY OAuth, or via an explicit API key)
-//! into an isolated `auto-entity`-managed credential profile, which is then wired into
+//! into an isolated `metrodeck`-managed credential profile, which is then wired into
 //! `agy`, `claude`, and `codex` sessions spawned inside `lock-ai` sandboxes.
 
 use chrono::{DateTime, Utc};
@@ -99,7 +99,7 @@ pub enum IntegrationAuthMethod {
     /// Interactive CLI/OAuth login (e.g., `claude auth login`, `codex login --device-auth`, `agy` / Gemini OAuth).
     #[serde(rename = "cli_oauth", alias = "cli_o_auth")]
     CliOAuth,
-    /// Explicit API key or access token stored exclusively in auto-entity's isolated credential store.
+    /// Explicit API key or access token stored exclusively in metrodeck's isolated credential store.
     ApiKey,
 }
 

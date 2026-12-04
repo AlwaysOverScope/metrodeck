@@ -31,10 +31,10 @@ const STEPS = [
 
 const SNIPPETS = {
   daemon: `# Start MetroDeck locally (locked down by default)
-$ cargo run --bin metrodeck-daemon -- --config configs/auto-entity.example.toml
+$ cargo run --bin metrodeck-daemon -- --config configs/metrodeck.example.toml
 ▲ Listening on http://127.0.0.1:8420`,
   cli: `# Queue work offline, then sync once back online
-$ cargo run --bin ae -- --offline project-create "Contract A"
+$ cargo run --bin metrodeck -- --offline project-create "Contract A"
 $ cargo run --bin ae -- sync
 ✓ Synced 1 command cleanly`,
 };

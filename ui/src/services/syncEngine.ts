@@ -31,7 +31,7 @@ export interface SyncEngineCallbacks {
   onAcks: (acks: CommandAck[]) => void;
 }
 
-const BACKOFF_SCHEDULE_SEC = [1, 2, 4, 8, 12];
+const BACKOFF_SCHEDULE_SEC = [1, 2, 3, 5, 8, 10];
 
 export function describeCommandAction(action: CommandAction): string {
   switch (action.type) {
@@ -70,6 +70,7 @@ export class DurableSyncEngine {
   private state: SyncConnectionState = 'offline';
 
   private sseAbort: AbortController | null = null;
+  private syncAbort: AbortController | null = null;
   private sseUrl: string | null = null;
   private sseToken: string | null = null;
   private sseConnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -79,7 +80,9 @@ export class DurableSyncEngine {
   private countdownTimer: ReturnType<typeof setInterval> | null = null;
   private backoffIndex = 0;
   private syncing = false;
+  private syncEpoch = 0;
   private syncPendingAfterCurrent = false;
+  private needsReconnectOnVisible = false;
   private started = false;
 
   constructor(private cb: SyncEngineCallbacks) {
@@ -144,6 +147,7 @@ export class DurableSyncEngine {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.handleNetworkOnline);
       window.addEventListener('offline', this.handleNetworkOffline);
+      window.addEventListener('focus', this.handleWindowFocus);
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
@@ -153,42 +157,94 @@ export class DurableSyncEngine {
 
   stop(): void {
     this.started = false;
+    this.syncEpoch += 1;
+    this.syncAbort?.abort();
+    this.syncAbort = null;
+    this.syncing = false;
+    this.syncPendingAfterCurrent = false;
+    this.needsReconnectOnVisible = false;
     this.stopSse();
     this.clearTimers();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.handleNetworkOnline);
       window.removeEventListener('offline', this.handleNetworkOffline);
+      window.removeEventListener('focus', this.handleWindowFocus);
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
   }
 
+  private isDocumentHidden(): boolean {
+    return typeof document !== 'undefined' && document.hidden;
+  }
+
+  private handleWindowFocus = () => {
+    if (!this.started) return;
+    if (
+      this.needsReconnectOnVisible ||
+      this.state !== 'live_sse' ||
+      !this.sseAbort ||
+      Date.now() - this.lastSseActivityAt > 25_000
+    ) {
+      this.handleResume(false);
+    }
+  };
+
   private handleVisibilityChange = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-      this.handleResume();
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'visible') {
+      this.handleResume(this.needsReconnectOnVisible);
+    } else {
+      // Suspend SSE stream, idle watchdog, and reconnect timers while backgrounded/minimized
+      // so mobile radios and desktop CPUs can enter deep sleep with zero periodic wakeups.
+      this.stopSse();
+      this.clearTimers();
+      this.needsReconnectOnVisible = true;
     }
   };
 
   /**
-   * Immediately cancels any pending backoff timer, resets backoff to 0, aborts any
-   * stale SSE stream, and runs syncNow() immediately.
-   * Ensures waking from pocket Doze or leaving a subway tunnel reconnects in <1s.
+   * Immediately cancels any pending backoff timer, aborts any stalled in-flight sync or
+   * stale SSE stream, resets backoff to 0, and runs syncNow() immediately.
+   * Ensures waking from pocket Doze, daemon restarts, or clicking "Reconnect now" never stalls.
    */
   async forceReconnectNow(): Promise<boolean> {
+    if (!this.started) {
+      this.start();
+    }
     this.clearTimers();
     this.backoffIndex = 0;
+    this.needsReconnectOnVisible = false;
     this.stopSse();
+
+    // Abort any stalled in-flight /api/v1/sync call so reconnect can NEVER be blocked
+    if (this.syncing) {
+      this.syncEpoch += 1;
+      this.syncAbort?.abort();
+      this.syncAbort = null;
+      this.syncing = false;
+      this.syncPendingAfterCurrent = false;
+    }
 
     if (this.isOfflineNow()) {
       this.setState('offline');
       return false;
     }
 
-    if (!this.syncing) {
-      this.setState(this.hasAmbiguousOutbox() ? 'ambiguous_retry' : 'reconnecting', 0);
-    }
+    this.setState(this.hasAmbiguousOutbox() ? 'ambiguous_retry' : 'reconnecting', 0);
     return this.syncNow();
+  }
+
+  /**
+   * Self-healing hook: called whenever an ordinary HTTP API refresh succeeds against the daemon.
+   * If the sync engine was stuck in backoff/reconnecting/offline, immediately recover the SSE stream.
+   */
+  notifyDaemonReachable(): void {
+    if (!this.started || this.isOfflineNow() || this.isDocumentHidden()) return;
+    if (this.state !== 'live_sse' && !this.syncing) {
+      void this.forceReconnectNow();
+    }
   }
 
   /**
@@ -196,7 +252,12 @@ export class DurableSyncEngine {
    * Tears down any potentially dead half-open SSE socket and immediately re-syncs.
    */
   handleResume(forceReconnect = false): void {
-    if (!this.started) return;
+    if (!this.started) {
+      if (forceReconnect) {
+        this.start();
+      }
+      return;
+    }
     if (this.isOfflineNow()) {
       this.stopSse();
       this.clearTimers();
@@ -208,6 +269,7 @@ export class DurableSyncEngine {
       (e) => e.status === 'queued' || e.status === 'ambiguous_retry'
     );
     const waitingToReconnect =
+      this.needsReconnectOnVisible ||
       this.state === 'reconnecting' ||
       this.state === 'ambiguous_retry' ||
       this.state === 'offline' ||
@@ -310,6 +372,9 @@ export class DurableSyncEngine {
     }
 
     this.syncing = true;
+    const myEpoch = ++this.syncEpoch;
+    const syncController = new AbortController();
+    this.syncAbort = syncController;
     this.syncPendingAfterCurrent = false;
     this.clearTimers();
     this.setState('syncing');
@@ -319,27 +384,31 @@ export class DurableSyncEngine {
     );
 
     const nowIso = new Date().toISOString();
-    for (const item of deliverable) {
-      item.status = 'in_flight';
-      item.attempts += 1;
-      item.lastAttemptAt = nowIso;
-      await durableStorage.upsertOutboxEntry(item);
-    }
-    this.emitSnapshot();
-
     try {
+      for (const item of deliverable) {
+        item.status = 'in_flight';
+        item.attempts += 1;
+        item.lastAttemptAt = nowIso;
+        await durableStorage.upsertOutboxEntry(item);
+      }
+      this.emitSnapshot();
+
       let hasMore = true;
       let batchCommands = deliverable.map((d) => d.command);
       let safetyLoops = 0;
 
       while (hasMore && safetyLoops < 10) {
         safetyLoops += 1;
-        const resp: SyncResponse = await this.api.sync({
-          client_id: this.cb.getClientId(),
-          after_seq: this.lastSeenSeq,
-          limit: 200,
-          commands: batchCommands,
-        });
+        const resp: SyncResponse = await this.api.sync(
+          {
+            client_id: this.cb.getClientId(),
+            after_seq: this.lastSeenSeq,
+            limit: 200,
+            commands: batchCommands,
+          },
+          syncController.signal
+        );
+        if (myEpoch !== this.syncEpoch) return false;
         batchCommands = [];
 
         this.serverTime = resp.server_time;
@@ -388,9 +457,13 @@ export class DurableSyncEngine {
         hasMore = resp.has_more;
       }
 
+      if (myEpoch !== this.syncEpoch) return false;
+
       this.backoffIndex = 0;
+      this.needsReconnectOnVisible = false;
       this.emitSnapshot();
       this.syncing = false;
+      this.syncAbort = null;
 
       if (this.syncPendingAfterCurrent) {
         this.syncPendingAfterCurrent = false;
@@ -402,18 +475,22 @@ export class DurableSyncEngine {
       this.ensureSseStream();
       return true;
     } catch {
+      if (myEpoch !== this.syncEpoch) {
+        return false;
+      }
       // Mid-flight failure: mark in_flight entries as ambiguous_retry (NEVER discard!)
       let hasAmbiguous = false;
       for (const item of this.outbox) {
         if (item.status === 'in_flight') {
           item.status = 'ambiguous_retry';
           hasAmbiguous = true;
-          await durableStorage.upsertOutboxEntry(item);
+          await durableStorage.upsertOutboxEntry(item).catch(() => {});
         }
       }
       this.stopSse();
       this.emitSnapshot();
       this.syncing = false;
+      this.syncAbort = null;
 
       if (this.isOfflineNow()) {
         this.setState('offline');
@@ -421,6 +498,11 @@ export class DurableSyncEngine {
         this.scheduleReconnect(hasAmbiguous || this.hasAmbiguousOutbox());
       }
       return false;
+    } finally {
+      if (myEpoch === this.syncEpoch) {
+        this.syncing = false;
+        this.syncAbort = null;
+      }
     }
   }
 
@@ -442,6 +524,19 @@ export class DurableSyncEngine {
     }
     this.clearTimers();
     const isAmbiguous = ambiguous || this.hasAmbiguousOutbox();
+    if (this.isDocumentHidden()) {
+      // Mark for instant reconnect on visibility/focus AND keep a gentle 15s fallback timer
+      // so desktop WebView2 windows never stay stranded in "reconnecting" if visibilitychange misses.
+      this.needsReconnectOnVisible = true;
+      this.setState(isAmbiguous ? 'ambiguous_retry' : 'reconnecting', 15);
+      this.reconnectTimer = setTimeout(() => {
+        this.clearTimers();
+        if (!this.isDocumentHidden()) {
+          void this.syncNow();
+        }
+      }, 15_000);
+      return;
+    }
     const delaySec =
       BACKOFF_SCHEDULE_SEC[Math.min(this.backoffIndex, BACKOFF_SCHEDULE_SEC.length - 1)];
     this.backoffIndex = Math.min(this.backoffIndex + 1, BACKOFF_SCHEDULE_SEC.length - 1);
@@ -481,6 +576,10 @@ export class DurableSyncEngine {
 
   private ensureSseStream() {
     if (!this.started) return;
+    if (this.isDocumentHidden()) {
+      this.needsReconnectOnVisible = true;
+      return;
+    }
     if (this.isOfflineNow()) {
       this.stopSse();
       this.setState('offline');
@@ -524,7 +623,7 @@ export class DurableSyncEngine {
 
     // Watchdog: abort half-open zombie sockets after Android Doze or silent NAT drops
     this.sseIdleTimer = setInterval(() => {
-      if (this.sseAbort !== controller) return;
+      if (this.sseAbort !== controller || this.isDocumentHidden()) return;
       if (Date.now() - this.lastSseActivityAt > 65_000) {
         this.stopSse();
         if (this.started && !this.isOfflineNow()) {

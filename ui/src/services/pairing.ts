@@ -40,7 +40,7 @@ export interface SavedInfraProfile {
   lastLatencyMs?: number;
 }
 
-const SAVED_INFRAS_KEY = 'auto_entity_mobile_saved_infras_v1';
+const SAVED_INFRAS_KEY = 'metrodeck_mobile_saved_infras_v1';
 
 export function normalizeEndpointUrl(input: string): string {
   const trimmed = input.trim();
@@ -54,7 +54,7 @@ export function normalizeEndpointUrl(input: string): string {
 
 /**
  * Parses QR codes, deep links, JSON payloads, or plain URLs produced by:
- * - Desktop "Host this PC as Infra" (`autoentity://pair?url=...&token=...`)
+ * - Desktop "Host this PC as Infra" (`metrodeck://pair?url=...&token=...`)
  * - JSON QR payload (`{"url":"...","token":"...","name":"...","auth_mode":"..."}`)
  * - Plain HTTP/HTTPS URL with optional `?token=` or `?pairing_token=`
  */
@@ -92,8 +92,8 @@ export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
     }
   }
 
-  // 2. Deep link: autoentity://pair?url=...&token=...&name=...
-  if (/^autoentity:\/\//i.test(text)) {
+  // 2. Deep link: metrodeck://pair?url=...&token=...&name=...
+  if (/^metrodeck:\/\//i.test(text)) {
     try {
       const parsed = new URL(text);
       const targetUrl =
@@ -195,7 +195,7 @@ async function fetchJsonWithTimeout(
 }
 
 /**
- * Auto-detects an Auto-Entity Core (`ae-daemon` / "Host PC as Infra") or standalone `ae-infra` node.
+ * Auto-detects an MetroDeck Core (`ae-daemon` / "Host PC as Infra") or standalone `ae-infra` node.
  */
 export async function probeRemoteInfra(
   rawUrl: string,

@@ -23,8 +23,8 @@ interface NativeAndroidBridge {
 
 function getNativeBridge(): NativeAndroidBridge | null {
   if (typeof window === 'undefined') return null;
-  const bridge = (window as unknown as { AutoEntityAndroid?: NativeAndroidBridge })
-    .AutoEntityAndroid;
+  const bridge = (window as unknown as { MetroDeckAndroid?: NativeAndroidBridge })
+    .MetroDeckAndroid;
   return bridge && typeof bridge.isAndroidNative === 'function' ? bridge : null;
 }
 

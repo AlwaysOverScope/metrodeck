@@ -146,7 +146,7 @@ async function handleRestartDaemon() {
     if (inTauri) {
       const st = await restartLocalDaemon();
       if (st?.running) {
-        app.addToast('success', 'Restarted local ae-daemon', st.detail);
+        app.addToast('success', 'Restarted local metrodeck-daemon', st.detail);
         await app.refreshAll(true);
         await app.refreshUpdateStatus(true);
         return;
@@ -215,15 +215,6 @@ function copyText(text: string) {
         >
           {{ app.checkingUpdates ? 'Checking…' : 'Check for Updates' }}
         </button>
-        <button
-          type="button"
-          class="ae-btn"
-          :class="app.daemonRestartRequired ? 'ae-btn--primary' : 'ae-btn--ghost'"
-          :disabled="restarting"
-          @click="handleRestartDaemon"
-        >
-          {{ restarting ? 'Restarting…' : 'Restart Daemon' }}
-        </button>
       </div>
     </header>
 
@@ -245,14 +236,14 @@ function copyText(text: string) {
           </div>
           <h2 class="hero-title">
             <template v-if="app.daemonRestartRequired">
-              Newer <code class="mono">ae-daemon</code> build ready on disk
+              Newer <code class="mono">metrodeck-daemon</code> build ready on disk
             </template>
             <template v-else-if="app.updateAvailable">
               {{ formatShortVersion(info?.version) }} →
               {{ formatShortVersion(check?.available_version ?? info?.version) }} available
             </template>
             <template v-else>
-              Auto-Entity {{ formatShortVersion(info?.version ?? APP_VERSION) }} is up to date
+              MetroDeck {{ formatShortVersion(info?.version ?? APP_VERSION) }} is up to date
             </template>
           </h2>
           <p class="hero-sub">
@@ -277,9 +268,10 @@ function copyText(text: string) {
             {{ restarting ? 'Restarting…' : 'Restart to Activate' }}
           </button>
           <button
+            v-if="app.updateAvailable || jobInProgress"
             type="button"
             class="ae-btn"
-            :class="app.updateAvailable && !app.daemonRestartRequired ? 'ae-btn--primary' : ''"
+            :class="!app.daemonRestartRequired ? 'ae-btn--primary' : ''"
             :disabled="applyingUpdate || jobInProgress"
             @click="handleApplyUpdate"
           >
@@ -305,7 +297,7 @@ function copyText(text: string) {
       </div>
 
       <!-- Optional build flags for git channel -->
-      <div v-if="isGitChannel" class="hero-options">
+      <div v-if="isGitChannel && (app.updateAvailable || jobInProgress)" class="hero-options">
         <label class="inline-check">
           <input v-model="rebuildDashboard" type="checkbox" />
           <span>Also rebuild UI (<code class="mono">ui/</code>)</span>
@@ -477,7 +469,7 @@ function copyText(text: string) {
               v-model="configForm.release_repo"
               type="text"
               class="ae-input mono"
-              placeholder="owner/auto-entity"
+              placeholder="AlwaysOverScope/metrodeck"
             />
           </div>
 
@@ -487,7 +479,7 @@ function copyText(text: string) {
               v-model="configForm.custom_manifest_url"
               type="text"
               class="ae-input mono"
-              placeholder="https://updates.homelab.local/auto-entity/releases.json"
+              placeholder="https://updates.homelab.local/metrodeck/releases.json"
             />
           </div>
 
@@ -528,11 +520,11 @@ function copyText(text: string) {
               </button>
             </div>
             <div class="cmd-row mono" style="margin-top: 6px">
-              <code>ae update --check</code>
+              <code>metrodeck update --check</code>
               <button
                 type="button"
                 class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="copyText('ae update --check')"
+                @click="copyText('metrodeck update --check')"
               >
                 Copy
               </button>
@@ -581,6 +573,8 @@ function copyText(text: string) {
   flex-direction: column;
   gap: 18px;
   max-width: 1040px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .header-title-group,
