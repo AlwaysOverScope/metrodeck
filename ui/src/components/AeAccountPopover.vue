@@ -64,17 +64,17 @@ const storageLabel = computed(() => {
   const backend = app.storageStatus?.config.backend ?? 'local';
   switch (backend) {
     case 'google_drive':
-      return 'Tier 2 · Google Drive';
+      return 'Remote · Google Drive';
     case 'homelab_peer':
-      return 'Tier 2 · Homelab Peer';
+      return 'Remote · Homelab Peer';
     case 'private_git':
-      return 'Tier 2 · Private Git';
+      return 'Remote · Private Git';
     case 'replicated_dir':
-      return 'Tier 2 · NAS / Folder';
+      return 'Remote · NAS / Folder';
     case 'external_db':
-      return 'Tier 3 · Enterprise DB';
+      return 'Teams · External DB';
     default:
-      return 'Tier 1 · Local only';
+      return 'Local only';
   }
 });
 
@@ -82,15 +82,15 @@ const storageAutoSync = computed(() => Boolean(app.storageStatus?.config.auto_sy
 
 const storageTooltip = computed(() => {
   const cfg = app.storageStatus?.config;
-  if (!cfg) return 'Tier 1: Local SQLite database (no external sync)';
+  if (!cfg) return 'Local SQLite database (no external sync)';
   if (cfg.backend === 'google_drive') {
     return cfg.last_sync_status || `Hidden appDataFolder (${cfg.google_drive_email || 'Google Drive'})`;
   }
   if (cfg.backend === 'homelab_peer') return cfg.peer_endpoint || 'Self-hosted Homelab Peer daemon';
   if (cfg.backend === 'private_git') return cfg.git_repo_url || 'Private Git repository';
   if (cfg.backend === 'replicated_dir') return cfg.replicated_dir || 'Replicated folder';
-  if (cfg.backend === 'external_db') return cfg.external_db_label || 'Enterprise External DB';
-  return app.storageStatus?.portable_dir || 'Tier 1: Local SQLite + portable/';
+  if (cfg.backend === 'external_db') return cfg.external_db_label || 'Teams External DB';
+  return app.storageStatus?.portable_dir || 'Local SQLite + portable/';
 });
 
 const bitwardenConnected = computed(() =>
@@ -98,12 +98,12 @@ const bitwardenConnected = computed(() =>
 );
 
 const secretsLabel = computed(() => {
-  if (app.tierCapabilities?.enterprise_plugins?.length) return 'Tier 3 · Enterprise Vault';
-  if (bitwardenConnected.value) return 'Tier 2 · Bitwarden';
+  if (app.tierCapabilities?.enterprise_plugins?.length) return 'Teams Vault';
+  if (bitwardenConnected.value) return 'Bitwarden';
   if (app.storageStatus?.config.include_e2ee_vault && app.e2eeVaultPresent) {
-    return 'Tier 2 · Synced E2EE';
+    return 'Synced E2EE';
   }
-  return app.e2eeVaultPresent ? 'Tier 1 · Local + E2EE' : 'Tier 1 · Local Vault';
+  return app.e2eeVaultPresent ? 'Local + E2EE' : 'Local Vault';
 });
 
 const secretsTooltip = computed(() =>
