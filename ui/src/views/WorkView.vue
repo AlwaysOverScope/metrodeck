@@ -2622,6 +2622,8 @@ const showOfflineBanner = computed(
 
 const offlineBannerText = computed(() => {
   if (settings.simulatedOffline) return 'Simulated offline mode';
+  if (app.autoStartingLocalDaemon) return 'Starting local MetroDeck daemon…';
+  if (app.syncAuthExpired) return 'Daemon session expired — sign in to reconnect';
   if (app.syncState === 'reconnecting') {
     const sec = app.reconnectInSec;
     const base =
@@ -2631,6 +2633,10 @@ const offlineBannerText = computed(() => {
   if (app.syncState === 'ambiguous_retry') return 'Verifying message delivery…';
   return 'Offline — messages queue safely until reconnected';
 });
+
+function openReconnectSetup() {
+  void router.push(isAndroidNativeApp() ? '/connect' : '/setup?step=1');
+}
 
 const offlineQueuedCount = computed(() =>
   Math.max(app.pendingOutboxCount, pendingPrompts.value.length)
@@ -6143,14 +6149,24 @@ async function quickApproveSessionReview(approvalId: string) {
                 {{ offlineQueuedCount }} queued
               </span>
             </div>
-            <button
-              type="button"
-              class="ae-btn ae-btn--sm t3-offline-reconnect-btn"
-              :disabled="reconnectingNow || settings.simulatedOffline"
-              @click="handleReconnectNow"
-            >
-              {{ reconnectingNow ? 'Reconnecting…' : 'Reconnect now' }}
-            </button>
+            <div style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0">
+              <button
+                v-if="app.syncAuthExpired"
+                type="button"
+                class="ae-btn ae-btn--sm ae-btn--primary"
+                @click="openReconnectSetup"
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm t3-offline-reconnect-btn"
+                :disabled="reconnectingNow || settings.simulatedOffline"
+                @click="handleReconnectNow"
+              >
+                {{ reconnectingNow ? 'Reconnecting…' : 'Reconnect now' }}
+              </button>
+            </div>
           </div>
 
           <!-- Disconnected-Station Guard Banner: session lives on a currently offline remote Station -->

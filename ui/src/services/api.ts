@@ -100,6 +100,16 @@ import type {
   VsCodeStatusResponse,
 } from '@/types/protocol';
 
+export class ApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'ApiHttpError';
+  }
+}
+
 export interface ApiClientConfig {
   baseUrl: string;
   authToken?: string;
@@ -188,7 +198,7 @@ export class AeApiClient {
       } catch {
         // ignore parse failure
       }
-      throw new Error(msg);
+      throw new ApiHttpError(resp.status, msg);
     }
     return (await resp.json()) as T;
   }
