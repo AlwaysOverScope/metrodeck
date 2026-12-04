@@ -43,7 +43,7 @@ const hostEl = ref<HTMLElement | null>(null);
 const connState = ref<'connecting' | 'connected' | 'disconnected' | 'exited'>('connecting');
 const copiedSelection = ref(false);
 const ctrlArmed = ref(false);
-const fontSize = ref<number>(isMobile.value ? 12.5 : 14);
+const fontSize = ref<number>(isMobile.value ? 13 : 15);
 
 let term: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
@@ -561,12 +561,12 @@ onMounted(() => {
 
   term = new Terminal({
     theme: TERM_THEME,
-    fontFamily: "'Cascadia Mono', 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, Consolas, monospace",
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace",
     fontSize: fontSize.value,
-    lineHeight: isMobile.value ? 1.24 : 1.28,
-    fontWeight: '400',
-    fontWeightBold: '600',
-    minimumContrastRatio: 4.5,
+    lineHeight: isMobile.value ? 1.26 : 1.3,
+    fontWeight: '500',
+    fontWeightBold: '700',
+    minimumContrastRatio: 7,
     cursorBlink: true,
     cursorStyle: 'block',
     scrollback: 5000,

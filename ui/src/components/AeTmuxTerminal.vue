@@ -40,6 +40,38 @@ const copiedSelection = ref(false);
 const recoveryBanner = ref<string | null>(null);
 const rebuilding = ref(false);
 
+const TERM_FONT_KEY = 'metrodeck_term_font_size';
+function loadTermFontSize(): number {
+  const fallback = isAndroidNativeApp() ? 13 : 15;
+  try {
+    const raw = localStorage.getItem(TERM_FONT_KEY);
+    const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+    if (Number.isFinite(parsed) && parsed >= 11 && parsed <= 22) return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+const termFontSize = ref<number>(loadTermFontSize());
+
+function adjustTermFontSize(delta: number) {
+  const next = Math.min(22, Math.max(11, termFontSize.value + delta));
+  if (next === termFontSize.value) return;
+  termFontSize.value = next;
+  try {
+    localStorage.setItem(TERM_FONT_KEY, String(next));
+  } catch {
+    // ignore storage errors
+  }
+  for (const p of panes.values()) {
+    if (!p.disposed) {
+      p.term.options.fontSize = next;
+    }
+  }
+  if (isAndroid) triggerHaptic('tick');
+  requestAnimationFrame(() => scheduleActiveResize());
+}
+
 const MAX_WARM_PANES = 8;
 const ENSURE_TIMEOUT_MS = 6000;
 const WS_CONNECT_TIMEOUT_MS = 8000;
@@ -945,12 +977,12 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   const term = new Terminal({
     cursorBlink: true,
     cursorStyle: 'bar',
-    fontFamily: "'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-    fontSize: isAndroidNativeApp() ? 13 : 14,
-    lineHeight: 1.28,
-    fontWeight: '400',
-    fontWeightBold: '600',
-    minimumContrastRatio: 4.5,
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, SFMono-Regular, Menlo, monospace",
+    fontSize: termFontSize.value,
+    lineHeight: 1.3,
+    fontWeight: '500',
+    fontWeightBold: '700',
+    minimumContrastRatio: 7,
     scrollback: 5000,
     theme: TERM_THEME,
   });
@@ -1255,6 +1287,29 @@ onUnmounted(() => {
 
       <div class="tmux-strip__right">
         <span v-if="copiedSelection" class="tmux-copied-pill mono">Copied</span>
+        <div class="tmux-font-controls" role="group" aria-label="Terminal font size">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm mono"
+            title="Decrease terminal font size"
+            :disabled="termFontSize <= 11"
+            @click="adjustTermFontSize(-1)"
+          >
+            A−
+          </button>
+          <span class="mono" style="font-size: 11px; color: var(--ae-text-muted); min-width: 28px; text-align: center">
+            {{ termFontSize }}px
+          </span>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm mono"
+            title="Increase terminal font size"
+            :disabled="termFontSize >= 22"
+            @click="adjustTermFontSize(1)"
+          >
+            A+
+          </button>
+        </div>
         <button
           v-if="attachCmd"
           type="button"
@@ -1494,6 +1549,12 @@ onUnmounted(() => {
   gap: 6px;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.tmux-font-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .tmux-reconnect-btn--alert {

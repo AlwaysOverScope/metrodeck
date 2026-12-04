@@ -19,7 +19,7 @@ export interface SyncEngineCallbacks {
   onRefreshAuthToken?: () => Promise<string | null>;
   getClientId: () => string;
   isSimulatedOffline: () => boolean;
-  onStateChange: (state: SyncConnectionState, reconnectInSec?: number) => void;
+  onStateChange: (state: SyncConnectionState, reconnectInSec?: number, lastError?: string | null) => void;
   onSyncSnapshot: (payload: {
     lastSeenSeq: number;
     lastSyncedAt: string | null;
@@ -68,6 +68,7 @@ export class DurableSyncEngine {
   private lastSyncedAt: string | null = null;
   private serverTime: string | undefined;
   private state: SyncConnectionState = 'offline';
+  private lastError: string | null = null;
 
   private sseAbort: AbortController | null = null;
   private syncAbort: AbortController | null = null;
@@ -103,7 +104,10 @@ export class DurableSyncEngine {
 
   private setState(next: SyncConnectionState, reconnectInSec?: number) {
     this.state = next;
-    this.cb.onStateChange(next, reconnectInSec);
+    if (next === 'live_sse') {
+      this.lastError = null;
+    }
+    this.cb.onStateChange(next, reconnectInSec, this.lastError);
   }
 
   private emitSnapshot() {
@@ -238,11 +242,18 @@ export class DurableSyncEngine {
 
   /**
    * Self-healing hook: called whenever an ordinary HTTP API refresh succeeds against the daemon.
-   * If the sync engine was stuck in backoff/reconnecting/offline, immediately recover the SSE stream.
+   * Only wakes the sync engine when it is actually stranded in backoff/offline — NEVER aborts an
+   * active sync or an in-flight SSE handshake.
    */
   notifyDaemonReachable(): void {
     if (!this.started || this.isOfflineNow() || this.isDocumentHidden()) return;
-    if (this.state !== 'live_sse' && !this.syncing) {
+    if (
+      (this.state === 'reconnecting' ||
+        this.state === 'offline' ||
+        this.state === 'ambiguous_retry') &&
+      !this.syncing &&
+      !this.sseAbort
+    ) {
       void this.forceReconnectNow();
     }
   }
@@ -389,7 +400,7 @@ export class DurableSyncEngine {
         item.status = 'in_flight';
         item.attempts += 1;
         item.lastAttemptAt = nowIso;
-        await durableStorage.upsertOutboxEntry(item);
+        await durableStorage.upsertOutboxEntry(item).catch(() => {});
       }
       this.emitSnapshot();
 
@@ -424,20 +435,20 @@ export class DurableSyncEngine {
             } else if (idx >= 0) {
               this.outbox[idx].status = 'failed';
               this.outbox[idx].lastError = ack.error ?? 'Command rejected by server';
-              await durableStorage.upsertOutboxEntry(this.outbox[idx]);
+              await durableStorage.upsertOutboxEntry(this.outbox[idx]).catch(() => {});
             }
           }
           if (toRemove.length > 0) {
-            await durableStorage.removeOutboxCommands(toRemove);
+            await durableStorage.removeOutboxCommands(toRemove).catch(() => {});
           }
 
           this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
-          await durableStorage.saveRecentAcks(this.recentAcks);
+          await durableStorage.saveRecentAcks(this.recentAcks).catch(() => {});
           this.cb.onAcks(resp.acks);
         }
 
         if (resp.events.length > 0) {
-          await durableStorage.appendCachedEvents(resp.events);
+          await durableStorage.appendCachedEvents(resp.events).catch(() => {});
           const maxEvSeq = resp.events[resp.events.length - 1].seq;
           if (maxEvSeq > this.lastSeenSeq) {
             this.lastSeenSeq = maxEvSeq;
@@ -449,10 +460,12 @@ export class DurableSyncEngine {
           this.lastSeenSeq = resp.latest_seq;
         }
 
-        await durableStorage.setSyncMeta({
-          lastSeenSeq: this.lastSeenSeq,
-          lastSyncedAt: this.lastSyncedAt,
-        });
+        await durableStorage
+          .setSyncMeta({
+            lastSeenSeq: this.lastSeenSeq,
+            lastSyncedAt: this.lastSyncedAt,
+          })
+          .catch(() => {});
 
         hasMore = resp.has_more;
       }
@@ -461,6 +474,7 @@ export class DurableSyncEngine {
 
       this.backoffIndex = 0;
       this.needsReconnectOnVisible = false;
+      this.lastError = null;
       this.emitSnapshot();
       this.syncing = false;
       this.syncAbort = null;
@@ -474,10 +488,11 @@ export class DurableSyncEngine {
       // Open or maintain resumable SSE stream
       this.ensureSseStream();
       return true;
-    } catch {
+    } catch (err) {
       if (myEpoch !== this.syncEpoch) {
         return false;
       }
+      this.lastError = err instanceof Error ? err.message : String(err);
       // Mid-flight failure: mark in_flight entries as ambiguous_retry (NEVER discard!)
       let hasAmbiguous = false;
       for (const item of this.outbox) {
@@ -574,7 +589,7 @@ export class DurableSyncEngine {
     this.sseToken = null;
   }
 
-  private ensureSseStream() {
+  private ensureSseStream(retried401 = false) {
     if (!this.started) return;
     if (this.isDocumentHidden()) {
       this.needsReconnectOnVisible = true;
@@ -610,16 +625,17 @@ export class DurableSyncEngine {
     };
     if (token) headers.Authorization = `Bearer ${token}`;
 
-    // Handshake guard: abort stalled SSE connect attempts (e.g. half-dead tunnel link)
+    // Handshake guard: 25s (safely above 12s-15s server keepalives even on older nodes)
     this.sseConnectTimer = setTimeout(() => {
       this.sseConnectTimer = null;
       if (this.sseAbort === controller) {
+        this.lastError = 'SSE stream handshake timed out';
         this.stopSse();
         if (this.started) {
           this.scheduleReconnect(this.hasAmbiguousOutbox());
         }
       }
-    }, 12_000);
+    }, 25_000);
 
     // Watchdog: abort half-open zombie sockets after Android Doze or silent NAT drops
     this.sseIdleTimer = setInterval(() => {
@@ -645,14 +661,17 @@ export class DurableSyncEngine {
           clearTimeout(this.sseConnectTimer);
           this.sseConnectTimer = null;
         }
-        if (resp.status === 401) {
+        if (resp.status === 401 && !retried401) {
           const fresh = this.cb.onRefreshAuthToken
             ? await this.cb.onRefreshAuthToken().catch(() => null)
             : null;
-          if (!fresh) {
-            // Avoid tight infinite 401 loop when refresh token is revoked/offline
-            this.backoffIndex = Math.max(this.backoffIndex, 3);
+          if (fresh && fresh.trim() && this.sseAbort === controller) {
+            this.stopSse();
+            this.ensureSseStream(true);
+            return;
           }
+          // Avoid tight infinite 401 loop when refresh token is revoked/offline
+          this.backoffIndex = Math.max(this.backoffIndex, 3);
         }
         if (!resp.ok || !resp.body) {
           throw new Error(`SSE HTTP ${resp.status}`);
@@ -690,12 +709,14 @@ export class DurableSyncEngine {
                 if (ev.seq > this.lastSeenSeq) {
                   this.lastSeenSeq = ev.seq;
                   this.lastSyncedAt = new Date().toISOString();
-                  await durableStorage.setSyncMeta({
-                    lastSeenSeq: this.lastSeenSeq,
-                    lastSyncedAt: this.lastSyncedAt,
-                  });
+                  await durableStorage
+                    .setSyncMeta({
+                      lastSeenSeq: this.lastSeenSeq,
+                      lastSyncedAt: this.lastSyncedAt,
+                    })
+                    .catch(() => {});
                 }
-                await durableStorage.appendCachedEvents([ev]);
+                await durableStorage.appendCachedEvents([ev]).catch(() => {});
                 this.emitSnapshot();
                 this.cb.onEvents([ev], true);
               }
@@ -715,8 +736,11 @@ export class DurableSyncEngine {
             }
           }
         }
-      } catch {
+      } catch (err) {
         if (this.sseAbort === controller) {
+          if (!controller.signal.aborted) {
+            this.lastError = err instanceof Error ? err.message : String(err);
+          }
           this.stopSse();
           if (!controller.signal.aborted && this.started) {
             if (this.isOfflineNow()) {
