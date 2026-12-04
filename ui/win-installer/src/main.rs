@@ -1,0 +1,678 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::WindowBuilder;
+use wry::{WebContext, WebViewBuilder};
+
+const INSTALLER_HTML: &str = include_str!("installer.html");
+const EMBEDDED_PAYLOAD_GZ: &[u8] = include_bytes!(env!("METRODECK_EMBED_PAYLOAD"));
+const APP_VERSION: &str = env!("METRODECK_APP_VERSION");
+
+const APP_NAME: &str = "MetroDeck";
+const PUBLISHER: &str = "AlwaysOverScope";
+const MAIN_EXE_NAME: &str = "MetroDeck.exe";
+const LEGACY_EXE_NAME: &str = "auto-entity-dashboard.exe";
+
+#[derive(Debug, Clone)]
+enum UserEvent {
+    Ready,
+    Progress { pct: u8, text: String },
+    Done { mode: &'static str },
+    Error(String),
+    Drag,
+    Close,
+    Launch,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum IpcCommand {
+    Ready,
+    Drag,
+    Close,
+    Launch,
+    Install {
+        #[serde(default = "default_true")]
+        desktop_shortcut: bool,
+    },
+    Uninstall,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct InitInfo {
+    version: String,
+    install_dir: String,
+    already_installed: bool,
+    uninstall_mode: bool,
+}
+
+fn default_install_dir() -> PathBuf {
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join(APP_NAME);
+        }
+    }
+    if let Ok(profile) = env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join(APP_NAME);
+        }
+    }
+    PathBuf::from(r"C:\MetroDeck")
+}
+
+fn parse_custom_dir(args: &[String]) -> Option<PathBuf> {
+    for arg in args {
+        if let Some(rest) = arg.strip_prefix("/D=").or_else(|| arg.strip_prefix("/d=")) {
+            let trimmed = rest.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn start_menu_shortcut_path() -> Option<PathBuf> {
+    let appdata = env::var("APPDATA").ok()?;
+    if appdata.trim().is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join(format!("{APP_NAME}.lnk")),
+    )
+}
+
+fn desktop_shortcut_path() -> Option<PathBuf> {
+    let profile = env::var("USERPROFILE").ok()?;
+    if profile.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(profile).join("Desktop").join(format!("{APP_NAME}.lnk")))
+}
+
+fn perform_install(
+    install_dir: &Path,
+    desktop_shortcut: bool,
+    mut on_progress: impl FnMut(u8, &str),
+) -> Result<(), String> {
+    if EMBEDDED_PAYLOAD_GZ.is_empty() {
+        return Err("Installer payload is empty (dev build without METRODECK_PAYLOAD_GZ).".into());
+    }
+
+    on_progress(10, "Checking running instances...");
+    #[cfg(windows)]
+    win_impl::terminate_running_instances();
+
+    on_progress(25, "Preparing install folder...");
+    fs::create_dir_all(install_dir)
+        .map_err(|e| format!("Could not create {}: {e}", install_dir.display()))?;
+
+    on_progress(45, "Extracting MetroDeck...");
+    let mut decoder = GzDecoder::new(EMBEDDED_PAYLOAD_GZ);
+    let mut exe_bytes = Vec::with_capacity(18 * 1024 * 1024);
+    decoder
+        .read_to_end(&mut exe_bytes)
+        .map_err(|e| format!("Failed to decompress MetroDeck binary: {e}"))?;
+
+    let main_exe = install_dir.join(MAIN_EXE_NAME);
+    let tmp_exe = install_dir.join(format!("{MAIN_EXE_NAME}.new"));
+    fs::write(&tmp_exe, &exe_bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", tmp_exe.display()))?;
+    if main_exe.exists() {
+        let _ = fs::remove_file(&main_exe);
+    }
+    fs::rename(&tmp_exe, &main_exe)
+        .map_err(|e| format!("Failed activating {}: {e}", main_exe.display()))?;
+
+    // Remove legacy pre-rename binary if upgrading in place
+    let legacy_exe = install_dir.join(LEGACY_EXE_NAME);
+    if legacy_exe.exists() {
+        let _ = fs::remove_file(&legacy_exe);
+    }
+
+    on_progress(72, "Installing uninstaller...");
+    let uninstall_exe = install_dir.join("uninstall.exe");
+    if let Ok(cur_exe) = env::current_exe() {
+        if cur_exe != uninstall_exe {
+            let _ = fs::copy(&cur_exe, &uninstall_exe);
+        }
+    }
+
+    on_progress(86, "Creating shortcuts...");
+    #[cfg(windows)]
+    {
+        if let Some(sm) = start_menu_shortcut_path() {
+            if let Some(parent) = sm.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = win_impl::create_shortcut(
+                &main_exe,
+                install_dir,
+                &sm,
+                "MetroDeck — AI Agents & Homelabs",
+            );
+        }
+        if desktop_shortcut {
+            if let Some(desk) = desktop_shortcut_path() {
+                let _ = win_impl::create_shortcut(
+                    &main_exe,
+                    install_dir,
+                    &desk,
+                    "MetroDeck — AI Agents & Homelabs",
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = desktop_shortcut;
+
+    on_progress(95, "Registering MetroDeck...");
+    #[cfg(windows)]
+    {
+        let est_kb = ((exe_bytes.len() as u64) / 1024).max(1) as u32;
+        win_impl::write_uninstall_registry(install_dir, &main_exe, &uninstall_exe, est_kb)?;
+    }
+
+    on_progress(100, "MetroDeck is ready");
+    Ok(())
+}
+
+fn perform_uninstall(
+    install_dir: &Path,
+    mut on_progress: impl FnMut(u8, &str),
+) -> Result<(), String> {
+    on_progress(15, "Closing MetroDeck...");
+    #[cfg(windows)]
+    win_impl::terminate_running_instances();
+
+    on_progress(45, "Removing shortcuts...");
+    if let Some(sm) = start_menu_shortcut_path() {
+        let _ = fs::remove_file(sm);
+    }
+    if let Some(desk) = desktop_shortcut_path() {
+        let _ = fs::remove_file(desk);
+    }
+
+    on_progress(70, "Removing application files...");
+    let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
+    let _ = fs::remove_file(install_dir.join(LEGACY_EXE_NAME));
+
+    on_progress(90, "Cleaning Windows app registry...");
+    #[cfg(windows)]
+    win_impl::remove_uninstall_registry();
+
+    // Clean install dir if empty (or schedule self-cleanup of uninstall.exe)
+    let _ = fs::remove_dir(install_dir);
+    #[cfg(windows)]
+    win_impl::schedule_self_cleanup(install_dir);
+
+    on_progress(100, "Uninstall complete");
+    Ok(())
+}
+
+fn launch_installed_app(install_dir: &Path) {
+    let exe = install_dir.join(MAIN_EXE_NAME);
+    if exe.is_file() {
+        let _ = Command::new(&exe).current_dir(install_dir).spawn();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let silent = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("/S") || a.eq_ignore_ascii_case("--silent"));
+    let uninstall_mode = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--uninstall") || a.eq_ignore_ascii_case("/U"));
+    let install_dir = parse_custom_dir(&args).unwrap_or_else(default_install_dir);
+
+    if silent {
+        let res = if uninstall_mode {
+            perform_uninstall(&install_dir, |_, _| {})
+        } else {
+            perform_install(&install_dir, true, |_, _| {})
+        };
+        if let Err(e) = res {
+            eprintln!("MetroDeck Setup failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title("MetroDeck Setup")
+        .with_inner_size(LogicalSize::new(440.0, 412.0))
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("failed to create installer window");
+
+    // Center window on primary monitor
+    if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+        let m_pos = monitor.position();
+        let m_size = monitor.size();
+        let w_size = window.outer_size();
+        let x = m_pos.x + ((m_size.width as i32 - w_size.width as i32) / 2).max(0);
+        let y = m_pos.y + ((m_size.height as i32 - w_size.height as i32) / 2).max(0);
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+    }
+
+    #[cfg(windows)]
+    win_impl::style_frameless_window(&window);
+
+    let init_info = InitInfo {
+        version: APP_VERSION.to_string(),
+        install_dir: install_dir.to_string_lossy().into_owned(),
+        already_installed: install_dir.join(MAIN_EXE_NAME).is_file()
+            || install_dir.join(LEGACY_EXE_NAME).is_file(),
+        uninstall_mode,
+    };
+    let init_json = serde_json::to_string(&init_info).unwrap_or_else(|_| "{}".into());
+
+    let ipc_proxy = proxy.clone();
+    let ipc_install_dir = install_dir.clone();
+    let webview_data_dir = env::temp_dir().join("metrodeck-setup-webview");
+    let _ = fs::create_dir_all(&webview_data_dir);
+    let mut web_context = WebContext::new(Some(webview_data_dir));
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_background_color((6, 6, 8, 255))
+        .with_html(INSTALLER_HTML)
+        .with_ipc_handler(move |req| {
+            let body = req.body();
+            let Ok(cmd) = serde_json::from_str::<IpcCommand>(body) else {
+                return;
+            };
+            match cmd {
+                IpcCommand::Ready => {
+                    let _ = ipc_proxy.send_event(UserEvent::Ready);
+                }
+                IpcCommand::Drag => {
+                    let _ = ipc_proxy.send_event(UserEvent::Drag);
+                }
+                IpcCommand::Close => {
+                    let _ = ipc_proxy.send_event(UserEvent::Close);
+                }
+                IpcCommand::Launch => {
+                    let _ = ipc_proxy.send_event(UserEvent::Launch);
+                }
+                IpcCommand::Install { desktop_shortcut } => {
+                    let p = ipc_proxy.clone();
+                    let dir = ipc_install_dir.clone();
+                    thread::spawn(move || {
+                        let res = perform_install(&dir, desktop_shortcut, |pct, text| {
+                            let _ = p.send_event(UserEvent::Progress {
+                                pct,
+                                text: text.to_string(),
+                            });
+                        });
+                        match res {
+                            Ok(()) => {
+                                let _ = p.send_event(UserEvent::Done { mode: "install" });
+                            }
+                            Err(err) => {
+                                let _ = p.send_event(UserEvent::Error(err));
+                            }
+                        }
+                    });
+                }
+                IpcCommand::Uninstall => {
+                    let p = ipc_proxy.clone();
+                    let dir = ipc_install_dir.clone();
+                    thread::spawn(move || {
+                        let res = perform_uninstall(&dir, |pct, text| {
+                            let _ = p.send_event(UserEvent::Progress {
+                                pct,
+                                text: text.to_string(),
+                            });
+                        });
+                        match res {
+                            Ok(()) => {
+                                let _ = p.send_event(UserEvent::Done { mode: "uninstall" });
+                            }
+                            Err(err) => {
+                                let _ = p.send_event(UserEvent::Error(err));
+                            }
+                        }
+                    });
+                }
+            }
+        })
+        .with_initialization_script(&format!(
+            "window.addEventListener('DOMContentLoaded', () => {{ if (window.__METRODECK_INIT__) window.__METRODECK_INIT__({init_json}); }});"
+        ))
+        .build(&window)
+        .expect("failed to initialize WebView2 installer UI");
+
+    let init_json_for_ready = init_json.clone();
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(user_ev) => match user_ev {
+                UserEvent::Ready => {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__METRODECK_INIT__ && window.__METRODECK_INIT__({init_json_for_ready});"
+                    ));
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+                UserEvent::Drag => {
+                    let _ = window.drag_window();
+                }
+                UserEvent::Close => {
+                    *control_flow = ControlFlow::Exit;
+                }
+                UserEvent::Launch => {
+                    launch_installed_app(&install_dir);
+                    *control_flow = ControlFlow::Exit;
+                }
+                UserEvent::Progress { pct, text } => {
+                    let text_js = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__METRODECK_PROGRESS__ && window.__METRODECK_PROGRESS__({pct}, {text_js});"
+                    ));
+                }
+                UserEvent::Done { mode } => {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__METRODECK_DONE__ && window.__METRODECK_DONE__(\"{mode}\");"
+                    ));
+                }
+                UserEvent::Error(msg) => {
+                    let msg_js = serde_json::to_string(&msg).unwrap_or_else(|_| "\"Error\"".into());
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__METRODECK_ERROR__ && window.__METRODECK_ERROR__({msg_js});"
+                    ));
+                }
+            },
+            _ => {}
+        }
+    });
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use tao::platform::windows::WindowExtWindows;
+    use windows::core::{Interface, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+        WM_SETICON,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const UNINSTALL_REG_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MetroDeck";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub fn style_frameless_window(window: &tao::window::Window) {
+        let hwnd = HWND(window.hwnd() as *mut _);
+        unsafe {
+            let dark: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let round = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &round as *const _ as *const _,
+                std::mem::size_of_val(&round) as u32,
+            );
+            // Subtle OLED Ink border tint (COLORREF 0x00BBGGRR -> #282A36)
+            let border_color: u32 = 0x0036_2A28;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_color as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // Set taskbar & Alt-Tab icons from the embedded IDI_ICON1 (resource id 1)
+            if let Ok(hinst) = GetModuleHandleW(None) {
+                let res_id = PCWSTR(1usize as *const u16);
+                if let Ok(big) = LoadImageW(Some(hinst.into()), res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) {
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+                }
+                if let Ok(small) = LoadImageW(Some(hinst.into()), res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+                }
+            }
+        }
+    }
+
+    pub fn terminate_running_instances() {
+        let targets = [
+            MAIN_EXE_NAME.to_ascii_lowercase(),
+            LEGACY_EXE_NAME.to_ascii_lowercase(),
+        ];
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                    if targets.iter().any(|t| t == &name) {
+                        if let Ok(proc_h) = OpenProcess(
+                            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                            false,
+                            entry.th32ProcessID,
+                        ) {
+                            let _ = TerminateProcess(proc_h, 0);
+                            let _ = WaitForSingleObject(proc_h, 2000);
+                            let _ = CloseHandle(proc_h);
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+
+    pub fn create_shortcut(
+        target: &Path,
+        work_dir: &Path,
+        lnk_path: &Path,
+        description: &str,
+    ) -> Result<(), String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let res = (|| -> Result<(), String> {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("CoCreateInstance ShellLink failed: {e}"))?;
+                let target_w = to_wide(&target.to_string_lossy());
+                let dir_w = to_wide(&work_dir.to_string_lossy());
+                let desc_w = to_wide(description);
+                let lnk_w = to_wide(&lnk_path.to_string_lossy());
+
+                link.SetPath(PCWSTR(target_w.as_ptr()))
+                    .map_err(|e| format!("SetPath failed: {e}"))?;
+                link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()))
+                    .map_err(|e| format!("SetWorkingDirectory failed: {e}"))?;
+                link.SetDescription(PCWSTR(desc_w.as_ptr()))
+                    .map_err(|e| format!("SetDescription failed: {e}"))?;
+                link.SetIconLocation(PCWSTR(target_w.as_ptr()), 0)
+                    .map_err(|e| format!("SetIconLocation failed: {e}"))?;
+
+                let persist: IPersistFile = link
+                    .cast()
+                    .map_err(|e| format!("cast IPersistFile failed: {e}"))?;
+                persist
+                    .Save(PCWSTR(lnk_w.as_ptr()), true)
+                    .map_err(|e| format!("Save shortcut failed: {e}"))?;
+                Ok(())
+            })();
+            CoUninitialize();
+            res
+        }
+    }
+
+    fn reg_set_sz(hkey: HKEY, name: &str, val: &str) -> Result<(), String> {
+        let name_w = to_wide(name);
+        let val_w = to_wide(val);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2)
+        };
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+            .ok()
+            .map_err(|e| format!("RegSetValueExW({name}) failed: {e}"))
+        }
+    }
+
+    fn reg_set_dword(hkey: HKEY, name: &str, val: u32) -> Result<(), String> {
+        let name_w = to_wide(name);
+        let bytes = val.to_le_bytes();
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                Some(0),
+                REG_DWORD,
+                Some(&bytes),
+            )
+            .ok()
+            .map_err(|e| format!("RegSetValueExW({name}) failed: {e}"))
+        }
+    }
+
+    pub fn write_uninstall_registry(
+        install_dir: &Path,
+        main_exe: &Path,
+        uninstall_exe: &Path,
+        estimated_size_kb: u32,
+    ) -> Result<(), String> {
+        let key_w = to_wide(UNINSTALL_REG_KEY);
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key_w.as_ptr()),
+                Some(0),
+                PWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .ok()
+            .map_err(|e| format!("RegCreateKeyExW failed: {e}"))?;
+        }
+        let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
+        let quiet_cmd = format!("\"{}\" --uninstall /S", uninstall_exe.display());
+        let res = (|| -> Result<(), String> {
+            reg_set_sz(hkey, "DisplayName", APP_NAME)?;
+            reg_set_sz(hkey, "DisplayVersion", APP_VERSION)?;
+            reg_set_sz(hkey, "Publisher", PUBLISHER)?;
+            reg_set_sz(hkey, "DisplayIcon", &main_exe.to_string_lossy())?;
+            reg_set_sz(hkey, "InstallLocation", &install_dir.to_string_lossy())?;
+            reg_set_sz(hkey, "UninstallString", &uninstall_cmd)?;
+            reg_set_sz(hkey, "QuietUninstallString", &quiet_cmd)?;
+            reg_set_dword(hkey, "EstimatedSize", estimated_size_kb)?;
+            reg_set_dword(hkey, "NoModify", 1)?;
+            reg_set_dword(hkey, "NoRepair", 1)?;
+            Ok(())
+        })();
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        res
+    }
+
+    pub fn remove_uninstall_registry() {
+        let key_w = to_wide(UNINSTALL_REG_KEY);
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key_w.as_ptr()));
+        }
+    }
+
+    pub fn schedule_self_cleanup(install_dir: &Path) {
+        let dir_str = install_dir.to_string_lossy();
+        let raw = format!("/C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{dir_str}\"");
+        let _ = Command::new("cmd.exe")
+            .raw_arg(&raw)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
