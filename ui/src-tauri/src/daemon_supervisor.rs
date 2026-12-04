@@ -108,6 +108,7 @@ mod desktop {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn apply_no_window(_cmd: &mut Command) {
+        _cmd.stdin(Stdio::null());
         #[cfg(target_os = "windows")]
         {
             _cmd.creation_flags(CREATE_NO_WINDOW);
@@ -564,7 +565,13 @@ mod desktop {
         if !cfg.auto_start {
             return;
         }
-        let _ = ensure_local_daemon();
+        // Fast path: if the daemon is already listening on bind_addr, do not spawn
+        // any WSL / shell probe subprocesses on desktop app launch.
+        let (running, _, _) = probe_health(&cfg.bind_addr);
+        if running {
+            return;
+        }
+        let _ = spawn_daemon(&cfg);
     }
 
     pub fn restart_local_daemon() -> Result<DaemonSupervisorStatus, String> {
