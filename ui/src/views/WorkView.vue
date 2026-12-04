@@ -3860,7 +3860,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
       liveEp?.online
         ? liveEp.url
         : isAndroidMobile.value
-          ? inf.endpoints?.find((e) => e.kind === 'tailscale')?.url ?? inf.endpoint
+          ? inf.endpoints?.find((e) => e.kind === 'tailscale' || e.kind === 'netbird')?.url ?? inf.endpoint
           : inf.endpoint;
     const hostHint = shortHostFromEndpoint(preferredEpUrl);
     const healthLabel = liveEp?.online

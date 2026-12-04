@@ -14,6 +14,7 @@ import {
   type ManagedInfraSpec,
   type SecretSource,
   type SessionAllocationMode,
+  type SetupNetbirdResponse,
   type SetupTailscaleResponse,
 } from '@/types/protocol';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
@@ -94,14 +95,19 @@ const simpleForm = reactive({
   ssh_secret_id: '',
   manual_endpoint: '',
   usage_style: 'solo_shared' as 'solo_shared' | 'isolated_vms',
-  network: 'tailscale' as 'tailscale' | 'open_port',
+  network: 'tailscale' as 'tailscale' | 'netbird' | 'open_port',
   public_url: '',
 });
 
 const simpleManualInstallCmd = computed(() => {
   const hostName = simpleForm.name.trim() || 'my-station';
   const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
-  const netFlag = simpleForm.network === 'tailscale' ? '--connectivity tailscale' : '--connectivity public-port';
+  const netFlag =
+    simpleForm.network === 'netbird'
+      ? '--connectivity netbird'
+      : simpleForm.network === 'tailscale'
+        ? '--connectivity tailscale'
+        : '--connectivity public-port';
   return `curl -fsSL https://get.auto-entity.dev/station.sh | sh -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
 });
 
@@ -367,7 +373,7 @@ const showAddInfra = ref(false);
 const addInfraTab = ref<'ssh' | 'provider' | 'connect'>('ssh');
 const addInfraStep = ref(1);
 
-type ConnectivityMethodKey = 'tailscale' | 'lan' | 'public_port';
+type ConnectivityMethodKey = 'tailscale' | 'netbird' | 'lan' | 'public_port';
 
 const wizardSteps = computed(() => {
   if (addInfraTab.value === 'ssh') {
@@ -417,7 +423,13 @@ async function submitSimpleStation() {
     const allocation_mode: SessionAllocationMode =
       simpleForm.usage_style === 'isolated_vms' ? 'vm_per_session' : 'shared_host';
     const isTailscale = simpleForm.network === 'tailscale';
-    const connectivity: InfraConnectivityMode = isTailscale ? 'tailscale' : 'public_port';
+    const isNetbird = simpleForm.network === 'netbird';
+    const isOpenPort = simpleForm.network === 'open_port';
+    const connectivity: InfraConnectivityMode = isNetbird
+      ? 'netbird'
+      : isTailscale
+        ? 'tailscale'
+        : 'public_port';
 
     if (simpleForm.method === 'manual') {
       const res = await app.connectInfra({
@@ -453,13 +465,19 @@ async function submitSimpleStation() {
       auth_mode: 'oidc',
       use_account_oidc: true,
       connectivity,
-      connectivity_methods: isTailscale ? ['tailscale', 'lan'] : ['public_port', 'lan'],
-      preferred_connectivity: isTailscale ? 'tailscale' : 'public_port',
+      connectivity_methods: isNetbird
+        ? ['netbird', 'lan']
+        : isTailscale
+          ? ['tailscale', 'lan']
+          : ['public_port', 'lan'],
+      preferred_connectivity: isNetbird ? 'netbird' : isTailscale ? 'tailscale' : 'public_port',
       enable_tailscale: isTailscale,
       tailscale_auto_install: isTailscale,
       tailscale_advertise_subnet: false,
-      open_firewall_port: !isTailscale,
-      public_url: !isTailscale ? simpleForm.public_url.trim() || null : null,
+      enable_netbird: isNetbird,
+      netbird_auto_install: isNetbird,
+      open_firewall_port: isOpenPort,
+      public_url: isOpenPort ? simpleForm.public_url.trim() || null : null,
       allocation_mode,
       enable_ups: false,
     });
@@ -485,6 +503,7 @@ async function submitSimpleStation() {
       token: res.pairing_token,
       tailscaleAuthUrl: res.tailscale_auth_url ?? null,
       tailscaleSubnet: res.tailscale_advertised_subnet ?? null,
+      netbirdAuthUrl: res.netbird_auth_url ?? null,
       infraId: res.infra.id,
     };
   } catch (err) {
@@ -586,11 +605,13 @@ function toggleSshConnectivityMethod(method: ConnectivityMethodKey) {
     sshInstallForm.connectivity_methods = [...cur, method];
   }
   sshInstallForm.connectivity =
-    sshInstallForm.preferred_connectivity === 'tailscale'
-      ? 'tailscale'
-      : sshInstallForm.preferred_connectivity === 'public_port'
-        ? 'public_port'
-        : 'lan_only';
+    sshInstallForm.preferred_connectivity === 'netbird'
+      ? 'netbird'
+      : sshInstallForm.preferred_connectivity === 'tailscale'
+        ? 'tailscale'
+        : sshInstallForm.preferred_connectivity === 'public_port'
+          ? 'public_port'
+          : 'lan_only';
 }
 
 function setPreferredSshConnectivity(method: ConnectivityMethodKey) {
@@ -599,10 +620,17 @@ function setPreferredSshConnectivity(method: ConnectivityMethodKey) {
   }
   sshInstallForm.preferred_connectivity = method;
   sshInstallForm.connectivity =
-    method === 'tailscale' ? 'tailscale' : method === 'public_port' ? 'public_port' : 'lan_only';
+    method === 'netbird'
+      ? 'netbird'
+      : method === 'tailscale'
+        ? 'tailscale'
+        : method === 'public_port'
+          ? 'public_port'
+          : 'lan_only';
 }
 
 function connectivityMethodLabel(m: ConnectivityMethodKey): string {
+  if (m === 'netbird') return 'NetBird';
   if (m === 'tailscale') return 'Tailscale';
   if (m === 'public_port') return 'Public Port';
   return 'LAN';
@@ -905,11 +933,35 @@ const infraTsForm = reactive({
   enable_ssh: false,
 });
 
+// 1-Click NetBird setup state (Local PC & Remote SSH Infras)
+const showLocalNbSetup = ref(false);
+const localNbBusy = ref(false);
+const localNbResult = ref<SetupNetbirdResponse | null>(null);
+const localNbForm = reactive({
+  install_windows_client: false,
+  setup_key: '',
+  management_url: '',
+  sudo_password: '',
+});
+
+const showInfraNbSetup = ref(false);
+const infraNbBusy = ref(false);
+const infraNbResult = ref<SetupNetbirdResponse | null>(null);
+const infraNbForm = reactive({
+  setup_key: '',
+  management_url: '',
+  sudo_password: '',
+});
+
 watch(inspectingInfraId, () => {
   showInfraTsSetup.value = false;
   infraTsResult.value = null;
   infraTsForm.sudo_password = '';
   infraTsForm.auth_key = '';
+  showInfraNbSetup.value = false;
+  infraNbResult.value = null;
+  infraNbForm.sudo_password = '';
+  infraNbForm.setup_key = '';
 });
 
 async function runLocalTailscaleSetup() {
@@ -951,6 +1003,43 @@ async function runInfraTailscaleSetup(infraId: string) {
   }
 }
 
+async function runLocalNetbirdSetup() {
+  localNbBusy.value = true;
+  try {
+    const res = await app.setupLocalNetbird({
+      install_windows_client: localNbForm.install_windows_client,
+      setup_key: localNbForm.setup_key.trim() || null,
+      management_url: localNbForm.management_url.trim() || null,
+      sudo_password: localNbForm.sudo_password || null,
+    });
+    localNbResult.value = res;
+    localNbForm.sudo_password = '';
+    localNbForm.setup_key = '';
+  } catch (err) {
+    app.addToast('danger', 'Local NetBird setup failed', String(err));
+  } finally {
+    localNbBusy.value = false;
+  }
+}
+
+async function runInfraNetbirdSetup(infraId: string) {
+  infraNbBusy.value = true;
+  try {
+    const res = await app.setupInfraNetbird(infraId, {
+      setup_key: infraNbForm.setup_key.trim() || null,
+      management_url: infraNbForm.management_url.trim() || null,
+      sudo_password: infraNbForm.sudo_password || null,
+    });
+    infraNbResult.value = res;
+    infraNbForm.sudo_password = '';
+    infraNbForm.setup_key = '';
+  } catch (err) {
+    app.addToast('danger', 'Remote NetBird setup failed', String(err));
+  } finally {
+    infraNbBusy.value = false;
+  }
+}
+
 // 1-Click Add Infra forms
 const addInfraBusy = ref(false);
 const addInfraOutput = ref<{
@@ -963,6 +1052,7 @@ const addInfraOutput = ref<{
   token?: string | null;
   tailscaleAuthUrl?: string | null;
   tailscaleSubnet?: string | null;
+  netbirdAuthUrl?: string | null;
   infraId?: string;
 } | null>(null);
 
@@ -1006,6 +1096,10 @@ const sshInstallForm = reactive({
   tailscale_auto_install: false,
   tailscale_advertise_subnet: true,
   tailscale_auth_key: '',
+  netbird_endpoint: '',
+  netbird_auto_install: false,
+  netbird_setup_key: '',
+  netbird_management_url: '',
   sudo_password: '',
   lan_endpoint: '',
   public_url: '',
@@ -1303,6 +1397,8 @@ const providerInstallForm = reactive({
   auth_mode: 'oidc' as InfraAuthMode,
   use_account_oidc: true,
   connectivity: 'tailscale' as InfraConnectivityMode,
+  netbird_setup_key: '',
+  netbird_management_url: '',
   public_url: '',
   allocation_mode: 'vm_per_session' as SessionAllocationMode,
   endpoint: 'https://proxmox.lan:8006/api2/json',
@@ -1346,8 +1442,9 @@ function getDaemonEndpoints(inf: ManagedInfraSpec): Array<{ url: string; kind: s
   for (const url of raw) {
     if (seen.has(url)) continue;
     seen.add(url);
-    const kind =
-      url.includes('.ts.net') || url.includes('://100.')
+    const kind = url.includes('.netbird.')
+      ? 'netbird'
+      : url.includes('.ts.net') || url.includes('://100.')
         ? 'tailscale'
         : url.startsWith('https://')
           ? 'public'
@@ -1626,14 +1723,17 @@ async function submitAddInfra() {
         auth_mode: sshInstallForm.use_account_oidc ? 'oidc' : sshInstallForm.auth_mode,
         use_account_oidc: sshInstallForm.use_account_oidc,
         connectivity:
-          sshInstallForm.preferred_connectivity === 'tailscale'
-            ? 'tailscale'
-            : sshInstallForm.preferred_connectivity === 'public_port'
-              ? 'public_port'
-              : 'lan_only',
+          sshInstallForm.preferred_connectivity === 'netbird'
+            ? 'netbird'
+            : sshInstallForm.preferred_connectivity === 'tailscale'
+              ? 'tailscale'
+              : sshInstallForm.preferred_connectivity === 'public_port'
+                ? 'public_port'
+                : 'lan_only',
         connectivity_methods: [...sshInstallForm.connectivity_methods],
         preferred_connectivity: sshInstallForm.preferred_connectivity,
         tailscale_endpoint: sshInstallForm.tailscale_endpoint.trim() || null,
+        netbird_endpoint: sshInstallForm.netbird_endpoint.trim() || null,
         lan_endpoint: sshInstallForm.lan_endpoint.trim() || null,
         enable_tailscale: sshInstallForm.connectivity_methods.includes('tailscale'),
         tailscale_auto_install:
@@ -1641,6 +1741,12 @@ async function submitAddInfra() {
           sshInstallForm.tailscale_auto_install,
         tailscale_advertise_subnet: sshInstallForm.tailscale_advertise_subnet,
         tailscale_auth_key: sshInstallForm.tailscale_auth_key.trim() || null,
+        enable_netbird: sshInstallForm.connectivity_methods.includes('netbird'),
+        netbird_auto_install:
+          sshInstallForm.connectivity_methods.includes('netbird') &&
+          sshInstallForm.netbird_auto_install,
+        netbird_setup_key: sshInstallForm.netbird_setup_key.trim() || null,
+        netbird_management_url: sshInstallForm.netbird_management_url.trim() || null,
         sudo_password: sshInstallForm.sudo_password || null,
         open_firewall_port: sshInstallForm.connectivity_methods.includes('public_port'),
         public_url: sshInstallForm.public_url.trim() || null,
@@ -1672,6 +1778,7 @@ async function submitAddInfra() {
       sshInstallForm.ssh_key_passphrase = '';
       sshInstallForm.ssh_private_key = '';
       sshInstallForm.tailscale_auth_key = '';
+      sshInstallForm.netbird_setup_key = '';
       sshInstallForm.sudo_password = '';
       void app.refreshProjectSecrets();
       const rawSteps = (res.install_output || '')
@@ -1692,6 +1799,7 @@ async function submitAddInfra() {
         token: res.pairing_token,
         tailscaleAuthUrl: res.tailscale_auth_url ?? null,
         tailscaleSubnet: res.tailscale_advertised_subnet ?? null,
+        netbirdAuthUrl: res.netbird_auth_url ?? null,
         infraId: res.infra.id,
       };
     } else {
@@ -1704,6 +1812,9 @@ async function submitAddInfra() {
         use_account_oidc: providerInstallForm.use_account_oidc,
         connectivity: providerInstallForm.connectivity,
         enable_tailscale: providerInstallForm.connectivity === 'tailscale',
+        enable_netbird: providerInstallForm.connectivity === 'netbird',
+        netbird_setup_key: providerInstallForm.netbird_setup_key.trim() || null,
+        netbird_management_url: providerInstallForm.netbird_management_url.trim() || null,
         open_firewall_port: providerInstallForm.connectivity === 'public_port',
         public_url: providerInstallForm.public_url.trim() || null,
         allocation_mode: providerInstallForm.allocation_mode,
@@ -2066,7 +2177,18 @@ onUnmounted(() => {
                 :disabled="busyLocalInfra"
                 @click="setLocalConnectivity('tailscale')"
               >
-                VPN / Tailscale (Recommended)
+                Tailscale
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{
+                  'ae-segmented__btn--active': app.localInfra?.config.connectivity === 'netbird',
+                }"
+                :disabled="busyLocalInfra"
+                @click="setLocalConnectivity('netbird')"
+              >
+                NetBird
               </button>
               <button
                 type="button"
@@ -2102,6 +2224,17 @@ onUnmounted(() => {
                   : 'Tailscale Not Active'
               }}
             </span>
+            <span
+              v-if="app.localInfra?.netbird"
+              class="ae-pill"
+              :class="app.localInfra.netbird.active ? 'ae-pill--cyan' : 'ae-pill--amber'"
+            >
+              {{
+                app.localInfra.netbird.active
+                  ? `NetBird: ${app.localInfra.netbird.fqdn || app.localInfra.netbird.ip}`
+                  : 'NetBird Not Active'
+              }}
+            </span>
             <button
               v-if="!app.localInfra?.tailscale?.active"
               type="button"
@@ -2110,6 +2243,15 @@ onUnmounted(() => {
               @click="showLocalTsSetup = !showLocalTsSetup"
             >
               {{ showLocalTsSetup ? 'Hide Tailscale Setup' : '1-Click Setup Tailscale' }}
+            </button>
+            <button
+              v-if="!app.localInfra?.netbird?.active"
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :class="showLocalNbSetup ? 'ae-btn--primary' : ''"
+              @click="showLocalNbSetup = !showLocalNbSetup"
+            >
+              {{ showLocalNbSetup ? 'Hide NetBird Setup' : '1-Click Setup NetBird' }}
             </button>
           </div>
 
@@ -2251,6 +2393,81 @@ onUnmounted(() => {
               <span v-if="localTsResult.ip && localTsResult.dns_name"> ({{ localTsResult.ip }})</span>
             </div>
             <pre v-if="localTsResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ localTsResult.output }}</pre>
+          </div>
+        </div>
+
+        <!-- Inline 1-Click Local NetBird Installer -->
+        <div v-if="showLocalNbSetup" class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+            <strong style="font-size: 12.5px">1-Click NetBird Setup (This Station)</strong>
+            <span class="muted" style="font-size: 11px">Installs NetBird WireGuard mesh (Cloud or Self-Hosted) — zero open ports</span>
+          </div>
+          <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
+            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+              <input v-model="localNbForm.install_windows_client" type="checkbox" />
+              <span>Install Windows Client (winget)</span>
+            </label>
+          </div>
+          <div v-if="!localNbForm.install_windows_client" class="ae-grid-2">
+            <input
+              v-model="localNbForm.setup_key"
+              type="password"
+              class="ae-input ae-input--sm mono"
+              placeholder="Optional Setup Key — leave blank for SSO browser login"
+              autocomplete="off"
+            />
+            <input
+              v-model="localNbForm.management_url"
+              type="url"
+              class="ae-input ae-input--sm mono"
+              placeholder="Optional Self-Hosted Management URL (defaults to NetBird Cloud)"
+              autocomplete="off"
+            />
+          </div>
+          <input
+            v-if="!localNbForm.install_windows_client"
+            v-model="localNbForm.sudo_password"
+            type="password"
+            class="ae-input ae-input--sm mono"
+            :placeholder="localNbResult?.needs_sudo_password ? 'Sudo password required (in-memory only)' : 'Optional sudo password (only if prompted)'"
+            autocomplete="off"
+          />
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              :disabled="localNbBusy"
+              @click="runLocalNetbirdSetup"
+            >
+              {{ localNbBusy ? 'Setting up NetBird…' : 'Run 1-Click NetBird Setup' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="app.refreshLocalInfra()"
+            >
+              Refresh Status
+            </button>
+          </div>
+          <div v-if="localNbResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
+            <div v-if="localNbResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird →</strong>
+              <a
+                :href="localNbResult.auth_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                @click="openExternalLink(localNbResult.auth_url, $event)"
+              >
+                Open NetBird Login ↗
+              </a>
+              <span class="mono muted" style="font-size: 11px">{{ localNbResult.auth_url }}</span>
+            </div>
+            <div v-if="localNbResult.ip || localNbResult.fqdn" class="mono" style="font-size: 11.5px; color: var(--ae-cyan-fg)">
+              Connected: {{ localNbResult.fqdn || localNbResult.ip }}
+              <span v-if="localNbResult.ip && localNbResult.fqdn"> ({{ localNbResult.ip }})</span>
+            </div>
+            <pre v-if="localNbResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ localNbResult.output }}</pre>
           </div>
         </div>
 
@@ -2947,6 +3164,7 @@ onUnmounted(() => {
                     <label class="ae-label">Connectivity</label>
                     <select v-model="editStationForm.connectivity" class="ae-select" style="font-size: 12px">
                       <option value="tailscale">Tailscale VPN</option>
+                      <option value="netbird">NetBird VPN</option>
                       <option value="lan_only">LAN Only</option>
                       <option value="public_port">Open Port / Reverse Proxy</option>
                     </select>
@@ -3170,25 +3388,40 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Discovered Connectivity Endpoints & 1-Click Tailscale Setup -->
+            <!-- Discovered Connectivity Endpoints & 1-Click Tailscale / NetBird Setup -->
             <div class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px">
               <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
-                <strong style="font-size: 12.5px">Tailscale &amp; Reachable Endpoints</strong>
-                <button
-                  v-if="inspectingInfra.metadata?.ssh_target"
-                  type="button"
-                  class="ae-btn ae-btn--sm"
-                  :class="showInfraTsSetup ? 'ae-btn--primary' : ''"
-                  @click="showInfraTsSetup = !showInfraTsSetup"
-                >
-                  {{
-                    showInfraTsSetup
-                      ? 'Hide Tailscale Setup'
-                      : inspectingInfra.endpoints?.some((e) => e.kind === 'tailscale')
-                        ? 'Configure Tailscale'
-                        : '1-Click Setup Tailscale'
-                  }}
-                </button>
+                <strong style="font-size: 12.5px">Mesh VPN &amp; Reachable Endpoints</strong>
+                <div v-if="inspectingInfra.ssh_target || inspectingInfra.metadata?.ssh_target" style="display: flex; gap: 6px; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :class="showInfraTsSetup ? 'ae-btn--primary' : ''"
+                    @click="showInfraTsSetup = !showInfraTsSetup"
+                  >
+                    {{
+                      showInfraTsSetup
+                        ? 'Hide Tailscale'
+                        : inspectingInfra.endpoints?.some((e) => e.kind === 'tailscale')
+                          ? 'Configure Tailscale'
+                          : '1-Click Tailscale'
+                    }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :class="showInfraNbSetup ? 'ae-btn--primary' : ''"
+                    @click="showInfraNbSetup = !showInfraNbSetup"
+                  >
+                    {{
+                      showInfraNbSetup
+                        ? 'Hide NetBird'
+                        : inspectingInfra.endpoints?.some((e) => e.kind === 'netbird')
+                          ? 'Configure NetBird'
+                          : '1-Click NetBird'
+                    }}
+                  </button>
+                </div>
               </div>
               <div
                 v-if="inspectingInfra.endpoints && inspectingInfra.endpoints.length > 0"
@@ -3201,7 +3434,13 @@ onUnmounted(() => {
                 >
                   <span
                     class="ae-pill"
-                    :class="ep.kind === 'tailscale' ? 'ae-pill--emerald' : ep.kind === 'public' ? 'ae-pill--cyan' : ''"
+                    :class="
+                      ep.kind === 'tailscale'
+                        ? 'ae-pill--emerald'
+                        : ep.kind === 'netbird' || ep.kind === 'public'
+                          ? 'ae-pill--cyan'
+                          : ''
+                    "
                   >
                     {{ ep.kind }}
                   </span>
@@ -3296,6 +3535,83 @@ onUnmounted(() => {
                     </a>
                   </div>
                   <pre v-if="infraTsResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ infraTsResult.output }}</pre>
+                </div>
+              </div>
+
+              <!-- 1-Click Remote NetBird Installer -->
+              <div v-if="showInfraNbSetup" style="display: flex; flex-direction: column; gap: 8px; padding-top: 6px; border-top: 1px solid var(--ae-border-subtle)">
+                <p class="muted" style="margin: 0; font-size: 11.5px">
+                  Installs NetBird over SSH ({{ inspectingInfra.ssh_target || inspectingInfra.metadata?.ssh_target }}), joins your NetBird Cloud or self-hosted mesh, and auto-discovers peer endpoints for Android &amp; remote access.
+                </p>
+                <input
+                  v-model="infraNbForm.setup_key"
+                  type="password"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional NetBird Setup Key — leave blank for SSO login link"
+                  autocomplete="off"
+                />
+                <input
+                  v-model="infraNbForm.management_url"
+                  type="url"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional Self-Hosted Management URL (defaults to NetBird Cloud)"
+                  autocomplete="off"
+                />
+                <input
+                  v-model="infraNbForm.sudo_password"
+                  type="password"
+                  class="ae-input ae-input--sm mono"
+                  :placeholder="infraNbResult?.needs_sudo_password ? 'Host sudo password required (in-memory only, never saved)' : 'Optional host sudo password (if not passwordless sudo)'"
+                  autocomplete="off"
+                />
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="infraNbBusy"
+                    @click="runInfraNetbirdSetup(inspectingInfra.id)"
+                  >
+                    {{ infraNbBusy ? 'Installing & Configuring…' : 'Run 1-Click NetBird Setup' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    :disabled="busyInfraId === inspectingInfra.id"
+                    @click="probeInfra(inspectingInfra.id)"
+                  >
+                    Re-Probe Endpoints
+                  </button>
+                </div>
+
+                <div v-if="infraNbResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
+                  <div v-if="infraNbResult.auth_url" style="display: flex; flex-direction: column; gap: 4px">
+                    <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird:</strong>
+                    <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                      <a
+                        :href="infraNbResult.auth_url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="ae-btn ae-btn--primary ae-btn--sm"
+                        @click="openExternalLink(infraNbResult.auth_url, $event)"
+                      >
+                        Open NetBird Login ↗
+                      </a>
+                      <a
+                        :href="infraNbResult.admin_console_url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="ae-btn ae-btn--sm"
+                        @click="openExternalLink(infraNbResult.admin_console_url, $event)"
+                      >
+                        NetBird Peers Console ↗
+                      </a>
+                    </div>
+                  </div>
+                  <div v-else-if="infraNbResult.active" class="mono" style="font-size: 11.5px; color: var(--ae-cyan-fg)">
+                    NetBird Online: {{ infraNbResult.fqdn || infraNbResult.ip }}
+                    <span v-if="infraNbResult.ip && infraNbResult.fqdn"> ({{ infraNbResult.ip }})</span>
+                  </div>
+                  <pre v-if="infraNbResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ infraNbResult.output }}</pre>
                 </div>
               </div>
             </div>
@@ -3749,6 +4065,20 @@ onUnmounted(() => {
                   </span>
                   <span class="simple-choice-btn__desc">
                     Encrypted private mesh with zero open firewall ports
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="simple-choice-btn"
+                  :class="{ 'simple-choice-btn--active': simpleForm.network === 'netbird' }"
+                  @click="simpleForm.network = 'netbird'"
+                >
+                  <span class="simple-choice-btn__head">
+                    <span class="simple-choice-btn__title">NetBird VPN</span>
+                    <span class="ae-pill ae-pill--cyan" style="font-size: 10px">WireGuard Mesh</span>
+                  </span>
+                  <span class="simple-choice-btn__desc">
+                    Open-source WireGuard mesh (NetBird Cloud or self-hosted), zero open ports
                   </span>
                 </button>
                 <button
@@ -4452,6 +4782,75 @@ onUnmounted(() => {
                 </div>
               </div>
 
+              <!-- NetBird -->
+              <div
+                class="conn-method-card"
+                :class="{ 'conn-method-card--active': sshInstallForm.connectivity_methods.includes('netbird') }"
+              >
+                <label class="conn-method-head">
+                  <input
+                    type="checkbox"
+                    :checked="sshInstallForm.connectivity_methods.includes('netbird')"
+                    @change="toggleSshConnectivityMethod('netbird')"
+                  />
+                  <div style="flex: 1">
+                    <strong>NetBird Mesh</strong>
+                    <div class="muted" style="font-size: 11px">
+                      Open-source WireGuard peer-to-peer mesh (NetBird Cloud or self-hosted) with zero open ports.
+                    </div>
+                  </div>
+                  <span
+                    v-if="sshInstallForm.preferred_connectivity === 'netbird'"
+                    class="ae-pill ae-pill--cyan"
+                  >
+                    Preferred
+                  </span>
+                </label>
+                <input
+                  v-if="sshInstallForm.connectivity_methods.includes('netbird')"
+                  v-model="sshInstallForm.netbird_endpoint"
+                  type="text"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Optional NetBird URL override (auto-detected if left blank, e.g. http://node.netbird.cloud:8430)"
+                />
+                <div
+                  v-if="sshInstallForm.connectivity_methods.includes('netbird')"
+                  style="display: flex; flex-direction: column; gap: 6px; padding-top: 4px"
+                >
+                  <label style="display: flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer">
+                    <input v-model="sshInstallForm.netbird_auto_install" type="checkbox" />
+                    <span>1-Click install &amp; set up NetBird on this host over SSH</span>
+                  </label>
+                  <template v-if="sshInstallForm.netbird_auto_install">
+                    <div class="ae-grid-2" style="padding-left: 18px">
+                      <input
+                        v-model="sshInstallForm.netbird_setup_key"
+                        type="password"
+                        class="ae-input ae-input--sm mono"
+                        placeholder="Optional Setup Key (leave blank for SSO login link)"
+                        autocomplete="off"
+                      />
+                      <input
+                        v-model="sshInstallForm.netbird_management_url"
+                        type="url"
+                        class="ae-input ae-input--sm mono"
+                        placeholder="Optional Self-Hosted Management URL"
+                        autocomplete="off"
+                      />
+                    </div>
+                    <div style="padding-left: 18px">
+                      <input
+                        v-model="sshInstallForm.sudo_password"
+                        type="password"
+                        class="ae-input ae-input--sm mono"
+                        placeholder="Optional sudo password (in-memory only)"
+                        autocomplete="off"
+                      />
+                    </div>
+                  </template>
+                </div>
+              </div>
+
               <!-- LAN -->
               <div
                 class="conn-method-card"
@@ -4609,6 +5008,7 @@ onUnmounted(() => {
                 <label class="ae-label">Preferred Connectivity</label>
                 <select v-model="connectForm.connectivity" class="ae-select">
                   <option value="tailscale">Tailscale Mesh</option>
+                  <option value="netbird">NetBird Mesh</option>
                   <option value="lan_only">LAN / Local Network</option>
                   <option value="public_port">Public Port / Reverse Proxy</option>
                 </select>
@@ -4731,6 +5131,7 @@ onUnmounted(() => {
                 <label class="ae-label">Connectivity</label>
                 <select v-model="providerInstallForm.connectivity" class="ae-select">
                   <option value="tailscale">Tailscale Mesh (Zero Open Ports)</option>
+                  <option value="netbird">NetBird Mesh (Zero Open Ports)</option>
                   <option value="public_port">Public Port (Open Firewall Port)</option>
                   <option value="lan_only">Private LAN Only</option>
                 </select>
@@ -4744,6 +5145,25 @@ onUnmounted(() => {
                   placeholder="https://cp.yourdomain.com"
                 />
               </div>
+              <div v-else-if="providerInstallForm.connectivity === 'netbird'" class="ae-field">
+                <label class="ae-label">NetBird Setup Key (Optional)</label>
+                <input
+                  v-model="providerInstallForm.netbird_setup_key"
+                  type="password"
+                  class="ae-input mono"
+                  placeholder="Unattended setup key for cloud-init"
+                  autocomplete="off"
+                />
+              </div>
+            </div>
+            <div v-if="providerInstallForm.connectivity === 'netbird'" class="ae-field">
+              <label class="ae-label">Self-Hosted NetBird Management URL (Optional)</label>
+              <input
+                v-model="providerInstallForm.netbird_management_url"
+                type="url"
+                class="ae-input mono"
+                placeholder="Leave blank for NetBird Cloud"
+              />
             </div>
           </div>
           </template>
@@ -4789,6 +5209,25 @@ onUnmounted(() => {
                   @click="openExternalLink('https://login.tailscale.com/admin/machines', $event)"
                 >
                   Approve Subnet ({{ addInfraOutput.tailscaleSubnet }}) ↗
+                </a>
+              </div>
+            </div>
+
+            <div
+              v-if="addInfraOutput.netbirdAuthUrl"
+              class="settings-subcard"
+              style="display: flex; flex-direction: column; gap: 6px"
+            >
+              <strong style="font-size: 12px; color: var(--ae-cyan-fg)">NetBird Authorization Link Ready:</strong>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+                <a
+                  :href="addInfraOutput.netbirdAuthUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  @click="openExternalLink(addInfraOutput.netbirdAuthUrl, $event)"
+                >
+                  Authorize NetBird ↗
                 </a>
               </div>
             </div>

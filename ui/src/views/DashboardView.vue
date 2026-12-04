@@ -10,21 +10,439 @@ import {
   type ClawtreeStatus,
   type DecideApprovalRequest,
   type GitStatusResponse,
+  type InfraSnapshot,
   type IntegrationUsageSummary,
+  type ManagedInfraSpec,
   type Project,
   type ProviderIntegration,
   type ServerEvent,
+  type TaskItem,
+  type UsageLimitWindow,
 } from '@/types/protocol';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeDrawer from '@/components/AeDrawer.vue';
-import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
 
 const app = useAppStore();
 const router = useRouter();
 
 // ============================================================================
-// Unified Cross-Project Agent Fleet Model
+// Customizable & Pinnable Widget Layout (persisted in localStorage)
+// ============================================================================
+
+type WidgetId = 'agents' | 'stations' | 'queue' | 'git' | 'quotas' | 'activity';
+
+interface WidgetConfig {
+  id: WidgetId;
+  title: string;
+  description: string;
+  visible: boolean;
+  span: 'half' | 'full';
+}
+
+const LAYOUT_STORAGE_KEY = 'metrodeck.dashboard.layout.v1';
+
+const DEFAULT_WIDGETS: WidgetConfig[] = [
+  {
+    id: 'stations',
+    title: 'Homelab & Stations',
+    description: 'Live CPU, RAM, Disk, GPU, temperature, UPS power & quick host controls',
+    visible: true,
+    span: 'half',
+  },
+  {
+    id: 'agents',
+    title: 'Active Agents',
+    description: 'Working & needs-input agent sessions with live turn output and inline reply',
+    visible: true,
+    span: 'half',
+  },
+  {
+    id: 'queue',
+    title: 'Action Queue',
+    description: 'Pending code reviews, tool approvals, and open tasks across projects',
+    visible: true,
+    span: 'half',
+  },
+  {
+    id: 'git',
+    title: 'Git Pulse & Activity',
+    description: 'Branch state, uncommitted changes, ahead/behind counts, and 1-click sync',
+    visible: true,
+    span: 'half',
+  },
+  {
+    id: 'quotas',
+    title: 'AI Quotas & Spend',
+    description: '5h/7d subscription usage windows, reset countdowns, and API spend bar',
+    visible: true,
+    span: 'half',
+  },
+  {
+    id: 'activity',
+    title: 'Live Activity',
+    description: 'Real-time agent, git, approval, and station events',
+    visible: true,
+    span: 'half',
+  },
+];
+
+function loadWidgetLayout(): WidgetConfig[] {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return DEFAULT_WIDGETS.map((w) => ({ ...w }));
+    const parsed = JSON.parse(raw) as Array<Partial<WidgetConfig>>;
+    if (!Array.isArray(parsed)) return DEFAULT_WIDGETS.map((w) => ({ ...w }));
+    const byId = new Map(DEFAULT_WIDGETS.map((w) => [w.id, w]));
+    const seen = new Set<WidgetId>();
+    const out: WidgetConfig[] = [];
+    for (const item of parsed) {
+      if (!item.id || !byId.has(item.id) || seen.has(item.id)) continue;
+      const base = byId.get(item.id)!;
+      seen.add(item.id);
+      out.push({
+        ...base,
+        visible: typeof item.visible === 'boolean' ? item.visible : base.visible,
+        span: item.span === 'full' ? 'full' : 'half',
+      });
+    }
+    for (const base of DEFAULT_WIDGETS) {
+      if (!seen.has(base.id)) out.push({ ...base });
+    }
+    return out;
+  } catch {
+    return DEFAULT_WIDGETS.map((w) => ({ ...w }));
+  }
+}
+
+const widgets = ref<WidgetConfig[]>(loadWidgetLayout());
+const showCustomize = ref(false);
+
+watch(
+  widgets,
+  (val) => {
+    try {
+      localStorage.setItem(
+        LAYOUT_STORAGE_KEY,
+        JSON.stringify(val.map((w) => ({ id: w.id, visible: w.visible, span: w.span })))
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  },
+  { deep: true }
+);
+
+const visibleWidgets = computed(() => widgets.value.filter((w) => w.visible));
+
+function toggleWidgetVisible(id: WidgetId) {
+  const target = widgets.value.find((w) => w.id === id);
+  if (!target) return;
+  if (target.visible && visibleWidgets.value.length <= 1) {
+    app.addToast('info', 'Keep at least one widget pinned on the Dashboard');
+    return;
+  }
+  target.visible = !target.visible;
+}
+
+function toggleWidgetSpan(id: WidgetId) {
+  const target = widgets.value.find((w) => w.id === id);
+  if (!target) return;
+  target.span = target.span === 'full' ? 'half' : 'full';
+}
+
+function moveWidget(index: number, delta: -1 | 1) {
+  const nextIdx = index + delta;
+  if (nextIdx < 0 || nextIdx >= widgets.value.length) return;
+  const copy = [...widgets.value];
+  const [moved] = copy.splice(index, 1);
+  copy.splice(nextIdx, 0, moved);
+  widgets.value = copy;
+}
+
+function resetWidgetLayout() {
+  widgets.value = DEFAULT_WIDGETS.map((w) => ({ ...w }));
+}
+
+// ============================================================================
+// Core Lookups & Live Clock
+// ============================================================================
+
+const nowTick = ref(Date.now());
+const searchQuery = ref('');
+const searchInputEl = ref<HTMLInputElement | null>(null);
+const refreshingAll = ref(false);
+
+const projectMap = computed(() => {
+  const m = new Map<string, Project>();
+  for (const p of app.projects) m.set(p.id, p);
+  return m;
+});
+
+const integrationMap = computed(() => {
+  const m = new Map<string, ProviderIntegration>();
+  for (const i of app.integrations) m.set(i.id, i);
+  return m;
+});
+
+const subscriptionByIntegrationId = computed(() => {
+  const m = new Map<string, IntegrationUsageSummary>();
+  for (const s of app.usageSummary?.subscriptions ?? []) {
+    m.set(s.integration_id, s);
+  }
+  return m;
+});
+
+function formatRelative(iso?: string | null): string {
+  if (!iso) return '--';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '--';
+  const diffSec = Math.max(0, Math.floor((nowTick.value - ts) / 1000));
+  if (diffSec < 45) return 'just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function formatCountdown(iso?: string | null): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.floor((ts - nowTick.value) / 1000);
+  if (diffSec <= 0) return 'resetting';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ${mins % 60}m`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h`;
+}
+
+function formatUptime(sec?: number | null): string {
+  if (sec == null || sec <= 0) return '--';
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function formatGbFromMb(mb?: number | null): string {
+  if (mb == null) return '--';
+  return (mb / 1024).toFixed(1);
+}
+
+// ============================================================================
+// Widget 1: Homelab & Station Telemetry
+// ============================================================================
+
+interface StationGpuInfo {
+  name: string;
+  utilPct: number | null;
+  memUsedMb: number | null;
+  memTotalMb: number | null;
+  tempC: number | null;
+}
+
+interface UnifiedStationCard {
+  id: string;
+  name: string;
+  health: string;
+  mode: string;
+  version: string | null;
+  endpoint: string;
+  hasTailscale: boolean;
+  hasNetbird: boolean;
+  hasLan: boolean;
+  isManaged: boolean;
+  canPowerControl: boolean;
+  cpuPct: number | null;
+  memUsedMb: number | null;
+  memTotalMb: number | null;
+  memPct: number | null;
+  diskUsedGb: number | null;
+  diskTotalGb: number | null;
+  diskPct: number | null;
+  tempC: number | null;
+  uptimeSec: number | null;
+  activeVms: number | null;
+  gpus: StationGpuInfo[];
+  ups: InfraSnapshot['ups'] | null;
+  alerts: string[];
+  observedAt: string | null;
+}
+
+function parseGpusFromExtra(extra: unknown): StationGpuInfo[] {
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return [];
+  const raw = (extra as Record<string, unknown>).gpus;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === 'object'))
+    .map((g) => ({
+      name: String(g.name ?? 'GPU'),
+      utilPct: typeof g.utilization_pct === 'number' ? g.utilization_pct : null,
+      memUsedMb: typeof g.memory_used_mb === 'number' ? g.memory_used_mb : null,
+      memTotalMb: typeof g.memory_total_mb === 'number' ? g.memory_total_mb : null,
+      tempC: typeof g.temperature_c === 'number' ? g.temperature_c : null,
+    }));
+}
+
+const unifiedStations = computed<UnifiedStationCard[]>(() => {
+  const snapById = new Map<string, InfraSnapshot>();
+  for (const snap of app.infraNodes) {
+    snapById.set(snap.node_id, snap);
+  }
+  const seen = new Set<string>();
+  const out: UnifiedStationCard[] = [];
+
+  for (const inf of app.managedInfras) {
+    seen.add(inf.id);
+    const snap = snapById.get(inf.id);
+    const c = snap?.compute;
+    const memPct =
+      c?.memory_used_mb != null && c?.memory_total_mb
+        ? Math.min(100, Math.round((c.memory_used_mb / c.memory_total_mb) * 100))
+        : null;
+    const diskPct =
+      c?.disk_used_gb != null && c?.disk_total_gb
+        ? Math.min(100, Math.round((c.disk_used_gb / c.disk_total_gb) * 100))
+        : null;
+
+    out.push({
+      id: inf.id,
+      name: inf.name,
+      health: snap?.health ?? inf.health,
+      mode:
+        inf.mode === 'control_plane'
+          ? 'Control Plane'
+          : inf.mode === 'local_hosted'
+            ? 'Local Host'
+            : 'Host Node',
+      version: inf.version ?? null,
+      endpoint: inf.endpoint,
+      hasTailscale: Boolean(inf.endpoints?.some((e) => e.kind === 'tailscale')),
+      hasNetbird: Boolean(inf.endpoints?.some((e) => e.kind === 'netbird')),
+      hasLan: Boolean(inf.endpoints?.some((e) => e.kind === 'lan')),
+      isManaged: true,
+      canPowerControl: inf.mode !== 'local_hosted' && inf.id !== 'local-pc',
+      cpuPct: c?.cpu_usage_pct ?? null,
+      memUsedMb: c?.memory_used_mb ?? null,
+      memTotalMb: c?.memory_total_mb ?? null,
+      memPct,
+      diskUsedGb: c?.disk_used_gb ?? null,
+      diskTotalGb: c?.disk_total_gb ?? null,
+      diskPct,
+      tempC: c?.temperature_c ?? null,
+      uptimeSec: c?.uptime_sec ?? null,
+      activeVms: c?.active_vms ?? null,
+      gpus: parseGpusFromExtra(snap?.extra),
+      ups: snap?.ups ?? null,
+      alerts: snap?.alerts ?? [],
+      observedAt: snap?.observed_at ?? inf.last_seen_at ?? null,
+    });
+  }
+
+  for (const snap of app.infraNodes) {
+    if (seen.has(snap.node_id)) continue;
+    const c = snap.compute;
+    const memPct =
+      c?.memory_used_mb != null && c?.memory_total_mb
+        ? Math.min(100, Math.round((c.memory_used_mb / c.memory_total_mb) * 100))
+        : null;
+    const diskPct =
+      c?.disk_used_gb != null && c?.disk_total_gb
+        ? Math.min(100, Math.round((c.disk_used_gb / c.disk_total_gb) * 100))
+        : null;
+    out.push({
+      id: snap.node_id,
+      name: snap.name,
+      health: snap.health,
+      mode: formatKind(snap.kind).replace(/_/g, ' '),
+      version: null,
+      endpoint: '',
+      hasTailscale: false,
+      hasNetbird: false,
+      hasLan: true,
+      isManaged: false,
+      canPowerControl: false,
+      cpuPct: c?.cpu_usage_pct ?? null,
+      memUsedMb: c?.memory_used_mb ?? null,
+      memTotalMb: c?.memory_total_mb ?? null,
+      memPct,
+      diskUsedGb: c?.disk_used_gb ?? null,
+      diskTotalGb: c?.disk_total_gb ?? null,
+      diskPct,
+      tempC: c?.temperature_c ?? null,
+      uptimeSec: c?.uptime_sec ?? null,
+      activeVms: c?.active_vms ?? null,
+      gpus: parseGpusFromExtra(snap.extra),
+      ups: snap.ups ?? null,
+      alerts: snap.alerts ?? [],
+      observedAt: snap.observed_at,
+    });
+  }
+
+  const q = searchQuery.value.trim().toLowerCase();
+  const filtered = q
+    ? out.filter((s) => `${s.name} ${s.mode} ${s.endpoint}`.toLowerCase().includes(q))
+    : out;
+
+  return filtered.sort((a, b) => {
+    const score = (h: string) =>
+      h === 'critical' ? 0 : h === 'warning' ? 1 : h === 'healthy' ? 2 : 3;
+    return score(a.health) - score(b.health);
+  });
+});
+
+const healthyStationCount = computed(
+  () => unifiedStations.value.filter((s) => s.health === 'healthy').length
+);
+
+const busyStationId = ref<string | null>(null);
+const confirmRebootId = ref<string | null>(null);
+
+async function probeStation(id: string) {
+  busyStationId.value = id;
+  try {
+    await app.probeManagedInfra(id);
+  } catch (err) {
+    app.addToast('danger', 'Station probe failed', String(err));
+  } finally {
+    busyStationId.value = null;
+  }
+}
+
+async function rebootStation(id: string) {
+  if (confirmRebootId.value !== id) {
+    confirmRebootId.value = id;
+    setTimeout(() => {
+      if (confirmRebootId.value === id) confirmRebootId.value = null;
+    }, 5000);
+    return;
+  }
+  confirmRebootId.value = null;
+  busyStationId.value = id;
+  try {
+    await app.infraPowerAction(id, 'reboot', { reason: 'Dashboard quick reboot' });
+  } catch (err) {
+    app.addToast('danger', 'Reboot failed', String(err));
+  } finally {
+    busyStationId.value = null;
+  }
+}
+
+function meterTone(pct?: number | null): 'rose' | 'amber' | 'emerald' {
+  if (pct == null) return 'emerald';
+  if (pct >= 88) return 'rose';
+  if (pct >= 72) return 'amber';
+  return 'emerald';
+}
+
+// ============================================================================
+// Widget 2: Active Agents & Live Output (Hides Idle Noise by Default)
 // ============================================================================
 
 interface FleetAgent {
@@ -37,11 +455,7 @@ interface FleetAgent {
   rawStatus: string;
   projectId: string | null;
   projectName: string;
-  hostId?: string;
-  sandboxId?: string;
   integrationId?: string | null;
-  role?: string;
-  folder?: string;
   updatedAt?: string;
 }
 
@@ -63,39 +477,16 @@ function mapEntityStatusToClawtree(s: string): ClawtreeStatus {
   return 'idle';
 }
 
-const completedKeys = ref<Set<string>>(new Set());
-const prevStatusByKey = new Map<string, ClawtreeStatus>();
-
-function isJustFinished(agent: FleetAgent): boolean {
-  return agent.status === 'idle' && completedKeys.value.has(agent.key);
-}
-
-function clearCompleted(key: string) {
-  if (!completedKeys.value.has(key)) return;
-  const next = new Set(completedKeys.value);
-  next.delete(key);
-  completedKeys.value = next;
-}
-
-const projectMap = computed(() => {
-  const m = new Map<string, Project>();
-  for (const p of app.projects) m.set(p.id, p);
-  return m;
-});
-
-const integrationMap = computed(() => {
-  const m = new Map<string, ProviderIntegration>();
-  for (const i of app.integrations) m.set(i.id, i);
-  return m;
-});
-
-const subscriptionByIntegrationId = computed(() => {
-  const m = new Map<string, IntegrationUsageSummary>();
-  for (const s of app.usageSummary?.subscriptions ?? []) {
-    m.set(s.integration_id, s);
-  }
-  return m;
-});
+const showIdleAgents = ref(false);
+const agentProjectFilter = ref<string>('all');
+const snippets = reactive<Record<string, TranscriptSnippetState>>({});
+const expandedPeeks = ref<Set<string>>(new Set());
+const promptOpenKey = ref<string | null>(null);
+const promptDrafts = reactive<Record<string, string>>({});
+const sendingPromptKey = ref<string | null>(null);
+const busyAgentKeys = ref<Set<string>>(new Set());
+const openMenuKey = ref<string | null>(null);
+const confirmShutdownKey = ref<string | null>(null);
 
 const allFleetAgents = computed<FleetAgent[]>(() => {
   const out: FleetAgent[] = [];
@@ -121,11 +512,7 @@ const allFleetAgents = computed<FleetAgent[]>(() => {
       rawStatus: a.status,
       projectId: pid,
       projectName: proj?.name ?? 'Unassigned',
-      hostId: a.host_id,
-      sandboxId: a.sandbox_id,
       integrationId: a.integration_id ?? null,
-      role: a.role,
-      folder: ct?.folder,
       updatedAt: a.updated_at,
     });
   }
@@ -145,7 +532,6 @@ const allFleetAgents = computed<FleetAgent[]>(() => {
       rawStatus: c.status,
       projectId: pid,
       projectName: proj?.name ?? 'Unassigned',
-      folder: c.folder,
     });
   }
 
@@ -160,51 +546,11 @@ const allFleetAgents = computed<FleetAgent[]>(() => {
     const pa = priority[a.status] ?? 4;
     const pb = priority[b.status] ?? 4;
     if (pa !== pb) return pa - pb;
-    const fa = isJustFinished(a) ? 0 : 1;
-    const fb = isJustFinished(b) ? 0 : 1;
-    if (fa !== fb) return fa - fb;
     const ta = a.updatedAt ? Date.parse(a.updatedAt) : 0;
     const tb = b.updatedAt ? Date.parse(b.updatedAt) : 0;
     return tb - ta;
   });
 });
-
-watch(
-  allFleetAgents,
-  (list) => {
-    let nextCompleted: Set<string> | null = null;
-    const newlyFinishedEntityIds: string[] = [];
-    for (const a of list) {
-      const prev = prevStatusByKey.get(a.key);
-      if (prev === 'working' && a.status === 'idle') {
-        if (!nextCompleted) nextCompleted = new Set(completedKeys.value);
-        nextCompleted.add(a.key);
-        if (a.entityId) newlyFinishedEntityIds.push(a.entityId);
-      } else if (a.status === 'working' && completedKeys.value.has(a.key)) {
-        if (!nextCompleted) nextCompleted = new Set(completedKeys.value);
-        nextCompleted.delete(a.key);
-      }
-      prevStatusByKey.set(a.key, a.status);
-    }
-    if (nextCompleted) {
-      completedKeys.value = nextCompleted;
-    }
-    for (const id of newlyFinishedEntityIds) {
-      void fetchAgentSnippet(id, true);
-    }
-  },
-  { immediate: true }
-);
-
-// ============================================================================
-// Filters & Search
-// ============================================================================
-
-type StatusFilter = 'all' | 'needs_input' | 'working' | 'idle';
-const statusFilter = ref<StatusFilter>('all');
-const projectFilter = ref<string>('all');
-const searchQuery = ref('');
-const searchInputEl = ref<HTMLInputElement | null>(null);
 
 const fleetCounts = computed(() => {
   let needsInput = 0;
@@ -215,48 +561,32 @@ const fleetCounts = computed(() => {
     else if (a.status === 'working' || a.status === 'waiting_on_subagents') working++;
     else idle++;
   }
-  return {
-    total: allFleetAgents.value.length,
-    needsInput,
-    working,
-    idle,
-  };
+  return { total: allFleetAgents.value.length, needsInput, working, idle };
 });
 
-const filteredAgents = computed<FleetAgent[]>(() => {
+const activeAgentsList = computed(() =>
+  allFleetAgents.value.filter((a) => a.status !== 'idle')
+);
+
+const displayedAgents = computed<FleetAgent[]>(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  return allFleetAgents.value.filter((a) => {
-    if (statusFilter.value === 'needs_input' && a.status !== 'needs_input') return false;
-    if (
-      statusFilter.value === 'working' &&
-      a.status !== 'working' &&
-      a.status !== 'waiting_on_subagents'
-    ) {
+  const base =
+    showIdleAgents.value || activeAgentsList.value.length === 0
+      ? allFleetAgents.value
+      : activeAgentsList.value;
+
+  return base.filter((a) => {
+    if (agentProjectFilter.value !== 'all' && a.projectId !== agentProjectFilter.value) {
       return false;
     }
-    if (statusFilter.value === 'idle' && a.status !== 'idle') return false;
-
-    if (projectFilter.value !== 'all' && a.projectId !== projectFilter.value) {
-      return false;
-    }
-
     if (q) {
       const snip = a.entityId ? snippets[a.entityId]?.lastText ?? '' : '';
-      const acc = accountLabelForAgent(a);
-      const hay = `${a.label} ${a.entityId ?? ''} ${a.projectName} ${a.runtime} ${acc} ${snip}`.toLowerCase();
+      const hay = `${a.label} ${a.projectName} ${a.runtime} ${snip}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 });
-
-// ============================================================================
-// Live Transcript Snippets & Git Status
-// ============================================================================
-
-const snippets = reactive<Record<string, TranscriptSnippetState>>({});
-const gitStatusByProject = reactive<Record<string, GitStatusResponse | null>>({});
-const refreshingFleet = ref(false);
 
 function cleanSnippetText(raw: string): string {
   if (!raw) return '';
@@ -288,7 +618,6 @@ function summarizeTranscript(
       turnCount: 0,
     };
   }
-
   let lastModel: string | null = null;
   for (let i = messages.length - 1; i >= 0; i--) {
     if (messages[i].model) {
@@ -296,13 +625,12 @@ function summarizeTranscript(
       break;
     }
   }
-
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     const cleaned = cleanSnippetText(m.text || '');
     if (cleaned) {
       return {
-        messages: messages.slice(-6),
+        messages: messages.slice(-5),
         lastRole: m.role === 'user' ? 'user' : 'assistant',
         lastText: cleaned,
         lastModel,
@@ -313,7 +641,7 @@ function summarizeTranscript(
     if (m.tool_calls && m.tool_calls.length > 0) {
       const tc = m.tool_calls[m.tool_calls.length - 1];
       return {
-        messages: messages.slice(-6),
+        messages: messages.slice(-5),
         lastRole: 'tool',
         lastToolName: tc.name,
         lastText: tc.summary || tc.name,
@@ -323,41 +651,33 @@ function summarizeTranscript(
       };
     }
   }
-
-  const last = messages[messages.length - 1];
   return {
-    messages: messages.slice(-6),
+    messages: messages.slice(-5),
     lastRole: 'empty',
     lastText: '',
     lastModel,
-    lastAt: last.created_at ?? null,
+    lastAt: messages[messages.length - 1]?.created_at ?? null,
     turnCount: messages.length,
   };
 }
 
 async function fetchAgentSnippet(entityId: string, force = false) {
   const existing = snippets[entityId];
-  if (!force && existing && Date.now() - existing.fetchedAt < 4000) return;
-
-  if (!existing) {
-    snippets[entityId] = {
-      loading: true,
+  if (!force && existing && Date.now() - existing.fetchedAt < 10_000) return;
+  snippets[entityId] = {
+    ...(existing ?? {
       messages: [],
       lastRole: 'empty',
       lastText: '',
       turnCount: 0,
       fetchedAt: 0,
-    };
-  }
-
+    }),
+    loading: !existing,
+  };
   try {
-    const resp = await app.getAgentTranscript(entityId);
-    const summary = summarizeTranscript(resp.messages ?? []);
-    snippets[entityId] = {
-      ...summary,
-      loading: false,
-      fetchedAt: Date.now(),
-    };
+    const res = await app.getAgentTranscript(entityId);
+    const summary = summarizeTranscript(res.messages ?? []);
+    snippets[entityId] = { ...summary, loading: false, fetchedAt: Date.now() };
   } catch {
     snippets[entityId] = {
       ...(snippets[entityId] ?? {
@@ -372,239 +692,26 @@ async function fetchAgentSnippet(entityId: string, force = false) {
   }
 }
 
-async function refreshAllSnippets(onlyActive = false) {
-  const targets = allFleetAgents.value.filter((a) => {
-    if (!a.entityId) return false;
-    if (onlyActive) return a.status === 'working' || a.status === 'needs_input';
-    return true;
-  });
-  await Promise.all(targets.map((a) => fetchAgentSnippet(a.entityId!, true)));
-}
-
-async function refreshAllGitStatuses() {
-  const list = app.projects.filter((p) => Boolean(p.workspace_seed || p.metadata?.git_local_path));
-  await Promise.all(
-    list.map(async (p) => {
-      try {
-        gitStatusByProject[p.id] = await app.projectGitStatus(p.id);
-      } catch {
-        gitStatusByProject[p.id] = null;
-      }
-    })
-  );
-}
-
-async function handleFullRefresh() {
-  if (refreshingFleet.value) return;
-  refreshingFleet.value = true;
-  try {
-    await app.refreshAll(true);
-    await Promise.all([
-      refreshAllSnippets(false),
-      refreshAllGitStatuses(),
-      app.refreshUsage().catch(() => null),
-    ]);
-  } finally {
-    refreshingFleet.value = false;
-  }
-}
-
-// Live Wall-Panel Clock
-const nowTick = ref(Date.now());
-const wallClockTime = computed(() =>
-  new Date(nowTick.value).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-);
-const wallClockDate = computed(() =>
-  new Date(nowTick.value).toLocaleDateString([], {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-  })
-);
-
-let activePollTimer: ReturnType<typeof setInterval> | null = null;
-let fullPollTimer: ReturnType<typeof setInterval> | null = null;
-let clockTimer: ReturnType<typeof setInterval> | null = null;
-
-function onGlobalKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    if (openMenuKey.value) openMenuKey.value = null;
-    if (showSpawnModal.value) showSpawnModal.value = false;
-    return;
-  }
-  const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-  if (e.key === '/') {
-    e.preventDefault();
-    searchInputEl.value?.focus();
-  }
-}
-
-function onGlobalClick(e: MouseEvent) {
-  if (!openMenuKey.value) return;
-  const el = e.target as HTMLElement | null;
-  if (el?.closest('.tile-menu-wrap')) return;
-  openMenuKey.value = null;
-  confirmShutdownKey.value = null;
-}
-
-onMounted(() => {
-  void refreshAllSnippets(false);
-  void refreshAllGitStatuses();
-  void app.refreshUsage().catch(() => null);
-
-  activePollTimer = setInterval(() => void refreshAllSnippets(true), 4500);
-  fullPollTimer = setInterval(() => void refreshAllSnippets(false), 22000);
-  clockTimer = setInterval(() => {
-    nowTick.value = Date.now();
-  }, 15000);
-
-  window.addEventListener('keydown', onGlobalKeyDown);
-  window.addEventListener('pointerdown', onGlobalClick);
-});
-
-onUnmounted(() => {
-  if (activePollTimer) clearInterval(activePollTimer);
-  if (fullPollTimer) clearInterval(fullPollTimer);
-  if (clockTimer) clearInterval(clockTimer);
-  window.removeEventListener('keydown', onGlobalKeyDown);
-  window.removeEventListener('pointerdown', onGlobalClick);
-});
-
-watch(
-  () => app.agents.map((a) => a.entity_id).join(','),
-  () => void refreshAllSnippets(false)
-);
-
-watch(
-  () => app.projects.map((p) => p.id).join(','),
-  () => void refreshAllGitStatuses()
-);
-
-// ============================================================================
-// Quota Gauges, Account Helpers & UPS Telemetry
-// ============================================================================
-
-const RING_RADIUS = 26;
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-
-function ringOffset(pct: number): number {
-  const clamped = Math.max(0, Math.min(100, pct));
-  return RING_CIRCUMFERENCE * (1 - clamped / 100);
-}
-
-function shortAccountLabel(raw?: string | null, fallback?: string): string {
-  const trimmed = raw?.trim();
-  if (trimmed) {
-    const emailMatch = trimmed.match(/^([^\s(]+@[^\s(]+)\s*\(.*\)$/);
-    if (emailMatch) return emailMatch[1];
-    return trimmed;
-  }
-  return fallback || 'Default';
-}
-
-function shortHandle(raw?: string | null, fallback?: string): string {
-  const full = shortAccountLabel(raw, fallback);
-  const at = full.indexOf('@');
-  if (at > 0) return full.slice(0, at);
-  return full;
-}
-
-function resolveAgentIntegration(agent: FleetAgent): ProviderIntegration | null {
-  if (agent.integrationId) {
-    const direct = integrationMap.value.get(agent.integrationId);
-    if (direct) return direct;
-  }
-  const rt = agent.runtime.toLowerCase();
-  return (
-    app.integrations.find(
-      (i) =>
-        i.status === 'connected' &&
-        i.is_default &&
-        ((rt === 'claude' && formatKind(i.provider) === 'anthropic') ||
-          (rt === 'agy' && formatKind(i.provider) === 'gemini') ||
-          (rt === 'codex' && formatKind(i.provider) === 'openai') ||
-          i.supported_runtimes.some((r) => formatKind(r) === rt))
-    ) ?? null
-  );
-}
-
-function accountLabelForAgent(agent: FleetAgent): string {
-  const intg = resolveAgentIntegration(agent);
-  if (!intg) return '';
-  return shortAccountLabel(intg.account_label, intg.name);
-}
-
-function maxUsedPctForSub(sub: IntegrationUsageSummary): number {
-  const vals: number[] = [];
-  if (sub.session_window) vals.push(sub.session_window.used_pct);
-  if (sub.weekly_window) vals.push(sub.weekly_window.used_pct);
-  return vals.length ? Math.max(...vals) : 0;
-}
-
-function agentAccountQuotaPct(agent: FleetAgent): number | null {
-  const intg = resolveAgentIntegration(agent);
-  if (!intg) return null;
-  const sub = subscriptionByIntegrationId.value.get(intg.id);
-  if (!sub) return null;
-  return maxUsedPctForSub(sub);
-}
-
-function compatibleIntegrationsForRuntime(rt: string): ProviderIntegration[] {
-  const normalized = rt.toLowerCase();
-  return app.connectedIntegrations.filter((i) => {
-    const p = formatKind(i.provider);
-    if (normalized === 'claude') return p === 'anthropic' || i.supported_runtimes.includes('claude');
-    if (normalized === 'agy') return p === 'gemini' || i.supported_runtimes.includes('agy');
-    if (normalized === 'codex') return p === 'openai' || i.supported_runtimes.includes('codex');
-    return true;
-  });
-}
-
-const subscriptions = computed(() => app.usageSummary?.subscriptions ?? []);
-const highQuotaSubs = computed(() =>
-  subscriptions.value.filter((s) => maxUsedPctForSub(s) >= 85)
-);
-
-function quotaStrokeColor(pct: number): string {
-  if (pct >= 95) return 'var(--ae-rose-fg)';
-  if (pct >= 75) return 'var(--ae-amber-fg)';
-  return 'var(--ae-emerald-fg)';
-}
-
-const upsNodes = computed(() => app.infraNodes.filter((n) => Boolean(n.ups)));
-const primaryUps = computed(() => upsNodes.value[0] ?? null);
-
-// ============================================================================
-// Inline Agent Actions
-// ============================================================================
-
-const expandedPeekKeys = ref<Set<string>>(new Set());
-const promptOpenKey = ref<string | null>(null);
-const promptDrafts = reactive<Record<string, string>>({});
-const sendingPromptKey = ref<string | null>(null);
-const busyAgentKeys = ref<Set<string>>(new Set());
-const openMenuKey = ref<string | null>(null);
-const confirmShutdownKey = ref<string | null>(null);
-
-function isPeeking(key: string): boolean {
-  return expandedPeekKeys.value.has(key);
+async function refreshVisibleSnippets(force = false) {
+  const ids = displayedAgents.value
+    .map((a) => a.entityId)
+    .filter((id): id is string => Boolean(id))
+    .slice(0, 12);
+  await Promise.allSettled(ids.map((id) => fetchAgentSnippet(id, force)));
 }
 
 function togglePeek(agent: FleetAgent) {
-  clearCompleted(agent.key);
-  const next = new Set(expandedPeekKeys.value);
+  const next = new Set(expandedPeeks.value);
   if (next.has(agent.key)) {
     next.delete(agent.key);
   } else {
     next.add(agent.key);
     if (agent.entityId) void fetchAgentSnippet(agent.entityId, true);
   }
-  expandedPeekKeys.value = next;
+  expandedPeeks.value = next;
 }
 
 function toggleQuickPrompt(agent: FleetAgent) {
-  clearCompleted(agent.key);
   if (promptOpenKey.value === agent.key) {
     promptOpenKey.value = null;
     return;
@@ -612,7 +719,7 @@ function toggleQuickPrompt(agent: FleetAgent) {
   promptOpenKey.value = agent.key;
   void nextTick(() => {
     const el = document.querySelector<HTMLTextAreaElement>(
-      `[data-quick-prompt="${CSS.escape(agent.key)}"]`
+      `textarea[data-quick-prompt="${agent.key}"]`
     );
     el?.focus();
   });
@@ -620,7 +727,7 @@ function toggleQuickPrompt(agent: FleetAgent) {
 
 async function sendQuickPrompt(agent: FleetAgent) {
   const text = (promptDrafts[agent.key] ?? '').trim();
-  if (!text || sendingPromptKey.value === agent.key) return;
+  if (!text || sendingPromptKey.value) return;
   sendingPromptKey.value = agent.key;
   try {
     if (agent.entityId) {
@@ -630,9 +737,8 @@ async function sendQuickPrompt(agent: FleetAgent) {
     }
     promptDrafts[agent.key] = '';
     promptOpenKey.value = null;
-    app.addToast('success', `Sent to ${agent.label}`, text.slice(0, 80));
     if (agent.entityId) {
-      setTimeout(() => void fetchAgentSnippet(agent.entityId!, true), 900);
+      setTimeout(() => void fetchAgentSnippet(agent.entityId!, true), 1200);
     }
   } catch (err) {
     app.addToast('danger', 'Prompt failed', err instanceof Error ? err.message : String(err));
@@ -651,10 +757,7 @@ function onQuickPromptKeydown(e: KeyboardEvent, agent: FleetAgent) {
 }
 
 function jumpToAgent(agent: FleetAgent, mode: 'chat' | 'tmux') {
-  clearCompleted(agent.key);
-  if (agent.projectId) {
-    app.setActiveProject(agent.projectId);
-  }
+  if (agent.projectId) app.setActiveProject(agent.projectId);
   void router.push({
     path: '/',
     query: {
@@ -665,11 +768,6 @@ function jumpToAgent(agent: FleetAgent, mode: 'chat' | 'tmux') {
   });
 }
 
-function openProjectIn(projectId: string, path: '/' | '/projects' | '/git') {
-  app.setActiveProject(projectId);
-  void router.push(path);
-}
-
 async function handleInterrupt(agent: FleetAgent) {
   if (!agent.entityId || busyAgentKeys.value.has(agent.key)) return;
   busyAgentKeys.value.add(agent.key);
@@ -677,7 +775,7 @@ async function handleInterrupt(agent: FleetAgent) {
     await app.interruptAgent(agent.entityId);
     setTimeout(() => void fetchAgentSnippet(agent.entityId!, true), 600);
   } catch (err) {
-    app.addToast('danger', 'Interrupt failed', err instanceof Error ? err.message : String(err));
+    app.addToast('danger', 'Interrupt failed', String(err));
   } finally {
     busyAgentKeys.value.delete(agent.key);
   }
@@ -691,19 +789,9 @@ async function handleFork(agent: FleetAgent) {
     const forked = await app.forkAgent(agent.entityId);
     void fetchAgentSnippet(forked.entity_id, true);
   } catch (err) {
-    app.addToast('danger', 'Fork failed', err instanceof Error ? err.message : String(err));
+    app.addToast('danger', 'Fork failed', String(err));
   } finally {
     busyAgentKeys.value.delete(agent.key);
-  }
-}
-
-async function handleSwitchAccount(agent: FleetAgent, integrationId: string) {
-  openMenuKey.value = null;
-  if (!agent.entityId) return;
-  try {
-    await app.setAgentIntegration(agent.entityId, integrationId);
-  } catch (err) {
-    app.addToast('danger', 'Account switch failed', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -719,26 +807,326 @@ async function handleShutdown(agent: FleetAgent) {
   try {
     await app.shutdownAgent(agent.entityId);
   } catch (err) {
-    app.addToast('danger', 'Shutdown failed', err instanceof Error ? err.message : String(err));
+    app.addToast('danger', 'Shutdown failed', String(err));
   } finally {
     busyAgentKeys.value.delete(agent.key);
   }
 }
 
-async function copyId(id: string) {
-  openMenuKey.value = null;
+function shortModelName(model?: string | null): string {
+  if (!model) return '';
+  return model.replace(/^models\//, '').replace(/^anthropic\//, '');
+}
+
+// ============================================================================
+// Widget 3: Action Queue (Code Reviews, Approvals & Open Tasks)
+// ============================================================================
+
+const queueTab = ref<'all' | 'reviews' | 'tasks'>('all');
+const inspectingApproval = ref<ApprovalItem | null>(null);
+const busyApprovalId = ref<string | null>(null);
+const busyTaskId = ref<string | null>(null);
+
+const openTasks = computed<TaskItem[]>(() => {
+  const prioOrder: Record<string, number> = { urgent: 0, high: 1, medium: 2, low: 3 };
+  const statusOrder: Record<string, number> = { in_progress: 0, review: 1, todo: 2, blocked: 3 };
+  const q = searchQuery.value.trim().toLowerCase();
+  return app.tasks
+    .filter((t) => t.status !== 'done' && t.status !== 'cancelled')
+    .filter((t) => {
+      if (!q) return true;
+      const projName = projectMap.value.get(t.project_id)?.name ?? '';
+      return `${t.title} ${t.description} ${projName}`.toLowerCase().includes(q);
+    })
+    .sort((a, b) => {
+      const sa = statusOrder[a.status] ?? 4;
+      const sb = statusOrder[b.status] ?? 4;
+      if (sa !== sb) return sa - sb;
+      const pa = prioOrder[a.priority] ?? 4;
+      const pb = prioOrder[b.priority] ?? 4;
+      return pa - pb;
+    });
+});
+
+const filteredApprovals = computed<ApprovalItem[]>(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  return app.pendingApprovals.filter((a) => {
+    if (!q) return true;
+    return `${a.title} ${a.summary} ${a.target ?? ''}`.toLowerCase().includes(q);
+  });
+});
+
+const totalQueueCount = computed(() => app.pendingApprovals.length + openTasks.value.length);
+
+function queuedCommandForApproval(approvalId: string): string | undefined {
+  return app.outbox.find(
+    (e) =>
+      e.command.action.type === 'decide_approval' &&
+      e.command.action.approval_id === approvalId
+  )?.command.command_id;
+}
+
+async function quickDecideApproval(item: ApprovalItem, approve: boolean) {
+  busyApprovalId.value = item.id;
   try {
-    await navigator.clipboard.writeText(id);
-    app.addToast('success', 'Copied Agent ID', id);
-  } catch {
-    app.addToast('info', 'Agent ID', id);
+    await app.decideApproval(item.id, { approve });
+  } catch (err) {
+    app.addToast('danger', 'Decision failed', String(err));
+  } finally {
+    busyApprovalId.value = null;
   }
 }
 
-function toggleRowMenu(key: string) {
-  confirmShutdownKey.value = null;
-  openMenuKey.value = openMenuKey.value === key ? null : key;
+async function handleDrawerDecide(payload: {
+  approvalId: string;
+  decision: DecideApprovalRequest;
+}) {
+  await app.decideApproval(payload.approvalId, payload.decision);
+  inspectingApproval.value = null;
 }
+
+async function completeTask(task: TaskItem) {
+  busyTaskId.value = task.id;
+  try {
+    await app.updateTask(task.id, { status: 'done' });
+  } catch (err) {
+    app.addToast('danger', 'Failed to update task', String(err));
+  } finally {
+    busyTaskId.value = null;
+  }
+}
+
+// ============================================================================
+// Widget 4: Git Repo Pulse & Activity
+// ============================================================================
+
+const gitStatusByProject = reactive<Record<string, GitStatusResponse | null>>({});
+const loadingGit = ref(false);
+const busyGitKey = ref<string | null>(null);
+const expandedDirtyRepoKey = ref<string | null>(null);
+
+interface GitRepoPulseItem {
+  key: string;
+  projectId: string;
+  projectName: string;
+  repoLabel: string;
+  resourceId?: string | null;
+  branch: string;
+  ahead: number;
+  behind: number;
+  dirty: boolean;
+  changedFiles: string[];
+  lastCommit: string | null;
+  error: string | null;
+}
+
+const gitRepoPulses = computed<GitRepoPulseItem[]>(() => {
+  const out: GitRepoPulseItem[] = [];
+  for (const p of app.projects) {
+    const st = gitStatusByProject[p.id];
+    if (!st || !st.configured) continue;
+    if (st.repos && st.repos.length > 0) {
+      for (const r of st.repos) {
+        out.push({
+          key: `${p.id}:${r.resource_id ?? r.local_path ?? r.label}`,
+          projectId: p.id,
+          projectName: p.name,
+          repoLabel: r.label || p.name,
+          resourceId: r.resource_id ?? null,
+          branch: r.branch || 'HEAD',
+          ahead: r.ahead ?? 0,
+          behind: r.behind ?? 0,
+          dirty: Boolean(r.dirty),
+          changedFiles: r.changed_files ?? [],
+          lastCommit: r.last_commit ?? null,
+          error: r.error ?? null,
+        });
+      }
+    } else {
+      out.push({
+        key: `${p.id}:primary`,
+        projectId: p.id,
+        projectName: p.name,
+        repoLabel: p.name,
+        resourceId: null,
+        branch: st.branch || 'HEAD',
+        ahead: st.ahead ?? 0,
+        behind: st.behind ?? 0,
+        dirty: Boolean(st.dirty),
+        changedFiles: st.changed_files ?? [],
+        lastCommit: st.last_commit ?? null,
+        error: st.error ?? null,
+      });
+    }
+  }
+  const q = searchQuery.value.trim().toLowerCase();
+  const filtered = q
+    ? out.filter((r) =>
+        `${r.projectName} ${r.repoLabel} ${r.branch} ${r.lastCommit ?? ''}`.toLowerCase().includes(q)
+      )
+    : out;
+
+  return filtered.sort((a, b) => {
+    const scoreA = (a.dirty ? 0 : 2) + (a.behind > 0 || a.ahead > 0 ? 0 : 1);
+    const scoreB = (b.dirty ? 0 : 2) + (b.behind > 0 || b.ahead > 0 ? 0 : 1);
+    return scoreA - scoreB;
+  });
+});
+
+async function fetchAllGitStatuses() {
+  loadingGit.value = true;
+  try {
+    await Promise.allSettled(
+      app.projects.map(async (p) => {
+        try {
+          gitStatusByProject[p.id] = await app.projectGitStatus(p.id);
+        } catch {
+          gitStatusByProject[p.id] = null;
+        }
+      })
+    );
+  } finally {
+    loadingGit.value = false;
+  }
+}
+
+async function runRepoGitAction(repo: GitRepoPulseItem, op: 'fetch' | 'pull' | 'push') {
+  busyGitKey.value = `${repo.key}:${op}`;
+  try {
+    const req = repo.resourceId ? { resource_id: repo.resourceId } : {};
+    if (op === 'fetch') await app.projectGitFetch(repo.projectId, req);
+    else if (op === 'pull') await app.projectGitPull(repo.projectId, req);
+    else await app.projectGitPush(repo.projectId, req);
+    gitStatusByProject[repo.projectId] = await app.projectGitStatus(repo.projectId);
+  } catch (err) {
+    app.addToast('danger', `Git ${op} failed`, String(err));
+  } finally {
+    busyGitKey.value = null;
+  }
+}
+
+function openProjectIn(projectId: string, path: '/' | '/projects' | '/git' | '/code') {
+  app.setActiveProject(projectId);
+  void router.push(path);
+}
+
+// ============================================================================
+// Widget 5: AI Quotas & Spend
+// ============================================================================
+
+const subscriptions = computed(() => app.usageSummary?.subscriptions ?? []);
+const apiCostBar = computed(() => app.usageSummary?.api_cost_bar ?? null);
+
+function activeWindowsForSub(sub: IntegrationUsageSummary): UsageLimitWindow[] {
+  if (sub.windows && sub.windows.length > 0) return sub.windows;
+  const out: UsageLimitWindow[] = [];
+  if (sub.session_window) out.push(sub.session_window);
+  if (sub.weekly_window) out.push(sub.weekly_window);
+  return out;
+}
+
+function maxUsedPctForSub(sub: IntegrationUsageSummary): number {
+  const wins = activeWindowsForSub(sub);
+  return wins.length ? Math.max(...wins.map((w) => w.used_pct)) : 0;
+}
+
+const highQuotaSubs = computed(() =>
+  subscriptions.value.filter((s) => maxUsedPctForSub(s) >= 85)
+);
+
+function quotaBarColor(pct: number): string {
+  if (pct >= 92) return 'var(--ae-rose-fg)';
+  if (pct >= 75) return 'var(--ae-amber-fg)';
+  return 'var(--ae-emerald-fg)';
+}
+
+function shortAccountLabel(label?: string | null, fallback?: string): string {
+  const raw = (label || fallback || '').trim();
+  if (!raw) return 'Account';
+  return raw.replace(/\s*\([^)]*\)\s*$/, '').trim() || raw;
+}
+
+function windowLabel(w: UsageLimitWindow): string {
+  if (w.label) return w.label;
+  if (w.window_minutes <= 360) return '5h Session';
+  return '7d Weekly';
+}
+
+// ============================================================================
+// Widget 6: Live Activity Feed
+// ============================================================================
+
+const activityFilter = ref<'all' | 'agents' | 'git' | 'infra'>('all');
+
+function classifyEvent(
+  ev: ServerEvent
+): {
+  title: string;
+  category: 'agents' | 'git' | 'infra' | 'other';
+  tone: 'blue' | 'emerald' | 'amber' | 'rose' | 'muted';
+} {
+  const payload =
+    ev.payload && typeof ev.payload === 'object' && !Array.isArray(ev.payload)
+      ? (ev.payload as Record<string, unknown>)
+      : {};
+  const agent = ev.entity_id
+    ? allFleetAgents.value.find((a) => a.entityId === ev.entity_id)
+    : undefined;
+  const who = agent?.label ?? (ev.entity_id ? ev.entity_id.slice(0, 14) : '');
+
+  if (ev.event_type.startsWith('git.') || ev.event_type.includes('code_review')) {
+    return {
+      title: `${ev.event_type.replace(/\./g, ' ')}${payload.branch ? ` (${String(payload.branch)})` : ''}`,
+      category: 'git',
+      tone: 'emerald',
+    };
+  }
+  if (ev.event_type.startsWith('infra.') || ev.event_type.startsWith('local_infra.')) {
+    return {
+      title: `${String(payload.name ?? who ?? 'Station')}: ${ev.event_type.replace('infra.', '')}`,
+      category: 'infra',
+      tone: String(payload.health ?? '') === 'offline' ? 'rose' : 'emerald',
+    };
+  }
+  switch (ev.event_type) {
+    case 'agent.status_changed': {
+      const st = String(payload.status ?? '');
+      if (st === 'working') return { title: `${who || 'Agent'} started working`, category: 'agents', tone: 'blue' };
+      if (st === 'needs_input') return { title: `${who || 'Agent'} needs input`, category: 'agents', tone: 'amber' };
+      if (st === 'idle') return { title: `${who || 'Agent'} finished turn`, category: 'agents', tone: 'emerald' };
+      if (st === 'error') return { title: `${who || 'Agent'} errored`, category: 'agents', tone: 'rose' };
+      return { title: `${who || 'Agent'} -> ${st || 'updated'}`, category: 'agents', tone: 'muted' };
+    }
+    case 'agent.spawned':
+      return { title: `Spawned ${String(payload.name ?? who ?? 'agent')}`, category: 'agents', tone: 'blue' };
+    case 'agent.prompted':
+      return { title: `Prompted ${who || 'agent'}`, category: 'agents', tone: 'blue' };
+    case 'agent.shutdown':
+      return { title: `Shut down ${who || 'agent'}`, category: 'agents', tone: 'muted' };
+    case 'approval.created':
+      return { title: `Review requested: ${String(payload.title ?? '')}`, category: 'other', tone: 'amber' };
+    case 'approval.decided':
+      return { title: `Approval ${payload.approved ? 'approved' : 'denied'}`, category: 'other', tone: 'emerald' };
+    case 'task.created':
+      return { title: `Task created: ${String(payload.title ?? '')}`, category: 'other', tone: 'blue' };
+    case 'task.updated':
+      return { title: `Task updated: ${String(payload.title ?? ev.entity_id ?? '')}`, category: 'other', tone: 'emerald' };
+    default:
+      return { title: `${ev.event_type}${who ? ` · ${who}` : ''}`, category: 'other', tone: 'muted' };
+  }
+}
+
+const filteredActivity = computed(() =>
+  app.eventLog
+    .slice(0, 30)
+    .map((ev) => ({
+      seq: ev.seq,
+      createdAt: ev.created_at,
+      ...classifyEvent(ev),
+    }))
+    .filter((item) => activityFilter.value === 'all' || item.category === activityFilter.value)
+    .slice(0, 14)
+);
 
 // ============================================================================
 // Spawn Agent Modal
@@ -757,6 +1145,17 @@ const spawnForm = reactive({
   initial_prompt: '',
 });
 
+function compatibleIntegrationsForRuntime(runtime: string): ProviderIntegration[] {
+  const r = runtime.toLowerCase();
+  return app.integrations.filter((i) => {
+    if (i.status === 'disconnected') return false;
+    if (r.includes('claude')) return i.provider === 'anthropic';
+    if (r.includes('codex')) return i.provider === 'openai';
+    if (r.includes('agy') || r.includes('gemini')) return i.provider === 'gemini';
+    return true;
+  });
+}
+
 const spawnCompatibleIntegrations = computed(() =>
   compatibleIntegrationsForRuntime(spawnForm.runtime)
 );
@@ -769,28 +1168,12 @@ watch(
   }
 );
 
-watch(
-  () => spawnForm.runtime,
-  () => {
-    const compat = spawnCompatibleIntegrations.value;
-    if (!compat.some((i) => i.id === spawnForm.integration_id)) {
-      const def = compat.find((i) => i.is_default) ?? compat[0];
-      spawnForm.integration_id = def?.id ?? '';
-    }
-  }
-);
-
 function openSpawnModal(projectId?: string | null) {
-  const targetPid =
-    projectId ??
-    (projectFilter.value !== 'all'
-      ? projectFilter.value
-      : app.activeProject?.id ?? app.projects[0]?.id ?? '');
+  const targetPid = projectId ?? app.activeProject?.id ?? app.projects[0]?.id ?? '';
   spawnForm.project_id = targetPid;
   const proj = targetPid ? projectMap.value.get(targetPid) : undefined;
   spawnForm.workspace_seed = proj?.workspace_seed ?? '';
   spawnForm.name = '';
-  spawnForm.role = 'worker';
   spawnForm.initial_prompt = '';
   const compat = spawnCompatibleIntegrations.value;
   const def = compat.find((i) => i.is_default) ?? compat[0];
@@ -816,1072 +1199,1081 @@ async function submitSpawn() {
       initial_prompt: spawnForm.initial_prompt.trim() || null,
     });
     showSpawnModal.value = false;
-    app.addToast('success', `Spawning ${spawnForm.name.trim()}`, `${spawnForm.runtime} agent queued`);
   } catch (err) {
-    app.addToast('danger', 'Spawn failed', err instanceof Error ? err.message : String(err));
+    app.addToast('danger', 'Spawn failed', String(err));
   } finally {
     spawning.value = false;
   }
 }
 
 // ============================================================================
-// Attention, Stations & Activity Feed
+// Lifecycle, Refresh & Keyboard Shortcuts
 // ============================================================================
 
-const inspectingApproval = ref<ApprovalItem | null>(null);
-
-const agentsNeedingInputList = computed(() =>
-  allFleetAgents.value.filter((a) => a.status === 'needs_input')
-);
-
-const attentionCount = computed(
-  () =>
-    app.pendingApprovals.length +
-    agentsNeedingInputList.value.length +
-    app.criticalUpsNodes.length +
-    highQuotaSubs.value.length
-);
-
-const stationList = computed(() => app.managedInfras);
-const healthyStationCount = computed(
-  () => stationList.value.filter((s) => s.health === 'healthy').length
-);
-
-function queuedCommandForApproval(approvalId: string): string | undefined {
-  return app.outbox.find(
-    (e) =>
-      e.command.action.type === 'decide_approval' &&
-      e.command.action.approval_id === approvalId
-  )?.command.command_id;
-}
-
-async function handleDecideApproval(payload: {
-  approvalId: string;
-  decision: DecideApprovalRequest;
-}) {
-  await app.decideApproval(payload.approvalId, payload.decision);
-  inspectingApproval.value = null;
-}
-
-function describeEvent(
-  ev: ServerEvent
-): { title: string; tone: 'blue' | 'emerald' | 'amber' | 'rose' | 'muted' } {
-  const payload =
-    ev.payload && typeof ev.payload === 'object' && !Array.isArray(ev.payload)
-      ? (ev.payload as Record<string, unknown>)
-      : {};
-  const agent = ev.entity_id
-    ? allFleetAgents.value.find((a) => a.entityId === ev.entity_id)
-    : undefined;
-  const who = agent?.label ?? (ev.entity_id ? ev.entity_id.slice(0, 14) : '');
-
-  switch (ev.event_type) {
-    case 'agent.status_changed': {
-      const st = String(payload.status ?? '');
-      if (st === 'working') return { title: `${who || 'Agent'} started working`, tone: 'blue' };
-      if (st === 'needs_input') return { title: `${who || 'Agent'} needs your input`, tone: 'amber' };
-      if (st === 'idle') return { title: `${who || 'Agent'} finished turn`, tone: 'emerald' };
-      if (st === 'error') return { title: `${who || 'Agent'} hit an error`, tone: 'rose' };
-      return { title: `${who || 'Agent'} → ${st || 'updated'}`, tone: 'muted' };
-    }
-    case 'agent.spawned':
-      return { title: `Spawned ${String(payload.name ?? who ?? 'agent')}`, tone: 'blue' };
-    case 'agent.prompted':
-      return { title: `Prompted ${who || 'agent'}`, tone: 'blue' };
-    case 'agent.shutdown':
-      return { title: `Shut down ${who || 'agent'}`, tone: 'muted' };
-    case 'project.created':
-      return { title: `Created project ${String(payload.name ?? '')}`, tone: 'emerald' };
-    case 'task.created':
-      return { title: `New task: ${String(payload.title ?? '')}`, tone: 'blue' };
-    case 'task.updated':
-      return { title: `Updated task ${String(payload.title ?? ev.entity_id ?? '')}`, tone: 'emerald' };
-    case 'approval.created':
-      return { title: `Review requested: ${String(payload.title ?? '')}`, tone: 'amber' };
-    case 'approval.decided':
-      return { title: `Approval ${payload.approved ? 'approved' : 'denied'}`, tone: 'emerald' };
-    default:
-      return { title: `${ev.event_type}${who ? ` · ${who}` : ''}`, tone: 'muted' };
+async function handleFullRefresh() {
+  if (refreshingAll.value) return;
+  refreshingAll.value = true;
+  try {
+    await Promise.allSettled([
+      app.refreshAll(true),
+      app.refreshUsage(),
+      fetchAllGitStatuses(),
+      ...app.managedInfras
+        .filter((i) => i.mode !== 'local_hosted' && i.id !== 'local-pc')
+        .map((i) => app.probeManagedInfra(i.id)),
+    ]);
+    await refreshVisibleSnippets(true);
+  } finally {
+    refreshingAll.value = false;
   }
 }
 
-const recentFeed = computed(() =>
-  app.eventLog.slice(0, 10).map((ev) => ({
-    seq: ev.seq,
-    createdAt: ev.created_at,
-    ...describeEvent(ev),
-  }))
+function onGlobalKeydown(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+    e.preventDefault();
+    searchInputEl.value?.focus();
+  } else if (e.key === 'Escape') {
+    openMenuKey.value = null;
+    showCustomize.value = false;
+  }
+}
+
+function onDocClick() {
+  openMenuKey.value = null;
+}
+
+let clockTimer: number | null = null;
+let snippetTimer: number | null = null;
+
+onMounted(() => {
+  void refreshVisibleSnippets(false);
+  void fetchAllGitStatuses();
+  void app.refreshUsage().catch(() => null);
+  clockTimer = window.setInterval(() => {
+    nowTick.value = Date.now();
+  }, 15_000);
+  snippetTimer = window.setInterval(() => {
+    void refreshVisibleSnippets(false);
+  }, 15_000);
+  window.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('click', onDocClick);
+});
+
+onUnmounted(() => {
+  if (clockTimer) window.clearInterval(clockTimer);
+  if (snippetTimer) window.clearInterval(snippetTimer);
+  window.removeEventListener('keydown', onGlobalKeydown);
+  window.removeEventListener('click', onDocClick);
+});
+
+watch(
+  () => app.projects.map((p) => p.id).join(','),
+  () => void fetchAllGitStatuses()
 );
 
-function formatRelative(iso?: string | null): string {
-  if (!iso) return '—';
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return '—';
-  const diffSec = Math.max(0, Math.floor((nowTick.value - ts) / 1000));
-  if (diffSec < 45) return 'just now';
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.floor(hrs / 24)}d ago`;
-}
+watch(
+  () => displayedAgents.value.map((a) => a.entityId).join(','),
+  () => void refreshVisibleSnippets(false)
+);
 
-function shortModelName(model?: string | null): string {
-  if (!model) return '';
-  return model.replace(/^models\//, '').replace(/^anthropic\//, '');
-}
-
-function projectStatusDot(projectId: string): 'amber' | 'blue' | 'idle' {
-  const list = allFleetAgents.value.filter((a) => a.projectId === projectId);
-  if (list.some((a) => a.status === 'needs_input')) return 'amber';
-  if (list.some((a) => a.status === 'working')) return 'blue';
-  return 'idle';
-}
-
-function statusLabelFor(agent: FleetAgent): string {
-  if (agent.status === 'needs_input') return 'Needs Input';
-  if (agent.status === 'working' || agent.status === 'waiting_on_subagents') return 'Working';
-  if (isJustFinished(agent)) return 'Finished';
-  return 'Idle';
-}
+const criticalBannerItems = computed(() => {
+  const items: Array<{ key: string; tone: 'rose' | 'amber'; label: string; detail: string; actionLabel: string; onAction: () => void }> = [];
+  for (const ups of app.criticalUpsNodes) {
+    items.push({
+      key: `ups:${ups.node_id}`,
+      tone: 'rose',
+      label: ups.name,
+      detail: `UPS ${ups.ups?.status ?? 'ALERT'} · ${ups.ups?.battery_charge_pct?.toFixed(0) ?? '--'}% battery`,
+      actionLabel: 'Stations',
+      onAction: () => void router.push('/infra'),
+    });
+  }
+  for (const agent of allFleetAgents.value.filter((a) => a.status === 'needs_input')) {
+    items.push({
+      key: `input:${agent.key}`,
+      tone: 'amber',
+      label: agent.label,
+      detail: `${agent.projectName} · Waiting for your reply`,
+      actionLabel: 'Open Chat',
+      onAction: () => jumpToAgent(agent, 'chat'),
+    });
+  }
+  for (const sub of highQuotaSubs.value) {
+    const pct = Math.round(maxUsedPctForSub(sub));
+    items.push({
+      key: `quota:${sub.integration_id}`,
+      tone: pct >= 95 ? 'rose' : 'amber',
+      label: shortAccountLabel(sub.account_label, sub.name),
+      detail: `${pct}% quota used`,
+      actionLabel: 'Limits',
+      onAction: () => void router.push('/usage'),
+    });
+  }
+  if (app.updateAvailable) {
+    items.push({
+      key: 'update:daemon',
+      tone: 'amber',
+      label: 'Update Available',
+      detail: 'A newer MetroDeck version is ready',
+      actionLabel: 'Updates',
+      onAction: () => void router.push('/updates'),
+    });
+  }
+  return items;
+});
 </script>
 
 <template>
-  <div class="iot-scroll">
-    <div class="iot-canvas">
+  <div class="ops-scroll">
+    <div class="ops-canvas">
       <!-- ==================================================================
-           1. BIG WALL-PANEL HEADER (CLOCK, LIVE STATUS, SEARCH & SPAWN)
+           1. COMPACT OPS COMMAND BAR (Zero Giant Vanity Boxes)
            ================================================================== -->
-      <header class="iot-header">
-        <div class="iot-header__left">
-          <div class="iot-clock">
-            <span class="iot-clock__time mono">{{ wallClockTime }}</span>
-            <span class="iot-clock__date">{{ wallClockDate }}</span>
+      <header class="ops-bar">
+        <div class="ops-bar__left">
+          <div class="ops-conn-pill" :class="`ops-conn-pill--${app.syncState}`">
+            <span class="ops-dot" :class="app.syncState === 'live_sse' ? 'ops-dot--emerald' : app.syncState === 'reconnecting' || app.syncState === 'syncing' ? 'ops-dot--amber ops-dot--pulse' : 'ops-dot--rose'" />
+            <span>{{ app.syncState === 'live_sse' ? 'Live' : app.syncState.replace(/_/g, ' ') }}</span>
           </div>
-          <div class="iot-live-pill">
-            <span
-              class="iot-dot"
-              :class="
-                app.syncState === 'live_sse'
-                  ? 'iot-dot--emerald iot-dot--pulse'
-                  : app.syncState === 'offline'
-                    ? 'iot-dot--rose'
-                    : 'iot-dot--amber iot-dot--pulse'
-              "
-            />
-            <span>
-              {{
-                app.syncState === 'live_sse'
-                  ? 'System Online'
-                  : app.syncState === 'offline'
-                    ? 'Offline Mode'
-                    : 'Syncing…'
-              }}
+
+          <div class="ops-kpi-strip mono">
+            <button type="button" class="kpi-chip" @click="router.push('/infra')">
+              <span class="ops-dot" :class="healthyStationCount > 0 ? 'ops-dot--emerald' : 'ops-dot--muted'" />
+              <span>{{ healthyStationCount }}/{{ unifiedStations.length }} stations</span>
+            </button>
+            <span class="kpi-chip" :class="{ 'kpi-chip--blue': fleetCounts.working > 0 }">
+              <span class="ops-dot" :class="fleetCounts.working > 0 ? 'ops-dot--blue ops-dot--pulse' : 'ops-dot--muted'" />
+              <span>{{ fleetCounts.working }} working</span>
             </span>
-            <span class="mono muted">#{{ app.lastSeenSeq }}</span>
+            <span v-if="fleetCounts.needsInput > 0" class="kpi-chip kpi-chip--amber">
+              <span class="ops-dot ops-dot--amber ops-dot--pulse" />
+              <span>{{ fleetCounts.needsInput }} input</span>
+            </span>
+            <button
+              type="button"
+              class="kpi-chip"
+              :class="{ 'kpi-chip--amber': app.pendingApprovals.length > 0 }"
+              @click="router.push('/approvals')"
+            >
+              <span>{{ app.pendingApprovals.length }} reviews</span>
+              <span class="kpi-sep">·</span>
+              <span>{{ openTasks.length }} tasks</span>
+            </button>
+            <span v-if="gitRepoPulses.some((r) => r.dirty)" class="kpi-chip kpi-chip--amber">
+              <span>{{ gitRepoPulses.filter((r) => r.dirty).length }} dirty git</span>
+            </span>
           </div>
         </div>
 
-        <div class="iot-header__right">
-          <div class="iot-search">
-            <svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true">
-              <circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.6" />
-              <path d="M12 12l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+        <div class="ops-bar__right">
+          <div class="ops-search">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4" />
+              <path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
             </svg>
             <input
               ref="searchInputEl"
               v-model="searchQuery"
               type="text"
-              class="iot-search__input"
-              placeholder="Search agents, projects, turns…"
-              aria-label="Search fleet"
+              class="ops-search__input"
+              placeholder="Filter board… (/)"
             />
-            <button
-              v-if="searchQuery"
-              type="button"
-              class="iot-search__clear"
-              aria-label="Clear search"
-              @click="searchQuery = ''"
-            >
+            <button v-if="searchQuery" type="button" class="ops-search__clear" @click="searchQuery = ''">
               ×
             </button>
           </div>
 
           <button
             type="button"
-            class="iot-btn iot-btn--ghost"
-            :disabled="refreshingFleet"
-            title="Refresh live telemetry"
-            @click="handleFullRefresh"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :class="{ 'ae-btn--primary': showCustomize }"
+            @click="showCustomize = !showCustomize"
           >
-            <span :class="{ spin: refreshingFleet }">↻</span>
-            <span>Refresh</span>
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+              <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              <circle cx="5.5" cy="4" r="1.5" fill="var(--ae-bg-canvas)" stroke="currentColor" stroke-width="1.4" />
+              <circle cx="10.5" cy="8" r="1.5" fill="var(--ae-bg-canvas)" stroke="currentColor" stroke-width="1.4" />
+              <circle cx="6.5" cy="12" r="1.5" fill="var(--ae-bg-canvas)" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+            <span>Customize</span>
           </button>
 
           <button
             type="button"
-            class="iot-btn iot-btn--primary"
-            @click="openSpawnModal()"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="refreshingAll"
+            title="Probe stations, git repos, quotas & agents"
+            @click="handleFullRefresh"
           >
-            + Spawn Agent
+            <svg
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              fill="none"
+              :class="{ spin: refreshingAll }"
+              aria-hidden="true"
+            >
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              <path d="M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Refresh</span>
+          </button>
+
+          <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="openSpawnModal()">
+            + Spawn
           </button>
         </div>
       </header>
 
       <!-- ==================================================================
-           2. IOT HERO TELEMETRY TILES (BIG, BOLD, GLANCEABLE METERS)
+           2. CUSTOMIZE WIDGETS DRAWER BAR (Pin / Hide / Reorder / Width)
            ================================================================== -->
-      <section class="hero-grid" aria-label="System overview gauges">
-        <!-- TILE 1: AGENT FLEET -->
-        <button
-          type="button"
-          class="iot-tile hero-tile"
-          :class="{
-            'hero-tile--amber': fleetCounts.needsInput > 0,
-            'hero-tile--blue': fleetCounts.needsInput === 0 && fleetCounts.working > 0,
-          }"
-          @click="statusFilter = 'all'; projectFilter = 'all'"
+      <section v-if="showCustomize" class="customize-panel" aria-label="Customize dashboard widgets">
+        <div class="customize-panel__head">
+          <div>
+            <strong>Dashboard Widgets</strong>
+            <span class="muted" style="font-size: 11.5px; margin-left: 8px">
+              Toggle pinned panels, reorder priority, or switch half/full width
+            </span>
+          </div>
+          <div style="display: flex; gap: 6px">
+            <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="resetWidgetLayout">
+              Reset Default
+            </button>
+            <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="showCustomize = false">
+              Done
+            </button>
+          </div>
+        </div>
+        <div class="customize-list">
+          <div v-for="(w, idx) in widgets" :key="w.id" class="customize-row">
+            <label class="customize-row__toggle">
+              <input type="checkbox" :checked="w.visible" @change="toggleWidgetVisible(w.id)" />
+              <span class="customize-row__title">{{ w.title }}</span>
+              <span class="muted customize-row__desc">{{ w.description }}</span>
+            </label>
+            <div class="customize-row__controls">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm mono"
+                :disabled="!w.visible"
+                @click="toggleWidgetSpan(w.id)"
+              >
+                {{ w.span === 'full' ? 'Full' : 'Half' }}
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="idx === 0"
+                aria-label="Move up"
+                @click="moveWidget(idx, -1)"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="idx === widgets.length - 1"
+                aria-label="Move down"
+                @click="moveWidget(idx, 1)"
+              >
+                ↓
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================================================================
+           3. COMPACT CRITICAL ALERTS STRIP (Hidden Completely When Clear)
+           ================================================================== -->
+      <section v-if="criticalBannerItems.length > 0" class="alert-strip" aria-label="Critical alerts">
+        <div
+          v-for="item in criticalBannerItems.slice(0, 4)"
+          :key="item.key"
+          class="alert-pill"
+          :class="`alert-pill--${item.tone}`"
         >
-          <div class="hero-tile__head">
-            <span class="hero-tile__label">Agent Fleet</span>
-            <span
-              class="iot-dot iot-dot--lg"
-              :class="
-                fleetCounts.needsInput > 0
-                  ? 'iot-dot--amber iot-dot--pulse'
-                  : fleetCounts.working > 0
-                    ? 'iot-dot--blue iot-dot--pulse'
-                    : 'iot-dot--emerald'
-              "
-            />
-          </div>
-          <div class="hero-tile__big mono">{{ fleetCounts.total }}</div>
-          <div class="hero-tile__chips">
-            <span class="hero-chip" :class="{ 'hero-chip--blue': fleetCounts.working > 0 }">
-              <span class="iot-dot iot-dot--blue" /> {{ fleetCounts.working }} Working
-            </span>
-            <span class="hero-chip" :class="{ 'hero-chip--amber': fleetCounts.needsInput > 0 }">
-              <span class="iot-dot iot-dot--amber" /> {{ fleetCounts.needsInput }} Input
-            </span>
-            <span class="hero-chip">
-              <span class="iot-dot iot-dot--muted" /> {{ fleetCounts.idle }} Idle
-            </span>
-          </div>
-        </button>
+          <span class="ops-dot ops-dot--pulse" :class="`ops-dot--${item.tone}`" />
+          <strong>{{ item.label }}</strong>
+          <span class="alert-pill__detail">{{ item.detail }}</span>
+          <button type="button" class="ae-btn ae-btn--sm" @click="item.onAction()">
+            {{ item.actionLabel }}
+          </button>
+        </div>
+      </section>
 
-        <!-- TILE 2: ATTENTION & INBOX -->
-        <button
-          type="button"
-          class="iot-tile hero-tile"
-          :class="{
-            'hero-tile--amber': attentionCount > 0 && app.criticalUpsNodes.length === 0,
-            'hero-tile--rose': app.criticalUpsNodes.length > 0,
-            'hero-tile--emerald': attentionCount === 0,
-          }"
-          @click="
-            app.pendingApprovals.length > 0
-              ? (inspectingApproval = app.pendingApprovals[0])
-              : fleetCounts.needsInput > 0
-                ? (statusFilter = 'needs_input')
-                : router.push('/approvals')
-          "
+      <!-- ==================================================================
+           4. CUSTOMIZABLE 12-COLUMN HIGH-DENSITY OPS GRID
+           ================================================================== -->
+      <main class="ops-grid">
+        <section
+          v-for="w in visibleWidgets"
+          :key="w.id"
+          class="ops-widget"
+          :class="w.span === 'full' ? 'ops-widget--full' : 'ops-widget--half'"
         >
-          <div class="hero-tile__head">
-            <span class="hero-tile__label">Attention &amp; Inbox</span>
-            <span
-              class="iot-dot iot-dot--lg"
-              :class="
-                app.criticalUpsNodes.length > 0
-                  ? 'iot-dot--rose iot-dot--pulse'
-                  : attentionCount > 0
-                    ? 'iot-dot--amber iot-dot--pulse'
-                    : 'iot-dot--emerald'
-              "
-            />
-          </div>
-          <div class="hero-tile__big mono">
-            <template v-if="attentionCount === 0">Clear</template>
-            <template v-else>{{ attentionCount }}</template>
-          </div>
-          <div class="hero-tile__sub">
-            <template v-if="attentionCount === 0">
-              No pending approvals or alerts
-            </template>
-            <template v-else>
-              <span v-if="app.pendingApprovals.length">{{ app.pendingApprovals.length }} approval{{ app.pendingApprovals.length === 1 ? '' : 's' }}</span>
-              <span v-if="agentsNeedingInputList.length"> · {{ agentsNeedingInputList.length }} waiting reply</span>
-              <span v-if="highQuotaSubs.length"> · {{ highQuotaSubs.length }} limit warning</span>
-            </template>
-          </div>
-        </button>
-
-        <!-- TILE 3: LIVE QUOTA CIRCULAR RING GAUGES -->
-        <RouterLink to="/usage" class="iot-tile hero-tile hero-tile--gauges">
-          <div class="hero-tile__head">
-            <span class="hero-tile__label">Account Quotas</span>
-            <span class="hero-tile__link">Limits →</span>
-          </div>
-
-          <div v-if="subscriptions.length === 0" class="hero-tile__sub" style="margin-top: 12px">
-            No subscription accounts connected yet.
-          </div>
-
-          <div v-else class="gauge-strip">
-            <div
-              v-for="sub in subscriptions.slice(0, 3)"
-              :key="sub.integration_id"
-              class="ring-gauge"
-              :title="`${shortAccountLabel(sub.account_label, sub.name)} (${sub.plan_label || 'Sub'})`"
-            >
-              <div class="ring-gauge__svg-wrap">
-                <svg viewBox="0 0 64 64" class="ring-gauge__svg" aria-hidden="true">
-                  <circle
-                    cx="32"
-                    cy="32"
-                    :r="RING_RADIUS"
-                    class="ring-gauge__track"
-                  />
-                  <circle
-                    cx="32"
-                    cy="32"
-                    :r="RING_RADIUS"
-                    class="ring-gauge__fill"
-                    :style="{
-                      stroke: quotaStrokeColor(maxUsedPctForSub(sub)),
-                      strokeDasharray: RING_CIRCUMFERENCE,
-                      strokeDashoffset: ringOffset(maxUsedPctForSub(sub)),
-                    }"
-                  />
+          <!-- ==================== WIDGET: HOMELAB & STATIONS ==================== -->
+          <template v-if="w.id === 'stations'">
+            <div class="widget-head">
+              <div class="widget-head__title">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+                  <rect x="2" y="9" width="12" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="4.5" cy="4.75" r="0.8" fill="currentColor" />
+                  <circle cx="4.5" cy="11.25" r="0.8" fill="currentColor" />
                 </svg>
-                <span class="ring-gauge__val mono">
-                  {{ Math.round(maxUsedPctForSub(sub)) }}%
-                </span>
+                <h2>Homelab &amp; Stations</h2>
+                <span class="widget-badge mono">{{ healthyStationCount }}/{{ unifiedStations.length }}</span>
               </div>
-              <div class="ring-gauge__name">{{ shortHandle(sub.account_label, sub.name) }}</div>
-              <div class="ring-gauge__sub mono">
-                <template v-if="sub.session_window">{{ Math.round(sub.session_window.used_pct) }}% 5h</template>
-                <template v-if="sub.weekly_window"> · {{ Math.round(sub.weekly_window.used_pct) }}% 7d</template>
+              <div class="widget-head__actions">
+                <RouterLink to="/infra" class="widget-link">Stations →</RouterLink>
               </div>
             </div>
-          </div>
-        </RouterLink>
 
-        <!-- TILE 4: HOMELAB POWER / STATIONS & SPEC NOTEPAD PULSE -->
-        <button
-          type="button"
-          class="iot-tile hero-tile"
-          :class="{ 'hero-tile--rose': app.criticalUpsNodes.length > 0 }"
-          @click="primaryUps ? router.push('/infra') : router.push('/projects')"
-        >
-          <template v-if="primaryUps && primaryUps.ups">
-            <div class="hero-tile__head">
-              <span class="hero-tile__label">{{ primaryUps.name }}</span>
-              <span class="mono hero-tile__link">{{ primaryUps.ups.status }}</span>
+            <div v-if="unifiedStations.length === 0" class="widget-empty">
+              <span>No stations connected yet.</span>
+              <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="router.push('/infra')">
+                + Add Station
+              </button>
             </div>
-            <div class="hero-tile__big mono">
-              {{ primaryUps.ups.battery_charge_pct?.toFixed(0) ?? '—' }}%
-            </div>
-            <div class="hero-tile__sub">
-              Load {{ primaryUps.ups.load_pct?.toFixed(0) ?? '—' }}%
-              <template v-if="primaryUps.ups.output_watts != null">
-                · {{ primaryUps.ups.output_watts }}W
-              </template>
-            </div>
-          </template>
-          <template v-else>
-            <div class="hero-tile__head">
-              <span class="hero-tile__label">Workspace &amp; Stations</span>
-              <span class="hero-tile__link">Spec Notepad →</span>
-            </div>
-            <div class="hero-tile__split">
-              <div>
-                <div class="hero-tile__big mono">{{ app.projects.length }}</div>
-                <div class="hero-tile__sub">Projects</div>
-              </div>
-              <div class="hero-tile__divider" />
-              <div>
-                <div class="hero-tile__big mono">{{ stationList.length || 1 }}</div>
-                <div class="hero-tile__sub">
-                  {{ stationList.length > 0 ? `${healthyStationCount} Online` : 'Local Station' }}
+
+            <div v-else class="station-cards">
+              <div v-for="st in unifiedStations" :key="st.id" class="station-card">
+                <div class="station-card__top">
+                  <div class="station-card__id">
+                    <span
+                      class="ops-dot"
+                      :class="
+                        st.health === 'healthy'
+                          ? 'ops-dot--emerald'
+                          : st.health === 'warning'
+                            ? 'ops-dot--amber'
+                            : st.health === 'critical'
+                              ? 'ops-dot--rose ops-dot--pulse'
+                              : 'ops-dot--muted'
+                      "
+                    />
+                    <strong>{{ st.name }}</strong>
+                    <span class="mini-tag">{{ st.mode }}</span>
+                    <span v-if="st.hasTailscale" class="mini-tag mini-tag--emerald">Tailscale</span>
+                    <span v-if="st.hasNetbird" class="mini-tag mini-tag--cyan">NetBird</span>
+                    <span v-if="st.version" class="mini-tag mono">v{{ st.version }}</span>
+                  </div>
+
+                  <div class="station-card__btns">
+                    <button
+                      v-if="st.isManaged"
+                      type="button"
+                      class="icon-action"
+                      :disabled="busyStationId === st.id"
+                      title="Probe live telemetry"
+                      @click="probeStation(st.id)"
+                    >
+                      Probe
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-action"
+                      title="Open terminal"
+                      @click="router.push({ path: '/terminals', query: { open: '1' } })"
+                    >
+                      SSH
+                    </button>
+                    <button
+                      v-if="st.canPowerControl"
+                      type="button"
+                      class="icon-action"
+                      :class="{ 'icon-action--danger': confirmRebootId === st.id }"
+                      :disabled="busyStationId === st.id"
+                      @click="rebootStation(st.id)"
+                    >
+                      {{ confirmRebootId === st.id ? 'Confirm?' : 'Reboot' }}
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Live Resource Meters -->
+                <div v-if="st.cpuPct != null || st.memPct != null || st.diskPct != null" class="meter-grid">
+                  <div class="meter-cell">
+                    <div class="meter-cell__head">
+                      <span>CPU</span>
+                      <strong class="mono">{{ st.cpuPct != null ? `${Math.round(st.cpuPct)}%` : '--' }}</strong>
+                    </div>
+                    <div class="bar-track">
+                      <div
+                        class="bar-fill"
+                        :class="`bar-fill--${meterTone(st.cpuPct)}`"
+                        :style="{ width: `${Math.min(100, st.cpuPct ?? 0)}%` }"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="meter-cell">
+                    <div class="meter-cell__head">
+                      <span>RAM</span>
+                      <strong class="mono">
+                        {{ st.memPct != null ? `${st.memPct}%` : '--' }}
+                        <span v-if="st.memTotalMb" class="muted">
+                          ({{ formatGbFromMb(st.memUsedMb) }}/{{ formatGbFromMb(st.memTotalMb) }}G)
+                        </span>
+                      </strong>
+                    </div>
+                    <div class="bar-track">
+                      <div
+                        class="bar-fill"
+                        :class="`bar-fill--${meterTone(st.memPct)}`"
+                        :style="{ width: `${Math.min(100, st.memPct ?? 0)}%` }"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="meter-cell">
+                    <div class="meter-cell__head">
+                      <span>Disk</span>
+                      <strong class="mono">
+                        {{ st.diskPct != null ? `${st.diskPct}%` : '--' }}
+                        <span v-if="st.diskTotalGb" class="muted">
+                          ({{ Math.round(st.diskUsedGb ?? 0) }}/{{ Math.round(st.diskTotalGb) }}G)
+                        </span>
+                      </strong>
+                    </div>
+                    <div class="bar-track">
+                      <div
+                        class="bar-fill"
+                        :class="`bar-fill--${meterTone(st.diskPct)}`"
+                        :style="{ width: `${Math.min(100, st.diskPct ?? 0)}%` }"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Secondary Live Metrics: Temp, Uptime, VMs, GPU, UPS -->
+                <div class="station-meta mono">
+                  <span v-if="st.tempC != null">Temp {{ st.tempC.toFixed(0) }}°C</span>
+                  <span v-if="st.uptimeSec != null">Up {{ formatUptime(st.uptimeSec) }}</span>
+                  <span v-if="st.activeVms != null">VMs {{ st.activeVms }}</span>
+                  <span v-for="(gpu, gi) in st.gpus.slice(0, 1)" :key="gi">
+                    GPU {{ gpu.utilPct != null ? `${Math.round(gpu.utilPct)}%` : '' }}
+                    {{ gpu.tempC != null ? `${Math.round(gpu.tempC)}°C` : '' }}
+                  </span>
+                  <span
+                    v-if="st.ups"
+                    :class="st.ups.status.toUpperCase().includes('OB') ? 'text-rose' : 'text-emerald'"
+                  >
+                    UPS {{ st.ups.status }} {{ st.ups.battery_charge_pct?.toFixed(0) ?? '--' }}%
+                    <template v-if="st.ups.output_watts != null"> · {{ st.ups.output_watts }}W</template>
+                  </span>
+                  <span v-if="st.cpuPct == null && st.memPct == null && !st.ups" class="muted">
+                    {{ st.health === 'offline' ? 'Station offline' : 'No compute telemetry yet — click Probe' }}
+                  </span>
+                  <span v-if="st.observedAt" class="muted" style="margin-left: auto">
+                    {{ formatRelative(st.observedAt) }}
+                  </span>
                 </div>
               </div>
             </div>
           </template>
-        </button>
-      </section>
 
-      <!-- ==================================================================
-           3. HIGH-VISIBILITY ATTENTION BANNER (ONLY WHEN ACTION IS NEEDED)
-           ================================================================== -->
-      <section v-if="attentionCount > 0" class="attention-deck" aria-label="Items needing attention">
-        <div
-          v-for="ups in app.criticalUpsNodes"
-          :key="ups.node_id"
-          class="attn-banner attn-banner--rose"
-        >
-          <span class="iot-dot iot-dot--lg iot-dot--rose iot-dot--pulse" />
-          <div class="attn-banner__text">
-            <strong>{{ ups.name }}</strong>
-            <span class="mono">{{ ups.ups?.status }} · {{ ups.ups?.battery_charge_pct?.toFixed(0) ?? '—' }}% battery</span>
-          </div>
-          <button type="button" class="iot-btn iot-btn--sm" @click="router.push('/infra')">
-            Inspect Station →
-          </button>
-        </div>
+          <!-- ==================== WIDGET: ACTIVE AGENTS ==================== -->
+          <template v-else-if="w.id === 'agents'">
+            <div class="widget-head">
+              <div class="widget-head__title">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <path d="M8 2v2M4 5.5h8a1.5 1.5 0 0 1 1.5 1.5v4.5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 4 5.5Z" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="6" cy="9" r="0.9" fill="currentColor" />
+                  <circle cx="10" cy="9" r="0.9" fill="currentColor" />
+                </svg>
+                <h2>Active Agents</h2>
+                <span class="widget-badge mono">{{ activeAgentsList.length }} active</span>
+              </div>
+              <div class="widget-head__actions">
+                <select
+                  v-if="app.projects.length > 1"
+                  v-model="agentProjectFilter"
+                  class="mini-select"
+                  aria-label="Filter agents by project"
+                >
+                  <option value="all">All projects</option>
+                  <option v-for="p in app.projects" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+                <button
+                  v-if="fleetCounts.idle > 0"
+                  type="button"
+                  class="icon-action"
+                  :class="{ 'icon-action--active': showIdleAgents }"
+                  @click="showIdleAgents = !showIdleAgents"
+                >
+                  {{ showIdleAgents ? 'Hide idle' : `+ ${fleetCounts.idle} idle` }}
+                </button>
+              </div>
+            </div>
 
-        <div
-          v-for="agent in agentsNeedingInputList"
-          :key="agent.key"
-          class="attn-banner attn-banner--amber"
-        >
-          <span class="iot-dot iot-dot--lg iot-dot--amber iot-dot--pulse" />
-          <div class="attn-banner__text">
-            <strong>{{ agent.label }}</strong>
-            <span>{{ agent.projectName }} · Waiting for your reply</span>
-          </div>
-          <div class="attn-banner__actions">
-            <button type="button" class="iot-btn iot-btn--sm" @click="toggleQuickPrompt(agent)">
-              Quick Reply
-            </button>
-            <button type="button" class="iot-btn iot-btn--sm iot-btn--primary" @click="jumpToAgent(agent, 'chat')">
-              Open Chat →
-            </button>
-          </div>
-        </div>
+            <div v-if="displayedAgents.length === 0" class="widget-empty">
+              <span>No running agents. Spawn one to start working.</span>
+              <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="openSpawnModal()">
+                + Spawn Agent
+              </button>
+            </div>
 
-        <div
-          v-for="item in app.pendingApprovals.slice(0, 3)"
-          :key="item.id"
-          class="attn-banner attn-banner--amber"
-        >
-          <span class="iot-dot iot-dot--lg iot-dot--amber iot-dot--pulse" />
-          <div class="attn-banner__text">
-            <strong>{{ item.title }}</strong>
-            <span>{{ item.summary }}</span>
-          </div>
-          <button type="button" class="iot-btn iot-btn--sm iot-btn--primary" @click="inspectingApproval = item">
-            Review →
-          </button>
-        </div>
-
-        <div
-          v-for="sub in highQuotaSubs"
-          :key="sub.integration_id"
-          class="attn-banner"
-          :class="maxUsedPctForSub(sub) >= 98 ? 'attn-banner--rose' : 'attn-banner--amber'"
-        >
-          <span
-            class="iot-dot iot-dot--lg"
-            :class="maxUsedPctForSub(sub) >= 98 ? 'iot-dot--rose' : 'iot-dot--amber'"
-          />
-          <div class="attn-banner__text">
-            <strong>{{ shortAccountLabel(sub.account_label, sub.name) }}</strong>
-            <span class="mono">{{ Math.round(maxUsedPctForSub(sub)) }}% limit reached ({{ sub.plan_label || 'Subscription' }})</span>
-          </div>
-          <RouterLink to="/usage" class="iot-btn iot-btn--sm">
-            Manage Limits →
-          </RouterLink>
-        </div>
-      </section>
-
-      <!-- ==================================================================
-           4. BIG FILTER PILLS (STATUS + PROJECTS)
-           ================================================================== -->
-      <section class="filter-bar" aria-label="Fleet filters">
-        <div class="filter-group">
-          <button
-            type="button"
-            class="big-pill"
-            :class="{ 'big-pill--active': statusFilter === 'all' }"
-            @click="statusFilter = 'all'"
-          >
-            All Agents <span class="big-pill__count mono">{{ fleetCounts.total }}</span>
-          </button>
-          <button
-            type="button"
-            class="big-pill"
-            :class="{
-              'big-pill--active': statusFilter === 'needs_input',
-              'big-pill--amber': fleetCounts.needsInput > 0,
-            }"
-            @click="statusFilter = statusFilter === 'needs_input' ? 'all' : 'needs_input'"
-          >
-            <span v-if="fleetCounts.needsInput > 0" class="iot-dot iot-dot--amber iot-dot--pulse" />
-            Needs Input <span class="big-pill__count mono">{{ fleetCounts.needsInput }}</span>
-          </button>
-          <button
-            type="button"
-            class="big-pill"
-            :class="{
-              'big-pill--active': statusFilter === 'working',
-              'big-pill--blue': fleetCounts.working > 0,
-            }"
-            @click="statusFilter = statusFilter === 'working' ? 'all' : 'working'"
-          >
-            <span v-if="fleetCounts.working > 0" class="iot-dot iot-dot--blue iot-dot--pulse" />
-            Working <span class="big-pill__count mono">{{ fleetCounts.working }}</span>
-          </button>
-          <button
-            type="button"
-            class="big-pill"
-            :class="{ 'big-pill--active': statusFilter === 'idle' }"
-            @click="statusFilter = statusFilter === 'idle' ? 'all' : 'idle'"
-          >
-            Idle <span class="big-pill__count mono">{{ fleetCounts.idle }}</span>
-          </button>
-        </div>
-
-        <div v-if="app.projects.length > 0" class="filter-group">
-          <button
-            type="button"
-            class="big-pill"
-            :class="{ 'big-pill--active': projectFilter === 'all' }"
-            @click="projectFilter = 'all'"
-          >
-            All Projects
-          </button>
-          <button
-            v-for="p in app.projects"
-            :key="p.id"
-            type="button"
-            class="big-pill"
-            :class="{ 'big-pill--active': projectFilter === p.id }"
-            @click="projectFilter = projectFilter === p.id ? 'all' : p.id"
-          >
-            <span class="iot-dot" :class="`iot-dot--${projectStatusDot(p.id)}`" />
-            <span>{{ p.name }}</span>
-            <span
-              v-if="gitStatusByProject[p.id]?.configured && gitStatusByProject[p.id]?.branch"
-              class="big-pill__git mono"
-              :class="{ 'big-pill__git--dirty': gitStatusByProject[p.id]?.dirty }"
-            >
-              {{ gitStatusByProject[p.id]?.branch }}<template v-if="gitStatusByProject[p.id]?.dirty"> *{{ gitStatusByProject[p.id]?.changed_files.length }}</template>
-            </span>
-          </button>
-        </div>
-      </section>
-
-      <!-- ==================================================================
-           5. BIG IOT AGENT ENTITY TILES GRID
-           ================================================================== -->
-      <section aria-label="Agent fleet tiles">
-        <div v-if="filteredAgents.length === 0" class="iot-tile empty-tile">
-          <div class="empty-tile__title">
-            {{
-              allFleetAgents.length === 0
-                ? 'No agent sessions running yet'
-                : 'No agents match your current filter'
-            }}
-          </div>
-          <p class="empty-tile__sub">
-            {{
-              allFleetAgents.length === 0
-                ? 'Spawn a Claude, AGY, or Codex agent into any project to monitor and control it from this panel.'
-                : 'Reset the filter pills or search query to see every session.'
-            }}
-          </p>
-          <div class="empty-tile__actions">
-            <button
-              v-if="allFleetAgents.length > 0"
-              type="button"
-              class="iot-btn iot-btn--ghost"
-              @click="statusFilter = 'all'; projectFilter = 'all'; searchQuery = ''"
-            >
-              Show All Agents
-            </button>
-            <button type="button" class="iot-btn iot-btn--primary" @click="openSpawnModal()">
-              + Spawn Agent
-            </button>
-          </div>
-        </div>
-
-        <div v-else class="agent-grid">
-          <article
-            v-for="agent in filteredAgents"
-            :key="agent.key"
-            class="iot-tile agent-tile"
-            :class="{
-              'agent-tile--needs-input': agent.status === 'needs_input',
-              'agent-tile--working': agent.status === 'working' || agent.status === 'waiting_on_subagents',
-              'agent-tile--finished': isJustFinished(agent),
-            }"
-          >
-            <!-- TOP: Provider Logo + Name + Big State Pill -->
-            <div class="agent-tile__top">
-              <div class="agent-tile__identity">
-                <AeProviderLogo :provider="agent.runtime" size="md" />
-                <div class="agent-tile__titles">
-                  <button
-                    type="button"
-                    class="agent-tile__name"
-                    :title="`Open ${agent.label} in Workspace`"
-                    @click="jumpToAgent(agent, 'chat')"
-                  >
-                    {{ agent.label }}
-                  </button>
-                  <div class="agent-tile__sub">
-                    <span class="tag tag--project">{{ agent.projectName }}</span>
-                    <span class="tag mono">{{ agent.runtime }}</span>
-                    <span
-                      v-if="agent.entityId && snippets[agent.entityId]?.lastModel"
-                      class="tag mono"
-                    >
+            <div v-else class="agent-list">
+              <div
+                v-for="agent in displayedAgents"
+                :key="agent.key"
+                class="agent-row"
+                :class="{
+                  'agent-row--amber': agent.status === 'needs_input',
+                  'agent-row--blue': agent.status === 'working' || agent.status === 'waiting_on_subagents',
+                }"
+              >
+                <div class="agent-row__top">
+                  <div class="agent-row__who">
+                    <AeProviderLogo :provider="agent.runtime" size="sm" />
+                    <button type="button" class="agent-row__name" @click="jumpToAgent(agent, 'chat')">
+                      {{ agent.label }}
+                    </button>
+                    <span class="mini-tag">{{ agent.projectName }}</span>
+                    <span v-if="agent.entityId && snippets[agent.entityId]?.lastModel" class="mini-tag mono">
                       {{ shortModelName(snippets[agent.entityId]?.lastModel) }}
                     </span>
                   </div>
-                </div>
-              </div>
 
-              <div class="agent-tile__state-col">
-                <span
-                  class="status-pill"
-                  :class="{
-                    'status-pill--amber': agent.status === 'needs_input',
-                    'status-pill--blue': agent.status === 'working' || agent.status === 'waiting_on_subagents',
-                    'status-pill--emerald': isJustFinished(agent),
-                    'status-pill--idle': agent.status === 'idle' && !isJustFinished(agent),
-                  }"
-                >
-                  <span
-                    class="iot-dot"
-                    :class="{
-                      'iot-dot--amber iot-dot--pulse': agent.status === 'needs_input',
-                      'iot-dot--blue iot-dot--pulse': agent.status === 'working' || agent.status === 'waiting_on_subagents',
-                      'iot-dot--emerald': isJustFinished(agent),
-                      'iot-dot--muted': agent.status === 'idle' && !isJustFinished(agent),
-                    }"
-                  />
-                  <span>{{ statusLabelFor(agent) }}</span>
-                </span>
-                <span class="agent-tile__time mono">
-                  {{ formatRelative((agent.entityId && snippets[agent.entityId]?.lastAt) || agent.updatedAt) }}
-                </span>
-              </div>
-            </div>
-
-            <!-- ACCOUNT & QUOTA LINE -->
-            <div v-if="accountLabelForAgent(agent)" class="agent-tile__account">
-              <span
-                class="account-tag"
-                :class="{
-                  'account-tag--warn': (agentAccountQuotaPct(agent) ?? 0) >= 85 && (agentAccountQuotaPct(agent) ?? 0) < 98,
-                  'account-tag--danger': (agentAccountQuotaPct(agent) ?? 0) >= 98,
-                }"
-              >
-                {{ accountLabelForAgent(agent) }}
-                <template v-if="agentAccountQuotaPct(agent) !== null && agentAccountQuotaPct(agent)! >= 85">
-                  · {{ Math.round(agentAccountQuotaPct(agent)!) }}% quota
-                </template>
-              </span>
-            </div>
-
-            <!-- READABLE LAST-TURN ACTIVITY BUBBLE -->
-            <button
-              type="button"
-              class="turn-bubble"
-              :title="isPeeking(agent.key) ? 'Hide recent turns' : 'Click to expand recent turns'"
-              @click="togglePeek(agent)"
-            >
-              <div class="turn-bubble__head">
-                <span
-                  v-if="agent.entityId && snippets[agent.entityId]?.loading"
-                  class="turn-role"
-                >
-                  Syncing…
-                </span>
-                <span
-                  v-else-if="agent.entityId && snippets[agent.entityId]?.lastRole === 'assistant'"
-                  class="turn-role turn-role--agent"
-                >
-                  Agent Response
-                </span>
-                <span
-                  v-else-if="agent.entityId && snippets[agent.entityId]?.lastRole === 'tool'"
-                  class="turn-role turn-role--tool mono"
-                >
-                  Tool · {{ snippets[agent.entityId].lastToolName || 'Call' }}
-                </span>
-                <span
-                  v-else-if="agent.entityId && snippets[agent.entityId]?.lastRole === 'user'"
-                  class="turn-role turn-role--user"
-                >
-                  Your Prompt
-                </span>
-                <span v-else class="turn-role">Ready</span>
-
-                <span
-                  v-if="agent.entityId && (snippets[agent.entityId]?.turnCount ?? 0) > 0"
-                  class="turn-bubble__count mono"
-                >
-                  {{ snippets[agent.entityId].turnCount }} turns {{ isPeeking(agent.key) ? '▴' : '▾' }}
-                </span>
-              </div>
-
-              <div class="turn-bubble__body">
-                <template v-if="agent.entityId && snippets[agent.entityId]?.loading">
-                  Loading latest transcript turn…
-                </template>
-                <template v-else-if="agent.entityId && snippets[agent.entityId]?.lastText">
-                  {{ snippets[agent.entityId].lastText }}
-                </template>
-                <template v-else>
-                  Fresh session — tap Prompt below to give this agent a task.
-                </template>
-              </div>
-            </button>
-
-            <!-- EXPANDED RECENT TURNS PEEK -->
-            <div v-if="isPeeking(agent.key) && agent.entityId" class="peek-drawer">
-              <div class="peek-drawer__head">
-                <span>Recent Turns</span>
-                <button
-                  type="button"
-                  class="text-link"
-                  @click="jumpToAgent(agent, 'chat')"
-                >
-                  Full Conversation →
-                </button>
-              </div>
-              <div v-if="!(snippets[agent.entityId]?.messages.length)" class="muted" style="font-size: 13px">
-                No turns yet.
-              </div>
-              <div v-else class="peek-drawer__list">
-                <div
-                  v-for="msg in snippets[agent.entityId].messages"
-                  :key="msg.id"
-                  class="peek-item"
-                  :class="`peek-item--${msg.role}`"
-                >
-                  <div class="peek-item__meta">
-                    <span class="mono">{{ msg.role === 'user' ? 'YOU' : msg.role.toUpperCase() }}</span>
-                    <span v-if="msg.created_at" class="mono muted">{{ formatRelative(msg.created_at) }}</span>
-                  </div>
-                  <div v-if="msg.tool_calls && msg.tool_calls.length > 0" class="peek-item__tools">
+                  <div class="agent-row__actions">
                     <span
-                      v-for="(tc, idx) in msg.tool_calls.slice(0, 2)"
-                      :key="idx"
-                      class="tool-chip mono"
+                      class="state-pill mono"
+                      :class="
+                        agent.status === 'needs_input'
+                          ? 'state-pill--amber'
+                          : agent.status === 'working' || agent.status === 'waiting_on_subagents'
+                            ? 'state-pill--blue'
+                            : ''
+                      "
                     >
-                      {{ tc.name }}: {{ tc.summary.slice(0, 60) }}
+                      {{ agent.status === 'needs_input' ? 'INPUT' : agent.status === 'working' ? 'WORKING' : 'IDLE' }}
                     </span>
-                  </div>
-                  <div v-if="cleanSnippetText(msg.text)" class="peek-item__text">
-                    {{ cleanSnippetText(msg.text).slice(0, 260) }}<template v-if="cleanSnippetText(msg.text).length > 260">…</template>
-                  </div>
-                </div>
-              </div>
-            </div>
 
-            <!-- INLINE QUICK-PROMPT BOX -->
-            <div v-if="promptOpenKey === agent.key" class="inline-prompt">
-              <textarea
-                :data-quick-prompt="agent.key"
-                v-model="promptDrafts[agent.key]"
-                rows="3"
-                class="inline-prompt__input"
-                :placeholder="`Send a message to ${agent.label}… (Enter to send)`"
-                @keydown="onQuickPromptKeydown($event, agent)"
-              />
-              <div class="inline-prompt__actions">
-                <button type="button" class="iot-btn iot-btn--sm iot-btn--ghost" @click="promptOpenKey = null">
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  class="iot-btn iot-btn--sm iot-btn--primary"
-                  :disabled="!(promptDrafts[agent.key] ?? '').trim() || sendingPromptKey === agent.key"
-                  @click="sendQuickPrompt(agent)"
-                >
-                  {{ sendingPromptKey === agent.key ? 'Sending…' : 'Send Prompt ↵' }}
-                </button>
-              </div>
-            </div>
-
-            <!-- BIG TOUCH-FRIENDLY CONTROL BAR -->
-            <div class="agent-tile__controls">
-              <button
-                v-if="agent.entityId && (agent.status === 'working' || agent.rawStatus === 'provisioning')"
-                type="button"
-                class="tile-btn tile-btn--stop"
-                :disabled="busyAgentKeys.has(agent.key)"
-                @click="handleInterrupt(agent)"
-              >
-                ■ Stop
-              </button>
-
-              <button
-                type="button"
-                class="tile-btn"
-                :class="{ 'tile-btn--active': promptOpenKey === agent.key }"
-                @click="toggleQuickPrompt(agent)"
-              >
-                ↵ Prompt
-              </button>
-
-              <button
-                type="button"
-                class="tile-btn"
-                @click="jumpToAgent(agent, 'chat')"
-              >
-                Chat
-              </button>
-
-              <button
-                v-if="agent.entityId"
-                type="button"
-                class="tile-btn"
-                @click="jumpToAgent(agent, 'tmux')"
-              >
-                Terminal
-              </button>
-
-              <div v-if="agent.entityId" class="tile-menu-wrap">
-                <button
-                  type="button"
-                  class="tile-btn tile-btn--icon"
-                  aria-label="More agent actions"
-                  @click.stop="toggleRowMenu(agent.key)"
-                >
-                  ⋯
-                </button>
-
-                <div v-if="openMenuKey === agent.key" class="tile-menu" role="menu">
-                  <button type="button" class="tile-menu__item" @click="togglePeek(agent); openMenuKey = null">
-                    {{ isPeeking(agent.key) ? 'Hide recent turns' : 'Peek recent turns' }}
-                  </button>
-                  <button type="button" class="tile-menu__item" @click="handleFork(agent)">
-                    Fork session
-                  </button>
-                  <button type="button" class="tile-menu__item" @click="copyId(agent.entityId!)">
-                    Copy Agent ID
-                  </button>
-
-                  <template v-if="compatibleIntegrationsForRuntime(agent.runtime).length > 1">
-                    <div class="tile-menu__sep" />
-                    <div class="tile-menu__label">Switch Account</div>
                     <button
-                      v-for="intg in compatibleIntegrationsForRuntime(agent.runtime)"
-                      :key="intg.id"
+                      v-if="agent.entityId && (agent.status === 'working' || agent.rawStatus === 'provisioning')"
                       type="button"
-                      class="tile-menu__item"
-                      :class="{ 'tile-menu__item--current': resolveAgentIntegration(agent)?.id === intg.id }"
-                      @click="handleSwitchAccount(agent, intg.id)"
+                      class="icon-action icon-action--danger"
+                      :disabled="busyAgentKeys.has(agent.key)"
+                      @click="handleInterrupt(agent)"
                     >
-                      <span>{{ shortAccountLabel(intg.account_label, intg.name) }}</span>
-                      <span v-if="resolveAgentIntegration(agent)?.id === intg.id" class="mono">✓</span>
+                      Stop
                     </button>
-                  </template>
+                    <button
+                      type="button"
+                      class="icon-action"
+                      :class="{ 'icon-action--active': promptOpenKey === agent.key }"
+                      @click="toggleQuickPrompt(agent)"
+                    >
+                      Reply
+                    </button>
+                    <button type="button" class="icon-action" @click="jumpToAgent(agent, 'chat')">
+                      Chat
+                    </button>
+                    <button
+                      v-if="agent.entityId"
+                      type="button"
+                      class="icon-action"
+                      @click="jumpToAgent(agent, 'tmux')"
+                    >
+                      Term
+                    </button>
 
-                  <div class="tile-menu__sep" />
-                  <button
-                    type="button"
-                    class="tile-menu__item tile-menu__item--danger"
-                    @click="handleShutdown(agent)"
-                  >
-                    {{ confirmShutdownKey === agent.key ? 'Confirm Shutdown' : 'Shutdown Agent' }}
-                  </button>
+                    <div v-if="agent.entityId" class="menu-wrap">
+                      <button
+                        type="button"
+                        class="icon-action"
+                        aria-label="More options"
+                        @click.stop="openMenuKey = openMenuKey === agent.key ? null : agent.key"
+                      >
+                        …
+                      </button>
+                      <div v-if="openMenuKey === agent.key" class="pop-menu">
+                        <button type="button" class="pop-menu__item" @click="togglePeek(agent); openMenuKey = null">
+                          {{ expandedPeeks.has(agent.key) ? 'Hide recent turns' : 'Peek recent turns' }}
+                        </button>
+                        <button type="button" class="pop-menu__item" @click="handleFork(agent)">
+                          Fork session
+                        </button>
+                        <button
+                          type="button"
+                          class="pop-menu__item pop-menu__item--danger"
+                          @click="handleShutdown(agent)"
+                        >
+                          {{ confirmShutdownKey === agent.key ? 'Confirm Shutdown' : 'Shutdown' }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </div>
-          </article>
-        </div>
-      </section>
 
-      <!-- ==================================================================
-           6. BOTTOM IOT OPERATIONS DECK (PROJECTS + STATIONS & NOTEPAD + ACTIVITY)
-           ================================================================== -->
-      <section class="deck-grid" aria-label="Projects, stations and live activity">
-        <!-- PROJECTS PULSE TILE -->
-        <div class="iot-tile deck-tile">
-          <div class="deck-tile__head">
-            <h2 class="deck-tile__title">Projects</h2>
-            <span class="deck-tile__meta mono">{{ app.projects.length }} active</span>
-          </div>
-
-          <div v-if="app.projects.length === 0" class="deck-empty">
-            No projects configured yet. Switch to Work to create one.
-          </div>
-
-          <div v-else class="deck-list">
-            <div v-for="p in app.projects" :key="p.id" class="proj-row">
-              <div class="proj-row__info">
-                <div class="proj-row__title-line">
-                  <span class="iot-dot" :class="`iot-dot--${projectStatusDot(p.id)}`" />
-                  <span class="proj-row__name">{{ p.name }}</span>
-                </div>
-                <div class="proj-row__meta">
-                  <span>
-                    {{ allFleetAgents.filter((a) => a.projectId === p.id).length }} agent{{
-                      allFleetAgents.filter((a) => a.projectId === p.id).length === 1 ? '' : 's'
+                <!-- Live Last-Turn Snippet -->
+                <button type="button" class="agent-snippet" @click="togglePeek(agent)">
+                  <span class="agent-snippet__role mono">
+                    {{
+                      agent.entityId && snippets[agent.entityId]?.lastRole === 'tool'
+                        ? snippets[agent.entityId].lastToolName || 'TOOL'
+                        : agent.entityId && snippets[agent.entityId]?.lastRole === 'user'
+                          ? 'YOU'
+                          : 'OUT'
                     }}
                   </span>
-                  <span
-                    v-if="gitStatusByProject[p.id]?.configured && gitStatusByProject[p.id]?.branch"
-                    class="mono"
-                    :style="{ color: gitStatusByProject[p.id]?.dirty ? 'var(--ae-amber-fg)' : 'var(--ae-emerald-fg)' }"
+                  <span class="agent-snippet__text">
+                    {{
+                      agent.entityId && snippets[agent.entityId]?.lastText
+                        ? snippets[agent.entityId].lastText
+                        : 'Ready for instructions'
+                    }}
+                  </span>
+                  <span class="agent-snippet__time mono">
+                    {{ formatRelative((agent.entityId && snippets[agent.entityId]?.lastAt) || agent.updatedAt) }}
+                  </span>
+                </button>
+
+                <!-- Expandable Recent Turns Peek -->
+                <div v-if="expandedPeeks.has(agent.key) && agent.entityId" class="peek-box">
+                  <div v-for="msg in snippets[agent.entityId]?.messages ?? []" :key="msg.id" class="peek-line">
+                    <span class="peek-line__role mono">{{ msg.role === 'user' ? 'YOU' : 'AI' }}</span>
+                    <span class="peek-line__text">{{ cleanSnippetText(msg.text).slice(0, 220) || '[tool call]' }}</span>
+                  </div>
+                </div>
+
+                <!-- Inline Quick Reply -->
+                <div v-if="promptOpenKey === agent.key" class="quick-reply">
+                  <textarea
+                    :data-quick-prompt="agent.key"
+                    v-model="promptDrafts[agent.key]"
+                    rows="2"
+                    class="ae-input"
+                    style="font-size: 12px"
+                    :placeholder="`Message ${agent.label}… (Enter to send)`"
+                    @keydown="onQuickPromptKeydown($event, agent)"
+                  />
+                  <div style="display: flex; justify-content: flex-end; gap: 6px">
+                    <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="promptOpenKey = null">
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--primary ae-btn--sm"
+                      :disabled="!(promptDrafts[agent.key] ?? '').trim() || sendingPromptKey === agent.key"
+                      @click="sendQuickPrompt(agent)"
+                    >
+                      {{ sendingPromptKey === agent.key ? 'Sending…' : 'Send' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- ==================== WIDGET: ACTION QUEUE ==================== -->
+          <template v-else-if="w.id === 'queue'">
+            <div class="widget-head">
+              <div class="widget-head__title">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <path d="M3 4.5h10M3 8h10M3 11.5h6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                  <path d="M11 11.5l1.2 1.2L14.5 10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <h2>Action Queue</h2>
+                <span class="widget-badge mono">{{ totalQueueCount }}</span>
+              </div>
+              <div class="widget-head__actions">
+                <div class="mini-tabs">
+                  <button
+                    type="button"
+                    class="mini-tab"
+                    :class="{ 'mini-tab--active': queueTab === 'all' }"
+                    @click="queueTab = 'all'"
                   >
-                    · {{ gitStatusByProject[p.id]?.branch }}<template v-if="gitStatusByProject[p.id]?.dirty"> ({{ gitStatusByProject[p.id]?.changed_files.length }} mod)</template>
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-tab"
+                    :class="{ 'mini-tab--active': queueTab === 'reviews' }"
+                    @click="queueTab = 'reviews'"
+                  >
+                    Reviews ({{ filteredApprovals.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-tab"
+                    :class="{ 'mini-tab--active': queueTab === 'tasks' }"
+                    @click="queueTab = 'tasks'"
+                  >
+                    Tasks ({{ openTasks.length }})
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="
+                (queueTab === 'all' && filteredApprovals.length === 0 && openTasks.length === 0) ||
+                (queueTab === 'reviews' && filteredApprovals.length === 0) ||
+                (queueTab === 'tasks' && openTasks.length === 0)
+              "
+              class="widget-empty"
+            >
+              <span>Queue is clear — no pending reviews, approvals, or open tasks.</span>
+              <RouterLink to="/approvals" class="widget-link">Inbox →</RouterLink>
+            </div>
+
+            <div v-else class="queue-list">
+              <!-- Pending Approvals & Code Reviews -->
+              <template v-if="queueTab === 'all' || queueTab === 'reviews'">
+                <div v-for="item in filteredApprovals.slice(0, 6)" :key="item.id" class="queue-row queue-row--amber">
+                  <div class="queue-row__main" @click="inspectingApproval = item">
+                    <div class="queue-row__head">
+                      <span class="mini-tag mini-tag--amber">{{ formatKind(item.kind) }}</span>
+                      <strong>{{ item.title }}</strong>
+                    </div>
+                    <div class="queue-row__sub">{{ item.summary }}</div>
+                  </div>
+                  <div class="queue-row__actions">
+                    <button
+                      type="button"
+                      class="icon-action icon-action--emerald"
+                      :disabled="busyApprovalId === item.id"
+                      @click="quickDecideApproval(item, true)"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-action icon-action--danger"
+                      :disabled="busyApprovalId === item.id"
+                      @click="quickDecideApproval(item, false)"
+                    >
+                      Deny
+                    </button>
+                    <button type="button" class="icon-action" @click="inspectingApproval = item">
+                      Inspect
+                    </button>
+                  </div>
+                </div>
+              </template>
+
+              <!-- Open Tasks -->
+              <template v-if="queueTab === 'all' || queueTab === 'tasks'">
+                <div v-for="task in openTasks.slice(0, 8)" :key="task.id" class="queue-row">
+                  <button
+                    type="button"
+                    class="task-check"
+                    :disabled="busyTaskId === task.id"
+                    title="Mark task done"
+                    @click="completeTask(task)"
+                  >
+                    <span class="task-check__box" />
+                  </button>
+                  <div class="queue-row__main" @click="openProjectIn(task.project_id, '/projects')">
+                    <div class="queue-row__head">
+                      <span
+                        class="ops-dot"
+                        :class="
+                          task.priority === 'urgent'
+                            ? 'ops-dot--rose'
+                            : task.priority === 'high'
+                              ? 'ops-dot--amber'
+                              : 'ops-dot--blue'
+                        "
+                      />
+                      <strong>{{ task.title }}</strong>
+                    </div>
+                    <div class="queue-row__sub mono">
+                      {{ projectMap.get(task.project_id)?.name ?? 'Project' }} · {{ task.status.replace('_', ' ') }} · {{ task.priority }}
+                    </div>
+                  </div>
+                  <button type="button" class="icon-action" @click="openProjectIn(task.project_id, '/projects')">
+                    Open
+                  </button>
+                </div>
+              </template>
+            </div>
+          </template>
+
+          <!-- ==================== WIDGET: GIT REPO PULSE ==================== -->
+          <template v-else-if="w.id === 'git'">
+            <div class="widget-head">
+              <div class="widget-head__title">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <circle cx="4.5" cy="3.5" r="1.5" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="4.5" cy="12.5" r="1.5" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="11.5" cy="6.5" r="1.5" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M4.5 5v6M11.5 8c0 2-1.5 3-7 3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <h2>Git Pulse &amp; Activity</h2>
+                <span class="widget-badge mono">{{ gitRepoPulses.length }} repos</span>
+              </div>
+              <div class="widget-head__actions">
+                <button
+                  type="button"
+                  class="icon-action"
+                  :disabled="loadingGit"
+                  @click="fetchAllGitStatuses"
+                >
+                  {{ loadingGit ? 'Scanning…' : 'Rescan' }}
+                </button>
+                <RouterLink to="/git" class="widget-link">Git →</RouterLink>
+              </div>
+            </div>
+
+            <div v-if="gitRepoPulses.length === 0" class="widget-empty">
+              <span>No Git repositories linked to projects yet.</span>
+              <RouterLink to="/git" class="widget-link">Link Repo →</RouterLink>
+            </div>
+
+            <div v-else class="git-list">
+              <div v-for="repo in gitRepoPulses" :key="repo.key" class="git-row">
+                <div class="git-row__top">
+                  <div class="git-row__id">
+                    <strong>{{ repo.repoLabel }}</strong>
+                    <span v-if="repo.repoLabel !== repo.projectName" class="mini-tag">{{ repo.projectName }}</span>
+                    <span class="mini-tag mono" :class="repo.dirty ? 'mini-tag--amber' : 'mini-tag--emerald'">
+                      {{ repo.branch }}
+                    </span>
+                    <button
+                      v-if="repo.dirty"
+                      type="button"
+                      class="mini-tag mini-tag--amber mono"
+                      style="cursor: pointer"
+                      @click="expandedDirtyRepoKey = expandedDirtyRepoKey === repo.key ? null : repo.key"
+                    >
+                      {{ repo.changedFiles.length }} modified
+                    </button>
+                    <span v-if="repo.ahead > 0" class="mini-tag mini-tag--blue mono">↑{{ repo.ahead }}</span>
+                    <span v-if="repo.behind > 0" class="mini-tag mini-tag--amber mono">↓{{ repo.behind }}</span>
+                  </div>
+
+                  <div class="git-row__actions">
+                    <button
+                      type="button"
+                      class="icon-action"
+                      :disabled="busyGitKey === `${repo.key}:fetch`"
+                      @click="runRepoGitAction(repo, 'fetch')"
+                    >
+                      Fetch
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-action"
+                      :class="{ 'icon-action--active': repo.behind > 0 }"
+                      :disabled="busyGitKey === `${repo.key}:pull`"
+                      @click="runRepoGitAction(repo, 'pull')"
+                    >
+                      Pull
+                    </button>
+                    <button
+                      v-if="repo.ahead > 0"
+                      type="button"
+                      class="icon-action icon-action--emerald"
+                      :disabled="busyGitKey === `${repo.key}:push`"
+                      @click="runRepoGitAction(repo, 'push')"
+                    >
+                      Push
+                    </button>
+                    <button type="button" class="icon-action" @click="openProjectIn(repo.projectId, '/code')">
+                      Code
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="repo.lastCommit" class="git-row__commit mono">
+                  {{ repo.lastCommit }}
+                </div>
+
+                <div
+                  v-if="expandedDirtyRepoKey === repo.key && repo.changedFiles.length > 0"
+                  class="dirty-files mono"
+                >
+                  <div v-for="f in repo.changedFiles.slice(0, 10)" :key="f">{{ f }}</div>
+                  <div v-if="repo.changedFiles.length > 10" class="muted">
+                    +{{ repo.changedFiles.length - 10 }} more files
+                  </div>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- ==================== WIDGET: AI QUOTAS & SPEND ==================== -->
+          <template v-else-if="w.id === 'quotas'">
+            <div class="widget-head">
+              <div class="widget-head__title">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <path d="M2.5 12.5h11M4.5 10V7M8 10V3.5M11.5 10V5.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <h2>AI Quotas &amp; Spend</h2>
+              </div>
+              <div class="widget-head__actions">
+                <RouterLink to="/usage" class="widget-link">Limits →</RouterLink>
+              </div>
+            </div>
+
+            <div v-if="subscriptions.length === 0 && (!apiCostBar || apiCostBar.total_spend_usd === 0)" class="widget-empty">
+              <span>No active subscription quotas or API spend tracked yet.</span>
+              <RouterLink to="/integrations" class="widget-link">Connect Provider →</RouterLink>
+            </div>
+
+            <div v-else class="quota-stack">
+              <div v-for="sub in subscriptions" :key="sub.integration_id" class="quota-card">
+                <div class="quota-card__head">
+                  <div class="quota-card__who">
+                    <AeProviderLogo :provider="formatKind(sub.provider)" size="sm" />
+                    <strong>{{ shortAccountLabel(sub.account_label, sub.name) }}</strong>
+                    <span v-if="sub.plan_label" class="mini-tag">{{ sub.plan_label }}</span>
+                  </div>
+                  <span
+                    v-if="activeWindowsForSub(sub).length > 0"
+                    class="mono"
+                    style="font-size: 11.5px; font-weight: 600"
+                  >
+                    {{ Math.round(maxUsedPctForSub(sub)) }}% max
+                  </span>
+                  <RouterLink
+                    v-else
+                    to="/integrations"
+                    class="widget-link"
+                    style="font-size: 11px"
+                  >
+                    Re-auth →
+                  </RouterLink>
+                </div>
+
+                <div v-if="activeWindowsForSub(sub).length > 0" class="quota-windows">
+                  <div
+                    v-for="(win, idx) in activeWindowsForSub(sub)"
+                    :key="`${idx}:${win.label}`"
+                    class="quota-win"
+                  >
+                    <div class="quota-win__meta mono">
+                      <span>{{ windowLabel(win) }}</span>
+                      <span>
+                        {{ Math.round(win.used_pct) }}%
+                        <template v-if="win.resets_at">
+                          · resets {{ formatCountdown(win.resets_at) }}
+                        </template>
+                      </span>
+                    </div>
+                    <div class="bar-track">
+                      <div
+                        class="bar-fill"
+                        :style="{
+                          width: `${Math.min(100, Math.max(0, win.used_pct))}%`,
+                          background: quotaBarColor(win.used_pct),
+                        }"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="mono muted" style="font-size: 11px; padding-top: 2px">
+                  Live quota unavailable — re-authenticate in Integrations
+                </div>
+              </div>
+
+              <!-- API Cost Breakdown Bar -->
+              <div v-if="apiCostBar && (apiCostBar.total_spend_usd > 0 || apiCostBar.segments.length > 0)" class="spend-card">
+                <div class="quota-win__meta mono">
+                  <span>API Spend ({{ apiCostBar.period_label }})</span>
+                  <strong>
+                    ${{ apiCostBar.total_spend_usd.toFixed(2) }}
+                    <span v-if="apiCostBar.budget_usd > 0" class="muted">
+                      / ${{ apiCostBar.budget_usd.toFixed(0) }} ({{ Math.round(apiCostBar.budget_used_pct) }}%)
+                    </span>
+                  </strong>
+                </div>
+                <div class="spend-bar">
+                  <div
+                    v-for="seg in apiCostBar.segments"
+                    :key="seg.provider_key"
+                    class="spend-bar__seg"
+                    :style="{
+                      width: `${Math.max(2, seg.share_of_budget_pct || seg.share_of_spend_pct)}%`,
+                      background: seg.color || 'var(--ae-accent-primary)',
+                    }"
+                    :title="`${seg.label}: $${seg.spend_usd.toFixed(2)}`"
+                  />
+                </div>
+                <div class="spend-legend mono">
+                  <span v-for="seg in apiCostBar.segments" :key="seg.provider_key" class="spend-legend__item">
+                    <span class="spend-swatch" :style="{ background: seg.color || 'var(--ae-accent-primary)' }" />
+                    <span>{{ seg.label }} ${{ seg.spend_usd.toFixed(2) }}</span>
                   </span>
                 </div>
               </div>
+            </div>
+          </template>
 
-              <div class="proj-row__actions">
-                <button type="button" class="iot-btn iot-btn--xs" @click="openProjectIn(p.id, '/projects')">
-                  Notes
-                </button>
-                <button type="button" class="iot-btn iot-btn--xs" @click="openSpawnModal(p.id)">
-                  + Spawn
-                </button>
-                <button type="button" class="iot-btn iot-btn--xs" @click="openProjectIn(p.id, '/')">
-                  Open →
-                </button>
+          <!-- ==================== WIDGET: LIVE ACTIVITY ==================== -->
+          <template v-else-if="w.id === 'activity'">
+            <div class="widget-head">
+              <div class="widget-head__title">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <path d="M2 8h2.5l2-4.5 3 9 2-4.5H14" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <h2>Live Activity</h2>
+                <span class="widget-badge mono">#{{ app.lastSeenSeq }}</span>
+              </div>
+              <div class="widget-head__actions">
+                <div class="mini-tabs">
+                  <button
+                    v-for="tab in (['all', 'agents', 'git', 'infra'] as const)"
+                    :key="tab"
+                    type="button"
+                    class="mini-tab"
+                    :class="{ 'mini-tab--active': activityFilter === tab }"
+                    @click="activityFilter = tab"
+                  >
+                    {{ tab }}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <!-- STATIONS & SPEC NOTEPAD SUMMARY TILE -->
-        <div class="iot-tile deck-tile">
-          <div class="deck-tile__head">
-            <h2 class="deck-tile__title">Stations &amp; Spec Notepad</h2>
-            <RouterLink to="/infra" class="deck-tile__link">Manage Stations →</RouterLink>
-          </div>
+            <div v-if="filteredActivity.length === 0" class="widget-empty">
+              <span>No recent events matching this filter yet.</span>
+            </div>
 
-          <div class="station-summary-list">
-            <div v-if="stationList.length === 0" class="station-row">
-              <div class="station-row__info">
-                <div class="proj-row__title-line">
-                  <span class="iot-dot iot-dot--emerald" />
-                  <span class="proj-row__name">Local Station</span>
-                </div>
-                <div class="proj-row__meta mono">
-                  Active daemon · {{ fleetCounts.working }} working · {{ fleetCounts.total }} session{{ fleetCounts.total === 1 ? '' : 's' }}
-                </div>
+            <div v-else class="activity-list">
+              <div v-for="ev in filteredActivity" :key="ev.seq" class="activity-row">
+                <span class="ops-dot" :class="`ops-dot--${ev.tone}`" />
+                <span class="activity-row__title">{{ ev.title }}</span>
+                <span class="activity-row__time mono">{{ formatRelative(ev.createdAt) }}</span>
               </div>
-              <button type="button" class="iot-btn iot-btn--xs" @click="router.push('/infra')">
-                Stations →
-              </button>
             </div>
-
-            <div v-for="st in stationList.slice(0, 4)" :key="st.id" class="station-row">
-              <div class="station-row__info">
-                <div class="proj-row__title-line">
-                  <span
-                    class="iot-dot"
-                    :class="
-                      st.health === 'healthy'
-                        ? 'iot-dot--emerald'
-                        : st.health === 'warning'
-                          ? 'iot-dot--amber'
-                          : st.health === 'critical'
-                            ? 'iot-dot--rose'
-                            : 'iot-dot--muted'
-                    "
-                  />
-                  <span class="proj-row__name">{{ st.name }}</span>
-                </div>
-                <div class="proj-row__meta mono">
-                  {{ st.mode }} · {{ st.health }}
-                </div>
-              </div>
-              <button type="button" class="iot-btn iot-btn--xs" @click="router.push('/infra')">
-                Inspect →
-              </button>
-            </div>
-
-            <div class="notepad-callout">
-              <div class="station-row__info">
-                <div class="proj-row__name">Spec Notepad</div>
-                <div class="proj-row__meta">
-                  Draft specs, highlight requirements, and dispatch directly to active sessions.
-                </div>
-              </div>
-              <button
-                type="button"
-                class="iot-btn iot-btn--xs iot-btn--primary"
-                @click="router.push('/projects')"
-              >
-                Open Notepad →
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- LIVE ACTIVITY & UPS TELEMETRY TILE -->
-        <div class="iot-tile deck-tile">
-          <div class="deck-tile__head">
-            <h2 class="deck-tile__title">{{ upsNodes.length > 0 ? 'Power & Activity' : 'Live Activity' }}</h2>
-            <span class="deck-tile__meta mono">seq #{{ app.lastSeenSeq }}</span>
-          </div>
-
-          <div v-if="upsNodes.length > 0" class="ups-stack">
-            <AeUpsGaugeCard
-              v-for="node in upsNodes.slice(0, 2)"
-              :key="node.node_id"
-              :snapshot="node"
-              compact
-            />
-          </div>
-
-          <div v-if="recentFeed.length === 0" class="deck-empty">
-            Waiting for live system events…
-          </div>
-
-          <div v-else class="feed-list">
-            <div v-for="ev in recentFeed" :key="ev.seq" class="iot-feed-row">
-              <span class="iot-dot" :class="`iot-dot--${ev.tone}`" />
-              <span class="iot-feed-row__title">{{ ev.title }}</span>
-              <span class="iot-feed-row__time mono">{{ formatRelative(ev.createdAt) }}</span>
-            </div>
-          </div>
-        </div>
-      </section>
+          </template>
+        </section>
+      </main>
     </div>
 
-    <!-- ====================================================================
-         MODALS & DRAWERS
-         ==================================================================== -->
+    <!-- Spawn Agent Modal -->
     <Teleport to="body">
       <Transition name="ae-modal">
         <div v-if="showSpawnModal" class="ae-scrim" @click.self="showSpawnModal = false">
-          <form class="ae-modal spawn-modal" @submit.prevent="submitSpawn">
-            <div class="ae-section-header" style="margin-bottom: 14px">
-              <h2 style="margin: 0; font-size: 18px; font-weight: 650">Spawn Agent</h2>
-              <button
-                type="button"
-                class="ae-icon-btn"
-                aria-label="Close"
-                @click="showSpawnModal = false"
-              >
-                ×
+          <form class="ae-modal" style="max-width: 500px" @submit.prevent="submitSpawn">
+            <div class="ae-section-header" style="margin-bottom: 12px">
+              <h2 style="margin: 0; font-size: 16px">Spawn Agent</h2>
+              <button type="button" class="ae-btn ae-btn--ghost ae-btn--sm" @click="showSpawnModal = false">
+                Close
               </button>
             </div>
-
-            <div class="spawn-fields">
+            <div style="display: flex; flex-direction: column; gap: 10px">
               <div class="ae-grid-2">
                 <div class="ae-field">
                   <label class="ae-label">Project</label>
                   <select v-model="spawnForm.project_id" class="ae-select">
                     <option value="">Unassigned</option>
-                    <option v-for="p in app.projects" :key="p.id" :value="p.id">
-                      {{ p.name }}
-                    </option>
+                    <option v-for="p in app.projects" :key="p.id" :value="p.id">{{ p.name }}</option>
                   </select>
                 </div>
-
                 <div class="ae-field">
                   <label class="ae-label">Agent Name</label>
-                  <input
-                    v-model="spawnForm.name"
-                    type="text"
-                    class="ae-input"
-                    placeholder="e.g. home-assistant"
-                    required
-                    autofocus
-                  />
+                  <input v-model="spawnForm.name" type="text" class="ae-input" placeholder="e.g. backend-fix" required />
                 </div>
               </div>
-
               <div class="ae-grid-2">
                 <div class="ae-field">
                   <label class="ae-label">Runtime</label>
@@ -1892,59 +2284,27 @@ function statusLabelFor(agent: FleetAgent): string {
                     <option value="custom">custom</option>
                   </select>
                 </div>
-
                 <div class="ae-field">
                   <label class="ae-label">Account</label>
                   <select v-model="spawnForm.integration_id" class="ae-select">
                     <option value="">Provider default</option>
-                    <option
-                      v-for="intg in spawnCompatibleIntegrations"
-                      :key="intg.id"
-                      :value="intg.id"
-                    >
+                    <option v-for="intg in spawnCompatibleIntegrations" :key="intg.id" :value="intg.id">
                       {{ shortAccountLabel(intg.account_label, intg.name) }}
-                      <template v-if="subscriptionByIntegrationId.get(intg.id)">
-                        ({{ Math.round(maxUsedPctForSub(subscriptionByIntegrationId.get(intg.id)!)) }}% max)
-                      </template>
                     </option>
                   </select>
                 </div>
               </div>
-
               <div v-if="spawnForm.runtime === 'custom'" class="ae-field">
                 <label class="ae-label">Custom Runtime Command</label>
                 <input v-model="spawnForm.customRuntime" type="text" class="ae-input mono" placeholder="e.g. aider" />
               </div>
-
-              <div class="ae-field">
-                <label class="ae-label">Workspace Path (optional)</label>
-                <input
-                  v-model="spawnForm.workspace_seed"
-                  type="text"
-                  class="ae-input mono"
-                  placeholder="/path/to/repo"
-                />
-              </div>
-
               <div class="ae-field">
                 <label class="ae-label">Initial Prompt (optional)</label>
-                <textarea
-                  v-model="spawnForm.initial_prompt"
-                  rows="3"
-                  class="ae-textarea"
-                  placeholder="Give the agent its first task immediately…"
-                />
+                <textarea v-model="spawnForm.initial_prompt" rows="3" class="ae-input" placeholder="First task…" />
               </div>
-
-              <div class="spawn-footer">
-                <button type="button" class="iot-btn iot-btn--sm iot-btn--ghost" @click="showSpawnModal = false">
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  class="iot-btn iot-btn--sm iot-btn--primary"
-                  :disabled="!spawnForm.name.trim() || spawning"
-                >
+              <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px">
+                <button type="button" class="ae-btn ae-btn--ghost" @click="showSpawnModal = false">Cancel</button>
+                <button type="submit" class="ae-btn ae-btn--primary" :disabled="!spawnForm.name.trim() || spawning">
                   {{ spawning ? 'Spawning…' : 'Spawn Agent' }}
                 </button>
               </div>
@@ -1954,6 +2314,7 @@ function statusLabelFor(agent: FleetAgent): string {
       </Transition>
     </Teleport>
 
+    <!-- Approval & Code Review Drawer -->
     <AeDrawer
       :open="Boolean(inspectingApproval)"
       title="Review Approval"
@@ -1966,1184 +2327,1019 @@ function statusLabelFor(agent: FleetAgent): string {
         :item="inspectingApproval"
         :queued-command-id="queuedCommandForApproval(inspectingApproval.id)"
         default-expanded
-        @decide="handleDecideApproval"
+        @decide="handleDrawerDecide"
       />
     </AeDrawer>
   </div>
 </template>
 
 <style scoped>
-.iot-scroll {
+.ops-scroll {
   height: 100%;
   overflow-y: auto;
   background: var(--ae-bg-canvas);
-  background-image: var(--ae-bg-canvas-glow);
 }
 
-.iot-canvas {
-  max-width: 1640px;
+.ops-canvas {
+  max-width: 1680px;
   margin: 0 auto;
-  padding: 22px 26px 44px;
+  padding: 12px 16px 32px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 12px;
 }
 
 /* ============================================================================
- * 1. WALL-PANEL HEADER
+ * 1. COMPACT OPS COMMAND BAR
  * ============================================================================ */
-.iot-header {
+.ops-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px;
   flex-wrap: wrap;
-}
-
-.iot-header__left,
-.iot-header__right {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.iot-clock {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-}
-
-.iot-clock__time {
-  font-size: 28px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1;
-  color: var(--ae-text-primary);
-}
-
-.iot-clock__date {
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--ae-text-secondary);
-}
-
-.iot-live-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 13px;
-  border-radius: 999px;
+  padding: 8px 12px;
+  border-radius: var(--ae-radius-md, 10px);
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ae-text-primary);
 }
 
-.iot-search {
+.ops-bar__left,
+.ops-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-conn-pill {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  height: 40px;
-  padding: 0 14px;
-  border-radius: 12px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-default);
-  color: var(--ae-text-muted);
-  min-width: 240px;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  text-transform: capitalize;
 }
 
-.iot-search:focus-within {
-  border-color: var(--ae-border-focus);
+.ops-kpi-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.kpi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  cursor: default;
+}
+
+button.kpi-chip {
+  cursor: pointer;
+}
+
+button.kpi-chip:hover {
+  border-color: var(--ae-border);
   color: var(--ae-text-primary);
 }
 
-.iot-search__input {
+.kpi-chip--blue {
+  border-color: rgba(59, 130, 246, 0.35);
+  color: var(--ae-text-primary);
+}
+
+.kpi-chip--amber {
+  border-color: rgba(245, 158, 11, 0.4);
+  color: var(--ae-amber-fg, #f59e0b);
+}
+
+.kpi-sep {
+  opacity: 0.45;
+}
+
+.ops-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+}
+
+.ops-search__input {
   border: none;
-  background: transparent;
   outline: none;
-  font-size: 14px;
+  background: transparent;
   color: var(--ae-text-primary);
-  width: 195px;
+  font-size: 12px;
+  width: 145px;
 }
 
-.iot-search__input::placeholder {
-  color: var(--ae-text-muted);
-}
-
-.iot-search__clear {
+.ops-search__clear {
   border: none;
   background: transparent;
   color: var(--ae-text-muted);
   cursor: pointer;
-  font-size: 18px;
-  line-height: 1;
   padding: 0 2px;
 }
 
-/* Tactile IoT Buttons */
-.iot-btn {
+/* ============================================================================
+ * 2. CUSTOMIZE PANEL & CRITICAL ALERT STRIP
+ * ============================================================================ */
+.customize-panel {
+  padding: 12px 14px;
+  border-radius: var(--ae-radius-md, 10px);
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-accent-primary, #3b82f6);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.customize-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.customize-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 6px;
+}
+
+.customize-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.customize-row__toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+
+.customize-row__title {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.customize-row__desc {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.customize-row__controls {
+  display: flex;
+  gap: 4px;
+}
+
+.alert-strip {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert-pill {
+  flex: 1;
+  min-width: 260px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.alert-pill--amber {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.alert-pill--rose {
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.09);
+}
+
+.alert-pill__detail {
+  color: var(--ae-text-secondary);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ============================================================================
+ * 3. 12-COLUMN HIGH-DENSITY OPS GRID & WIDGET CHROME
+ * ============================================================================ */
+.ops-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.ops-widget {
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-md, 10px);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ops-widget--half {
+  grid-column: span 6;
+}
+
+.ops-widget--full {
+  grid-column: span 12;
+}
+
+@media (max-width: 1020px) {
+  .ops-widget--half {
+    grid-column: span 12;
+  }
+}
+
+.widget-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.widget-head__title {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 16px;
-  border-radius: 12px;
-  border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-surface);
+  gap: 7px;
   color: var(--ae-text-primary);
-  font-size: 14px;
-  font-weight: 600;
+}
+
+.widget-head__title h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.widget-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+}
+
+.widget-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.widget-link {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ae-accent-primary);
+  text-decoration: none;
+}
+
+.widget-link:hover {
+  text-decoration: underline;
+}
+
+.widget-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+}
+
+/* ============================================================================
+ * SHARED MICRO CONTROLS & DOTS
+ * ============================================================================ */
+.ops-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.ops-dot--emerald { background: var(--ae-emerald-fg, #10b981); }
+.ops-dot--blue { background: var(--ae-accent-primary, #3b82f6); }
+.ops-dot--amber { background: var(--ae-amber-fg, #f59e0b); }
+.ops-dot--rose { background: var(--ae-rose-fg, #f43f5e); }
+.ops-dot--muted { background: var(--ae-text-muted, #64748b); }
+
+.ops-dot--pulse {
+  animation: opsPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes opsPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+.spin {
+  animation: opsSpin 0.9s linear infinite;
+}
+
+@keyframes opsSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.mini-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+}
+
+.mini-tag--emerald {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: var(--ae-emerald-fg, #10b981);
+}
+
+.mini-tag--amber {
+  border-color: rgba(245, 158, 11, 0.4);
+  color: var(--ae-amber-fg, #f59e0b);
+}
+
+.mini-tag--blue {
+  border-color: rgba(59, 130, 246, 0.4);
+  color: var(--ae-accent-primary, #3b82f6);
+}
+
+.icon-action {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: all var(--ae-duration-fast) ease;
 }
 
-.iot-btn:hover:not(:disabled) {
-  background: var(--ae-bg-surface-hover);
-  border-color: var(--ae-border-strong);
-  transform: translateY(-1px);
+.icon-action:hover:not(:disabled) {
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border);
 }
 
-.iot-btn:disabled {
+.icon-action:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
-.iot-btn--primary {
-  background: var(--ae-accent-primary);
-  border-color: transparent;
-  color: #ffffff;
-  box-shadow: var(--ae-accent-glow);
+.icon-action--active {
+  border-color: var(--ae-accent-primary, #3b82f6);
+  color: var(--ae-accent-primary, #3b82f6);
 }
 
-.iot-btn--primary:hover:not(:disabled) {
-  background: var(--ae-accent-primary-hover);
+.icon-action--emerald {
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--ae-emerald-fg, #10b981);
 }
 
-.iot-btn--ghost {
-  background: var(--ae-bg-surface);
-  color: var(--ae-text-secondary);
+.icon-action--danger {
+  border-color: rgba(244, 63, 94, 0.45);
+  color: var(--ae-rose-fg, #f43f5e);
 }
 
-.iot-btn--sm {
-  height: 36px;
-  padding: 0 14px;
-  font-size: 13.5px;
-  border-radius: 10px;
-}
-
-.iot-btn--xs {
-  height: 32px;
-  padding: 0 12px;
-  font-size: 13px;
-  border-radius: 9px;
-}
-
-.spin {
-  display: inline-block;
-  animation: ae-spin 0.8s linear infinite;
-}
-
-/* ============================================================================
- * 2. SHARED IOT TILE SURFACE & HERO TELEMETRY GRID
- * ============================================================================ */
-.iot-tile {
-  background: var(--ae-bg-surface);
+.mini-select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
   border: 1px solid var(--ae-border-subtle);
-  border-radius: 18px;
-  box-shadow: var(--ae-shadow-card);
-  padding: 20px 22px;
-  transition:
-    border-color var(--ae-duration-fast) ease,
-    box-shadow var(--ae-duration-normal) ease,
-    transform var(--ae-duration-normal) ease;
-}
-
-.hero-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-}
-
-@media (max-width: 1220px) {
-  .hero-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 640px) {
-  .hero-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.hero-tile {
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 158px;
-  cursor: pointer;
-  color: inherit;
-  text-decoration: none;
-}
-
-.hero-tile:hover {
-  border-color: var(--ae-border-strong);
-  box-shadow: var(--ae-shadow-card-hover);
-  transform: translateY(-2px);
-}
-
-.hero-tile--blue {
-  border-color: var(--ae-accent-border);
-  background: linear-gradient(155deg, rgba(46, 139, 255, 0.11), var(--ae-bg-surface) 60%);
-}
-
-.hero-tile--amber {
-  border-color: var(--ae-amber-border);
-  background: linear-gradient(155deg, rgba(247, 183, 51, 0.12), var(--ae-bg-surface) 60%);
-}
-
-.hero-tile--rose {
-  border-color: var(--ae-rose-border);
-  background: linear-gradient(155deg, rgba(255, 107, 107, 0.13), var(--ae-bg-surface) 60%);
-}
-
-.hero-tile--emerald {
-  border-color: var(--ae-emerald-border);
-  background: linear-gradient(155deg, rgba(38, 212, 150, 0.08), var(--ae-bg-surface) 60%);
-}
-
-.hero-tile__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.hero-tile__label {
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--ae-text-secondary);
-  letter-spacing: -0.01em;
-}
-
-.hero-tile__link {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ae-accent-primary);
-}
-
-.hero-tile__big {
-  font-size: 40px;
-  font-weight: 700;
-  line-height: 1.05;
-  letter-spacing: -0.03em;
-  color: var(--ae-text-primary);
-}
-
-.hero-tile__sub {
-  font-size: 13.5px;
-  color: var(--ae-text-secondary);
-}
-
-.hero-tile__chips {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.hero-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
   background: var(--ae-bg-sunken);
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--ae-text-secondary);
-}
-
-.hero-chip--blue {
-  background: var(--ae-accent-primary-soft);
-  color: var(--ae-accent-primary);
-}
-
-.hero-chip--amber {
-  background: var(--ae-amber-bg);
-  color: var(--ae-amber-fg);
-}
-
-.hero-tile__split {
-  display: flex;
-  align-items: center;
-  gap: 22px;
-  margin-top: 2px;
-}
-
-.hero-tile__divider {
-  width: 1px;
-  height: 46px;
-  background: var(--ae-border-subtle);
-}
-
-/* Circular SVG Ring Gauges */
-.gauge-strip {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-around;
-  gap: 10px;
-  margin-top: 2px;
-}
-
-.ring-gauge {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-
-.ring-gauge__svg-wrap {
-  position: relative;
-  width: 64px;
-  height: 64px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.ring-gauge__svg {
-  width: 64px;
-  height: 64px;
-  transform: rotate(-90deg);
-}
-
-.ring-gauge__track {
-  fill: none;
-  stroke: var(--ae-bg-sunken);
-  stroke-width: 6;
-}
-
-.ring-gauge__fill {
-  fill: none;
-  stroke-width: 6;
-  stroke-linecap: round;
-  transition: stroke-dashoffset 0.5s ease;
-}
-
-.ring-gauge__val {
-  position: absolute;
-  font-size: 13.5px;
-  font-weight: 700;
   color: var(--ae-text-primary);
-}
-
-.ring-gauge__name {
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--ae-text-primary);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ring-gauge__sub {
   font-size: 11px;
-  color: var(--ae-text-muted);
-  white-space: nowrap;
 }
 
-/* ============================================================================
- * 3. HIGH-VISIBILITY ATTENTION BANNERS
- * ============================================================================ */
-.attention-deck {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.attn-banner {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 14px 18px;
-  border-radius: 15px;
-  border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-surface);
-  flex-wrap: wrap;
-}
-
-.attn-banner--amber {
-  border-color: var(--ae-amber-border);
-  background: var(--ae-amber-bg);
-}
-
-.attn-banner--rose {
-  border-color: var(--ae-rose-border);
-  background: var(--ae-rose-bg);
-}
-
-.attn-banner__text {
-  flex: 1;
-  min-width: 200px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 14px;
-}
-
-.attn-banner__text strong {
-  font-size: 15px;
-  color: var(--ae-text-primary);
-}
-
-.attn-banner__text span {
-  color: var(--ae-text-secondary);
-}
-
-.attn-banner__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* ============================================================================
- * 4. BIG TOUCH-FRIENDLY FILTER PILLS
- * ============================================================================ */
-.filter-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.filter-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.big-pill {
-  height: 38px;
-  padding: 0 15px;
-  border-radius: 999px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-surface);
-  color: var(--ae-text-secondary);
-  font-size: 13.5px;
-  font-weight: 600;
+.mini-tabs {
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  transition: all var(--ae-duration-fast) ease;
-}
-
-.big-pill:hover {
-  border-color: var(--ae-border-strong);
-  color: var(--ae-text-primary);
-}
-
-.big-pill--active {
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-border);
-  color: var(--ae-accent-primary);
-}
-
-.big-pill--amber {
-  color: var(--ae-amber-fg);
-}
-
-.big-pill--blue {
-  color: var(--ae-accent-primary);
-}
-
-.big-pill__count {
-  font-size: 12px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-secondary);
-}
-
-.big-pill__git {
-  font-size: 12px;
-  color: var(--ae-emerald-fg);
-}
-
-.big-pill__git--dirty {
-  color: var(--ae-amber-fg);
-}
-
-/* ============================================================================
- * 5. BIG IOT AGENT ENTITY TILES GRID
- * ============================================================================ */
-.empty-tile {
-  padding: 40px 24px;
-  text-align: center;
-}
-
-.empty-tile__title {
-  font-size: 18px;
-  font-weight: 650;
-}
-
-.empty-tile__sub {
-  margin: 8px auto 18px;
-  max-width: 480px;
-  font-size: 14.5px;
-  color: var(--ae-text-secondary);
-}
-
-.empty-tile__actions {
-  display: flex;
-  justify-content: center;
-  gap: 10px;
-}
-
-.agent-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(390px, 100%), 1fr));
-  gap: 18px;
-}
-
-@media (max-width: 520px) {
-  .agent-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.agent-tile {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  position: relative;
-}
-
-.agent-tile--needs-input {
-  border-color: var(--ae-amber-border);
-  box-shadow: var(--ae-shadow-card), 0 0 0 1px var(--ae-amber-border);
-  background: linear-gradient(165deg, rgba(247, 183, 51, 0.08), var(--ae-bg-surface) 45%);
-}
-
-.agent-tile--working {
-  border-color: var(--ae-accent-border);
-  box-shadow: var(--ae-shadow-card), 0 0 24px -10px rgba(46, 139, 255, 0.45);
-  background: linear-gradient(165deg, rgba(46, 139, 255, 0.09), var(--ae-bg-surface) 45%);
-}
-
-.agent-tile--finished {
-  border-color: var(--ae-emerald-border);
-  background: linear-gradient(165deg, rgba(38, 212, 150, 0.08), var(--ae-bg-surface) 45%);
-}
-
-.agent-tile__top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.agent-tile__identity {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1;
-}
-
-.agent-tile__titles {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.agent-tile__name {
-  border: none;
-  background: transparent;
-  padding: 0;
-  text-align: left;
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--ae-text-primary);
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.agent-tile__name:hover {
-  color: var(--ae-accent-primary);
-}
-
-.agent-tile__sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.tag {
-  font-size: 12px;
-  font-weight: 550;
-  padding: 2px 8px;
+  padding: 2px;
   border-radius: 6px;
   background: var(--ae-bg-sunken);
   border: 1px solid var(--ae-border-subtle);
+}
+
+.mini-tab {
+  border: none;
+  background: transparent;
   color: var(--ae-text-secondary);
-}
-
-.tag--project {
-  color: var(--ae-accent-primary);
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-border);
-}
-
-.agent-tile__state-col {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
-}
-
-.status-pill--amber {
-  background: var(--ae-amber-bg);
-  color: var(--ae-amber-fg);
-  border: 1px solid var(--ae-amber-border);
-}
-
-.status-pill--blue {
-  background: var(--ae-accent-primary-soft);
-  color: var(--ae-accent-primary);
-  border: 1px solid var(--ae-accent-border);
-}
-
-.status-pill--emerald {
-  background: var(--ae-emerald-bg);
-  color: var(--ae-emerald-fg);
-  border: 1px solid var(--ae-emerald-border);
-}
-
-.status-pill--idle {
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-secondary);
-  border: 1px solid var(--ae-border-subtle);
-}
-
-.agent-tile__time {
-  font-size: 12px;
-  color: var(--ae-text-muted);
-}
-
-.agent-tile__account {
-  display: flex;
-  align-items: center;
-}
-
-.account-tag {
-  font-size: 12.5px;
-  color: var(--ae-text-secondary);
-  padding: 3px 10px;
-  border-radius: 7px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-tag--warn {
-  color: var(--ae-amber-fg);
-  background: var(--ae-amber-bg);
-  border-color: var(--ae-amber-border);
-}
-
-.account-tag--danger {
-  color: var(--ae-rose-fg);
-  background: var(--ae-rose-bg);
-  border-color: var(--ae-rose-border);
-}
-
-/* Readable Last-Turn Bubble */
-.turn-bubble {
-  width: 100%;
-  text-align: left;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  border-radius: 13px;
-  padding: 13px 15px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
   cursor: pointer;
+  text-transform: capitalize;
+}
+
+.mini-tab--active {
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-weight: 600;
+}
+
+/* ============================================================================
+ * WIDGET 1: STATIONS & TELEMETRY
+ * ============================================================================ */
+.station-cards {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  transition: border-color var(--ae-duration-fast) ease, background-color var(--ae-duration-fast) ease;
+  gap: 8px;
 }
 
-.turn-bubble:hover {
-  border-color: var(--ae-border-strong);
-  background: var(--ae-bg-elevated);
+.station-card {
+  padding: 10px 11px;
+  border-radius: 8px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.turn-bubble__head {
+.station-card__top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
-.turn-role {
-  font-size: 11.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--ae-text-muted);
-}
-
-.turn-role--agent {
-  color: var(--ae-accent-primary);
-}
-
-.turn-role--tool {
-  color: var(--ae-violet-fg);
-}
-
-.turn-role--user {
-  color: var(--ae-emerald-fg);
-}
-
-.turn-bubble__count {
-  font-size: 12px;
-  color: var(--ae-text-muted);
-}
-
-.turn-bubble__body {
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--ae-text-primary);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-/* Peek Recent Turns */
-.peek-drawer {
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-default);
+.station-card__id {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.station-card__btns {
+  display: flex;
+  gap: 4px;
+}
+
+.meter-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
-.peek-drawer__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12.5px;
-  font-weight: 650;
-  color: var(--ae-text-secondary);
+@media (max-width: 640px) {
+  .meter-grid {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
 }
 
-.text-link {
-  border: none;
-  background: transparent;
-  color: var(--ae-accent-primary);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.peek-drawer__list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 250px;
-  overflow-y: auto;
-}
-
-.peek-item {
-  padding: 9px 11px;
-  border-radius: 9px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
+.meter-cell {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.peek-item--user {
-  border-left: 3px solid var(--ae-emerald-fg);
-}
-
-.peek-item--assistant {
-  border-left: 3px solid var(--ae-accent-primary);
-}
-
-.peek-item__meta {
+.meter-cell__head {
   display: flex;
-  align-items: center;
   justify-content: space-between;
+  align-items: baseline;
   font-size: 11px;
-  font-weight: 700;
   color: var(--ae-text-secondary);
 }
 
-.peek-item__tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.tool-chip {
-  font-size: 11.5px;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--ae-violet-bg);
-  color: var(--ae-violet-fg);
-}
-
-.peek-item__text {
-  font-size: 13.5px;
-  line-height: 1.45;
+.meter-cell__head strong {
   color: var(--ae-text-primary);
+  font-weight: 600;
 }
 
-/* Inline Quick-Prompt Box */
-.inline-prompt {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.bar-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
 }
 
-.inline-prompt__input {
-  width: 100%;
-  padding: 11px 13px;
-  border-radius: 12px;
-  border: 1px solid var(--ae-border-focus);
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-primary);
-  font-size: 14px;
-  line-height: 1.45;
-  resize: vertical;
-  outline: none;
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 240ms ease;
 }
 
-.inline-prompt__actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
+.bar-fill--emerald { background: var(--ae-emerald-fg, #10b981); }
+.bar-fill--amber { background: var(--ae-amber-fg, #f59e0b); }
+.bar-fill--rose { background: var(--ae-rose-fg, #f43f5e); }
 
-/* Big Touch-Friendly Footer Controls */
-.agent-tile__controls {
+.station-meta {
   display: flex;
   align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+}
+
+.text-rose { color: var(--ae-rose-fg, #f43f5e); }
+.text-emerald { color: var(--ae-emerald-fg, #10b981); }
+
+/* ============================================================================
+ * WIDGET 2: ACTIVE AGENTS
+ * ============================================================================ */
+.agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 390px;
+  overflow-y: auto;
+}
+
+.agent-row {
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-row--amber {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.agent-row--blue {
+  border-color: rgba(59, 130, 246, 0.35);
+}
+
+.agent-row__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-top: auto;
-  padding-top: 2px;
+  flex-wrap: wrap;
 }
 
-.tile-btn {
-  flex: 1;
-  height: 38px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-elevated);
+.agent-row__who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.agent-row__name {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 650;
   color: var(--ae-text-primary);
-  font-size: 13.5px;
-  font-weight: 600;
   cursor: pointer;
-  white-space: nowrap;
-  transition: all var(--ae-duration-fast) ease;
 }
 
-.tile-btn:hover:not(:disabled) {
-  background: var(--ae-bg-hover);
-  border-color: var(--ae-border-strong);
-}
-
-.tile-btn--active {
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-border);
+.agent-row__name:hover {
   color: var(--ae-accent-primary);
 }
 
-.tile-btn--stop {
-  background: var(--ae-rose-bg);
-  border-color: var(--ae-rose-border);
-  color: var(--ae-rose-fg);
+.agent-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 
-.tile-btn--stop:hover:not(:disabled) {
-  background: var(--ae-rose-solid);
-  color: #fff;
+.state-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--ae-text-muted);
 }
 
-.tile-btn--icon {
-  flex: 0 0 38px;
-  width: 38px;
-  padding: 0;
-  font-size: 16px;
+.state-pill--amber {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--ae-amber-fg, #f59e0b);
 }
 
-/* Overflow Menu */
-.tile-menu-wrap {
+.state-pill--blue {
+  background: rgba(59, 130, 246, 0.16);
+  color: var(--ae-accent-primary, #3b82f6);
+}
+
+.agent-snippet {
+  width: 100%;
+  border: none;
+  background: rgba(255, 255, 255, 0.02);
+  border-radius: 5px;
+  padding: 5px 7px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--ae-text-secondary);
+  font-size: 11.5px;
+}
+
+.agent-snippet:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.agent-snippet__role {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.agent-snippet__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-snippet__time {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.peek-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 11px;
+}
+
+.peek-line {
+  display: flex;
+  gap: 6px;
+}
+
+.peek-line__role {
+  color: var(--ae-text-muted);
+  font-weight: 600;
+  min-width: 26px;
+}
+
+.peek-line__text {
+  color: var(--ae-text-secondary);
+}
+
+.quick-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.menu-wrap {
   position: relative;
 }
 
-.tile-menu {
+.pop-menu {
   position: absolute;
   right: 0;
-  bottom: 44px;
+  top: calc(100% + 4px);
   z-index: 40;
-  min-width: 220px;
-  padding: 6px;
-  border-radius: 12px;
-  background: var(--ae-bg-elevated);
-  border: 1px solid var(--ae-border-default);
-  box-shadow: var(--ae-shadow-popover);
+  min-width: 150px;
+  padding: 4px;
+  border-radius: 7px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.tile-menu__label {
-  padding: 5px 10px 2px;
-  font-size: 11px;
-  font-weight: 650;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--ae-text-muted);
-}
-
-.tile-menu__sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--ae-border-subtle);
-}
-
-.tile-menu__item {
-  width: 100%;
+.pop-menu__item {
   border: none;
   background: transparent;
-  color: var(--ae-text-primary);
-  font-size: 13.5px;
-  padding: 8px 10px;
-  border-radius: 8px;
   text-align: left;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--ae-text-primary);
+  cursor: pointer;
+}
+
+.pop-menu__item:hover {
+  background: var(--ae-bg-sunken);
+}
+
+.pop-menu__item--danger {
+  color: var(--ae-rose-fg, #f43f5e);
+}
+
+/* ============================================================================
+ * WIDGET 3: ACTION QUEUE (REVIEWS, APPROVALS & TASKS)
+ * ============================================================================ */
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.queue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.queue-row--amber {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.queue-row__main {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.queue-row__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.queue-row__head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-row__sub {
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-row__actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.task-check {
+  border: none;
+  background: transparent;
+  padding: 2px;
+  cursor: pointer;
+}
+
+.task-check__box {
+  display: block;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid var(--ae-border);
+}
+
+.task-check:hover .task-check__box {
+  border-color: var(--ae-emerald-fg, #10b981);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+/* ============================================================================
+ * WIDGET 4: GIT REPO PULSE
+ * ============================================================================ */
+.git-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.git-row {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.git-row__top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  cursor: pointer;
-}
-
-.tile-menu__item:hover {
-  background: var(--ae-bg-hover);
-}
-
-.tile-menu__item--current {
-  color: var(--ae-accent-primary);
-  font-weight: 650;
-}
-
-.tile-menu__item--danger {
-  color: var(--ae-rose-fg);
-}
-
-.tile-menu__item--danger:hover {
-  background: var(--ae-rose-bg);
-}
-
-/* ============================================================================
- * 6. BOTTOM IOT OPERATIONS DECK
- * ============================================================================ */
-.deck-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
-  gap: 18px;
-}
-
-.deck-tile {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.deck-tile__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.deck-tile__title {
-  margin: 0;
-  font-size: 16.5px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-}
-
-.deck-tile__meta {
-  font-size: 13px;
-  color: var(--ae-text-muted);
-}
-
-.deck-empty {
-  padding: 16px;
-  border-radius: 12px;
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-secondary);
-  font-size: 14px;
-}
-
-.deck-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.proj-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 13px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
   flex-wrap: wrap;
 }
 
-.proj-row__info {
-  min-width: 0;
-  flex: 1;
+.git-row__id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.git-row__actions {
+  display: flex;
+  gap: 4px;
+}
+
+.git-row__commit {
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dirty-files {
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  font-size: 10.5px;
+  color: var(--ae-amber-fg, #f59e0b);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ============================================================================
+ * WIDGET 5: AI QUOTAS & SPEND
+ * ============================================================================ */
+.quota-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-card,
+.spend-card {
+  padding: 9px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.quota-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quota-card__who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.quota-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.quota-win {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.proj-row__title-line {
+.quota-win__meta {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.proj-row__name {
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--ae-text-primary);
-}
-
-.proj-row__meta {
-  font-size: 13px;
+  justify-content: space-between;
+  font-size: 10.5px;
   color: var(--ae-text-secondary);
 }
 
-.proj-row__actions {
+.spend-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
   display: flex;
+  overflow: hidden;
+  gap: 1px;
+}
+
+.spend-bar__seg {
+  height: 100%;
+}
+
+.spend-legend {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  color: var(--ae-text-secondary);
+}
+
+.spend-legend__item {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
-/* Stations & Spec Notepad Deck */
-.deck-tile__link {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ae-accent-primary);
-  text-decoration: none;
+.spend-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
 }
 
-.deck-tile__link:hover {
-  text-decoration: underline;
-}
-
-.station-summary-list {
+/* ============================================================================
+ * WIDGET 6: LIVE ACTIVITY
+ * ============================================================================ */
+.activity-list {
   display: flex;
   flex-direction: column;
+  gap: 4px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.activity-row {
+  display: flex;
+  align-items: center;
   gap: 8px;
-}
-
-.station-row,
-.notepad-callout {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
   background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
+  font-size: 11.5px;
 }
 
-.notepad-callout {
-  border-color: var(--ae-accent-border);
-  background: linear-gradient(135deg, var(--ae-accent-primary-soft), var(--ae-bg-sunken) 70%);
-}
-
-.station-row__info {
-  min-width: 0;
-  flex: 1;
-}
-
-/* Activity & UPS */
-.ups-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.feed-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.iot-feed-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 4px;
-  border-bottom: 1px solid var(--ae-border-subtle);
-  font-size: 13.5px;
-}
-
-.iot-feed-row:last-child {
-  border-bottom: none;
-}
-
-.iot-feed-row__title {
+.activity-row__title {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -3152,132 +3348,9 @@ function statusLabelFor(agent: FleetAgent): string {
   color: var(--ae-text-primary);
 }
 
-.iot-feed-row__time {
-  font-size: 12px;
+.activity-row__time {
+  font-size: 10.5px;
   color: var(--ae-text-muted);
   flex-shrink: 0;
-}
-
-/* Status Dots */
-.iot-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  flex-shrink: 0;
-}
-
-.iot-dot--lg {
-  width: 11px;
-  height: 11px;
-}
-
-.iot-dot--amber { background: var(--ae-amber-fg); }
-.iot-dot--blue { background: var(--ae-accent-primary); }
-.iot-dot--emerald { background: var(--ae-emerald-fg); }
-.iot-dot--rose { background: var(--ae-rose-fg); }
-.iot-dot--idle,
-.iot-dot--muted { background: var(--ae-text-muted); opacity: 0.65; }
-
-.iot-dot--pulse {
-  animation: ae-pulse 1.5s ease-in-out infinite;
-}
-
-/* Spawn Modal */
-.spawn-modal {
-  max-width: 540px;
-}
-
-.spawn-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-}
-
-.spawn-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  margin-top: 6px;
-}
-
-@media (max-width: 760px) {
-  .iot-canvas {
-    padding: 10px 12px 16px;
-    gap: 10px;
-  }
-
-  .iot-header {
-    gap: 8px;
-  }
-
-  .iot-clock,
-  .iot-live-pill {
-    display: none;
-  }
-
-  .iot-header__left,
-  .iot-header__right {
-    width: 100%;
-    gap: 6px;
-  }
-
-  .iot-search {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .iot-search__input {
-    flex: 1;
-    width: auto;
-    min-width: 0;
-    font-size: 16px;
-  }
-
-  .hero-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    gap: 8px;
-  }
-
-  .hero-tile {
-    min-height: auto !important;
-    padding: 11px 12px !important;
-    border-radius: 12px !important;
-  }
-
-  .hero-tile__value {
-    font-size: 22px !important;
-  }
-
-  .filter-group {
-    flex-wrap: nowrap !important;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-  }
-
-  .filter-group::-webkit-scrollbar {
-    display: none;
-  }
-
-  .filter-group > * {
-    flex-shrink: 0;
-  }
-
-  .attn-banner__text {
-    min-width: 0;
-  }
-
-  .iot-tile {
-    padding: 12px;
-    border-radius: 13px;
-  }
-
-  .agent-tile__controls {
-    flex-wrap: wrap;
-  }
-
-  .inline-prompt__input {
-    font-size: 16px;
-  }
 }
 </style>

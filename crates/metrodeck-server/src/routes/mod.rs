@@ -276,6 +276,10 @@ pub fn router(state: AppState) -> Router {
             post(crate::infra_registry::api_setup_local_tailscale),
         )
         .route(
+            "/api/v1/local-infra/netbird/setup",
+            post(crate::infra_registry::api_setup_local_netbird),
+        )
+        .route(
             "/api/v1/stack/topology",
             get(crate::infra_registry::api_stack_topology),
         )
@@ -312,6 +316,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/infras/{id}/tailscale/setup",
             post(crate::infra_registry::api_setup_infra_tailscale),
+        )
+        .route(
+            "/api/v1/infras/{id}/netbird/setup",
+            post(crate::infra_registry::api_setup_infra_netbird),
         )
         .route(
             "/api/v1/infras/{id}/environments",
