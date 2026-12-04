@@ -9,231 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "ae-clawtree"
-version = "0.1.0"
-dependencies = [
- "ae-protocol",
- "ae-store",
- "anyhow",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "ae-cli"
-version = "0.1.0"
-dependencies = [
- "ae-protocol",
- "anyhow",
- "chrono",
- "clap",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "ae-host"
-version = "0.1.0"
-dependencies = [
- "ae-protocol",
- "anyhow",
- "async-trait",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "ae-policy"
-version = "0.1.0"
-dependencies = [
- "ae-protocol",
- "chrono",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ae-protocol"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "ae-server"
-version = "0.1.0"
-dependencies = [
- "ae-clawtree",
- "ae-host",
- "ae-policy",
- "ae-protocol",
- "ae-store",
- "ae-tools-bridge",
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "futures-util",
- "portable-pty",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "toml",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "ae-store"
-version = "0.1.0"
-dependencies = [
- "ae-protocol",
- "anyhow",
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ae-tools-bridge"
-version = "0.1.0"
-dependencies = [
- "ae-policy",
- "ae-protocol",
- "ae-store",
- "anyhow",
- "async-trait",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "aet-cli"
-version = "0.1.0"
-dependencies = [
- "aet-invoice",
- "aet-sdk",
- "aet-stt",
- "anyhow",
- "axum",
- "clap",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "aet-invoice"
-version = "0.1.0"
-dependencies = [
- "aet-sdk",
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "aet-sdk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "aet-stt"
-version = "0.1.0"
-dependencies = [
- "aet-sdk",
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "clap",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "aet-ups-collector"
-version = "0.1.0"
-dependencies = [
- "aet-sdk",
- "anyhow",
- "axum",
- "clap",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1196,6 +971,98 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "mdt-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "mdt-invoice",
+ "mdt-sdk",
+ "mdt-stt",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "mdt-invoice"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "mdt-sdk",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "mdt-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "mdt-stt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "mdt-sdk",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "mdt-ups-collector"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "mdt-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,6 +1075,139 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5aa361d4faea93603064a027415f07bd8e1d5c88c9fbf68bf56a285428fd79ce"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "metrodeck-clawtree"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "metrodeck-protocol",
+ "metrodeck-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "metrodeck-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "metrodeck-protocol",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "metrodeck-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "metrodeck-policy"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "metrodeck-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "metrodeck-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures-util",
+ "metrodeck-clawtree",
+ "metrodeck-host",
+ "metrodeck-policy",
+ "metrodeck-protocol",
+ "metrodeck-store",
+ "metrodeck-tools-bridge",
+ "portable-pty",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "metrodeck-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "metrodeck-tools-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "metrodeck-policy",
+ "metrodeck-protocol",
+ "metrodeck-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

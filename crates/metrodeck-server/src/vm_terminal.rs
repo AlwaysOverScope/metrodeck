@@ -1,0 +1,1472 @@
+//! Persistent interactive VM / Host terminal sessions over WebSocket + PTY.
+//!
+//! Lets operators open one or more interactive shell terminals into the VMs, containers,
+//! SSH hosts, Proxmox guests, DigitalOcean/Cloud VMs, or local workspace that a project uses.
+//!
+//! Terminals are held alive by `VmTerminalManager` on `AppState` with a 128 KiB ring-buffer
+//! scrollback and broadcast channel so switching views, splitting panes, or reconnecting
+//! never drops live SSH sessions or running processes.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use metrodeck_protocol::{
+    CreateVmTerminalRequest, HostProviderKind, HostSpec, Project, ProjectResourceKind,
+    ProjectVmRelation, ProjectVmTarget, VmTerminalSession, VmTerminalStatus, VmTerminalTransport,
+};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+pub const LOCAL_WORKSPACE_HOST_ID: &str = "local-workspace";
+pub const WINDOWS_HOST_ID: &str = "windows-host";
+pub const WSL_HOST_PREFIX: &str = "wsl:";
+const MAX_SCROLLBACK_BYTES: usize = 128 * 1024;
+
+struct LiveVmTerminal {
+    meta: Mutex<VmTerminalSession>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    scrollback: Mutex<VecDeque<u8>>,
+    tx: broadcast::Sender<Vec<u8>>,
+}
+
+impl LiveVmTerminal {
+    fn snapshot_meta(&self) -> VmTerminalSession {
+        self.meta.lock().unwrap().clone()
+    }
+
+    fn snapshot_scrollback(&self) -> Vec<u8> {
+        let guard = self.scrollback.lock().unwrap();
+        guard.iter().copied().collect()
+    }
+
+    fn push_output(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut sb = self.scrollback.lock().unwrap();
+            if bytes.len() >= MAX_SCROLLBACK_BYTES {
+                sb.clear();
+                sb.extend(&bytes[bytes.len() - MAX_SCROLLBACK_BYTES..]);
+            } else {
+                let overflow = (sb.len() + bytes.len()).saturating_sub(MAX_SCROLLBACK_BYTES);
+                if overflow > 0 {
+                    sb.drain(..overflow);
+                }
+                sb.extend(bytes);
+            }
+        }
+        let _ = self.tx.send(bytes.to_vec());
+    }
+
+    fn write_input(&self, bytes: &[u8]) {
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        let c = cols.clamp(30, 400);
+        let r = rows.clamp(10, 200);
+        if let Ok(mut m) = self.meta.lock() {
+            if m.cols == c && m.rows == r {
+                return;
+            }
+            m.cols = c;
+            m.rows = r;
+        }
+        if let Ok(master) = self.master.lock() {
+            let _ = master.resize(PtySize {
+                rows: r,
+                cols: c,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    fn kill(&self) {
+        if let Ok(mut k) = self.killer.lock() {
+            if let Some(mut killer) = k.take() {
+                let _ = killer.kill();
+            }
+        }
+    }
+}
+
+/// Server-side registry of live persistent VM/Host PTY terminal sessions.
+#[derive(Clone, Default)]
+pub struct VmTerminalManager {
+    sessions: Arc<Mutex<HashMap<String, Arc<LiveVmTerminal>>>>,
+}
+
+impl VmTerminalManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn list(&self, project_id: Option<&str>) -> Vec<VmTerminalSession> {
+        let guard = self.sessions.lock().unwrap();
+        let mut out: Vec<VmTerminalSession> = guard
+            .values()
+            .map(|live| live.snapshot_meta())
+            .filter(|s| match project_id {
+                Some(pid) if !pid.trim().is_empty() => s.project_id.as_deref() == Some(pid),
+                _ => true,
+            })
+            .collect();
+        out.sort_by_key(|s| s.created_at);
+        out
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<LiveVmTerminal>> {
+        self.sessions.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn close(&self, id: &str) -> bool {
+        let removed = self.sessions.lock().unwrap().remove(id);
+        if let Some(live) = removed {
+            live.kill();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Discover all VMs, hosts, containers, and local workspaces associated with a project
+    /// (plus remaining registered hosts so operators can jump into any node in their fleet).
+    pub fn list_project_vms(
+        &self,
+        state: &AppState,
+        project_id: &str,
+    ) -> Result<Vec<ProjectVmTarget>, String> {
+        let project = state
+            .store
+            .get_project(project_id)
+            .map_err(|e| format!("project not found: {e}"))?;
+        let hosts = state.store.list_hosts().map_err(|e| e.to_string())?;
+        let host_map: HashMap<String, HostSpec> =
+            hosts.iter().cloned().map(|h| (h.id.clone(), h)).collect();
+        let agents = state
+            .store
+            .list_agent_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.project_id.as_deref() == Some(project_id))
+            .collect::<Vec<_>>();
+        let active_terms = self.list(Some(project_id));
+
+        let count_active_terms = |host_id: &str| -> usize {
+            active_terms
+                .iter()
+                .filter(|t| t.host_id == host_id && t.status == VmTerminalStatus::Running)
+                .count()
+        };
+
+        // Track per-host sandbox IDs & agent counts for this project (covering both host_id and infra_id).
+        let mut sandboxes_by_host: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut agent_count_by_host: HashMap<String, usize> = HashMap::new();
+        for a in &agents {
+            let mut keys = vec![a.host_id.clone()];
+            if let Some(ref iid) = a.infra_id {
+                let trimmed = iid.trim();
+                if !trimmed.is_empty() && !keys.iter().any(|k| k == trimmed) {
+                    keys.push(trimmed.to_string());
+                }
+            }
+            let sb = a.environment_id.as_deref().unwrap_or(a.sandbox_id.as_str()).trim();
+            for key in keys {
+                *agent_count_by_host.entry(key.clone()).or_insert(0) += 1;
+                if !sb.is_empty() {
+                    let list = sandboxes_by_host.entry(key).or_default();
+                    if !list.iter().any(|s| s == sb) {
+                        list.push(sb.to_string());
+                    }
+                }
+            }
+        }
+
+        // Also inspect project linked resources for `lock_ai_host` and `lock_ai_sandbox`.
+        let mut linked_host_ids: Vec<String> = Vec::new();
+        let mut linked_resource_targets: HashSet<String> = HashSet::new();
+        let mut unmapped_sandboxes: Vec<String> = Vec::new();
+        for res in &project.resources {
+            match res.kind {
+                ProjectResourceKind::LockAiHost => {
+                    let t_norm = res.target.trim().to_ascii_lowercase();
+                    if !t_norm.is_empty() {
+                        linked_resource_targets.insert(t_norm);
+                    }
+                    if let Some(h) = hosts
+                        .iter()
+                        .find(|h| h.id == res.target || h.name.eq_ignore_ascii_case(&res.target))
+                    {
+                        if !linked_host_ids.contains(&h.id) {
+                            linked_host_ids.push(h.id.clone());
+                        }
+                    }
+                }
+                ProjectResourceKind::LockAiSandbox => {
+                    if let Some(hid) = res
+                        .metadata
+                        .get("host_id")
+                        .or(project.default_host_id.as_ref())
+                    {
+                        let list = sandboxes_by_host.entry(hid.clone()).or_default();
+                        if !list.contains(&res.target) {
+                            list.push(res.target.clone());
+                        }
+                    } else if !unmapped_sandboxes.contains(&res.target) {
+                        unmapped_sandboxes.push(res.target.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut targets: Vec<ProjectVmTarget> = Vec::new();
+        let mut seen_hosts: HashSet<String> = HashSet::new();
+
+        let mut push_host = |spec: &HostSpec, relation: ProjectVmRelation| {
+            if !seen_hosts.insert(spec.id.clone()) {
+                return;
+            }
+            let plan = resolve_host_connection(spec, None, &project);
+            let mut sbs = sandboxes_by_host.remove(&spec.id).unwrap_or_default();
+            if matches!(relation, ProjectVmRelation::DefaultHost) && !unmapped_sandboxes.is_empty() {
+                for sb in &unmapped_sandboxes {
+                    if !sbs.contains(sb) {
+                        sbs.push(sb.clone());
+                    }
+                }
+            }
+            targets.push(ProjectVmTarget {
+                host_id: spec.id.clone(),
+                name: spec.name.clone(),
+                provider: spec.provider.clone(),
+                relation,
+                transport: plan.transport,
+                connect_hint: plan.connect_hint,
+                ssh_target: plan.ssh_target,
+                lockai_endpoint: Some(spec.lockai_endpoint.clone()),
+                default_driver: Some(spec.default_driver.clone()),
+                sandbox_ids: sbs,
+                agent_count: *agent_count_by_host.get(&spec.id).unwrap_or(&0),
+                active_terminals: count_active_terms(&spec.id),
+                can_connect: plan.can_connect,
+                config_hint: plan.config_hint,
+            });
+        };
+
+        // 1. Project default host
+        if let Some(ref def_id) = project.default_host_id {
+            if let Some(spec) = host_map.get(def_id) {
+                push_host(spec, ProjectVmRelation::DefaultHost);
+            }
+        }
+
+        // 2. Linked LockAiHost resources
+        for hid in &linked_host_ids {
+            if let Some(spec) = host_map.get(hid) {
+                push_host(spec, ProjectVmRelation::LinkedResource);
+            }
+        }
+
+        // 3. Hosts used by active/spawned agents in this project
+        for a in &agents {
+            if let Some(spec) = host_map.get(&a.host_id) {
+                push_host(spec, ProjectVmRelation::ActiveAgent);
+            }
+        }
+
+        // 4. All remaining registered hosts/VMs (so the operator can open any VM from this view)
+        for spec in &hosts {
+            push_host(spec, ProjectVmRelation::RegisteredHost);
+        }
+        drop(push_host);
+
+        // 4b. Bridge registered non-local Managed Infras into VM Terminals so users don't have
+        //     to duplicate machines in both Hosts and Infras!
+        if let Ok(infras) = state.store.list_managed_infras() {
+            let bound_ids: HashSet<String> = project
+                .infra_bindings
+                .iter()
+                .map(|b| b.infra_id.clone())
+                .collect();
+            for inf in infras {
+                if inf.mode == metrodeck_protocol::ManagedInfraMode::LocalHosted || inf.id == "local-pc" {
+                    continue;
+                }
+                if !seen_hosts.insert(inf.id.clone()) {
+                    continue;
+                }
+                let ssh_target = inf
+                    .metadata
+                    .get("ssh_target")
+                    .cloned()
+                    .or_else(|| {
+                        let stripped = inf
+                            .endpoint
+                            .trim_start_matches("https://")
+                            .trim_start_matches("http://");
+                        let host = stripped.split('/').next()?.split(':').next()?.trim();
+                        if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
+                            None
+                        } else {
+                            Some(host.to_string())
+                        }
+                    });
+                let infra_agent_count = *agent_count_by_host.get(&inf.id).unwrap_or(&0);
+                let infra_sandboxes = sandboxes_by_host.remove(&inf.id).unwrap_or_default();
+                let is_linked_resource = bound_ids.contains(&inf.id)
+                    || linked_resource_targets.contains(&inf.id.to_ascii_lowercase())
+                    || linked_resource_targets.contains(&inf.name.to_ascii_lowercase());
+                let relation = if project.default_infra_id.as_deref() == Some(inf.id.as_str()) {
+                    ProjectVmRelation::DefaultHost
+                } else if is_linked_resource {
+                    ProjectVmRelation::LinkedResource
+                } else if infra_agent_count > 0 {
+                    ProjectVmRelation::ActiveAgent
+                } else {
+                    ProjectVmRelation::RegisteredHost
+                };
+                let can_connect = ssh_target.is_some();
+                targets.push(ProjectVmTarget {
+                    host_id: inf.id.clone(),
+                    name: format!("{} (Infra)", inf.name),
+                    provider: HostProviderKind::Ssh,
+                    relation,
+                    transport: VmTerminalTransport::Ssh,
+                    connect_hint: ssh_target
+                        .as_ref()
+                        .map(|t| format!("ssh {t}"))
+                        .unwrap_or_else(|| inf.endpoint.clone()),
+                    ssh_target,
+                    lockai_endpoint: Some(inf.endpoint.clone()),
+                    default_driver: inf.drivers.first().cloned(),
+                    sandbox_ids: infra_sandboxes,
+                    agent_count: infra_agent_count,
+                    active_terminals: count_active_terms(&inf.id),
+                    can_connect,
+                    config_hint: if can_connect {
+                        None
+                    } else {
+                        Some("Enter an SSH target (e.g. user@host) to open a terminal to this Infra.".into())
+                    },
+                });
+            }
+        }
+
+        // 5. Local workspace shell (always available when project has a local workspace path,
+        //    or when no local host spec is registered yet)
+        let resolved_ws_dir = resolve_project_cwd(&project);
+        if let Some(ref ws_dir) = resolved_ws_dir {
+            targets.push(ProjectVmTarget {
+                host_id: LOCAL_WORKSPACE_HOST_ID.to_string(),
+                name: format!("{} (Local Shell)", project.name),
+                provider: HostProviderKind::Local,
+                relation: ProjectVmRelation::LocalWorkspace,
+                transport: VmTerminalTransport::LocalShell,
+                connect_hint: ws_dir.to_string_lossy().into_owned(),
+                ssh_target: None,
+                lockai_endpoint: None,
+                default_driver: Some("local".into()),
+                sandbox_ids: Vec::new(),
+                agent_count: 0,
+                active_terminals: count_active_terms(LOCAL_WORKSPACE_HOST_ID),
+                can_connect: true,
+                config_hint: None,
+            });
+        }
+
+        // 6a. Cross-boundary Windows Host (PowerShell) when daemon runs inside WSL
+        if crate::interop::is_running_in_wsl()
+            && crate::interop::find_windows_powershell_from_wsl().is_some()
+        {
+            let win_hint = resolved_ws_dir
+                .as_ref()
+                .map(|p| crate::interop::linux_to_windows_path(&p.to_string_lossy()))
+                .unwrap_or_else(|| "powershell.exe".into());
+            targets.push(ProjectVmTarget {
+                host_id: WINDOWS_HOST_ID.to_string(),
+                name: "Windows Host (PowerShell)".to_string(),
+                provider: HostProviderKind::Local,
+                relation: ProjectVmRelation::LocalWorkspace,
+                transport: VmTerminalTransport::WindowsHost,
+                connect_hint: win_hint,
+                ssh_target: None,
+                lockai_endpoint: None,
+                default_driver: Some("windows-interop".into()),
+                sandbox_ids: Vec::new(),
+                agent_count: 0,
+                active_terminals: count_active_terms(WINDOWS_HOST_ID),
+                can_connect: true,
+                config_hint: None,
+            });
+        }
+
+        // 6b. Cross-boundary WSL distros when daemon runs natively on Windows
+        if cfg!(target_os = "windows") {
+            for distro in crate::interop::discover_wsl_distros() {
+                let hid = format!("{WSL_HOST_PREFIX}{distro}");
+                targets.push(ProjectVmTarget {
+                    host_id: hid.clone(),
+                    name: format!("WSL · {distro}"),
+                    provider: HostProviderKind::Local,
+                    relation: ProjectVmRelation::LocalWorkspace,
+                    transport: VmTerminalTransport::WslDistro,
+                    connect_hint: format!("wsl.exe -d {distro}"),
+                    ssh_target: None,
+                    lockai_endpoint: None,
+                    default_driver: Some("wsl".into()),
+                    sandbox_ids: Vec::new(),
+                    agent_count: 0,
+                    active_terminals: count_active_terms(&hid),
+                    can_connect: true,
+                    config_hint: None,
+                });
+            }
+        }
+
+        Ok(targets)
+    }
+
+    /// Spawn a new persistent PTY terminal session into a VM, container, SSH host, Managed Infra, or local workspace.
+    /// Automatically brokers matching `HostBrokerOnly` SSH keys from the Project Secrets Vault!
+    pub async fn create(
+        &self,
+        state: &AppState,
+        req: CreateVmTerminalRequest,
+    ) -> Result<VmTerminalSession, String> {
+        let project = match req.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(pid) => Some(
+                state
+                    .store
+                    .get_project(pid)
+                    .map_err(|e| format!("project '{pid}' not found: {e}"))?,
+            ),
+            None => None,
+        };
+
+        let mut explicit_ssh = req
+            .ssh_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let requested_host_id = req
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| project.as_ref().and_then(|p| p.default_host_id.clone()))
+            .unwrap_or_else(|| LOCAL_WORKSPACE_HOST_ID.to_string());
+
+        let is_virtual_host = requested_host_id == LOCAL_WORKSPACE_HOST_ID
+            || requested_host_id == WINDOWS_HOST_ID
+            || requested_host_id.starts_with(WSL_HOST_PREFIX);
+
+        let mut host_spec: Option<HostSpec> = if is_virtual_host {
+            None
+        } else {
+            let hosts = state.store.list_hosts().map_err(|e| e.to_string())?;
+            hosts.into_iter().find(|h| h.id == requested_host_id)
+        };
+
+        // Bridge ManagedInfra targets directly into SSH terminals when host_id refers to an Infra
+        let mut infra_name_fallback: Option<String> = None;
+        let mut infra_ssh_secret_id: Option<String> = None;
+        let mut matched_infra: Option<metrodeck_protocol::ManagedInfraSpec> = None;
+        if host_spec.is_none() && !is_virtual_host {
+            if let Ok(inf) = state.store.get_managed_infra(&requested_host_id) {
+                infra_name_fallback = Some(inf.name.clone());
+                infra_ssh_secret_id = inf.metadata.get("ssh_secret_id").cloned();
+                if explicit_ssh.is_none() {
+                    explicit_ssh = inf.metadata.get("ssh_target").cloned().or_else(|| {
+                        let stripped = inf
+                            .endpoint
+                            .trim_start_matches("https://")
+                            .trim_start_matches("http://");
+                        let host = stripped.split('/').next()?.split(':').next()?.trim();
+                        if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
+                            None
+                        } else {
+                            Some(host.to_string())
+                        }
+                    });
+                }
+                matched_infra = Some(inf);
+            }
+        }
+
+        // Optionally persist a newly entered SSH target onto the HostSpec or ManagedInfra so future connections are 1-click.
+        if req.save_ssh_target {
+            if let (Some(ssh), Some(spec)) = (&explicit_ssh, &mut host_spec) {
+                if !spec.config.is_object() {
+                    spec.config = json!({});
+                }
+                if let Some(obj) = spec.config.as_object_mut() {
+                    obj.insert("ssh_target".into(), json!(ssh));
+                }
+                let _ = state.store.upsert_host(spec.clone());
+            } else if let (Some(ssh), Some(mut inf)) = (&explicit_ssh, matched_infra.take()) {
+                inf.metadata.insert("ssh_target".into(), ssh.clone());
+                inf.updated_at = Utc::now();
+                let _ = state.store.upsert_managed_infra(inf);
+            }
+        }
+
+        let explicit_cwd = req
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let project_cwd = project.as_ref().and_then(resolve_project_cwd);
+
+        // Host-Brokered SSH Key lookup from Project/Shared Secrets Vault (local 0600 or op:///bw:///bws:///vault://)
+        let mut ephemeral_key_path: Option<PathBuf> = None;
+        let effective_ssh_target_for_key = explicit_ssh.clone().or_else(|| {
+            host_spec
+                .as_ref()
+                .and_then(|s| config_str(&s.config, "ssh_target").or_else(|| infer_ssh_target(s, None)))
+        });
+        let has_explicit_identity_file = host_spec
+            .as_ref()
+            .and_then(|s| config_str(&s.config, "ssh_identity_file"))
+            .is_some();
+        if !has_explicit_identity_file {
+            if let Some(ref ssh_tgt) = effective_ssh_target_for_key {
+                if let Some((_key_name, raw_key)) = crate::secrets::resolve_ssh_key_for_target(
+                    state,
+                    project.as_ref().map(|p| p.id.as_str()),
+                    ssh_tgt,
+                    infra_ssh_secret_id.as_deref(),
+                )
+                .await
+                {
+                    if let Ok(key_path) = crate::secrets::write_ephemeral_ssh_key(state, &raw_key) {
+                        ephemeral_key_path = Some(key_path);
+                    }
+                }
+            }
+        }
+        let brokered_identity = ephemeral_key_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let (cmd, host_name, provider, transport, target_summary, resolved_cwd) =
+            if let Some(ref spec) = host_spec {
+                let mut patched_spec = spec.clone();
+                if let Some(ref ident) = brokered_identity {
+                    if !patched_spec.config.is_object() {
+                        patched_spec.config = json!({});
+                    }
+                    if let Some(obj) = patched_spec.config.as_object_mut() {
+                        obj.entry("ssh_identity_file".to_string())
+                            .or_insert_with(|| json!(ident));
+                    }
+                }
+                build_command_for_host(
+                    &patched_spec,
+                    explicit_ssh.as_deref(),
+                    explicit_cwd.as_deref().or(project_cwd.as_deref()),
+                    req.sandbox_id.as_deref(),
+                )?
+            } else if requested_host_id == WINDOWS_HOST_ID {
+                let ps_bin = if crate::interop::is_running_in_wsl() {
+                    crate::interop::find_windows_powershell_from_wsl()
+                        .ok_or_else(|| "Windows PowerShell (pwsh.exe / powershell.exe) not found via WSL interop".to_string())?
+                } else {
+                    PathBuf::from("powershell.exe")
+                };
+                let cwd = explicit_cwd
+                    .or(project_cwd)
+                    .or_else(|| std::env::current_dir().ok());
+                let win_cwd = cwd
+                    .as_ref()
+                    .map(|p| crate::interop::linux_to_windows_path(&p.to_string_lossy()));
+
+                let mut cmd = CommandBuilder::new(ps_bin.to_string_lossy().as_ref());
+                cmd.arg("-NoLogo");
+                cmd.arg("-NoExit");
+                cmd.arg("-Command");
+                cmd.arg("if ($env:AE_WIN_CWD) { Set-Location -LiteralPath $env:AE_WIN_CWD }");
+                if let Some(ref dir) = cwd {
+                    if dir.is_dir() {
+                        cmd.cwd(dir);
+                    }
+                }
+                let mut wslenv_keys: Vec<&str> = Vec::new();
+                if let Some(ref wdir) = win_cwd {
+                    cmd.env("AE_WIN_CWD", wdir);
+                    wslenv_keys.push("AE_WIN_CWD/w");
+                }
+                if let Some(ref p) = project {
+                    cmd.env("AE_PROJECT_ID", &p.id);
+                    cmd.env("AE_PROJECT_NAME", &p.name);
+                    wslenv_keys.push("AE_PROJECT_ID/w");
+                    wslenv_keys.push("AE_PROJECT_NAME/w");
+                }
+                if crate::interop::is_running_in_wsl() && !wslenv_keys.is_empty() {
+                    cmd.env("WSLENV", wslenv_keys.join(":"));
+                }
+                let summary = win_cwd
+                    .clone()
+                    .unwrap_or_else(|| "Windows Host (PowerShell)".into());
+                (
+                    cmd,
+                    "Windows Host (PowerShell)".to_string(),
+                    HostProviderKind::Local,
+                    VmTerminalTransport::WindowsHost,
+                    summary,
+                    win_cwd,
+                )
+            } else if let Some(distro_raw) = requested_host_id.strip_prefix(WSL_HOST_PREFIX) {
+                let distro = distro_raw.trim();
+                let wsl_bin = if cfg!(target_os = "windows") {
+                    "wsl.exe"
+                } else {
+                    "/mnt/c/Windows/System32/wsl.exe"
+                };
+                let cwd = explicit_cwd.or(project_cwd);
+                let wsl_cwd = cwd
+                    .as_ref()
+                    .map(|p| crate::interop::windows_to_wsl_path(&p.to_string_lossy()));
+                let mut cmd = CommandBuilder::new(wsl_bin);
+                if !distro.is_empty() {
+                    cmd.arg("-d");
+                    cmd.arg(distro);
+                }
+                if let Some(ref wdir) = wsl_cwd {
+                    cmd.arg("--cd");
+                    cmd.arg(wdir);
+                }
+                let mut wslenv_keys: Vec<&str> = Vec::new();
+                if let Some(ref p) = project {
+                    cmd.env("AE_PROJECT_ID", &p.id);
+                    cmd.env("AE_PROJECT_NAME", &p.name);
+                    wslenv_keys.push("AE_PROJECT_ID/u");
+                    wslenv_keys.push("AE_PROJECT_NAME/u");
+                }
+                if !wslenv_keys.is_empty() {
+                    cmd.env("WSLENV", wslenv_keys.join(":"));
+                }
+                let label = if distro.is_empty() {
+                    "WSL (Default)".to_string()
+                } else {
+                    format!("WSL · {distro}")
+                };
+                let summary = if distro.is_empty() {
+                    "wsl.exe".to_string()
+                } else {
+                    format!("wsl.exe -d {distro}")
+                };
+                (
+                    cmd,
+                    label,
+                    HostProviderKind::Local,
+                    VmTerminalTransport::WslDistro,
+                    summary,
+                    wsl_cwd,
+                )
+            } else if let Some(ref ssh) = explicit_ssh {
+                let cmd = build_ssh_command(ssh, None, brokered_identity.as_deref(), None);
+                (
+                    cmd,
+                    infra_name_fallback.unwrap_or_else(|| ssh.clone()),
+                    HostProviderKind::Ssh,
+                    VmTerminalTransport::Ssh,
+                    format!("ssh {ssh}"),
+                    None,
+                )
+            } else {
+                let cwd = explicit_cwd
+                    .or(project_cwd)
+                    .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                let cmd = build_local_shell_command(&cwd, project.as_ref(), None);
+                let cwd_str = cwd.to_string_lossy().into_owned();
+                let name = project
+                    .as_ref()
+                    .map(|p| format!("{} (Local)", p.name))
+                    .unwrap_or_else(|| "Local Shell".into());
+                (
+                    cmd,
+                    name,
+                    HostProviderKind::Local,
+                    VmTerminalTransport::LocalShell,
+                    cwd_str.clone(),
+                    Some(cwd_str),
+                )
+            };
+
+        let cols = req.cols.unwrap_or(120).clamp(30, 400);
+        let rows = req.rows.unwrap_or(36).clamp(10, 200);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("open PTY failed: {e}"))?;
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("failed to launch terminal process: {e}"))?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("clone PTY reader failed: {e}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("take PTY writer failed: {e}"))?;
+        let killer = child.clone_killer();
+
+        let id = format!("term_{}", &Uuid::now_v7().simple().to_string()[..12]);
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if let Some(ref sb) = req.sandbox_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("{host_name} · {sb}")
+                } else {
+                    host_name.clone()
+                }
+            });
+
+        let session_meta = VmTerminalSession {
+            id: id.clone(),
+            label,
+            project_id: project.map(|p| p.id),
+            host_id: host_spec
+                .as_ref()
+                .map(|h| h.id.clone())
+                .unwrap_or_else(|| requested_host_id.clone()),
+            host_name,
+            provider,
+            transport,
+            target_summary,
+            sandbox_id: req
+                .sandbox_id
+                .filter(|s| !s.trim().is_empty()),
+            cwd: resolved_cwd,
+            status: VmTerminalStatus::Running,
+            exit_code: None,
+            cols,
+            rows,
+            created_at: Utc::now(),
+        };
+
+        let (tx, _rx) = broadcast::channel::<Vec<u8>>(256);
+        let live = Arc::new(LiveVmTerminal {
+            meta: Mutex::new(session_meta.clone()),
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            killer: Mutex::new(Some(killer)),
+            scrollback: Mutex::new(VecDeque::with_capacity(16384)),
+            tx,
+        });
+
+        self.sessions.lock().unwrap().insert(id.clone(), live.clone());
+
+        // Background PTY reader thread: buffers scrollback and fans out to WebSocket viewers.
+        let live_reader = live.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => live_reader.push_output(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Background process waiter thread: marks terminal exited cleanly when shell/ssh exits.
+        let live_wait = live.clone();
+        std::thread::spawn(move || {
+            let code = match child.wait() {
+                Ok(status) => Some(status.exit_code() as i32),
+                Err(_) => None,
+            };
+            {
+                let mut m = live_wait.meta.lock().unwrap();
+                m.status = VmTerminalStatus::Exited;
+                m.exit_code = code;
+            }
+            if let Ok(mut k) = live_wait.killer.lock() {
+                *k = None;
+            }
+            if let Some(key_path) = ephemeral_key_path {
+                let _ = std::fs::remove_file(key_path);
+            }
+            let notice = match code {
+                Some(c) => format!("\r\n\x1b[2m[session exited (code {c})]\x1b[0m\r\n"),
+                None => "\r\n\x1b[2m[session closed]\x1b[0m\r\n".to_string(),
+            };
+            live_wait.push_output(notice.as_bytes());
+        });
+
+        Ok(session_meta)
+    }
+}
+
+struct HostConnectionPlan {
+    transport: VmTerminalTransport,
+    connect_hint: String,
+    ssh_target: Option<String>,
+    can_connect: bool,
+    config_hint: Option<String>,
+}
+
+fn resolve_host_connection(
+    spec: &HostSpec,
+    ssh_override: Option<&str>,
+    project: &Project,
+) -> HostConnectionPlan {
+    let explicit_ssh = ssh_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| config_str(&spec.config, "ssh_target"));
+
+    match spec.provider {
+        HostProviderKind::Local => {
+            if let Some(ssh) = explicit_ssh {
+                return HostConnectionPlan {
+                    transport: VmTerminalTransport::Ssh,
+                    connect_hint: format!("ssh {ssh}"),
+                    ssh_target: Some(ssh),
+                    can_connect: true,
+                    config_hint: None,
+                };
+            }
+            let cwd = resolve_project_cwd(project)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "local shell".into());
+            HostConnectionPlan {
+                transport: VmTerminalTransport::LocalShell,
+                connect_hint: cwd,
+                ssh_target: None,
+                can_connect: true,
+                config_hint: None,
+            }
+        }
+        HostProviderKind::Docker => {
+            let runtime = config_str(&spec.config, "runtime").unwrap_or_else(|| "docker".into());
+            let container = config_str(&spec.config, "container_name")
+                .unwrap_or_else(|| format!("lockai-{}", spec.id));
+            HostConnectionPlan {
+                transport: VmTerminalTransport::DockerExec,
+                connect_hint: format!("{runtime} exec -it {container}"),
+                ssh_target: None,
+                can_connect: true,
+                config_hint: None,
+            }
+        }
+        HostProviderKind::Ssh => {
+            let target = explicit_ssh.or_else(|| infer_ssh_target(spec, None));
+            let can = target.is_some();
+            HostConnectionPlan {
+                transport: VmTerminalTransport::Ssh,
+                connect_hint: target
+                    .as_ref()
+                    .map(|t| format!("ssh {t}"))
+                    .unwrap_or_else(|| "ssh_target not set".into()),
+                ssh_target: target,
+                can_connect: can,
+                config_hint: if can {
+                    None
+                } else {
+                    Some("Set ssh_target (e.g. operator@10.20.0.50) to open an SSH terminal.".into())
+                },
+            }
+        }
+        HostProviderKind::Proxmox => {
+            if let Some(ssh) = explicit_ssh {
+                return HostConnectionPlan {
+                    transport: VmTerminalTransport::Ssh,
+                    connect_hint: format!("ssh {ssh}"),
+                    ssh_target: Some(ssh),
+                    can_connect: true,
+                    config_hint: None,
+                };
+            }
+            if let Some(pve_ssh) = config_str(&spec.config, "pve_ssh_target") {
+                let vmid = spec
+                    .config
+                    .get("vmid")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let vm_type = config_str(&spec.config, "vm_type").unwrap_or_else(|| "qemu".into());
+                let cmd_desc = if vm_type == "lxc" {
+                    format!("pct enter {vmid}")
+                } else {
+                    format!("qm terminal {vmid}")
+                };
+                return HostConnectionPlan {
+                    transport: VmTerminalTransport::ProxmoxConsole,
+                    connect_hint: format!("ssh {pve_ssh} {cmd_desc}"),
+                    ssh_target: Some(pve_ssh),
+                    can_connect: vmid > 0,
+                    config_hint: if vmid > 0 {
+                        None
+                    } else {
+                        Some("Set config.vmid or ssh_target on this Proxmox VM.".into())
+                    },
+                };
+            }
+            let inferred = infer_ssh_target(spec, Some("root"));
+            let can = inferred.is_some();
+            HostConnectionPlan {
+                transport: VmTerminalTransport::Ssh,
+                connect_hint: inferred
+                    .as_ref()
+                    .map(|t| format!("ssh {t}"))
+                    .unwrap_or_else(|| "Configure VM SSH target".into()),
+                ssh_target: inferred,
+                can_connect: can,
+                config_hint: if can {
+                    None
+                } else {
+                    Some(
+                        "Enter the VM's SSH address (e.g. root@10.20.0.50) or set pve_ssh_target on this Proxmox host."
+                            .into(),
+                    )
+                },
+            }
+        }
+        HostProviderKind::DigitalOcean | HostProviderKind::CloudVm => {
+            let target = explicit_ssh.or_else(|| infer_ssh_target(spec, Some("root")));
+            let can = target.is_some();
+            HostConnectionPlan {
+                transport: VmTerminalTransport::Ssh,
+                connect_hint: target
+                    .as_ref()
+                    .map(|t| format!("ssh {t}"))
+                    .unwrap_or_else(|| "Configure VM SSH target".into()),
+                ssh_target: target,
+                can_connect: can,
+                config_hint: if can {
+                    None
+                } else {
+                    Some(
+                        "Enter the droplet/VM SSH target (e.g. root@203.0.113.10) to connect."
+                            .into(),
+                    )
+                },
+            }
+        }
+    }
+}
+
+fn build_command_for_host(
+    spec: &HostSpec,
+    ssh_override: Option<&str>,
+    cwd_hint: Option<&Path>,
+    sandbox_id: Option<&str>,
+) -> Result<
+    (
+        CommandBuilder,
+        String,
+        HostProviderKind,
+        VmTerminalTransport,
+        String,
+        Option<String>,
+    ),
+    String,
+> {
+    let explicit_ssh = ssh_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| config_str(&spec.config, "ssh_target"));
+    let ssh_port = spec.config.get("ssh_port").and_then(|v| v.as_u64());
+    let ssh_identity = config_str(&spec.config, "ssh_identity_file");
+
+    match spec.provider {
+        HostProviderKind::Local => {
+            if let Some(ssh) = explicit_ssh {
+                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None);
+                return Ok((
+                    cmd,
+                    spec.name.clone(),
+                    HostProviderKind::Local,
+                    VmTerminalTransport::Ssh,
+                    format!("ssh {ssh}"),
+                    None,
+                ));
+            }
+            let cwd = cwd_hint
+                .map(PathBuf::from)
+                .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let cmd = build_local_shell_command(&cwd, None, sandbox_id);
+            let cwd_str = cwd.to_string_lossy().into_owned();
+            Ok((
+                cmd,
+                spec.name.clone(),
+                HostProviderKind::Local,
+                VmTerminalTransport::LocalShell,
+                cwd_str.clone(),
+                Some(cwd_str),
+            ))
+        }
+        HostProviderKind::Docker => {
+            let runtime = config_str(&spec.config, "runtime").unwrap_or_else(|| "docker".into());
+            let container = config_str(&spec.config, "container_name")
+                .unwrap_or_else(|| format!("lockai-{}", spec.id));
+            let mut cmd = CommandBuilder::new(&runtime);
+            cmd.args([
+                "exec",
+                "-it",
+                &container,
+                "/bin/sh",
+                "-lc",
+                "exec bash || exec sh",
+            ]);
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            Ok((
+                cmd,
+                spec.name.clone(),
+                HostProviderKind::Docker,
+                VmTerminalTransport::DockerExec,
+                format!("{runtime} exec -it {container}"),
+                None,
+            ))
+        }
+        HostProviderKind::Proxmox => {
+            if let Some(ssh) = explicit_ssh {
+                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None);
+                return Ok((
+                    cmd,
+                    spec.name.clone(),
+                    HostProviderKind::Proxmox,
+                    VmTerminalTransport::Ssh,
+                    format!("ssh {ssh}"),
+                    None,
+                ));
+            }
+            if let Some(pve_ssh) = config_str(&spec.config, "pve_ssh_target") {
+                let vmid = spec
+                    .config
+                    .get("vmid")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        "Proxmox host requires config.vmid (or ssh_target) to open a terminal"
+                            .to_string()
+                    })?;
+                let vm_type = config_str(&spec.config, "vm_type").unwrap_or_else(|| "qemu".into());
+                let remote_cmd = if vm_type == "lxc" {
+                    format!("pct enter {vmid}")
+                } else {
+                    format!("qm terminal {vmid}")
+                };
+                let cmd = build_ssh_command(
+                    &pve_ssh,
+                    ssh_port,
+                    ssh_identity.as_deref(),
+                    Some(&remote_cmd),
+                );
+                return Ok((
+                    cmd,
+                    spec.name.clone(),
+                    HostProviderKind::Proxmox,
+                    VmTerminalTransport::ProxmoxConsole,
+                    format!("ssh {pve_ssh} {remote_cmd}"),
+                    None,
+                ));
+            }
+            let target = infer_ssh_target(spec, Some("root")).ok_or_else(|| {
+                format!(
+                    "Proxmox VM '{}' needs an ssh_target (e.g. root@10.20.0.50) or pve_ssh_target to open a terminal",
+                    spec.name
+                )
+            })?;
+            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None);
+            Ok((
+                cmd,
+                spec.name.clone(),
+                HostProviderKind::Proxmox,
+                VmTerminalTransport::Ssh,
+                format!("ssh {target}"),
+                None,
+            ))
+        }
+        HostProviderKind::Ssh | HostProviderKind::DigitalOcean | HostProviderKind::CloudVm => {
+            let default_user = match spec.provider {
+                HostProviderKind::Ssh => None,
+                _ => Some("root"),
+            };
+            let target = explicit_ssh
+                .or_else(|| infer_ssh_target(spec, default_user))
+                .ok_or_else(|| {
+                    format!(
+                        "Host '{}' has no ssh_target configured; enter user@host to connect",
+                        spec.name
+                    )
+                })?;
+            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None);
+            Ok((
+                cmd,
+                spec.name.clone(),
+                spec.provider.clone(),
+                VmTerminalTransport::Ssh,
+                format!("ssh {target}"),
+                None,
+            ))
+        }
+    }
+}
+
+fn build_local_shell_command(
+    cwd: &Path,
+    project: Option<&Project>,
+    sandbox_id: Option<&str>,
+) -> CommandBuilder {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+        .or_else(|| {
+            ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "/bin/sh".into());
+
+    let mut cmd = CommandBuilder::new(&shell);
+    if cwd.is_dir() {
+        cmd.cwd(cwd);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    if let Some(p) = project {
+        cmd.env("AE_PROJECT_ID", &p.id);
+        cmd.env("AE_PROJECT_NAME", &p.name);
+    }
+    if let Some(sb) = sandbox_id.filter(|s| !s.trim().is_empty()) {
+        cmd.env("AE_SANDBOX_ID", sb);
+    }
+    cmd
+}
+
+fn build_ssh_command(
+    target: &str,
+    port: Option<u64>,
+    identity_file: Option<&str>,
+    remote_cmd: Option<&str>,
+) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new("ssh");
+    cmd.args([
+        "-tt",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    if let Some(p) = port {
+        cmd.arg("-p");
+        cmd.arg(p.to_string());
+    }
+    if let Some(id_file) = identity_file.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-i");
+        cmd.arg(id_file);
+    }
+    cmd.arg(target);
+    if let Some(rc) = remote_cmd.filter(|s| !s.trim().is_empty()) {
+        cmd.arg(rc);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd
+}
+
+fn config_str(cfg: &Value, key: &str) -> Option<String> {
+    cfg.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn infer_ssh_target(spec: &HostSpec, default_user: Option<&str>) -> Option<String> {
+    let ssh_user = config_str(&spec.config, "ssh_user").or_else(|| default_user.map(String::from));
+    let host = config_str(&spec.config, "ssh_host")
+        .or_else(|| extract_remote_host(&spec.lockai_endpoint))?;
+    if host.contains('@') {
+        Some(host)
+    } else if let Some(user) = ssh_user {
+        Some(format!("{user}@{host}"))
+    } else {
+        Some(host)
+    }
+}
+
+fn extract_remote_host(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .map(|s| s.trim_start_matches('['))
+            .unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let lower = host_only.to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "0.0.0.0" {
+        return None;
+    }
+    Some(host_only.to_string())
+}
+
+fn resolve_project_cwd(project: &Project) -> Option<PathBuf> {
+    let candidates = [
+        project.workspace_seed.as_deref(),
+        project.metadata.get("git_local_path").map(String::as_str),
+    ];
+    for raw in candidates.into_iter().flatten() {
+        let p = Path::new(raw.trim());
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Axum HTTP & WebSocket Endpoints
+// -----------------------------------------------------------------------------
+
+/// `GET /api/v1/projects/{id}/vms` — list all VMs / hosts / containers associated with a project.
+pub async fn api_list_project_vms(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.vm_terminals.list_project_vms(&state, &project_id) {
+        Ok(vms) => Ok(Json(json!({
+            "ok": true,
+            "project_id": project_id,
+            "vms": vms,
+        }))),
+        Err(e) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListTerminalsQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+/// `GET /api/v1/terminals` — list active persistent VM terminal sessions.
+pub async fn api_list_terminals(
+    State(state): State<AppState>,
+    Query(q): Query<ListTerminalsQuery>,
+) -> Json<Value> {
+    let terminals = state.vm_terminals.list(q.project_id.as_deref());
+    Json(json!({
+        "ok": true,
+        "terminals": terminals,
+    }))
+}
+
+/// `POST /api/v1/terminals` — spawn a new persistent interactive VM/Host terminal session.
+pub async fn api_create_terminal(
+    State(state): State<AppState>,
+    Json(req): Json<CreateVmTerminalRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.vm_terminals.create(&state, req).await {
+        Ok(terminal) => Ok(Json(json!({
+            "ok": true,
+            "terminal": terminal,
+        }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+/// `DELETE /api/v1/terminals/{id}` — terminate and remove a VM terminal session.
+pub async fn api_close_terminal(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let closed = state.vm_terminals.close(&id);
+    Json(json!({
+        "ok": true,
+        "id": id,
+        "closed": closed,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VmTerminalWsQuery {
+    #[serde(default = "default_cols")]
+    pub cols: u16,
+    #[serde(default = "default_rows")]
+    pub rows: u16,
+}
+
+fn default_cols() -> u16 {
+    120
+}
+
+fn default_rows() -> u16 {
+    36
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientControl {
+    Resize { cols: u16, rows: u16 },
+    Input { data: String },
+}
+
+/// `GET /api/v1/terminals/{id}/ws` — live interactive WebSocket PTY stream for a VM terminal.
+pub async fn api_terminal_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<VmTerminalWsQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_terminal_ws(socket, state, id, q.cols, q.rows))
+}
+
+async fn handle_terminal_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    id: String,
+    cols: u16,
+    rows: u16,
+) {
+    let Some(live) = state.vm_terminals.get(&id) else {
+        let _ = socket
+            .send(Message::Text(
+                format!("\r\n\x1b[31m[terminal '{id}' not found or already closed]\x1b[0m\r\n")
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    live.resize(cols, rows);
+    let mut rx = live.tx.subscribe();
+    let initial_scrollback = live.snapshot_scrollback();
+    let meta = live.snapshot_meta();
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let meta_frame = json!({
+        "type": "attached",
+        "terminal": meta,
+    })
+    .to_string();
+    let _ = ws_tx.send(Message::Text(meta_frame.into())).await;
+
+    if !initial_scrollback.is_empty() {
+        let _ = ws_tx.send(Message::Binary(initial_scrollback.into())).await;
+    }
+
+    let send_task = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(mut chunk) => {
+                    while chunk.len() < 65536 {
+                        match rx.try_recv() {
+                            Ok(more) => chunk.extend_from_slice(&more),
+                            Err(_) => break,
+                        }
+                    }
+                    if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Text(txt) => {
+                let s = txt.as_str();
+                if s.starts_with('{') {
+                    if let Ok(ctrl) = serde_json::from_str::<WsClientControl>(s) {
+                        match ctrl {
+                            WsClientControl::Resize { cols, rows } => {
+                                live.resize(cols, rows);
+                                continue;
+                            }
+                            WsClientControl::Input { data } => {
+                                live.write_input(data.as_bytes());
+                                continue;
+                            }
+                        }
+                    }
+                }
+                live.write_input(s.as_bytes());
+            }
+            Message::Binary(bin) => {
+                live.write_input(&bin);
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+}

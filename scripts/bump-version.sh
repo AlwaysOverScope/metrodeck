@@ -160,4 +160,4 @@ if [ "$DO_TAG" = "1" ] && [ "$DRY_RUN" = "0" ]; then
   fi
 fi
 
-echo "Done! Next: rebuild binaries ('cargo build --bin ae-daemon --bin ae --bin aet') & UI ('npm --prefix ui run build')."
+echo "Done! Next: rebuild binaries ('cargo build --bin metrodeck-daemon --bin metrodeck --bin mdt') & UI ('npm --prefix ui run build')."

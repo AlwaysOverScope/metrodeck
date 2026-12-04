@@ -62,13 +62,13 @@ jobs:
         with:
           filters: |
             core:
-              - 'crates/ae-*/**'
+              - 'crates/metrodeck-*/**'
               - 'configs/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci-release.yml'
             tools:
-              - 'crates/aet-*/**'
+              - 'crates/mdt-*/**'
               - 'custom-tools/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -131,7 +131,7 @@ jobs:
   # 2. Test & Verification Suite (runs on PRs, main pushes, tags, and dispatch)
   # ---------------------------------------------------------------------------
   test-core:
-    name: Test Core (ae-*)
+    name: Test Core (metrodeck-*)
     needs: changes
     if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
@@ -142,19 +142,19 @@ jobs:
       - name: Run core unit & end-to-end tests
         run: |
           cargo test \
-            -p ae-protocol \
-            -p ae-store \
-            -p ae-policy \
-            -p ae-host \
-            -p ae-tools-bridge \
-            -p ae-clawtree \
-            -p ae-server \
-            -p ae-cli
+            -p metrodeck-protocol \
+            -p metrodeck-store \
+            -p metrodeck-policy \
+            -p metrodeck-host \
+            -p metrodeck-tools-bridge \
+            -p metrodeck-clawtree \
+            -p metrodeck-server \
+            -p metrodeck-cli
       - name: Verify core binaries compile
-        run: cargo build --bins -p ae-server -p ae-cli
+        run: cargo build --bins -p metrodeck-server -p metrodeck-cli
 
   test-tools:
-    name: Test Tools (aet-* & custom-tools)
+    name: Test Tools (mdt-* & custom-tools)
     needs: changes
     if: needs.changes.outputs.tools == 'true'
     runs-on: ubuntu-latest
@@ -165,13 +165,13 @@ jobs:
       - name: Run tools SDK & provider tests
         run: |
           cargo test \
-            -p aet-sdk \
-            -p aet-invoice \
-            -p aet-stt \
-            -p aet-ups-collector \
-            -p aet-cli
+            -p mdt-sdk \
+            -p mdt-invoice \
+            -p mdt-stt \
+            -p mdt-ups-collector \
+            -p mdt-cli
       - name: Validate example custom tool manifests
-        run: cargo run -p aet-cli -- register-dir custom-tools/ --dry-run
+        run: cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
 
   test-ui:
     name: Typecheck & Build UI (ui/)
@@ -244,15 +244,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build ae-daemon & ae release binaries
-        run: cargo build --release -p ae-server -p ae-cli
+      - name: Build metrodeck-daemon & metrodeck release binaries
+        run: cargo build --release -p metrodeck-server -p metrodeck-cli
 
       - name: Package core artifacts & SHA-256 checksums
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-core
-          for bin in ae-daemon ae; do
+          for bin in metrodeck-daemon metrodeck; do
             SRC="target/release/${bin}${{ matrix.ext }}"
             OUT="dist-core/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
             cp "$SRC" "$OUT"
@@ -299,15 +299,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build standalone tool binaries & aet CLI
-        run: cargo build --release -p aet-cli -p aet-invoice -p aet-stt -p aet-ups-collector
+      - name: Build standalone tool binaries & mdt CLI
+        run: cargo build --release -p mdt-cli -p mdt-invoice -p mdt-stt -p mdt-ups-collector
 
       - name: Package tool binaries & SHA-256 checksums
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-tools
-          for bin in aet aet-invoice aet-stt aet-ups-collector; do
+          for bin in mdt mdt-invoice mdt-stt mdt-ups-collector; do
             SRC="target/release/${bin}${{ matrix.ext }}"
             OUT="dist-tools/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
             cp "$SRC" "$OUT"
@@ -576,10 +576,10 @@ jobs:
               return parts[0] if parts else None
 
           daemon_triples = {
-              "ae-daemon-linux-x86_64": "x86_64-unknown-linux-gnu",
-              "ae-daemon-linux-aarch64": "aarch64-unknown-linux-gnu",
-              "ae-daemon-darwin-aarch64": "aarch64-apple-darwin",
-              "ae-daemon-windows-x86_64.exe": "x86_64-pc-windows-msvc",
+              "metrodeck-daemon-linux-x86_64": "x86_64-unknown-linux-gnu",
+              "metrodeck-daemon-linux-aarch64": "aarch64-unknown-linux-gnu",
+              "metrodeck-daemon-darwin-aarch64": "aarch64-apple-darwin",
+              "metrodeck-daemon-windows-x86_64.exe": "x86_64-pc-windows-msvc",
           }
 
           for p in sorted(art_dir.iterdir()):
@@ -593,9 +593,9 @@ jobs:
               }
               if name in daemon_triples:
                   assets[daemon_triples[name]] = entry
-              if name.startswith("ae-daemon-") or name.startswith("ae-"):
+              if name.startswith("metrodeck-daemon-") or name.startswith("metrodeck-linux-") or name.startswith("metrodeck-darwin-") or name.startswith("metrodeck-windows-"):
                   components["core"][name] = entry
-              elif name.startswith("aet-") or name.startswith("aet."):
+              elif name.startswith("mdt-") or name.startswith("mdt."):
                   components["tools"][name] = entry
               elif name.startswith("metrodeck-site"):
                   components["site"][name] = entry

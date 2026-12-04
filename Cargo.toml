@@ -2,20 +2,20 @@
 resolver = "2"
 members = [
     # Core control plane & CLI
-    "crates/ae-protocol",
-    "crates/ae-store",
-    "crates/ae-policy",
-    "crates/ae-host",
-    "crates/ae-tools-bridge",
-    "crates/ae-clawtree",
-    "crates/ae-server",
-    "crates/ae-cli",
+    "crates/metrodeck-protocol",
+    "crates/metrodeck-store",
+    "crates/metrodeck-policy",
+    "crates/metrodeck-host",
+    "crates/metrodeck-tools-bridge",
+    "crates/metrodeck-clawtree",
+    "crates/metrodeck-server",
+    "crates/metrodeck-cli",
     # Extensible host-side tool SDK, built-in providers & CLI
-    "crates/aet-sdk",
-    "crates/aet-invoice",
-    "crates/aet-stt",
-    "crates/aet-ups-collector",
-    "crates/aet-cli",
+    "crates/mdt-sdk",
+    "crates/mdt-invoice",
+    "crates/mdt-stt",
+    "crates/mdt-ups-collector",
+    "crates/mdt-cli",
 ]
 # Keep Tauri desktop/Android shell excluded so headless server/CI builds never require WebKit/GTK
 exclude = [
@@ -30,17 +30,17 @@ authors = ["AlwaysOverScope / MetroDeck contributors"]
 repository = "https://github.com/AlwaysOverScope/metrodeck"
 
 [workspace.dependencies]
-ae-protocol = { path = "crates/ae-protocol" }
-ae-store = { path = "crates/ae-store" }
-ae-policy = { path = "crates/ae-policy" }
-ae-host = { path = "crates/ae-host" }
-ae-tools-bridge = { path = "crates/ae-tools-bridge" }
-ae-clawtree = { path = "crates/ae-clawtree" }
-ae-server = { path = "crates/ae-server" }
-aet-sdk = { path = "crates/aet-sdk" }
-aet-invoice = { path = "crates/aet-invoice" }
-aet-stt = { path = "crates/aet-stt" }
-aet-ups-collector = { path = "crates/aet-ups-collector" }
+metrodeck-protocol = { path = "crates/metrodeck-protocol" }
+metrodeck-store = { path = "crates/metrodeck-store" }
+metrodeck-policy = { path = "crates/metrodeck-policy" }
+metrodeck-host = { path = "crates/metrodeck-host" }
+metrodeck-tools-bridge = { path = "crates/metrodeck-tools-bridge" }
+metrodeck-clawtree = { path = "crates/metrodeck-clawtree" }
+metrodeck-server = { path = "crates/metrodeck-server" }
+mdt-sdk = { path = "crates/mdt-sdk" }
+mdt-invoice = { path = "crates/mdt-invoice" }
+mdt-stt = { path = "crates/mdt-stt" }
+mdt-ups-collector = { path = "crates/mdt-ups-collector" }
 
 anyhow = "1.0"
 async-trait = "0.1"

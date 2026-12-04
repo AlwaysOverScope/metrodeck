@@ -1,0 +1,118 @@
+use std::time::Duration;
+
+use metrodeck_protocol::{HostProviderKind, HostRuntimeStatus, HostSpec};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::json;
+
+use crate::{HostError, HostProvider, HostResult, LockAiClient};
+
+/// Generic external Cloud VM host provider (Hetzner, Vultr, Linode, AWS, GCP, Fly, or custom).
+///
+/// Supports optional lifecycle webhook endpoints in `spec.config`:
+/// - `vendor`: display vendor name (e.g. `"hetzner"`, `"aws"`, `"vultr"`, `"gcp"`)
+/// - `region`: cloud region (e.g. `"us-east-1"`, `"fsn1"`)
+/// - `spin_up_webhook`: optional HTTP POST URL to start/provision the VM
+/// - `spin_down_webhook`: optional HTTP POST URL to stop/suspend the VM
+/// - `token_env`: optional env var name for Bearer auth on lifecycle webhooks
+pub struct CloudVmProvider {
+    lockai: LockAiClient,
+    http: reqwest::Client,
+}
+
+impl CloudVmProvider {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            lockai: LockAiClient::new(),
+            http,
+        }
+    }
+
+    async fn call_webhook(&self, spec: &HostSpec, key: &str) -> HostResult<()> {
+        let Some(url) = spec.config.get(key).and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        if url.trim().is_empty() {
+            return Ok(());
+        }
+        let mut req = self.http.post(url).json(&json!({
+            "host_id": spec.id,
+            "name": spec.name,
+            "action": key,
+        }));
+        if let Some(env_name) = spec.config.get("token_env").and_then(|v| v.as_str()) {
+            if let Ok(tok) = std::env::var(env_name) {
+                if !tok.trim().is_empty() {
+                    req = req.bearer_auth(tok);
+                }
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HostError::Http(format!("cloud_vm {key} webhook: {e}")))?;
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HostError::Http(format!("cloud_vm {key} failed: {body}")));
+        }
+        Ok(())
+    }
+}
+
+impl Default for CloudVmProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl HostProvider for CloudVmProvider {
+    fn kind(&self) -> HostProviderKind {
+        HostProviderKind::CloudVm
+    }
+
+    async fn spin_up(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
+        self.call_webhook(spec, "spin_up_webhook").await?;
+        self.status(spec).await
+    }
+
+    async fn spin_down(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
+        self.call_webhook(spec, "spin_down_webhook").await?;
+        self.status(spec).await
+    }
+
+    async fn status(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
+        let healthy = self.lockai.health(&spec.lockai_endpoint).await;
+        let vendor = spec
+            .config
+            .get("vendor")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cloud");
+        let region = spec
+            .config
+            .get("region")
+            .and_then(|v| v.as_str())
+            .unwrap_or("remote");
+
+        Ok(HostRuntimeStatus {
+            host_id: spec.id.clone(),
+            provider: HostProviderKind::CloudVm,
+            running: healthy,
+            lockai_healthy: healthy,
+            endpoint: spec.lockai_endpoint.clone(),
+            detail: Some(format!(
+                "{vendor} ({region}) — {}",
+                if healthy {
+                    "lock-ai healthy"
+                } else {
+                    "lock-ai unreachable"
+                }
+            )),
+            checked_at: Utc::now(),
+        })
+    }
+}

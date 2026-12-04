@@ -1,0 +1,94 @@
+//! Local SQLite offline outbox for `ae` CLI (same pattern used by Android/Tauri clients).
+//!
+//! Commands are persisted locally with a UUIDv7 `command_id` before attempting network delivery.
+//! If the network drops mid-POST (ambiguous signal), the command stays in the outbox and is
+//! safely retried on the next `ae sync` without ever causing duplicate side effects.
+
+use std::path::Path;
+
+use metrodeck_protocol::{ClientCommand, CommandAction};
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use uuid::Uuid;
+
+pub struct LocalOutbox {
+    conn: Connection,
+}
+
+impl LocalOutbox {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS outbox (
+                 command_id TEXT PRIMARY KEY,
+                 payload_json TEXT NOT NULL,
+                 queued_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sync_cursor (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 last_seq INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT OR IGNORE INTO sync_cursor (id, last_seq) VALUES (1, 0);",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn enqueue(&self, client_id: &str, action: CommandAction) -> Result<ClientCommand> {
+        let cmd = ClientCommand {
+            command_id: Uuid::now_v7().to_string(),
+            client_id: client_id.to_string(),
+            queued_at: Utc::now(),
+            action,
+        };
+        let payload = serde_json::to_string(&cmd)?;
+        self.conn.execute(
+            "INSERT INTO outbox (command_id, payload_json, queued_at) VALUES (?1, ?2, ?3)",
+            params![cmd.command_id, payload, cmd.queued_at.to_rfc3339()],
+        )?;
+        Ok(cmd)
+    }
+
+    pub fn pending(&self) -> Result<Vec<ClientCommand>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload_json FROM outbox ORDER BY queued_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_acked(&self, command_ids: &[String]) -> Result<()> {
+        for id in command_ids {
+            self.conn
+                .execute("DELETE FROM outbox WHERE command_id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    pub fn last_seq(&self) -> Result<i64> {
+        let seq: i64 =
+            self.conn
+                .query_row("SELECT last_seq FROM sync_cursor WHERE id = 1", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(seq)
+    }
+
+    pub fn set_last_seq(&self, seq: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sync_cursor SET last_seq = ?1 WHERE id = 1",
+            params![seq],
+        )?;
+        Ok(())
+    }
+}

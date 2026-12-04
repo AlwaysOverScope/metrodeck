@@ -270,39 +270,46 @@ mod desktop {
                 return Some(trimmed.to_string());
             }
         }
-        let exe_name = if cfg!(target_os = "windows") {
-            "ae-daemon.exe"
+        let exe_names: &[&str] = if cfg!(target_os = "windows") {
+            &["metrodeck-daemon.exe", "ae-daemon.exe"]
         } else {
-            "ae-daemon"
+            &["metrodeck-daemon", "ae-daemon"]
         };
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(cur) = std::env::current_exe() {
-            if let Some(dir) = cur.parent() {
-                candidates.push(dir.join(exe_name));
-                candidates.push(dir.join("binaries").join(exe_name));
+        for exe_name in exe_names {
+            if let Ok(cur) = std::env::current_exe() {
+                if let Some(dir) = cur.parent() {
+                    candidates.push(dir.join(exe_name));
+                    candidates.push(dir.join("binaries").join(exe_name));
+                }
             }
-        }
-        if cfg!(target_os = "windows") {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(PathBuf::from(local).join("auto-entity").join(exe_name));
+            if cfg!(target_os = "windows") {
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    candidates.push(PathBuf::from(&local).join("metrodeck").join(exe_name));
+                    candidates.push(PathBuf::from(&local).join("auto-entity").join(exe_name));
+                }
+                candidates.push(
+                    PathBuf::from(r"M:\Development\home\auto-entity\main\target\release")
+                        .join(exe_name),
+                );
+                candidates.push(
+                    PathBuf::from(r"M:\Development\home\auto-entity\main\target\debug")
+                        .join(exe_name),
+                );
+            } else {
+                if let Ok(home) = std::env::var("HOME") {
+                    candidates.push(PathBuf::from(&home).join(".local/bin").join(exe_name));
+                }
+                candidates.push(PathBuf::from("/usr/local/bin").join(exe_name));
+                candidates.push(
+                    PathBuf::from("/mnt/m/Development/home/auto-entity/main/target/release")
+                        .join(exe_name),
+                );
+                candidates.push(
+                    PathBuf::from("/mnt/m/Development/home/auto-entity/main/target/debug")
+                        .join(exe_name),
+                );
             }
-            candidates.push(PathBuf::from(
-                r"M:\Development\home\auto-entity\main\target\release\ae-daemon.exe",
-            ));
-            candidates.push(PathBuf::from(
-                r"M:\Development\home\auto-entity\main\target\debug\ae-daemon.exe",
-            ));
-        } else {
-            if let Ok(home) = std::env::var("HOME") {
-                candidates.push(PathBuf::from(&home).join(".local/bin").join(exe_name));
-            }
-            candidates.push(PathBuf::from("/usr/local/bin").join(exe_name));
-            candidates.push(PathBuf::from(
-                "/mnt/m/Development/home/auto-entity/main/target/release/ae-daemon",
-            ));
-            candidates.push(PathBuf::from(
-                "/mnt/m/Development/home/auto-entity/main/target/debug/ae-daemon",
-            ));
         }
 
         for cand in candidates {
@@ -321,7 +328,7 @@ mod desktop {
                     return Some(custom.trim().to_string());
                 }
             }
-            let script = r#"for p in "$HOME/.local/bin/ae-daemon" "/usr/local/bin/ae-daemon" "/mnt/m/Development/home/auto-entity/main/target/release/ae-daemon" "/mnt/m/Development/home/auto-entity/main/target/debug/ae-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v ae-daemon 2>/dev/null || true"#;
+            let script = r#"for p in "$HOME/.local/bin/metrodeck-daemon" "/usr/local/bin/metrodeck-daemon" "/mnt/m/Development/home/auto-entity/main/target/release/metrodeck-daemon" "/mnt/m/Development/home/auto-entity/main/target/debug/metrodeck-daemon" "$HOME/.local/bin/ae-daemon" "/usr/local/bin/ae-daemon" "/mnt/m/Development/home/auto-entity/main/target/release/ae-daemon" "/mnt/m/Development/home/auto-entity/main/target/debug/ae-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v metrodeck-daemon 2>/dev/null || command -v ae-daemon 2>/dev/null || true"#;
             let mut cmd = Command::new("wsl.exe");
             if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["-d", distro]);
@@ -435,16 +442,20 @@ mod desktop {
             if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["-d", distro]);
             }
-            cmd.args(["--", "bash", "-lc", "pkill -f '[a]e-daemon' 2>/dev/null || true"]);
+            cmd.args(["--", "bash", "-lc", "pkill -f '([m]etrodeck-daemon|[a]e-daemon)' 2>/dev/null || true"]);
             apply_no_window(&mut cmd);
             let _ = cmd.output();
         } else if cfg!(target_os = "windows") {
-            let mut cmd = Command::new("taskkill");
-            cmd.args(["/IM", "ae-daemon.exe", "/F"]);
-            apply_no_window(&mut cmd);
-            let _ = cmd.output();
+            for img in ["metrodeck-daemon.exe", "ae-daemon.exe"] {
+                let mut cmd = Command::new("taskkill");
+                cmd.args(["/IM", img, "/F"]);
+                apply_no_window(&mut cmd);
+                let _ = cmd.output();
+            }
         } else {
-            let _ = Command::new("pkill").args(["-f", "[a]e-daemon"]).output();
+            let _ = Command::new("pkill")
+                .args(["-f", "([m]etrodeck-daemon|[a]e-daemon)"])
+                .output();
         }
     }
 
