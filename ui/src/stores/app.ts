@@ -109,15 +109,22 @@ import {
   bwsNativeListSecrets,
   bwsNativeStatus,
   bwsNativeTestRef,
+  desktopOAuthLoopback,
   ensureLocalDaemon,
   getPlatformInfo,
   isTauriRuntime,
   type PlatformInfo,
 } from '@/services/tauriBridge';
+import {
+  createBrokerOAuthStartUrl,
+  exchangeBrokerOAuthCode,
+  type BrokerProvider,
+} from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
 import {
   clearCloudSyncSession,
   createInitialCloudBundle,
+  fetchGoogleUserInfo,
   getFreshCloudSession,
   loadCachedDriveBundle,
   loadCloudSyncSession,
@@ -1210,6 +1217,62 @@ export const useAppStore = defineStore('app', () => {
       await refreshAll(true);
     }
     return ok;
+  }
+
+  async function signInWithBroker(provider: BrokerProvider = 'google'): Promise<{
+    ok: boolean;
+    email?: string;
+    error?: string;
+  }> {
+    if (!isTauriRuntime() || isAndroidNativeApp()) {
+      return { ok: false, error: 'Direct loopback sign-in is only supported on Desktop Tauri.' };
+    }
+    try {
+      const { authUrl } = await createBrokerOAuthStartUrl(provider, {
+        targetServerUrl: settings.serverUrl,
+        redirectTo: '{REDIRECT_URI}',
+      });
+      const cb = await desktopOAuthLoopback(authUrl);
+      const tokens = await exchangeBrokerOAuthCode(cb.callback_url);
+      let email: string | undefined;
+      let displayName: string | undefined;
+      if (provider === 'google' && tokens.accessToken) {
+        const info = await fetchGoogleUserInfo(tokens.accessToken).catch(() => null);
+        email = info?.email;
+        displayName = info?.name;
+        const session: CloudSyncSession = {
+          provider: 'google',
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken,
+          idToken: tokens.idToken,
+          expiresAt: Date.now() + (tokens.expiresIn ?? 3500) * 1000,
+          email,
+          displayName,
+        };
+        saveCloudSyncSession(session);
+        cloudSession.value = session;
+      }
+
+      const bearer = tokens.idToken || tokens.accessToken;
+      if (bearer) {
+        settings.authToken = bearer;
+      }
+      settings.setupComplete = true;
+      settings.setSimulatedOffline(false);
+      syncAuthExpired.value = false;
+
+      await forceReconnect();
+      await refreshAccountProfile().catch(() => null);
+      if (provider === 'google') {
+        void syncFromGoogleDrive(true).catch(() => {});
+      }
+      return { ok: true, email };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async function forceReconnect(): Promise<boolean> {
@@ -4135,6 +4198,7 @@ export const useAppStore = defineStore('app', () => {
     refreshAll,
     syncNow,
     forceReconnect,
+    signInWithBroker,
     handleForegroundResume,
     checkDaemonHealth,
     addToast,

@@ -2634,7 +2634,22 @@ const offlineBannerText = computed(() => {
   return 'Offline — messages queue safely until reconnected';
 });
 
-function openReconnectSetup() {
+const signingInFromBanner = ref(false);
+async function openReconnectSetup() {
+  if (isTauriRuntime() && !isAndroidNativeApp()) {
+    if (signingInFromBanner.value) return;
+    signingInFromBanner.value = true;
+    try {
+      const res = await app.signInWithBroker('google');
+      if (!res.ok) {
+        app.addToast('danger', 'Sign-in failed', res.error || 'Open Setup to sign in');
+        void router.push('/setup?step=1');
+      }
+    } finally {
+      signingInFromBanner.value = false;
+    }
+    return;
+  }
   void router.push(isAndroidNativeApp() ? '/connect' : '/setup?step=1');
 }
 
@@ -6154,9 +6169,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-if="app.syncAuthExpired"
                 type="button"
                 class="ae-btn ae-btn--sm ae-btn--primary"
+                :disabled="signingInFromBanner"
                 @click="openReconnectSetup"
               >
-                Sign in
+                {{ signingInFromBanner ? 'Signing in…' : 'Sign in' }}
               </button>
               <button
                 type="button"

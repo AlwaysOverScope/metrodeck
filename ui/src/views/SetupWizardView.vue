@@ -464,6 +464,20 @@ async function startOAuthLinkFromSetup(provider: SyncIdentityProvider) {
   if (accountBusy.value) return;
   accountBusy.value = true;
   try {
+    if (
+      inTauri &&
+      (provider === 'google' || provider === 'github' || provider === 'gitlab') &&
+      (app.syncAuthExpired || !isLocalhostUrl(settings.serverUrl))
+    ) {
+      const result = await app.signInWithBroker(provider);
+      if (result.ok) {
+        authTokenInput.value = settings.authToken;
+        return;
+      }
+      app.addToast('danger', 'OAuth sign-in failed', result.error || 'Could not complete sign-in');
+      return;
+    }
+
     const res = await app.startOAuthLink({
       provider,
       open_host_browser: !isAndroid,
@@ -477,7 +491,21 @@ async function startOAuthLinkFromSetup(provider: SyncIdentityProvider) {
       showOnboardingModal.value = true;
     }
   } catch (err) {
-    app.addToast('danger', 'OAuth sign-in failed', String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      inTauri &&
+      (provider === 'google' || provider === 'github' || provider === 'gitlab') &&
+      /401|missing Authorization|unauthorized/i.test(msg)
+    ) {
+      const result = await app.signInWithBroker(provider);
+      if (result.ok) {
+        authTokenInput.value = settings.authToken;
+        return;
+      }
+      app.addToast('danger', 'OAuth sign-in failed', result.error || msg);
+      return;
+    }
+    app.addToast('danger', 'OAuth sign-in failed', msg);
   } finally {
     accountBusy.value = false;
   }
@@ -779,6 +807,16 @@ onMounted(() => {
             @click="testDaemonConnection"
           >
             {{ testingHealth ? 'Testing…' : 'Test Connection' }}
+          </button>
+          <button
+            v-if="inTauri"
+            type="button"
+            class="ae-btn ae-btn--sm"
+            :class="app.syncAuthExpired ? 'ae-btn--primary' : ''"
+            :disabled="accountBusy"
+            @click="startOAuthLinkFromSetup('google')"
+          >
+            {{ accountBusy ? 'Waiting for browser…' : 'Sign in with Google' }}
           </button>
           <button
             v-if="daemonReady || (inTauri && supervisorStatus?.supported)"
