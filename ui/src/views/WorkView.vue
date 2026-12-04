@@ -1258,6 +1258,8 @@ async function fetchLiveTranscript(
     }
     if (data.interactive_prompt !== undefined) {
       liveInteractivePrompts[agentId] = data.interactive_prompt ?? null;
+    } else if (data.status && data.status !== 'needs_input') {
+      liveInteractivePrompts[agentId] = null;
     }
     if (Array.isArray(data.queued_prompts)) {
       const serverItems = data.queued_prompts;
@@ -1786,9 +1788,13 @@ watch(
           };
           dismissedInteractivePromptKey.value = null;
         } else if (
+          latest.event_type === 'agent.interactive_prompt_cleared' ||
           latest.event_type === 'agent.output' ||
           latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded'
+          latest.event_type === 'agent.approval_responded' ||
+          (latest.event_type === 'agent.status_changed' &&
+            typeof p.status === 'string' &&
+            p.status !== 'needs_input')
         ) {
           if (liveInteractivePrompts[entityId]) {
             liveInteractivePrompts[entityId] = null;
@@ -2694,8 +2700,10 @@ const activeSessionInteractiveApproval = computed(() => {
 });
 
 const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() => {
-  const aid = activeSession.value?.entityId;
-  if (!aid) return null;
+  const s = activeSession.value;
+  const aid = s?.entityId;
+  if (!aid || !s) return null;
+  if (s.status && s.status !== 'needs_input') return null;
   const p = liveInteractivePrompts[aid];
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
