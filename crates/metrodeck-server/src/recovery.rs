@@ -1131,7 +1131,10 @@ async fn run_supervisor_pass(state: &AppState) {
 
         // Self-heal any session stuck in `Working` whose live tmux pane is cleanly back at its idle prompt.
         let mut spec = spec;
-        if spec.status == EntityStatus::Working {
+        if matches!(
+            spec.status,
+            EntityStatus::Working | EntityStatus::NeedsInput
+        ) {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
         }
 

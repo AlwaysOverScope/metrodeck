@@ -802,6 +802,21 @@ mod tests {
         );
         assert!(detect_interactive_prompt_in_pane(normal_footer).is_none());
 
+        // Prose discussing approve/deny above an idle prompt must NOT trigger a false-positive prompt
+        let approve_deny_prose = concat!(
+            "  - ApproveLockAiRequest in policy.rs:138 carries host_id\n",
+            "  - No test covers the approve/deny path.\n",
+            "  So the bugs are latent rather than actively biting you.\n",
+            "────────────────────────────────────────\n",
+            "❯ \n",
+            "────────────────────────────────────────\n",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(approve_deny_prose).is_none(),
+            "prose containing approve/deny above idle prompt must not false-positive"
+        );
+
         // Claude Bash permission dialog with numbered options and tool name
         let claude_perm = concat!(
             "╭────────────────────────────────────────╮\n",
@@ -2405,7 +2420,42 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         return None;
     }
 
-    let tail_start = non_empty.len().saturating_sub(28);
+    // Guard: if the bottom of the pane is clearly sitting at a normal idle CLI input box
+    // (empty `❯`/`>` prompt + normal bottom status bar, with no `[y/n]` in the last 6 lines),
+    // there is NO active interactive permission prompt — scrolled-up prose mentioning words
+    // like "approve/deny" must never false-positive.
+    let bottom_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(6)..]
+        .iter()
+        .copied()
+        .filter(|l| !is_tui_rule_line(l.trim()))
+        .collect();
+    let has_idle_footer_chrome = bottom_raw.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("shift+tab to cycle")
+            || lower.contains("? for shortcuts")
+            || lower.contains("bypass permissions on")
+            || lower.contains("type your message")
+            || lower.contains("ask anything")
+    });
+    let has_bare_idle_prompt = bottom_raw.iter().any(|l| {
+        let t = l
+            .trim()
+            .trim_matches('\u{00a0}')
+            .trim_start_matches(['│', '┃', ' '])
+            .trim_end_matches(['│', '┃', ' '])
+            .trim()
+            .trim_matches('\u{00a0}');
+        matches!(t, "❯" | ">" | "›" | "»")
+    });
+    let bottom_has_inline_yn = bottom_raw.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("[y/n]") || lower.contains("(y/n)") || lower.contains("[y/n/a]")
+    });
+    if has_idle_footer_chrome && has_bare_idle_prompt && !bottom_has_inline_yn {
+        return None;
+    }
+
+    let tail_start = non_empty.len().saturating_sub(14);
     let tail = &non_empty[tail_start..];
 
     let strip_box_edges = |line: &str| -> String {
@@ -2485,8 +2535,6 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         || (joined_lower.contains("approve")
             && (!options.is_empty()
                 || has_yn
-                || joined_lower.contains("deny")
-                || joined_lower.contains("reject")
                 || joined_lower.contains("esc to cancel")
                 || joined_lower.contains("approve?")));
 
