@@ -1306,6 +1306,22 @@ export interface CreateVmTerminalRequest {
 }
 
 // ----------------------------------------------------------------------------
+// Built-In Desktop Browser Preview Tabs (core.browser extension + MCP)
+// ----------------------------------------------------------------------------
+
+export interface BrowserPreviewTab {
+  id: string;
+  url: string;
+  title: string;
+  project_id?: string | null;
+  requester_entity_id?: string | null;
+  viewport: 'desktop' | 'tablet' | 'mobile' | string;
+  reload_seq: number;
+  created_at: string;
+  updated_at: string;
+}
+
+// ----------------------------------------------------------------------------
 // managed_infra.rs (metrodeck-infra, Local PC Host Mode, Multi-Infra, Storage)
 // ----------------------------------------------------------------------------
 
@@ -1692,6 +1708,8 @@ export interface ExtensionPackage {
   id: string;
   name: string;
   version: string;
+  available_version?: string | null;
+  update_available?: boolean;
   description: string;
   kind: ExtensionKind;
   runtime: ExtensionRuntime;
@@ -1730,6 +1748,8 @@ export interface ExtensionCatalogItem {
   secret_fields: ExtensionSecretField[];
   tags: string[];
   installed: boolean;
+  installed_version?: string | null;
+  update_available?: boolean;
 }
 
 export interface InstallExtensionRequest {

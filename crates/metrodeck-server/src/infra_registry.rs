@@ -1458,6 +1458,7 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
 /// so operators can land a new agent session into an existing VM/environment or provision a new one.
 pub async fn api_list_infra_environments(
     State(state): State<AppState>,
+    headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let infra = state.store.get_managed_infra(&id).map_err(|_| {
@@ -1489,7 +1490,15 @@ pub async fn api_list_infra_environments(
             )
         })?;
 
-    let mut token = resolve_infra_auth_token(&state, &infra);
+    let caller_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut token = resolve_infra_auth_token(&state, &infra).or_else(|| caller_bearer.clone());
     let url = format!("{base}/infra/v1/environments");
     let mut req = client.get(&url);
     if let Some(ref t) = token {

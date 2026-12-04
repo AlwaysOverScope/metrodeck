@@ -11,9 +11,23 @@ import AeProjectGitFields, {
   type ProjectGitFormState,
 } from '@/components/AeProjectGitFields.vue';
 
+const props = withDefaults(
+  defineProps<{
+    compact?: boolean;
+  }>(),
+  {
+    compact: false,
+  }
+);
+
 const app = useAppStore();
 const settings = useSettingsStore();
 const router = useRouter();
+
+function toggleCompactModeFromPopover() {
+  closeProjectList();
+  settings.toggleProjectSwitcherMode();
+}
 
 const activeProject = computed(() => app.activeProject);
 const isTouchMobile =
@@ -178,6 +192,7 @@ function toggleProjectList() {
 
 function closeProjectList() {
   cancelListDrag();
+  settings.setProjectSwitcherPreview(null);
   projectListOpen.value = false;
 }
 
@@ -810,7 +825,43 @@ async function submitProject() {
 </script>
 
 <template>
-  <div class="project-tabbar" role="tablist" aria-label="Projects">
+  <div
+    :class="props.compact ? 'project-compact-wrap' : 'project-tabbar'"
+    :role="props.compact ? undefined : 'tablist'"
+    aria-label="Projects"
+  >
+    <!-- Compact Titlebar Trigger (when tab bar is hidden in dropdown mode) -->
+    <button
+      v-if="props.compact"
+      ref="projectListBtnEl"
+      type="button"
+      class="plist-trigger plist-trigger--titlebar"
+      :class="{ 'plist-trigger--open': projectListOpen }"
+      :aria-expanded="projectListOpen"
+      :title="activeProject ? `Project: ${activeProject.name} — click to switch` : 'Switch project'"
+      @click="toggleProjectList"
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true" class="plist-trigger__grid">
+        <rect x="2" y="2.5" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+        <rect x="9.2" y="2.5" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+        <rect x="2" y="9" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+        <rect x="9.2" y="9" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+      </svg>
+      <span class="plist-trigger__label plist-trigger__label--titlebar">
+        {{ activeProject?.name || 'Projects' }}
+      </span>
+      <span
+        v-if="activeProject && projectTabStatus(activeProject.id)"
+        class="sdot"
+        :class="dotClass(projectTabStatus(activeProject.id)!)"
+      />
+      <svg viewBox="0 0 12 12" width="10" height="10" fill="none" class="plist-trigger__chev" aria-hidden="true">
+        <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <!-- Full Tab Bar Mode -->
+    <template v-else>
     <!-- Left: Project List & Favoriting Switcher -->
     <button
       ref="projectListBtnEl"
@@ -917,6 +968,7 @@ async function submitProject() {
         No projects yet — click + to create one
       </span>
     </div>
+    </template>
 
     <!-- Project List + Favoriting Popover -->
     <Teleport to="body">
@@ -1150,17 +1202,46 @@ async function submitProject() {
         </div>
 
         <div class="plist-foot">
-          <span class="plist-hint">
-            {{
-              hasFavoriteFilter
-                ? isTouchMobile
-                  ? '★ pinned to tab bar'
-                  : '★ pinned · drag to reorder'
-                : isTouchMobile
-                  ? 'Star projects to curate tab bar'
-                  : 'Drag to reorder · star to curate'
-            }}
-          </span>
+          <button
+            type="button"
+            class="plist-layout-btn"
+            :title="
+              settings.projectSwitcherMode === 'dropdown'
+                ? 'Show horizontal project tab bar'
+                : 'Hide tab bar and keep a single dropdown in the top bar'
+            "
+            @mouseenter="
+              settings.setProjectSwitcherPreview(
+                settings.projectSwitcherMode === 'dropdown' ? 'tabs' : 'dropdown'
+              )
+            "
+            @mouseleave="settings.setProjectSwitcherPreview(null)"
+            @focus="
+              settings.setProjectSwitcherPreview(
+                settings.projectSwitcherMode === 'dropdown' ? 'tabs' : 'dropdown'
+              )
+            "
+            @blur="settings.setProjectSwitcherPreview(null)"
+            @click="toggleCompactModeFromPopover"
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+              <rect x="2" y="3" width="12" height="10" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+              <path
+                v-if="settings.projectSwitcherMode === 'dropdown'"
+                d="M2 6.5h12M6.5 3v3.5M10.5 3v3.5"
+                stroke="currentColor"
+                stroke-width="1.25"
+              />
+              <path
+                v-else
+                d="M5 6.5h6"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span>{{ settings.projectSwitcherMode === 'dropdown' ? 'Show tabs' : 'Hide tabs' }}</span>
+          </button>
           <button type="button" class="plist-new-btn" @click="openNewProjectModal">
             + New
           </button>
@@ -1372,6 +1453,61 @@ async function submitProject() {
 </template>
 
 <style scoped>
+.project-compact-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.plist-trigger--titlebar {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  max-width: 210px;
+}
+
+.plist-trigger--titlebar:hover,
+.plist-trigger--titlebar.plist-trigger--open {
+  border-color: var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+}
+
+.plist-trigger__grid {
+  color: var(--ae-accent-primary);
+  flex-shrink: 0;
+}
+
+.plist-trigger__label--titlebar {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plist-layout-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.plist-layout-btn:hover {
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-hover);
+}
+
 .project-tabbar {
   height: 36px;
   min-height: 36px;

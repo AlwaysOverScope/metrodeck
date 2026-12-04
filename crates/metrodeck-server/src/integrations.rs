@@ -648,15 +648,45 @@ exit 0
     }
 
     pub fn list(&self) -> Result<Vec<ProviderIntegration>, String> {
-        self.store
+        let items = self
+            .store
             .list_provider_integrations()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(items
+            .into_iter()
+            .map(|intg| self.annotate_oauth_expiry_status(intg))
+            .collect())
     }
 
     pub fn get(&self, id: &str) -> Result<ProviderIntegration, String> {
-        self.store
+        let intg = self
+            .store
             .get_provider_integration(id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(self.annotate_oauth_expiry_status(intg))
+    }
+
+    fn annotate_oauth_expiry_status(&self, mut intg: ProviderIntegration) -> ProviderIntegration {
+        if intg.status != IntegrationStatus::Connected
+            || intg.auth_method != IntegrationAuthMethod::CliOAuth
+        {
+            return intg;
+        }
+        let profile_root = self.profile_dir(&intg.id);
+        // Never flag as expired if an API key / Vault secret is saved for this profile.
+        if read_vault_secret(&profile_root).is_some()
+            || intg.metadata.contains_key("external_secret_ref")
+        {
+            return intg;
+        }
+        if let Some(reason) = inspect_oauth_login_expiry(&intg.provider, &profile_root) {
+            intg.status = IntegrationStatus::Expired;
+            intg.metadata.insert("auth_expired".into(), "true".into());
+            if intg.last_error.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                intg.last_error = Some(reason);
+            }
+        }
+        intg
     }
 
     pub fn upsert(
@@ -3579,6 +3609,164 @@ pub async fn api_internal_git_credential(
     Ok(format!("username={username}\npassword={secret}\n"))
 }
 
+fn jwt_exp_unix_secs(token: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let payload_b64 = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    val.get("exp").and_then(|v| v.as_i64())
+}
+
+/// Inspect saved isolated OAuth credential files on disk and return an expiry/revocation reason
+/// when the account's login is definitively expired or signed out.
+pub(crate) fn inspect_oauth_login_expiry(
+    provider: &AiProviderKind,
+    profile_root: &Path,
+) -> Option<String> {
+    if !profile_root.is_dir() {
+        return None;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let now_secs = Utc::now().timestamp();
+
+    match provider {
+        AiProviderKind::Anthropic => {
+            let candidates = [
+                profile_root.join("claude").join(".credentials.json"),
+                profile_root.join("home").join(".claude").join(".credentials.json"),
+            ];
+            let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+                return Some("OAuth credentials missing — sign in again".into());
+            };
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let Some(oauth) = doc.get("claudeAiOauth") else {
+                return Some("OAuth session missing — sign in again".into());
+            };
+            let access = oauth
+                .get("accessToken")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let refresh = oauth
+                .get("refreshToken")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let expires_at = oauth.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let refresh_expires_at = oauth
+                .get("refreshTokenExpiresAt")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+
+            if access.is_empty() && refresh.is_empty() {
+                return Some("OAuth login signed out or revoked — sign in again".into());
+            }
+            if refresh_expires_at > 0 && refresh_expires_at <= now_ms {
+                return Some("OAuth refresh token expired — sign in again".into());
+            }
+            if expires_at > 0 && expires_at <= now_ms && refresh.is_empty() {
+                return Some("OAuth access token expired — sign in again".into());
+            }
+            if access.is_empty() && expires_at == 0 {
+                return Some("OAuth session expired — sign in again".into());
+            }
+            None
+        }
+        AiProviderKind::Gemini => {
+            let candidates = [
+                profile_root
+                    .join("home")
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("antigravity-oauth-token"),
+                profile_root.join("agy").join("antigravity-oauth-token"),
+                profile_root.join("gemini").join("antigravity-oauth-token"),
+                profile_root.join("gemini").join("oauth_creds.json"),
+            ];
+            let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+                return Some("OAuth credentials missing — sign in again".into());
+            };
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let tok = doc.get("token").unwrap_or(&doc);
+            let access = tok
+                .get("access_token")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let refresh = tok
+                .get("refresh_token")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if access.is_empty() && refresh.is_empty() {
+                return Some("OAuth login signed out — sign in again".into());
+            }
+            let expired_access = tok
+                .get("expiry")
+                .and_then(|s| s.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp() <= now_secs)
+                .or_else(|| {
+                    tok.get("expiry_date")
+                        .and_then(|v| v.as_i64())
+                        .map(|ms| ms > 0 && ms <= now_ms)
+                })
+                .unwrap_or(false);
+            if expired_access && refresh.is_empty() {
+                return Some("OAuth token expired — sign in again".into());
+            }
+            None
+        }
+        AiProviderKind::OpenAi => {
+            let candidates = [
+                profile_root.join("codex").join("auth.json"),
+                profile_root.join("home").join(".codex").join("auth.json"),
+            ];
+            let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+                return Some("Codex login missing — sign in again".into());
+            };
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let api_key = doc
+                .get("OPENAI_API_KEY")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !api_key.is_empty() {
+                return None;
+            }
+            let tokens = doc.get("tokens").unwrap_or(&doc);
+            let access = tokens
+                .get("access_token")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let refresh = tokens
+                .get("refresh_token")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if access.is_empty() && refresh.is_empty() {
+                return Some("Codex login signed out — sign in again".into());
+            }
+            if refresh.is_empty() {
+                if let Some(exp) = jwt_exp_unix_secs(access) {
+                    if exp <= now_secs {
+                        return Some("Codex OAuth token expired — sign in again".into());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3637,6 +3825,33 @@ mod tests {
             infer_account_label_from_profile_dir(&AiProviderKind::Gemini, &dir).as_deref(),
             Some("alice@example.com")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_expired_and_revoked_claude_oauth_credentials() {
+        let dir = std::env::temp_dir().join(format!("ae-intg-exp-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("claude")).unwrap();
+
+        // Revoked / cleared tokens (accessToken="", refreshToken="", expiresAt=0)
+        std::fs::write(
+            dir.join("claude").join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#,
+        )
+        .unwrap();
+        assert!(inspect_oauth_login_expiry(&AiProviderKind::Anthropic, &dir).is_some());
+
+        // Valid future tokens
+        let future_ms = (Utc::now() + chrono::Duration::hours(4)).timestamp_millis();
+        std::fs::write(
+            dir.join("claude").join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"tok-abc","refreshToken":"ref-xyz","expiresAt":{future_ms}}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(inspect_oauth_login_expiry(&AiProviderKind::Anthropic, &dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

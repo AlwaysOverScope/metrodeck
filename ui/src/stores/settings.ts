@@ -13,6 +13,7 @@ export type ThemePresetId =
   | 'nordic-slate'
   | 'tactical-phosphor';
 export type VoiceHotkeyMode = 'hold' | 'toggle';
+export type ProjectSwitcherMode = 'tabs' | 'dropdown';
 
 export interface ThemePresetMeta {
   id: ThemePresetId;
@@ -92,9 +93,11 @@ interface PersistedSettings {
   lastSessionByProject?: Record<string, string>;
   lastWorkMode?: 'chat' | 'tmux';
   pinnedProjectTabs: boolean;
+  projectSwitcherMode: ProjectSwitcherMode;
   projectTabOrder: string[];
   favoriteProjectIds: string[];
   spawnYoloMode: boolean;
+  voiceEnabled: boolean;
   voiceHotkey: string;
   voiceMode: VoiceHotkeyMode;
   voiceAutoSend: boolean;
@@ -138,9 +141,11 @@ function loadInitialSettings(): PersistedSettings {
     lastSessionByProject: {},
     lastWorkMode: 'chat',
     pinnedProjectTabs: true,
+    projectSwitcherMode: 'tabs',
     projectTabOrder: [],
     favoriteProjectIds: [],
     spawnYoloMode: false,
+    voiceEnabled: true,
     voiceHotkey: 'Alt+Space',
     voiceMode: 'hold',
     voiceAutoSend: false,
@@ -172,6 +177,8 @@ function loadInitialSettings(): PersistedSettings {
       themePreset: preset,
       pinnedProjectTabs:
         parsed.pinnedProjectTabs === undefined ? true : Boolean(parsed.pinnedProjectTabs),
+      projectSwitcherMode:
+        parsed.projectSwitcherMode === 'dropdown' ? 'dropdown' : 'tabs',
       projectTabOrder: Array.isArray(parsed.projectTabOrder)
         ? parsed.projectTabOrder.filter((id): id is string => typeof id === 'string')
         : [],
@@ -179,6 +186,7 @@ function loadInitialSettings(): PersistedSettings {
         ? parsed.favoriteProjectIds.filter((id): id is string => typeof id === 'string')
         : [],
       spawnYoloMode: Boolean(parsed.spawnYoloMode),
+      voiceEnabled: parsed.voiceEnabled !== false,
       voiceHotkey: parsed.voiceHotkey?.trim() || defaults.voiceHotkey,
       voiceMode: parsed.voiceMode === 'toggle' ? 'toggle' : 'hold',
       voiceAutoSend: Boolean(parsed.voiceAutoSend),
@@ -216,9 +224,12 @@ export const useSettingsStore = defineStore('settings', () => {
   const lastSessionByProject = ref<Record<string, string>>(initial.lastSessionByProject ?? {});
   const lastWorkMode = ref<'chat' | 'tmux'>(initial.lastWorkMode ?? 'chat');
   const pinnedProjectTabs = ref<boolean>(initial.pinnedProjectTabs);
+  const projectSwitcherMode = ref<ProjectSwitcherMode>(initial.projectSwitcherMode);
+  const projectSwitcherPreview = ref<ProjectSwitcherMode | null>(null);
   const projectTabOrder = ref<string[]>(initial.projectTabOrder);
   const favoriteProjectIds = ref<string[]>(initial.favoriteProjectIds);
   const spawnYoloMode = ref<boolean>(initial.spawnYoloMode);
+  const voiceEnabled = ref<boolean>(initial.voiceEnabled);
   const voiceHotkey = ref<string>(initial.voiceHotkey);
   const voiceMode = ref<VoiceHotkeyMode>(initial.voiceMode);
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
@@ -296,9 +307,11 @@ export const useSettingsStore = defineStore('settings', () => {
         lastSessionByProject: lastSessionByProject.value,
         lastWorkMode: lastWorkMode.value,
         pinnedProjectTabs: pinnedProjectTabs.value,
+        projectSwitcherMode: projectSwitcherMode.value,
         projectTabOrder: projectTabOrder.value,
         favoriteProjectIds: favoriteProjectIds.value,
         spawnYoloMode: spawnYoloMode.value,
+        voiceEnabled: voiceEnabled.value,
         voiceHotkey: voiceHotkey.value,
         voiceMode: voiceMode.value,
         voiceAutoSend: voiceAutoSend.value,
@@ -348,9 +361,11 @@ export const useSettingsStore = defineStore('settings', () => {
       lastSessionByProject,
       lastWorkMode,
       pinnedProjectTabs,
+      projectSwitcherMode,
       projectTabOrder,
       favoriteProjectIds,
       spawnYoloMode,
+      voiceEnabled,
       voiceHotkey,
       voiceMode,
       voiceAutoSend,
@@ -442,6 +457,20 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  function setProjectSwitcherMode(mode: ProjectSwitcherMode) {
+    projectSwitcherPreview.value = null;
+    projectSwitcherMode.value = mode;
+  }
+
+  function toggleProjectSwitcherMode() {
+    projectSwitcherPreview.value = null;
+    projectSwitcherMode.value = projectSwitcherMode.value === 'dropdown' ? 'tabs' : 'dropdown';
+  }
+
+  function setProjectSwitcherPreview(mode: ProjectSwitcherMode | null) {
+    projectSwitcherPreview.value = mode;
+  }
+
   function sessionScopeKey(projectId: string | null | undefined): string {
     const trimmed = projectId?.trim();
     return trimmed ? trimmed : '__global__';
@@ -490,9 +519,15 @@ export const useSettingsStore = defineStore('settings', () => {
     lastSessionByProject,
     lastWorkMode,
     pinnedProjectTabs,
+    projectSwitcherMode,
+    projectSwitcherPreview,
+    setProjectSwitcherMode,
+    toggleProjectSwitcherMode,
+    setProjectSwitcherPreview,
     projectTabOrder,
     favoriteProjectIds,
     spawnYoloMode,
+    voiceEnabled,
     voiceHotkey,
     voiceMode,
     voiceAutoSend,

@@ -89,8 +89,8 @@ const allCommands = computed<PaletteCommand[]>(() => {
     {
       id: 'nav-vm-terminals',
       group: 'Navigate',
-      label: 'VM Terminals',
-      subtitle: 'Open interactive shells into the VMs & hosts used by this project',
+      label: 'Project VMs',
+      subtitle: 'Manage VMs, SSH access, and default hosts attached to this project',
       shortcut: 'G V',
       tone: 'blue',
       run: () => router.push('/terminals'),

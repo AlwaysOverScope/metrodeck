@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onActivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -80,7 +80,19 @@ const hasLoadedStatus = ref(false);
 const busyRepoAction = ref<{ key: string; action: 'fetch' | 'pull' | 'push' } | null>(null);
 const busyInit = ref(false);
 const repoOpOutputs = reactive<Record<string, string>>({});
+const expandedChangedRepoKeys = ref<Set<string>>(new Set());
 let statusReqSeq = 0;
+
+function isChangedExpanded(key: string): boolean {
+  return expandedChangedRepoKeys.value.has(key);
+}
+
+function toggleChangedExpanded(key: string) {
+  const next = new Set(expandedChangedRepoKeys.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  expandedChangedRepoKeys.value = next;
+}
 
 // GitHub / GitLab Account Switcher (project scope)
 const connectedGitAccounts = computed(() =>
@@ -448,7 +460,12 @@ const resourceForm = reactive({
   target: '',
 });
 
-async function refreshGitStatus() {
+const gitStatusCache = new Map<
+  string,
+  { status: ExtendedGitStatusResponse | null; discovered: DiscoveredRepo[] }
+>();
+
+async function refreshGitStatus(silent = false) {
   const pid = activeProject.value?.id;
   const reqId = ++statusReqSeq;
   if (!pid || pid.startsWith('offline_')) {
@@ -459,20 +476,35 @@ async function refreshGitStatus() {
     syncSelectedAccount();
     return;
   }
-  loadingStatus.value = true;
+  const cached = gitStatusCache.get(pid);
+  if (cached && !hasLoadedStatus.value) {
+    gitStatus.value = cached.status;
+    discoveredRepos.value = cached.discovered;
+    hasLoadedStatus.value = true;
+    loadingStatus.value = false;
+    syncSelectedAccount();
+  }
+  if (!silent && !hasLoadedStatus.value) {
+    loadingStatus.value = true;
+  }
   try {
     const [statusRes, wsInfo] = await Promise.all([
       app.projectGitStatus(pid).catch(() => null),
       app.projectWorkspaceInfo(pid).catch(() => null),
     ]);
     if (reqId !== statusReqSeq) return;
-    gitStatus.value = statusRes as ExtendedGitStatusResponse | null;
-    discoveredRepos.value = wsInfo?.repos ?? [];
+    const nextStatus = statusRes as ExtendedGitStatusResponse | null;
+    const nextDiscovered = wsInfo?.repos ?? [];
+    gitStatusCache.set(pid, { status: nextStatus, discovered: nextDiscovered });
+    gitStatus.value = nextStatus;
+    discoveredRepos.value = nextDiscovered;
     syncSelectedAccount();
   } catch {
     if (reqId !== statusReqSeq) return;
-    gitStatus.value = null;
-    discoveredRepos.value = [];
+    if (!cached) {
+      gitStatus.value = null;
+      discoveredRepos.value = [];
+    }
   } finally {
     if (reqId === statusReqSeq) {
       loadingStatus.value = false;
@@ -485,13 +517,28 @@ watch(
   () => [activeProject.value?.id, activeProject.value?.workspace_seed],
   () => {
     for (const k of Object.keys(repoOpOutputs)) delete repoOpOutputs[k];
-    gitStatus.value = null;
-    discoveredRepos.value = [];
-    hasLoadedStatus.value = false;
-    void refreshGitStatus();
+    const pid = activeProject.value?.id;
+    const cached = pid ? gitStatusCache.get(pid) : undefined;
+    if (cached) {
+      gitStatus.value = cached.status;
+      discoveredRepos.value = cached.discovered;
+      hasLoadedStatus.value = true;
+      loadingStatus.value = false;
+      syncSelectedAccount();
+      void refreshGitStatus(true);
+    } else {
+      gitStatus.value = null;
+      discoveredRepos.value = [];
+      hasLoadedStatus.value = false;
+      void refreshGitStatus(false);
+    }
   },
   { immediate: true }
 );
+
+onActivated(() => {
+  void refreshGitStatus(true);
+});
 
 watch(connectedGitAccounts, () => {
   syncSelectedAccount();
@@ -579,9 +626,19 @@ async function unlinkResource(res: ProjectResource) {
   await app.unlinkProjectResource(activeProject.value.id, res.id);
 }
 
-async function unlinkRepoById(resourceId: string) {
-  if (!activeProject.value) return;
-  await app.unlinkProjectResource(activeProject.value.id, resourceId);
+async function unlinkRepo(repo: DisplayGitRepo) {
+  const proj = activeProject.value;
+  if (!proj) return;
+  if (repo.resource_id) {
+    await app.unlinkProjectResource(proj.id, repo.resource_id);
+  }
+  if (repo.is_primary && proj.workspace_seed) {
+    const seedKey = normalizePathKey(proj.workspace_seed);
+    const repoPathKey = normalizePathKey(repo.local_path);
+    if (!repo.resource_id || !repoPathKey || seedKey === repoPathKey) {
+      await app.updateProject(proj.id, { workspace_seed: '' }).catch(() => {});
+    }
+  }
   void refreshGitStatus();
 }
 
@@ -701,7 +758,7 @@ onUnmounted(() => {
               type="button"
               class="ae-btn ae-btn--ghost ae-btn--sm"
               :disabled="loadingStatus"
-              @click="refreshGitStatus"
+              @click="refreshGitStatus()"
             >
               Refresh
             </button>
@@ -757,19 +814,6 @@ onUnmounted(() => {
                 <div class="line-item__copy">
                   <div class="line-item__title-row">
                     <span class="line-item__name">{{ repo.label }}</span>
-                    <span v-if="repo.is_primary" class="ae-pill ae-pill--indigo">Primary</span>
-                    <span class="ae-pill ae-pill--cyan mono">{{ repo.branch || 'main' }}</span>
-                    <span v-if="repo.provider" class="cli-chip mono">{{ repo.provider }}</span>
-                    <span v-if="repo.ahead > 0" class="ae-pill ae-pill--indigo mono">+{{ repo.ahead }}</span>
-                    <span v-if="repo.behind > 0" class="ae-pill ae-pill--amber mono">-{{ repo.behind }}</span>
-                    <span
-                      v-if="repo.configured"
-                      class="ae-pill mono"
-                      :class="repo.dirty ? 'ae-pill--amber' : 'ae-pill--emerald'"
-                    >
-                      {{ repo.dirty ? `${repo.changed_files.length} changed` : 'Clean' }}
-                    </span>
-                    <span v-else class="ae-pill ae-pill--amber">Not cloned</span>
                   </div>
                   <div
                     v-if="repo.last_commit || repo.local_path || repo.remote_url"
@@ -783,48 +827,90 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div class="line-item__actions">
-                <template v-if="repo.canSync">
+              <div class="line-item__right">
+                <div class="line-item__badges">
+                  <span v-if="repo.is_primary" class="ae-pill ae-pill--indigo">Primary</span>
+                  <span class="ae-pill ae-pill--cyan mono">{{ repo.branch || 'main' }}</span>
+                  <span v-if="repo.provider" class="cli-chip mono">{{ repo.provider }}</span>
+                  <span v-if="repo.ahead > 0" class="ae-pill ae-pill--indigo mono">+{{ repo.ahead }}</span>
+                  <span v-if="repo.behind > 0" class="ae-pill ae-pill--amber mono">-{{ repo.behind }}</span>
                   <button
+                    v-if="repo.configured && repo.dirty && repo.changed_files.length > 0"
+                    type="button"
+                    class="ae-pill ae-pill--amber mono changed-toggle-pill"
+                    :title="`Toggle uncommitted working tree changes for ${repo.label}`"
+                    @click="toggleChangedExpanded(repo.key)"
+                  >
+                    <span>{{ repo.changed_files.length }} changed</span>
+                    <svg
+                      width="10"
+                      height="10"
+                      viewBox="0 0 12 12"
+                      fill="none"
+                      class="changed-toggle-pill__chev"
+                      :class="{ 'changed-toggle-pill__chev--open': isChangedExpanded(repo.key) }"
+                      aria-hidden="true"
+                    >
+                      <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                  <span
+                    v-else-if="repo.configured"
+                    class="ae-pill mono"
+                    :class="repo.dirty ? 'ae-pill--amber' : 'ae-pill--emerald'"
+                  >
+                    {{ repo.dirty ? `${repo.changed_files.length} changed` : 'Clean' }}
+                  </span>
+                  <span v-else class="ae-pill ae-pill--amber">Not cloned</span>
+                </div>
+
+                <div class="line-item__actions">
+                  <template v-if="repo.canSync">
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      :disabled="Boolean(busyRepoAction) || busyInit"
+                      @click="runRepoGitAction(repo, 'fetch')"
+                    >
+                      {{ isRepoActionBusy(repo.key, 'fetch') ? 'Fetching…' : 'Fetch' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      :disabled="Boolean(busyRepoAction) || busyInit"
+                      @click="runRepoGitAction(repo, 'pull')"
+                    >
+                      {{ isRepoActionBusy(repo.key, 'pull') ? 'Pulling…' : 'Pull' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--primary ae-btn--sm"
+                      :disabled="Boolean(busyRepoAction) || busyInit"
+                      @click="runRepoGitAction(repo, 'push')"
+                    >
+                      {{ isRepoActionBusy(repo.key, 'push') ? 'Pushing…' : 'Push' }}
+                    </button>
+                  </template>
+                  <button
+                    v-if="repo.resource_id || repo.is_primary"
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--sm"
-                    :disabled="Boolean(busyRepoAction) || busyInit"
-                    @click="runRepoGitAction(repo, 'fetch')"
+                    @click="unlinkRepo(repo)"
                   >
-                    {{ isRepoActionBusy(repo.key, 'fetch') ? 'Fetching…' : 'Fetch' }}
+                    Unlink
                   </button>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--sm"
-                    :disabled="Boolean(busyRepoAction) || busyInit"
-                    @click="runRepoGitAction(repo, 'pull')"
-                  >
-                    {{ isRepoActionBusy(repo.key, 'pull') ? 'Pulling…' : 'Pull' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--primary ae-btn--sm"
-                    :disabled="Boolean(busyRepoAction) || busyInit"
-                    @click="runRepoGitAction(repo, 'push')"
-                  >
-                    {{ isRepoActionBusy(repo.key, 'push') ? 'Pushing…' : 'Push' }}
-                  </button>
-                </template>
-                <button
-                  v-if="repo.resource_id && !repo.is_primary"
-                  type="button"
-                  class="ae-btn ae-btn--ghost ae-btn--sm"
-                  @click="unlinkRepoById(repo.resource_id)"
-                >
-                  Unlink
-                </button>
+                </div>
               </div>
             </div>
 
             <div v-if="repo.error" class="err-box" style="margin-top: 6px">{{ repo.error }}</div>
-            <div v-if="repo.changed_files.length > 0" class="changed-box" style="margin-top: 6px">
+            <div
+              v-if="repo.changed_files.length > 0 && isChangedExpanded(repo.key)"
+              class="changed-box"
+              style="margin-top: 6px"
+            >
               <div class="changed-head mono">
-                Working Tree Changes ({{ repo.changed_files.length }})
+                Working Tree Changes · {{ repo.label }} ({{ repo.changed_files.length }})
               </div>
               <div v-for="f in repo.changed_files.slice(0, 20)" :key="f" class="changed-file mono">
                 {{ f }}
@@ -851,7 +937,7 @@ onUnmounted(() => {
               v-if="linkedRepoHint"
               type="button"
               class="ae-btn ae-btn--primary"
-              @click="refreshGitStatus"
+              @click="refreshGitStatus()"
             >
               Sync Repository Now
             </button>
@@ -902,11 +988,7 @@ onUnmounted(() => {
               <span class="ae-beacon" style="background: var(--ae-accent-primary)" />
               <div class="line-item__copy">
                 <div class="line-item__title-row">
-                  <span class="ae-pill mono">{{ resourceTag(res.kind) }}</span>
                   <span class="line-item__name">{{ res.label }}</span>
-                  <span v-if="res.metadata?.branch" class="ae-pill ae-pill--emerald mono">
-                    {{ res.metadata.branch }}
-                  </span>
                 </div>
                 <div class="line-item__meta mono" :title="res.target">
                   {{ res.target }}
@@ -914,27 +996,35 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
-            <div class="line-item__actions">
-              <button
-                v-if="formatKind(res.kind) === 'lock_ai_host' || formatKind(res.kind) === 'lock_ai_sandbox'"
-                type="button"
-                class="ae-btn ae-btn--primary ae-btn--sm"
-                @click="
-                  router.push({
-                    path: '/terminals',
-                    query: { host: res.metadata?.host_id || res.target, open: '1' },
-                  })
-                "
-              >
-                Terminal
-              </button>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="unlinkResource(res)"
-              >
-                Unlink
-              </button>
+            <div class="line-item__right">
+              <div class="line-item__badges">
+                <span class="ae-pill mono">{{ resourceTag(res.kind) }}</span>
+                <span v-if="res.metadata?.branch" class="ae-pill ae-pill--emerald mono">
+                  {{ res.metadata.branch }}
+                </span>
+              </div>
+              <div class="line-item__actions">
+                <button
+                  v-if="formatKind(res.kind) === 'lock_ai_host' || formatKind(res.kind) === 'lock_ai_sandbox'"
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  @click="
+                    router.push({
+                      path: '/',
+                      query: { openVmTerminal: res.metadata?.host_id || res.target },
+                    })
+                  "
+                >
+                  Terminal
+                </button>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="unlinkResource(res)"
+                >
+                  Unlink
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1040,6 +1130,8 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 16px;
   max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .git-stack {
@@ -1157,12 +1249,50 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.line-item__right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.line-item__badges {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .line-item__actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
   flex-shrink: 0;
   flex-wrap: wrap;
+}
+
+.changed-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: filter 120ms ease;
+}
+
+.changed-toggle-pill:hover {
+  filter: brightness(1.12);
+}
+
+.changed-toggle-pill__chev {
+  transition: transform 140ms ease;
+}
+
+.changed-toggle-pill__chev--open {
+  transform: rotate(180deg);
 }
 
 .cli-chip {
