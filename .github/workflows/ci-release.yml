@@ -256,7 +256,9 @@ jobs:
             SRC="target/release/${bin}${{ matrix.ext }}"
             OUT="dist-core/${bin}-${{ matrix.suffix }}${{ matrix.ext }}"
             cp "$SRC" "$OUT"
-            [[ -z "${{ matrix.ext }}" ]] && chmod +x "$OUT"
+            if [[ -z "${{ matrix.ext }}" ]]; then
+              chmod +x "$OUT"
+            fi
           done
 
       - uses: actions/upload-artifact@v4
@@ -305,7 +307,9 @@ jobs:
           mkdir -p "${STAGE}" dist-tools
           for bin in mdt mdt-invoice mdt-stt mdt-ups-collector; do
             cp "target/release/${bin}${{ matrix.ext }}" "${STAGE}/${bin}${{ matrix.ext }}"
-            [[ -z "${{ matrix.ext }}" ]] && chmod +x "${STAGE}/${bin}${{ matrix.ext }}"
+            if [[ -z "${{ matrix.ext }}" ]]; then
+              chmod +x "${STAGE}/${bin}${{ matrix.ext }}"
+            fi
           done
           cp -r custom-tools "${STAGE}/custom-tools"
           if [[ "${{ matrix.ext }}" == ".exe" ]]; then
