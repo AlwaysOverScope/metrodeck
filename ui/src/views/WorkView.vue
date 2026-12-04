@@ -5346,7 +5346,7 @@ async function quickApproveSessionReview(approvalId: string) {
           </button>
           <button
             type="button"
-            class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn"
+            class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn stage-mobile-only"
             title="New session"
             aria-label="New session"
             @click="openSpawnModal()"
@@ -10254,6 +10254,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .stage-session-btn {
+  display: none;
   min-width: 30px;
   width: 30px;
   padding: 0;
@@ -11116,6 +11117,7 @@ async function quickApproveSessionReview(approvalId: string) {
   }
 
   .stage-session-btn {
+    display: inline-flex;
     width: 34px;
     min-width: 34px;
     height: 34px;
