@@ -296,6 +296,21 @@ function handleVisibilityReturn() {
   void app.refreshIntegrations().catch(() => {});
 }
 
+function applyIntegrationsRouteAction() {
+  const action = typeof route.query.action === 'string' ? route.query.action : '';
+  if (action === 'bitwarden') {
+    openBitwardenModal('secrets');
+    void router.replace({ path: route.path, query: {} });
+  }
+}
+
+watch(
+  () => route.query.action,
+  () => {
+    applyIntegrationsRouteAction();
+  }
+);
+
 onMounted(() => {
   window.addEventListener('keydown', onIntegrationsKeydown);
   document.addEventListener('visibilitychange', handleVisibilityReturn);
@@ -303,6 +318,7 @@ onMounted(() => {
   void app.refreshBitwardenStatus().catch(() => {});
   void app.refreshDefaultSecretVault().catch(() => {});
   startPolling();
+  applyIntegrationsRouteAction();
 });
 
 onUnmounted(() => {
