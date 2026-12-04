@@ -88,6 +88,7 @@ function isUnopenedPcStation(inf: ManagedInfraSpec): boolean {
 }
 
 // Add Station Modal Mode: Simple Setup (default) vs Detailed Setup
+const showHostMachineModal = ref(false);
 const addStationMode = ref<'simple' | 'detailed'>('simple');
 const simpleOptionsOpen = ref(false);
 const simpleForm = reactive({
@@ -97,7 +98,7 @@ const simpleForm = reactive({
   ssh_secret_id: '',
   manual_endpoint: '',
   usage_style: 'solo_shared' as 'solo_shared' | 'isolated_vms',
-  network: 'tailscale' as 'tailscale' | 'netbird' | 'open_port',
+  network: 'tailscale' as 'tailscale' | 'netbird' | 'wireguard' | 'open_port',
   public_url: '',
 });
 
@@ -109,7 +110,9 @@ const simpleManualInstallCmd = computed(() => {
       ? '--connectivity netbird'
       : simpleForm.network === 'tailscale'
         ? '--connectivity tailscale'
-        : '--connectivity public-port';
+        : simpleForm.network === 'wireguard'
+          ? '--connectivity lan'
+          : '--connectivity public-port';
   return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
 });
 
@@ -426,12 +429,15 @@ async function submitSimpleStation() {
       simpleForm.usage_style === 'isolated_vms' ? 'vm_per_session' : 'shared_host';
     const isTailscale = simpleForm.network === 'tailscale';
     const isNetbird = simpleForm.network === 'netbird';
+    const isWireguard = simpleForm.network === 'wireguard';
     const isOpenPort = simpleForm.network === 'open_port';
     const connectivity: InfraConnectivityMode = isNetbird
       ? 'netbird'
       : isTailscale
         ? 'tailscale'
-        : 'public_port';
+        : isWireguard
+          ? 'lan_only'
+          : 'public_port';
 
     if (simpleForm.method === 'manual') {
       const res = await app.connectInfra({
@@ -471,8 +477,16 @@ async function submitSimpleStation() {
         ? ['netbird', 'lan']
         : isTailscale
           ? ['tailscale', 'lan']
-          : ['public_port', 'lan'],
-      preferred_connectivity: isNetbird ? 'netbird' : isTailscale ? 'tailscale' : 'public_port',
+          : isWireguard
+            ? ['lan']
+            : ['public_port', 'lan'],
+      preferred_connectivity: isNetbird
+        ? 'netbird'
+        : isTailscale
+          ? 'tailscale'
+          : isWireguard
+            ? 'lan'
+            : 'public_port',
       enable_tailscale: isTailscale,
       tailscale_auto_install: isTailscale,
       tailscale_advertise_subnet: false,
@@ -1415,9 +1429,144 @@ const inspectingInfra = computed(
   () => app.managedInfras.find((i) => i.id === inspectingInfraId.value) ?? null
 );
 
+const isLocalMachineHosted = computed(() => Boolean(app.localInfra?.config.enabled));
+
+const localPcInfra = computed(
+  () =>
+    app.managedInfras.find(
+      (i) => i.id === 'local-pc' || i.mode === 'local_hosted'
+    ) ?? null
+);
+
+/**
+ * External/remote machines shown in "Managed Machines".
+ * On Desktop, "This Machine" (local-pc / local_hosted) is always shown in its own
+ * dedicated "This Machine" group so an unhosted PC is never mislabeled as a hosted Machine.
+ */
+const remoteManagedInfras = computed(() => {
+  if (isAndroid) return app.managedInfras;
+  return app.managedInfras.filter(
+    (i) => i.id !== 'local-pc' && i.mode !== 'local_hosted'
+  );
+});
+
+interface LocalSubHostCard {
+  id: string;
+  name: string;
+  subtitle: string;
+  osKind: 'wsl' | 'windows' | 'macos' | 'linux';
+  badge: string;
+  badgeClass: string;
+  tags: string[];
+  detail: string;
+}
+
+const localMachineSubHosts = computed<LocalSubHostCard[]>(() => {
+  const env = app.hostEnvironments;
+  const cards: LocalSubHostCard[] = [];
+  const os = (env?.daemon_os || '').toLowerCase();
+
+  // 1. WSL2 host(s)
+  if (os === 'wsl' || env?.wsl_available) {
+    const activeDistro = env?.current_wsl_distro?.trim() || 'Linux';
+    const userDistros = (env?.wsl_distros ?? []).filter(
+      (d) => !d.toLowerCase().startsWith('docker-desktop')
+    );
+    const extraDistros = userDistros.filter(
+      (d) => d.toLowerCase() !== activeDistro.toLowerCase()
+    );
+    cards.push({
+      id: 'local-host-wsl',
+      name: `WSL2 · ${activeDistro}`,
+      subtitle: 'Linux subsystem on this machine',
+      osKind: 'wsl',
+      badge: os === 'wsl' ? 'Active Daemon' : 'Available',
+      badgeClass: os === 'wsl' ? 'ae-pill--emerald' : 'ae-pill--cyan',
+      tags: ['wsl2', 'local', 'tmux', ...extraDistros.slice(0, 2)],
+      detail:
+        extraDistros.length > 0
+          ? `Distros: ${[activeDistro, ...extraDistros].join(', ')}`
+          : 'Default Linux workspace & terminal host',
+    });
+  }
+
+  // 2. Windows native / interop host
+  if (os === 'windows' || env?.windows_interop_available) {
+    const clis = env?.windows_clis;
+    const detectedClis: string[] = [];
+    if (clis?.git) detectedClis.push('git');
+    if (clis?.claude) detectedClis.push('claude');
+    if (clis?.codex) detectedClis.push('codex');
+    if (clis?.agy) detectedClis.push('agy');
+    if (clis?.pwsh || clis?.powershell) detectedClis.push('powershell');
+    cards.push({
+      id: 'local-host-windows',
+      name: 'Windows',
+      subtitle: os === 'windows' ? 'Native OS host' : 'Bridged Windows host via WSL interop',
+      osKind: 'windows',
+      badge: os === 'windows' ? 'Active Daemon' : 'Interop Ready',
+      badgeClass: os === 'windows' ? 'ae-pill--emerald' : 'ae-pill--cyan',
+      tags: detectedClis.length > 0 ? detectedClis : ['windows', 'native'],
+      detail:
+        detectedClis.length > 0
+          ? `Detected CLIs: ${detectedClis.join(', ')}`
+          : 'Native Windows filesystem & shell bridge',
+    });
+  }
+
+  // 3. macOS native host
+  if (os === 'macos' || os === 'darwin') {
+    cards.push({
+      id: 'local-host-macos',
+      name: 'macOS',
+      subtitle: 'Native Apple Silicon / Intel host',
+      osKind: 'macos',
+      badge: 'Active Daemon',
+      badgeClass: 'ae-pill--emerald',
+      tags: ['macos', 'local', 'tmux'],
+      detail: 'Native macOS workspace & terminal host',
+    });
+  }
+
+  // 4. Native Linux (non-WSL) host
+  if (os === 'linux') {
+    cards.push({
+      id: 'local-host-linux',
+      name: 'Linux',
+      subtitle: 'Native Linux host',
+      osKind: 'linux',
+      badge: 'Active Daemon',
+      badgeClass: 'ae-pill--emerald',
+      tags: ['linux', 'local', 'tmux'],
+      detail: 'Native Linux workspace & terminal host',
+    });
+  }
+
+  // Fallback before environments finish loading
+  if (cards.length === 0) {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+    const isMac = ua.includes('mac');
+    const isWin = ua.includes('win');
+    cards.push({
+      id: 'local-host-default',
+      name: isMac ? 'macOS' : isWin ? 'Windows' : 'Local Host',
+      subtitle: 'Local development environment',
+      osKind: isMac ? 'macos' : isWin ? 'windows' : 'linux',
+      badge: 'Local',
+      badgeClass: '',
+      tags: ['local'],
+      detail: 'Detecting local OS runtimes…',
+    });
+  }
+
+  return cards;
+});
+
 function modeLabel(mode: ManagedInfraMode): string {
   if (mode === 'control_plane') return 'Control Plane';
-  if (mode === 'local_hosted') return 'This PC (Hosted)';
+  if (mode === 'local_hosted') {
+    return isLocalMachineHosted.value ? 'This Machine (Hosted)' : 'This Machine (Local)';
+  }
   return 'Host Node';
 }
 
@@ -2038,7 +2187,8 @@ function formatUptime(sec?: number | null): string {
 
 function handleInfraKeydown(ev: KeyboardEvent) {
   if (ev.key !== 'Escape') return;
-  if (showAddInfra.value) showAddInfra.value = false;
+  if (showHostMachineModal.value) showHostMachineModal.value = false;
+  else if (showAddInfra.value) showAddInfra.value = false;
   else if (showAddHost.value) showAddHost.value = false;
   else if (inspectingInfraId.value) inspectingInfraId.value = null;
   else if (inspectingHostId.value) inspectingHostId.value = null;
@@ -2047,6 +2197,7 @@ function handleInfraKeydown(ev: KeyboardEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', handleInfraKeydown);
+  void app.refreshHostEnvironments().catch(() => {});
 });
 
 onUnmounted(() => {
@@ -2107,6 +2258,21 @@ onUnmounted(() => {
         </button>
 
         <button
+          v-if="!isAndroid"
+          type="button"
+          class="ae-btn"
+          :class="isLocalMachineHosted ? 'ae-btn--ghost' : ''"
+          @click="showHostMachineModal = true"
+        >
+          <span
+            v-if="isLocalMachineHosted"
+            class="host-status-dot host-status-dot--on"
+            aria-hidden="true"
+          />
+          {{ isLocalMachineHosted ? 'Hosting Active' : 'Host This Machine' }}
+        </button>
+
+        <button
           type="button"
           class="ae-btn ae-btn--primary"
           @click="
@@ -2119,45 +2285,184 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <!-- Host This Station Card (Desktop only) -->
-    <section v-if="!isAndroid" class="ae-card local-infra-card">
-      <div class="local-infra-top">
-        <div>
-          <div class="local-infra-title-row">
-            <strong>Host This Machine</strong>
-            <span
-              class="ae-pill"
-              :class="app.localInfra?.config.enabled ? 'ae-pill--emerald' : ''"
-            >
-              {{ app.localInfra?.config.enabled ? 'Hosting Active' : 'Not Hosted (Local Only)' }}
-            </span>
-            <span v-if="app.localInfra?.config.enabled" class="ae-pill ae-pill--cyan">
-              {{ authLabel(app.localInfra.config.auth_mode) }}
-            </span>
-          </div>
-          <p class="muted" style="font-size: 12px; margin: 4px 0 0">
-            Make this PC reachable as a Machine so your phone, web dashboard, or remote laptops can connect securely.
-          </p>
+    <!-- This Machine Group (Desktop only): accurately shows Local Only vs Hosted + OS/WSL sub-hosts -->
+    <section v-if="!isAndroid" class="infra-section">
+      <div class="this-machine-head">
+        <div class="this-machine-head__left">
+          <span class="section-label" style="margin: 0">This Machine</span>
+          <span
+            class="ae-pill"
+            :class="isLocalMachineHosted ? 'ae-pill--emerald' : ''"
+            style="font-size: 10.5px"
+          >
+            {{ isLocalMachineHosted ? 'Hosted' : 'Not Hosted · Local Only' }}
+          </span>
+          <span
+            v-if="isLocalMachineHosted && app.localInfra?.config.auth_mode"
+            class="ae-pill ae-pill--cyan"
+            style="font-size: 10.5px"
+          >
+            {{ authLabel(app.localInfra.config.auth_mode) }}
+          </span>
         </div>
-
-        <button
-          type="button"
-          class="ae-btn"
-          :class="app.localInfra?.config.enabled ? 'ae-btn--danger' : 'ae-btn--primary'"
-          :disabled="busyLocalInfra"
-          @click="toggleLocalHostInfra"
-        >
-          {{
-            busyLocalInfra
-              ? 'Updating…'
-              : app.localInfra?.config.enabled
-                ? 'Stop Hosting'
-                : 'Host This Machine'
-          }}
-        </button>
+        <div class="this-machine-head__right">
+          <button
+            v-if="localPcInfra"
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            @click="openInfraInspector(localPcInfra)"
+          >
+            Inspect
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--sm"
+            :class="isLocalMachineHosted ? 'ae-btn--ghost' : 'ae-btn--primary'"
+            @click="showHostMachineModal = true"
+          >
+            {{ isLocalMachineHosted ? 'Hosting Settings' : 'Host This Machine' }}
+          </button>
+        </div>
       </div>
 
-      <div class="local-infra-controls">
+      <div class="device-grid">
+        <div
+          v-for="sub in localMachineSubHosts"
+          :key="sub.id"
+          class="ae-card device-card local-subhost-card"
+          @click="localPcInfra ? openInfraInspector(localPcInfra) : (showHostMachineModal = true)"
+        >
+          <div class="device-top">
+            <div class="local-subhost-title">
+              <svg
+                v-if="sub.osKind === 'wsl' || sub.osKind === 'linux'"
+                class="local-subhost-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                aria-hidden="true"
+              >
+                <rect x="3" y="4" width="18" height="16" rx="2.5" />
+                <path d="M7 9l3 3-3 3" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M13 15h4" stroke-linecap="round" />
+              </svg>
+              <svg
+                v-else-if="sub.osKind === 'windows'"
+                class="local-subhost-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                aria-hidden="true"
+              >
+                <rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1" />
+                <rect x="13" y="3.5" width="7.5" height="7.5" rx="1" />
+                <rect x="3.5" y="13" width="7.5" height="7.5" rx="1" />
+                <rect x="13" y="13" width="7.5" height="7.5" rx="1" />
+              </svg>
+              <svg
+                v-else
+                class="local-subhost-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                aria-hidden="true"
+              >
+                <rect x="3" y="4" width="18" height="12" rx="2" />
+                <path d="M8 20h8M12 16v4" stroke-linecap="round" />
+              </svg>
+              <div>
+                <div class="device-name">{{ sub.name }}</div>
+                <div class="muted" style="font-size: 11px">{{ sub.subtitle }}</div>
+              </div>
+            </div>
+            <span class="ae-pill" :class="sub.badgeClass" style="font-size: 10.5px">
+              {{ sub.badge }}
+            </span>
+          </div>
+
+          <div style="display: flex; flex-wrap: wrap; gap: 5px">
+            <span v-for="t in sub.tags" :key="t" class="ae-pill mono" style="font-size: 10.5px">
+              {{ t }}
+            </span>
+          </div>
+
+          <div class="muted" style="font-size: 11.5px">{{ sub.detail }}</div>
+        </div>
+      </div>
+
+      <div
+        v-if="isLocalMachineHosted && (app.localInfra?.endpoints?.length ?? 0) > 0"
+        class="local-infra-endpoints"
+        style="margin-top: 8px"
+      >
+        <span
+          v-for="ep in (app.localInfra?.endpoints ?? []).slice(0, 4)"
+          :key="ep.url"
+          class="ae-pill mono"
+          style="font-size: 11px"
+        >
+          {{ ep.kind }}: {{ ep.url }}
+        </span>
+      </div>
+    </section>
+
+    <!-- Host This Machine Modal (Desktop only — hidden behind header/section button) -->
+    <Transition name="fade">
+      <div
+        v-if="showHostMachineModal && !isAndroid"
+        class="ae-modal-backdrop"
+        @click.self="showHostMachineModal = false"
+      >
+        <div class="ae-modal local-host-modal">
+          <div class="local-infra-top">
+            <div>
+              <div class="local-infra-title-row">
+                <strong style="font-size: 15px">Host This Machine</strong>
+                <span
+                  class="ae-pill"
+                  :class="isLocalMachineHosted ? 'ae-pill--emerald' : ''"
+                >
+                  {{ isLocalMachineHosted ? 'Hosting Active' : 'Not Hosted (Local Only)' }}
+                </span>
+                <span v-if="isLocalMachineHosted" class="ae-pill ae-pill--cyan">
+                  {{ authLabel(app.localInfra!.config.auth_mode) }}
+                </span>
+              </div>
+              <p class="muted" style="font-size: 12px; margin: 4px 0 0">
+                Make this PC reachable as a Machine so your phone, web dashboard, or remote laptops can connect securely.
+              </p>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 6px">
+              <button
+                type="button"
+                class="ae-btn"
+                :class="isLocalMachineHosted ? 'ae-btn--danger' : 'ae-btn--primary'"
+                :disabled="busyLocalInfra"
+                @click="toggleLocalHostInfra"
+              >
+                {{
+                  busyLocalInfra
+                    ? 'Updating…'
+                    : isLocalMachineHosted
+                      ? 'Stop Hosting'
+                      : 'Host This Machine'
+                }}
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="showHostMachineModal = false"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          <div class="local-infra-controls">
         <!-- Step 1: Connectivity -->
         <div class="host-step-block">
           <div class="host-step-label">
@@ -2626,23 +2931,25 @@ onUnmounted(() => {
             </span>
           </div>
         </div>
+          </div>
+        </div>
       </div>
-    </section>
+    </Transition>
 
     <!-- Managed Stations Fleet -->
     <section class="infra-section">
       <div class="section-label">
-        Managed Machines ({{ app.managedInfras.length }})
+        Managed Machines ({{ remoteManagedInfras.length }})
       </div>
-      <div v-if="app.managedInfras.length === 0" class="ae-card empty-infra-hint">
+      <div v-if="remoteManagedInfras.length === 0" class="ae-card empty-infra-hint">
         <div class="muted" style="font-size: 12.5px">
           No external Machines connected yet. Click
-          <strong>+ Add Machine</strong> for Simple Setup, 1-click SSH install, Provider API deploy (Proxmox / Docker / Cloud), or to connect an existing Machine.
+          <strong>+ Add Machine</strong> for 1-click SSH install, Provider API deploy (Proxmox / Docker / Cloud), or to connect an existing Machine.
         </div>
       </div>
       <div v-else class="device-grid">
         <div
-          v-for="inf in app.managedInfras"
+          v-for="inf in remoteManagedInfras"
           :key="inf.id"
           class="ae-card device-card"
           @click="openInfraInspector(inf)"
@@ -3980,6 +4287,34 @@ onUnmounted(() => {
               </div>
 
               <div class="ae-field">
+                <label class="ae-label">Agent Runtime</label>
+                <div class="simple-choice-grid">
+                  <button
+                    type="button"
+                    class="simple-choice-btn"
+                    :class="{ 'simple-choice-btn--active': simpleForm.usage_style === 'solo_shared' }"
+                    @click="simpleForm.usage_style = 'solo_shared'"
+                  >
+                    <span class="simple-choice-btn__title">Shared Host</span>
+                    <span class="simple-choice-btn__desc">
+                      Access to all files on your system
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    class="simple-choice-btn"
+                    :class="{ 'simple-choice-btn--active': simpleForm.usage_style === 'isolated_vms' }"
+                    @click="simpleForm.usage_style = 'isolated_vms'"
+                  >
+                    <span class="simple-choice-btn__title">Isolated VMs</span>
+                    <span class="simple-choice-btn__desc">
+                      Private VM system
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="ae-field">
                 <label class="ae-label">Network</label>
                 <div class="ae-segmented" style="width: 100%">
                   <button
@@ -4004,10 +4339,19 @@ onUnmounted(() => {
                     type="button"
                     class="ae-segmented__btn"
                     style="flex: 1"
+                    :class="{ 'ae-segmented__btn--active': simpleForm.network === 'wireguard' }"
+                    @click="simpleForm.network = 'wireguard'"
+                  >
+                    WireGuard
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    style="flex: 1"
                     :class="{ 'ae-segmented__btn--active': simpleForm.network === 'open_port' }"
                     @click="simpleForm.network = 'open_port'"
                   >
-                    Direct / Open Port
+                    Open Port
                   </button>
                 </div>
               </div>
@@ -4041,8 +4385,8 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Collapsible Options (SSH key override + Agent Isolation) -->
-            <div class="simple-question-card" style="gap: 8px">
+            <!-- Collapsible SSH Key Override (SSH mode only) -->
+            <div v-if="simpleForm.method === 'ssh'" class="simple-question-card" style="gap: 8px">
               <button
                 type="button"
                 class="audit-toggle-btn"
@@ -4051,18 +4395,17 @@ onUnmounted(() => {
               >
                 <span style="display: inline-flex; align-items: center; gap: 6px">
                   <span class="audit-toggle-arrow">{{ simpleOptionsOpen ? '▾' : '▸' }}</span>
-                  <strong style="font-size: 12px">Options</strong>
+                  <strong style="font-size: 12px">SSH Key Override</strong>
                 </span>
                 <span class="muted" style="font-size: 11px">
-                  {{ simpleForm.usage_style === 'isolated_vms' ? 'Isolated VMs' : 'Shared Host' }}
-                  <template v-if="simpleForm.ssh_secret_id"> · Custom SSH Key</template>
+                  {{ simpleForm.ssh_secret_id ? 'Custom Vault Key' : 'Auto-match Vault / ~/.ssh' }}
                 </span>
               </button>
 
               <template v-if="simpleOptionsOpen">
-                <div v-if="simpleForm.method === 'ssh'" class="ae-field">
+                <div class="ae-field">
                   <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                    <label class="ae-label" style="margin: 0">SSH Key Override</label>
+                    <label class="ae-label" style="margin: 0">SSH Key from Secrets Vault</label>
                     <button
                       type="button"
                       class="cred-link-btn"
@@ -4082,30 +4425,6 @@ onUnmounted(() => {
                       {{ k.name }} ({{ vaultSourceBadge(k.source) }})
                     </option>
                   </select>
-                </div>
-
-                <div class="ae-field">
-                  <label class="ae-label">Agent Runtime Isolation</label>
-                  <div class="ae-segmented" style="width: 100%">
-                    <button
-                      type="button"
-                      class="ae-segmented__btn"
-                      style="flex: 1"
-                      :class="{ 'ae-segmented__btn--active': simpleForm.usage_style === 'solo_shared' }"
-                      @click="simpleForm.usage_style = 'solo_shared'"
-                    >
-                      Shared Host
-                    </button>
-                    <button
-                      type="button"
-                      class="ae-segmented__btn"
-                      style="flex: 1"
-                      :class="{ 'ae-segmented__btn--active': simpleForm.usage_style === 'isolated_vms' }"
-                      @click="simpleForm.usage_style = 'isolated_vms'"
-                    >
-                      Isolated VMs
-                    </button>
-                  </div>
                 </div>
               </template>
             </div>
@@ -6692,5 +7011,65 @@ onUnmounted(() => {
   overflow-x: auto;
   white-space: nowrap;
   color: var(--ae-text-primary);
+}
+
+.this-machine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.this-machine-head__left,
+.this-machine-head__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.local-subhost-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.local-subhost-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.local-subhost-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--ae-accent-primary);
+}
+
+.host-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  margin-right: 6px;
+}
+
+.host-status-dot--on {
+  background: #10b981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
+}
+
+.local-host-modal {
+  max-width: 760px;
+  width: min(760px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 </style>
