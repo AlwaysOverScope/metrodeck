@@ -2711,6 +2711,93 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   return p;
 });
 
+const formattedLiveInteractivePrompt = computed(() => {
+  const p = activeLiveInteractivePrompt.value;
+  if (!p) return null;
+
+  const isNoiseLine = (line: string): boolean => {
+    const low = line.toLowerCase();
+    if (
+      /\b\d+(?:\.\d+)?[kKmM]?\s+in\s*[|·]\s*\d+/i.test(line) ||
+      low.includes('ctrl+o to expand') ||
+      low.includes('ctrl+e to expand') ||
+      low.includes('shift+tab to cycle') ||
+      low.includes('? for shortcuts')
+    ) {
+      return true;
+    }
+    return /^[○✔✓⎿]\s+/.test(line);
+  };
+
+  let lines = (p.prompt_text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !isNoiseLine(l));
+
+  const anchorIdx = lines.reduce((acc, l, idx) => {
+    const low = l.toLowerCase();
+    if (
+      low === 'mcp' ||
+      low.startsWith('mcp tool') ||
+      low === 'bash command' ||
+      low === 'edit file' ||
+      low === 'write file' ||
+      low.startsWith('tool:')
+    ) {
+      return idx;
+    }
+    return acc;
+  }, -1);
+  if (anchorIdx > 0) {
+    lines = lines.slice(anchorIdx);
+  }
+
+  let isMcp = false;
+  let toolLabel = p.tool_name || '';
+
+  if (lines.length > 0 && /^mcp(?:\s+tool)?$/i.test(lines[0])) {
+    isMcp = true;
+    lines = lines.slice(1);
+    if (lines.length > 0 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(lines[0])) {
+      toolLabel = lines[0];
+      lines = lines.slice(1);
+    }
+  } else if (toolLabel.startsWith('mcp__') || toolLabel.includes('/')) {
+    isMcp = true;
+  }
+
+  if (
+    toolLabel &&
+    lines.length > 1 &&
+    lines[0].toLowerCase() === toolLabel.toLowerCase()
+  ) {
+    lines = lines.slice(1);
+  }
+
+  let headlineIdx = lines.findIndex((l) =>
+    /allow calling this tool|do you want to proceed|allow tool call|yes, i accept|\?$/i.test(l)
+  );
+  if (headlineIdx === -1 && lines.length > 0) {
+    headlineIdx = lines.length - 1;
+  }
+
+  const headline =
+    headlineIdx >= 0
+      ? lines[headlineIdx]
+      : isMcp && toolLabel
+        ? `Allow calling MCP tool ${toolLabel}?`
+        : 'Agent is waiting for approval.';
+  const detailLines = lines.filter((_l, idx) => idx !== headlineIdx);
+
+  return {
+    badge: p.kind === 'bypass_permissions' ? 'BYPASS MODE' : 'PERMISSION REQUIRED',
+    category: isMcp ? 'MCP' : null,
+    toolLabel: toolLabel || null,
+    headline,
+    details: detailLines.join('\n').trim() || null,
+  };
+});
+
 const qaFreeAnswer = ref('');
 const submittingInteractive = ref(false);
 const recentlyAnsweredBanner = ref<{
@@ -6364,21 +6451,34 @@ async function quickApproveSessionReview(approvalId: string) {
 
           <!-- Live TUI Interactive Approval Prompt (Auto mode / permission prompt) -->
           <div
-            v-else-if="activeLiveInteractivePrompt"
+            v-else-if="activeLiveInteractivePrompt && formattedLiveInteractivePrompt"
             class="t3-interactive-card"
             role="region"
             aria-label="Live terminal permission prompt"
           >
             <div class="t3-interactive-card__head">
               <span class="sdot sdot--amber sdot--pulse" />
-              <span class="t3-interactive-badge mono">PERMISSION PROMPT</span>
-              <span v-if="activeLiveInteractivePrompt.tool_name" class="t3-interactive-tool mono">
-                {{ activeLiveInteractivePrompt.tool_name }}
+              <span class="t3-interactive-badge mono">{{ formattedLiveInteractivePrompt.badge }}</span>
+              <span
+                v-if="formattedLiveInteractivePrompt.category"
+                class="t3-interactive-cat mono"
+              >
+                {{ formattedLiveInteractivePrompt.category }}
+              </span>
+              <span
+                v-if="formattedLiveInteractivePrompt.toolLabel"
+                class="t3-interactive-tool mono"
+              >
+                {{ formattedLiveInteractivePrompt.toolLabel }}
               </span>
             </div>
-            <div class="t3-interactive-body mono">
-              {{ activeLiveInteractivePrompt.prompt_text }}
+            <div class="t3-interactive-headline">
+              {{ formattedLiveInteractivePrompt.headline }}
             </div>
+            <pre
+              v-if="formattedLiveInteractivePrompt.details"
+              class="t3-interactive-details mono"
+            >{{ formattedLiveInteractivePrompt.details }}</pre>
             <div class="t3-interactive-actions">
               <button
                 type="button"
@@ -10839,17 +10939,17 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* Inline Interactive Approval / ask_user Q&A Card */
 .t3-interactive-card {
-  max-width: 780px;
+  max-width: 920px;
   width: 100%;
   margin: 0 auto;
-  padding: 10px 12px;
+  padding: 12px 15px;
   border-radius: 12px;
-  background: var(--ae-bg-surface);
+  background: var(--ae-bg-elevated);
   border: 1px solid var(--ae-amber-border);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .t3-interactive-card__head {
@@ -10861,23 +10961,58 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-interactive-badge {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
   background: var(--ae-amber-bg);
   color: var(--ae-amber-fg);
   border: 1px solid var(--ae-amber-border);
   flex-shrink: 0;
 }
 
-.t3-interactive-tool {
+.t3-interactive-cat {
   font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--ae-bg-sunken);
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
+  border: 1px solid var(--ae-cyan-border);
+  flex-shrink: 0;
+}
+
+.t3-interactive-tool {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--ae-bg-canvas);
+  border: 1px solid var(--ae-border-default);
+  color: var(--ae-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.t3-interactive-headline {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--ae-text-primary);
+}
+
+.t3-interactive-details {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: var(--ae-bg-canvas);
   border: 1px solid var(--ae-border-subtle);
+  font-size: 12.5px;
+  line-height: 1.5;
   color: var(--ae-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
 }
 
 .t3-interactive-title {
