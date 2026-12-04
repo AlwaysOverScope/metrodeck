@@ -838,6 +838,32 @@ mod tests {
         assert_eq!(bypass_info.kind, "bypass_permissions");
         assert!(pane_shows_claude_yolo_accept_dialog(bypass_dialog));
         assert!(!pane_shows_claude_yolo_accept_dialog(normal_footer));
+
+        // Real AGY MCP tool-call approval dialog (`Allow calling this tool?`)
+        let agy_mcp = concat!(
+            "MCP\n",
+            "────────────────────────────────────────────────────────────\n",
+            "\n",
+            "metrodeck/git_list_resources\n",
+            "\n",
+            "Allow calling this tool?\n",
+            "> 1. Yes, allow tool call\n",
+            "  2. Yes, and always allow tool 'metrodeck/git_list_resources' in this conversation\n",
+            "  3. Yes, and always allow tool 'metrodeck/git_list_resources' (Persist to settings.json)\n",
+            "  4. No, deny tool call\n",
+            "  5. No, and always deny tool 'metrodeck/git_list_resources' in this conversation\n",
+            "  6. No, and always deny tool 'metrodeck/git_list_resources' (Persist to settings.json)\n",
+            "\n",
+            "  ↑/↓ Navigate · tab Amend\n",
+            "esc to cancel                                               auto · Gemini 4 Neon · high\n"
+        );
+        let agy_info =
+            detect_interactive_prompt_in_pane(agy_mcp).expect("should detect AGY MCP tool prompt");
+        assert_eq!(agy_info.kind, "permission");
+        assert_eq!(agy_info.tool_name.as_deref(), Some("metrodeck/git_list_resources"));
+        assert_eq!(agy_info.options.len(), 6);
+        assert!(agy_info.prompt_text.contains("Allow calling this tool?"));
+        assert!(!agy_info.prompt_text.contains("Navigate"));
     }
 }
 
@@ -2444,6 +2470,9 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
     }
 
     let has_explicit_trigger = joined_lower.contains("do you want to proceed")
+        || joined_lower.contains("allow calling this tool")
+        || joined_lower.contains("allow tool call")
+        || joined_lower.contains("allow this tool")
         || joined_lower.contains("yes, allow")
         || joined_lower.contains("don't ask again")
         || joined_lower.contains("don\u{2019}t ask again")
@@ -2501,6 +2530,32 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         }
         let trimmed = line.trim_start_matches(['●', '•', '⚡', '🔧', ' ']).trim();
         let lower = trimmed.to_ascii_lowercase();
+        // AGY MCP tool lines: standalone `<server>/<tool>` (e.g. `metrodeck/git_list_resources`)
+        // or quoted `always allow tool '<server>/<tool>'`
+        if !trimmed.contains(' ') && trimmed.contains('/') {
+            let mut parts = trimmed.split('/');
+            if let (Some(ns), Some(tool), None) = (parts.next(), parts.next(), parts.next()) {
+                let valid_seg = |s: &str| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                };
+                if valid_seg(ns) && valid_seg(tool) {
+                    tool_name = Some(trimmed.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = lower.find("allow tool '") {
+            let rest = &trimmed[idx + "allow tool '".len()..];
+            if let Some(end) = rest.find('\'') {
+                let t = rest[..end].trim();
+                if !t.is_empty() {
+                    tool_name = Some(t.to_string());
+                    break;
+                }
+            }
+        }
         if let Some(after_tool) = lower.strip_prefix("tool:") {
             let t = trimmed[trimmed.len() - after_tool.len()..]
                 .split_whitespace()
@@ -2553,7 +2608,11 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             let stripped = l.trim_start_matches(['❯', '>', '▸', '›', '●', '•', '*', ' ']).trim();
             let is_opt = options.iter().any(|o| o == stripped);
             let low = stripped.to_ascii_lowercase();
-            !is_opt && low != "esc to cancel" && !low.starts_with("esc to cancel")
+            !is_opt
+                && low != "esc to cancel"
+                && !low.starts_with("esc to cancel")
+                && !low.contains("↑/↓ navigate")
+                && !low.contains("tab amend")
         })
         .collect();
 
@@ -2628,8 +2687,17 @@ pub async fn send_approval_response_to_tmux(
             let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
         }
         "allow_always" | "always" => {
+            // AGY's 6-option MCP dialog puts persistent settings.json always-allow on option 3
+            // (`3. Yes, and always allow ... (Persist to settings.json)`), while Claude uses option 2.
+            let key = if pane_lower.contains("3. yes, and always allow")
+                && pane_lower.contains("persist")
+            {
+                "3"
+            } else {
+                "2"
+            };
             let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", "2"])
+                .args(["send-keys", "-t", &exact_target, "-l", "--", key])
                 .output()
                 .await
                 .map_err(|e| format!("tmux send-keys failed: {e}"))?;
@@ -2653,7 +2721,7 @@ pub async fn send_approval_response_to_tmux(
                     .map_err(|e| format!("tmux Escape failed: {e}"))?;
             }
         }
-        "option_1" | "option_2" | "option_3" | "option_4" => {
+        "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
             let digit = &normalized["option_".len()..];
             let _ = tmux_command_for(exec_target, exec_distro)
                 .args(["send-keys", "-t", &exact_target, "-l", "--", digit])
@@ -2674,11 +2742,18 @@ pub async fn send_approval_response_to_tmux(
         }
     }
 
+    let project_id = spec.project_id.clone();
     let _ = state.store.update_entity_status(agent_id, EntityStatus::Working);
     let mut updated = spec;
     updated.status = EntityStatus::Working;
     updated.updated_at = chrono::Utc::now();
     let _ = state.store.upsert_agent_session(updated);
+    let _ = state.store.append_event(
+        "agent.status_changed",
+        Some(agent_id.to_string()),
+        project_id,
+        serde_json::json!({ "status": EntityStatus::Working, "approval_response": normalized }),
+    );
 
     Ok(true)
 }
