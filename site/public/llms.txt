@@ -1,0 +1,22 @@
+# MetroDeck
+
+> Open-source, self-hosted Rust control plane by AlwaysOverScope for running AI coding agents in locked-down sandboxes, monitoring homelab infrastructure (Proxmox VE, Linux hosts, NUT UPS), and approving real-world actions offline from Desktop, Android, or LAN web.
+
+- Website: __SITE_URL__/
+- Full LLM Reference: __SITE_URL__/llms-full.txt
+- GitHub Monorepo: https://github.com/AlwaysOverScope/metrodeck
+- Releases & Binaries: https://github.com/AlwaysOverScope/metrodeck/releases
+- License: MIT OR Apache-2.0
+
+## Core Capabilities
+- **Least-Privilege Security (Default Deny):** Every agent capability and external tool starts denied (`PolicyEffect::Deny`). Sensitive actions use 2-phase human approval so host secrets never enter sandboxes.
+- **Zero-Direct-Internet Sandboxes:** Pairs with `AlwaysOverScope/lock-ai` (Firecracker microVMs, Bubblewrap, QEMU) and isolates AI provider logins so agents never read host `~/.claude`, `~/.gemini`, or `~/.codex` files.
+- **NYC-Subway-Proof Offline Sync:** Local SQLite WAL outbox with client-generated UUIDv7 idempotency keys and resumable SSE (`Last-Event-ID`). Dropped mid-request retries never double-execute actions.
+- **Bring Your Own Agents & Hosts:** Supports Claude Code, Codex CLI, and Antigravity (`agy`) across Local bare-metal Linux, Docker/Podman, Proxmox VE, and VPN & Remote SSH (NetBird, Tailscale, WireGuard).
+- **Extensible Host Tools (`mdt-*`):** Built-in 2-phase invoicing (`mdt-invoice`), local speech-to-text (`mdt-stt`), NUT/UPS telemetry (`mdt-ups-collector`), and third-party tool plugins via `mdt-sdk` over HTTP or exec.
+
+## Companion Repositories (AlwaysOverScope)
+- [AlwaysOverScope/metrodeck](https://github.com/AlwaysOverScope/metrodeck): Unified monorepo (Rust control plane `metrodeck-daemon`, `metrodeck` CLI, `mdt-*` tool SDK & providers, Vue 3 + Tauri v2 Desktop/Android/Web UI, and landing site).
+- [AlwaysOverScope/lock-ai](https://github.com/AlwaysOverScope/lock-ai): Zero-trust sandbox and microVM runtime hosting isolated agent shells.
+- [AlwaysOverScope/metrodeck-infra](https://github.com/AlwaysOverScope/metrodeck-infra): Multi-node homelab fleet orchestrator.
+- [AlwaysOverScope/metrodeck-auth](https://github.com/AlwaysOverScope/metrodeck-auth): Private cloud OAuth relay / device-code proxy service.

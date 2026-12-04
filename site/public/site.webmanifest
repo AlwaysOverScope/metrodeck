@@ -1,0 +1,21 @@
+{
+  "name": "MetroDeck",
+  "short_name": "MetroDeck",
+  "description": "Open-source, self-hosted Rust control plane for sandboxed coding agents, multi-project workspaces, and mobile control.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060608",
+  "theme_color": "#060608",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    }
+  ]
+}

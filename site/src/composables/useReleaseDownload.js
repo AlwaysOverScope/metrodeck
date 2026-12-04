@@ -1,0 +1,309 @@
+import { ref, onMounted } from "vue";
+
+const REPO = "AlwaysOverScope/metrodeck";
+const RELEASES_FALLBACK_PAGE = `https://github.com/${REPO}/releases/latest`;
+const RELEASES_LIST_API = `https://api.github.com/repos/${REPO}/releases?per_page=25`;
+const RELEASES_LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+
+let cachedReleasesPromise = null;
+
+function fetchReleases() {
+  if (!cachedReleasesPromise) {
+    cachedReleasesPromise = fetch(RELEASES_LIST_API, {
+      headers: { Accept: "application/vnd.github+json" },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((list) => {
+        if (Array.isArray(list) && list.length > 0) {
+          return list.filter((r) => r && !r.draft);
+        }
+        return fetch(RELEASES_LATEST_API, {
+          headers: { Accept: "application/vnd.github+json" },
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((single) => (single && !single.draft ? [single] : []));
+      })
+      .catch(() => []);
+  }
+  return cachedReleasesPromise;
+}
+
+export function parseSemver(tag = "") {
+  const m = String(tag).match(/v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] || "",
+  };
+}
+
+export function compareReleaseDesc(a, b) {
+  const sa = parseSemver(a?.tag_name);
+  const sb = parseSemver(b?.tag_name);
+  if (sa && sb) {
+    if (sb.major !== sa.major) return sb.major - sa.major;
+    if (sb.minor !== sa.minor) return sb.minor - sa.minor;
+    if (sb.patch !== sa.patch) return sb.patch - sa.patch;
+    if (!sa.prerelease && sb.prerelease) return -1;
+    if (sa.prerelease && !sb.prerelease) return 1;
+    if (sa.prerelease !== sb.prerelease) return sb.prerelease.localeCompare(sa.prerelease);
+  } else if (sb && !sa) {
+    return 1;
+  } else if (sa && !sb) {
+    return -1;
+  }
+  const ta = Date.parse(a?.published_at || a?.created_at || "") || 0;
+  const tb = Date.parse(b?.published_at || b?.created_at || "") || 0;
+  return tb - ta;
+}
+
+export function normalizeDisplayTag(tag = "") {
+  const m = String(tag).match(/(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
+  return m ? m[1] : String(tag);
+}
+
+function hasDesktopInstaller(assets = []) {
+  return assets.some((a) => {
+    const n = (a?.name || "").toLowerCase();
+    return (
+      n.endsWith(".dmg") ||
+      n.endsWith("-setup.exe") ||
+      n.endsWith(".msi") ||
+      n.endsWith(".appimage") ||
+      n.endsWith(".deb") ||
+      n.endsWith(".apk")
+    );
+  });
+}
+
+function pickLatestByPredicate(releases, pred) {
+  const matching = releases.filter(pred);
+  if (matching.length === 0) return null;
+  const stable = matching.filter((r) => !r.prerelease);
+  const pool = stable.length > 0 ? stable : matching;
+  return [...pool].sort(compareReleaseDesc)[0];
+}
+
+export function detectPlatform(ua = "", platformHint = "") {
+  const s = `${platformHint} ${ua}`;
+  if (/Android/i.test(s)) return { os: "android", arch: "aarch64" };
+  if (/iPhone|iPad|iPod/i.test(s)) return { os: "ios", arch: "aarch64" };
+  if (/Win/i.test(s)) return { os: "win", arch: /arm64|aarch64/i.test(s) ? "aarch64" : "x86_64" };
+  if (/Mac/i.test(s)) return { os: "mac", arch: /intel|x86_64|x64/i.test(s) ? "x86_64" : "aarch64" };
+  if (/Linux|X11/i.test(s)) {
+    return { os: "linux", arch: /aarch64|arm64/i.test(s) ? "aarch64" : "x86_64" };
+  }
+  return { os: "unknown", arch: "x86_64" };
+}
+
+export function pickInstallerAsset(assets, { os, arch }) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  const valid = assets.filter(
+    (a) =>
+      a &&
+      typeof a.name === "string" &&
+      a.browser_download_url &&
+      !a.name.endsWith(".sha256") &&
+      a.name !== "SHA256SUMS.txt"
+  );
+  const find = (pred) => valid.find((a) => pred(a.name.toLowerCase()));
+
+  if (os === "mac") {
+    return (
+      find((n) => n.endsWith(".dmg") && (n.includes("aarch64") || n.includes("arm64") || n.includes("universal"))) ||
+      find((n) => n.endsWith(".dmg")) ||
+      find((n) => n.includes("darwin") && n.includes("metrodeck-daemon")) ||
+      find((n) => n.includes("darwin") && !n.includes("tools")) ||
+      null
+    );
+  }
+
+  if (os === "win") {
+    return (
+      find((n) => n.endsWith(".exe") && n.includes("setup")) ||
+      find((n) => n.endsWith(".msi")) ||
+      find(
+        (n) =>
+          n.endsWith(".exe") &&
+          !n.startsWith("metrodeck-daemon-") &&
+          !n.startsWith("metrodeck-windows-") &&
+          !n.startsWith("mdt")
+      ) ||
+      find((n) => n === "metrodeck-windows-x86_64.exe") ||
+      find((n) => n.endsWith(".exe") && n.includes("windows")) ||
+      null
+    );
+  }
+
+  if (os === "linux") {
+    return (
+      find((n) => n.endsWith(".appimage")) ||
+      find((n) => n.endsWith(".deb")) ||
+      find((n) => n === `metrodeck-linux-${arch}`) ||
+      find((n) => n === "metrodeck-linux-x86_64") ||
+      find((n) => n.includes("linux") && n.includes("metrodeck-daemon")) ||
+      null
+    );
+  }
+
+  if (os === "android") {
+    return find((n) => n.endsWith(".apk")) || null;
+  }
+
+  return null;
+}
+
+const LABELS = {
+  mac: "Download for macOS",
+  win: "Download for Windows",
+  linux: "Download for Linux",
+  android: "Download for Android",
+  ios: "View Releases",
+  unknown: "Download MetroDeck",
+};
+
+export function useReleaseDownload() {
+  // SSR-safe initial values (hydrated cleanly on client mount)
+  const os = ref("unknown");
+  const label = ref("Download MetroDeck");
+  const href = ref(RELEASES_FALLBACK_PAGE);
+  const releasesPage = ref(RELEASES_FALLBACK_PAGE);
+  const assetName = ref("");
+  const releaseTag = ref("");
+  const rawTag = ref("");
+  const isDirectDownload = ref(false);
+
+  onMounted(async () => {
+    const detected = detectPlatform(
+      navigator.userAgent || "",
+      navigator.userAgentData?.platform || navigator.platform || ""
+    );
+    os.value = detected.os;
+    label.value = LABELS[detected.os] || LABELS.unknown;
+
+    const releases = await fetchReleases();
+    if (!releases.length) return;
+
+    // Prefer the latest desktop app release tag (app-vX.Y.Z or any vX.Y.Z with installers),
+    // falling back to the latest core release tag (vX.Y.Z).
+    const latestAppRelease = pickLatestByPredicate(
+      releases,
+      (r) =>
+        /^app-v/i.test(r.tag_name || "") ||
+        (/^v\d/i.test(r.tag_name || "") && hasDesktopInstaller(r.assets))
+    );
+    const latestCoreRelease = pickLatestByPredicate(releases, (r) => /^v\d/i.test(r.tag_name || ""));
+
+    const primaryRelease = latestAppRelease || latestCoreRelease || releases[0];
+    if (primaryRelease?.html_url) {
+      releasesPage.value = primaryRelease.html_url;
+    }
+
+    const candidates = [latestAppRelease, latestCoreRelease].filter(Boolean);
+    for (const rel of candidates) {
+      const asset = pickInstallerAsset(rel.assets || [], detected);
+      if (asset) {
+        href.value = asset.browser_download_url;
+        assetName.value = asset.name;
+        rawTag.value = rel.tag_name || "";
+        releaseTag.value = normalizeDisplayTag(rel.tag_name || "");
+        isDirectDownload.value = true;
+        return;
+      }
+    }
+
+    if (primaryRelease) {
+      rawTag.value = primaryRelease.tag_name || "";
+      releaseTag.value = normalizeDisplayTag(primaryRelease.tag_name || "");
+      if (primaryRelease.html_url) {
+        href.value = primaryRelease.html_url;
+      }
+    }
+  });
+
+  return {
+    os,
+    label,
+    href,
+    assetName,
+    releaseTag,
+    rawTag,
+    isDirectDownload,
+    releasesPage,
+  };
+}
+
+export function usePlatformDownloads() {
+  const defaultEntry = () => ({
+    href: RELEASES_FALLBACK_PAGE,
+    assetName: "",
+    releaseTag: "",
+    isDirect: false,
+  });
+
+  const downloads = ref({
+    win: defaultEntry(),
+    mac: defaultEntry(),
+    linux: defaultEntry(),
+    android: defaultEntry(),
+    web: defaultEntry(),
+  });
+
+  onMounted(async () => {
+    const releases = await fetchReleases();
+    if (!releases.length) return;
+
+    const latestAppRelease = pickLatestByPredicate(
+      releases,
+      (r) =>
+        /^app-v/i.test(r.tag_name || "") ||
+        (/^v\d/i.test(r.tag_name || "") && hasDesktopInstaller(r.assets))
+    );
+    const latestCoreRelease = pickLatestByPredicate(releases, (r) => /^v\d/i.test(r.tag_name || ""));
+    const primaryRelease = latestAppRelease || latestCoreRelease || releases[0];
+    const candidates = [latestAppRelease, latestCoreRelease].filter(Boolean);
+    const fallbackUrl = primaryRelease?.html_url || RELEASES_FALLBACK_PAGE;
+    const fallbackTag = primaryRelease ? normalizeDisplayTag(primaryRelease.tag_name || "") : "";
+
+    const next = {};
+    for (const platId of ["win", "mac", "linux", "android", "web"]) {
+      let resolved = {
+        href: fallbackUrl,
+        assetName: "",
+        releaseTag: fallbackTag,
+        isDirect: false,
+      };
+
+      for (const rel of candidates) {
+        let asset = null;
+        if (platId === "web") {
+          asset = (rel.assets || []).find(
+            (a) => a && typeof a.name === "string" && a.name.toLowerCase().includes("ui-web")
+          );
+        } else {
+          asset = pickInstallerAsset(rel.assets || [], {
+            os: platId,
+            arch: platId === "mac" || platId === "android" ? "aarch64" : "x86_64",
+          });
+        }
+        if (asset?.browser_download_url) {
+          resolved = {
+            href: asset.browser_download_url,
+            assetName: asset.name,
+            releaseTag: normalizeDisplayTag(rel.tag_name || ""),
+            isDirect: true,
+          };
+          break;
+        }
+      }
+
+      next[platId] = resolved;
+    }
+
+    downloads.value = next;
+  });
+
+  return { downloads };
+}

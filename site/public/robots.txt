@@ -1,0 +1,23 @@
+User-agent: *
+Allow: /
+
+# Explicitly welcome search & AI answer engine crawlers
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+Sitemap: __SITE_URL__/sitemap.xml
