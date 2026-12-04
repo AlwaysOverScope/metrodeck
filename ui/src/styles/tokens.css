@@ -615,3 +615,10 @@ body {
     transition-duration: 90ms !important;
   }
 }
+
+/* Freeze all CSS animations when app/tab is hidden or minimized to save mobile/laptop GPU & battery */
+:root.ae-app-hidden *,
+:root.ae-app-hidden *::before,
+:root.ae-app-hidden *::after {
+  animation-play-state: paused !important;
+}

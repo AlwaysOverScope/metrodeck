@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore, type QueuedPromptItem } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { durableStorage } from '@/services/storage';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
-import { isTauriRuntime } from '@/services/tauriBridge';
 import {
   eventToHotkeyString,
   formatHotkeyLabel,
@@ -14,16 +13,26 @@ import {
   matchesHotkeyUp,
 } from '@/services/voiceHotkey';
 import {
+  isTauriRuntime,
+  sshNativeClose,
+  sshNativeList,
+  type NativeSshSessionInfo,
+} from '@/services/tauriBridge';
+import {
   formatKind,
   type AgentRuntime,
+  type BrowserPreviewTab,
   type ClawtreeStatus,
   type GitStatusResponse,
   type ProjectResource,
   type ProjectResourceKind,
   type ProjectVmTarget,
   type SessionExecutionTarget,
+  type VmTerminalSession,
 } from '@/types/protocol';
 import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
+import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
+import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 import AeProjectGitFields, {
@@ -214,9 +223,7 @@ async function ctxShutdownSession() {
   try {
     await app.shutdownAgent(s.entityId);
     if (selectedKey.value === s.key) {
-      const fallbackKey = sessions.value.find((item) => item.key !== s.key)?.key ?? null;
-      selectedKey.value = fallbackKey;
-      settings.setSelectedSessionForProject(activeProject.value?.id ?? null, fallbackKey);
+      selectedKey.value = sessions.value.find((item) => item.key !== s.key)?.key ?? null;
     }
     closeSessionContextMenu();
   } catch (err) {
@@ -269,14 +276,12 @@ async function submitRenameSession() {
 }
 
 function selectSession(key: string) {
-  if (editingQueuedTarget.value) {
-    cancelEditingQueued();
-  }
+  selectedTerminalId.value = null;
+  selectedBrowserTabId.value = null;
   if (selectedKey.value && selectedKey.value !== key) {
     flushDraftSync(selectedKey.value, promptText.value);
   }
   selectedKey.value = key;
-  settings.setSelectedSessionForProject(activeProject.value?.id ?? null, key);
   isUserNearBottom.value = true;
   unseenMessagesCount.value = 0;
   if (completedKeys.value.has(key)) {
@@ -290,6 +295,9 @@ function selectSession(key: string) {
 }
 
 const activeProject = computed(() => app.activeProject);
+
+// Live background shells & subagents cache (hoisted above `sessions` to reconcile stale `waiting_on_subagents`)
+const bgActivityByAgent = reactive<Record<string, AgentBackgroundActivity>>({});
 
 // Project-scoped sessions (all sessions linked to activeProject; if no projects exist, show unscoped)
 const sessions = computed<UnifiedSession[]>(() => {
@@ -305,11 +313,17 @@ const sessions = computed<UnifiedSession[]>(() => {
     seenEntityIds.add(a.entity_id);
     if (ct) seenClawtreeKeys.add(ct.name);
     if (a.clawtree_session) seenClawtreeKeys.add(a.clawtree_session);
+    const rawStatus = ct?.status ?? mapEntityStatusToClawtree(a.status);
+    const knownBg = bgActivityByAgent[a.entity_id];
+    const effectiveStatus: ClawtreeStatus =
+      rawStatus === 'waiting_on_subagents' && knownBg && knownBg.active_count === 0
+        ? 'idle'
+        : rawStatus;
     out.push({
       key: `agent:${a.entity_id}`,
       label: displayLabel,
       runtime: formatKind(a.runtime),
-      status: ct?.status ?? mapEntityStatusToClawtree(a.status),
+      status: effectiveStatus,
       entityId: a.entity_id,
       clawtreeName: ct?.name ?? a.clawtree_session ?? undefined,
       hostId: a.host_id,
@@ -385,24 +399,8 @@ const activeProjectIntegrationIds = computed<string[]>(() => {
   return Array.from(ids);
 });
 
-const selectedKey = ref<string | null>(
-  settings.getSelectedSessionForProject(activeProject.value?.id ?? null)
-);
-const workMode = ref<'chat' | 'tmux'>(settings.lastWorkMode);
-
-watch(workMode, (mode) => {
-  settings.setLastWorkMode(mode);
-});
-
-watch(
-  () => activeProject.value?.id ?? null,
-  (pid) => {
-    const remembered = settings.getSelectedSessionForProject(pid);
-    if (remembered && sessions.value.some((s) => s.key === remembered)) {
-      selectedKey.value = remembered;
-    }
-  }
-);
+const selectedKey = ref<string | null>(null);
+const workMode = ref<'chat' | 'tmux'>('chat');
 
 // Honor `?session=<entity_id>` when jumping directly from a Scratchpad bubble or Runs rail
 watch(
@@ -420,7 +418,109 @@ watch(
   { immediate: true }
 );
 const railOpen = ref(typeof window === 'undefined' ? true : window.innerWidth > 820);
+const RAIL_WIDTH_STORAGE_KEY = 'ae.work.railWidth';
+const RAIL_DEFAULT_WIDTH = 252;
+const RAIL_MIN_WIDTH = 190;
+const RAIL_MAX_WIDTH = 460;
+
+function loadSavedRailWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(RAIL_WIDTH_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= RAIL_MIN_WIDTH && parsed <= RAIL_MAX_WIDTH) {
+        return Math.round(parsed);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return RAIL_DEFAULT_WIDTH;
+}
+
+const railWidth = ref<number>(typeof window === 'undefined' ? RAIL_DEFAULT_WIDTH : loadSavedRailWidth());
+const isResizingRail = ref(false);
+let railDragStartX = 0;
+let railDragStartWidth = RAIL_DEFAULT_WIDTH;
+
+function onRailResizeMove(ev: PointerEvent) {
+  if (!isResizingRail.value) return;
+  const maxAllowed = Math.min(RAIL_MAX_WIDTH, Math.max(RAIL_MIN_WIDTH, Math.floor(window.innerWidth * 0.45)));
+  const next = Math.round(
+    Math.min(maxAllowed, Math.max(RAIL_MIN_WIDTH, railDragStartWidth + (ev.clientX - railDragStartX)))
+  );
+  railWidth.value = next;
+}
+
+function stopRailResize() {
+  if (!isResizingRail.value) return;
+  isResizingRail.value = false;
+  window.removeEventListener('pointermove', onRailResizeMove);
+  window.removeEventListener('pointerup', stopRailResize);
+  window.removeEventListener('pointercancel', stopRailResize);
+  document.body.style.userSelect = '';
+  document.body.style.cursor = '';
+  try {
+    window.localStorage.setItem(RAIL_WIDTH_STORAGE_KEY, String(railWidth.value));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function startRailResize(ev: PointerEvent) {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  isResizingRail.value = true;
+  railDragStartX = ev.clientX;
+  railDragStartWidth = railWidth.value;
+  document.body.style.userSelect = 'none';
+  document.body.style.cursor = 'col-resize';
+  window.addEventListener('pointermove', onRailResizeMove);
+  window.addEventListener('pointerup', stopRailResize);
+  window.addEventListener('pointercancel', stopRailResize);
+}
+
+function resetRailWidth() {
+  railWidth.value = RAIL_DEFAULT_WIDTH;
+  try {
+    window.localStorage.setItem(RAIL_WIDTH_STORAGE_KEY, String(RAIL_DEFAULT_WIDTH));
+  } catch {
+    // ignore
+  }
+}
 const showDetails = ref(false);
+const stageMoreOpen = ref(false);
+const stageMoreRef = ref<HTMLElement | null>(null);
+
+function handleStageMoreOutsideClick(ev: MouseEvent) {
+  if (!stageMoreOpen.value) return;
+  const target = ev.target as Node | null;
+  if (stageMoreRef.value && target && stageMoreRef.value.contains(target)) return;
+  stageMoreOpen.value = false;
+}
+
+function handleStageMoreKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && stageMoreOpen.value) {
+    stageMoreOpen.value = false;
+  }
+}
+
+watch(stageMoreOpen, (open) => {
+  if (typeof window === 'undefined') return;
+  if (open) {
+    window.addEventListener('pointerdown', handleStageMoreOutsideClick, true);
+    window.addEventListener('keydown', handleStageMoreKeydown, true);
+  } else {
+    window.removeEventListener('pointerdown', handleStageMoreOutsideClick, true);
+    window.removeEventListener('keydown', handleStageMoreKeydown, true);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof window === 'undefined') return;
+  window.removeEventListener('pointerdown', handleStageMoreOutsideClick, true);
+  window.removeEventListener('keydown', handleStageMoreKeydown, true);
+});
 const showSpawnModal = ref(false);
 const showProjectModal = ref(false);
 const showResourceModal = ref(false);
@@ -558,7 +658,10 @@ function onComposerDrop(e: DragEvent) {
   }
 }
 
+const isWorkViewActive = ref(true);
+
 async function onWindowPaste(e: ClipboardEvent) {
+  if (!isWorkViewActive.value) return;
   if (workMode.value !== 'tmux' || !activeSession.value?.entityId) return;
   const target = e.target as HTMLElement | null;
   if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
@@ -680,27 +783,14 @@ function parseUserMessageParts(
 }
 
 function onComposerKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && editingQueuedTarget.value) {
-    e.preventDefault();
-    cancelEditingQueued();
-    return;
-  }
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
-    if (editingQueuedTarget.value) {
-      void saveActiveQueuedEdit();
-    } else {
-      void sendPrompt(true);
-    }
+    void sendPrompt(true);
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    if (editingQueuedTarget.value) {
-      void saveActiveQueuedEdit();
-    } else {
-      void sendPrompt(false);
-    }
+    void sendPrompt(false);
   }
 }
 
@@ -720,9 +810,76 @@ const voiceProcessing = ref(false);
 const voiceInterim = ref('');
 const voiceEngine = ref<'speech' | 'media' | null>(null);
 const showVoicePopover = ref(false);
+const voicePopoverEl = ref<HTMLElement | null>(null);
+const voicePopoverPos = ref<{ left: number; top: number; placement: 'above' | 'below' }>({
+  left: 16,
+  top: 120,
+  placement: 'above',
+});
 const capturingHotkey = ref(false);
 const hotkeyHeld = ref(false);
 const VOICE_HOTKEY_PRESETS = ['Alt+Space', 'Ctrl+Shift+V', 'F9', 'Alt+V'];
+
+function computeVoicePopoverPos(ev: MouseEvent, placement: 'above' | 'below') {
+  const el = ev.currentTarget as HTMLElement | null;
+  const rect = el?.getBoundingClientRect();
+  const popWidth = 284;
+  const rawLeft = rect ? rect.left : ev.clientX;
+  const maxLeft = Math.max(12, window.innerWidth - popWidth - 12);
+  const left = Math.min(Math.max(12, rawLeft), maxLeft);
+  const top =
+    placement === 'below'
+      ? (rect ? rect.bottom : ev.clientY) + 8
+      : (rect ? rect.top : ev.clientY) - 8;
+  return { left, top, placement };
+}
+
+function openVoicePopover(ev: MouseEvent, placement: 'above' | 'below' = 'above') {
+  voicePopoverPos.value = computeVoicePopoverPos(ev, placement);
+  capturingHotkey.value = false;
+  showVoicePopover.value = true;
+}
+
+function toggleVoicePopover(ev: MouseEvent, placement: 'above' | 'below' = 'above') {
+  if (showVoicePopover.value && voicePopoverPos.value.placement === placement) {
+    showVoicePopover.value = false;
+    capturingHotkey.value = false;
+    return;
+  }
+  openVoicePopover(ev, placement);
+}
+
+const voicePopoverStyle = computed(() => {
+  const p = voicePopoverPos.value;
+  return {
+    left: `${Math.round(p.left)}px`,
+    top: `${Math.round(p.top)}px`,
+    transform: p.placement === 'above' ? 'translateY(-100%)' : 'none',
+  };
+});
+
+function handleVoicePopoverOutsidePointer(ev: PointerEvent) {
+  if (!showVoicePopover.value) return;
+  const target = ev.target as HTMLElement | null;
+  if (voicePopoverEl.value && target && voicePopoverEl.value.contains(target)) return;
+  if (target?.closest?.('.t3-hotkey-pill, .topbar-mic-btn')) return;
+  showVoicePopover.value = false;
+  capturingHotkey.value = false;
+}
+
+watch(showVoicePopover, (open) => {
+  if (typeof window === 'undefined') return;
+  if (open) {
+    window.addEventListener('pointerdown', handleVoicePopoverOutsidePointer, true);
+  } else {
+    window.removeEventListener('pointerdown', handleVoicePopoverOutsidePointer, true);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof window === 'undefined') return;
+  window.removeEventListener('pointerdown', handleVoicePopoverOutsidePointer, true);
+});
 
 watch(
   sessions,
@@ -743,39 +900,42 @@ watch(
       completedKeys.value = nextCompleted;
     }
 
-    const hasExplicitTargetQuery = Boolean(
-      (typeof route.query.agent === 'string' && route.query.agent.trim()) ||
-        (typeof route.query.session === 'string' && route.query.session.trim())
-    );
-    if (hasExplicitTargetQuery) {
-      return;
-    }
-
-    const remembered = settings.getSelectedSessionForProject(activeProject.value?.id ?? null);
     if (!selectedKey.value && list.length > 0) {
-      selectedKey.value =
-        remembered && list.some((s) => s.key === remembered) ? remembered : list[0].key;
+      selectedKey.value = list[0].key;
     } else if (selectedKey.value && !list.some((s) => s.key === selectedKey.value)) {
-      if (list.length > 0) {
-        selectedKey.value =
-          remembered && list.some((s) => s.key === remembered) ? remembered : list[0].key;
-      } else {
-        selectedKey.value = null;
-      }
+      selectedKey.value = list[0]?.key ?? null;
     }
   },
   { immediate: true }
 );
 
-// Support deep-linking from Ops Dashboard: /?project=<id>&agent=<entityId>&mode=chat|tmux
+// Support deep-linking from Ops Dashboard & Project VMs Manager:
+//   /?project=<id>&agent=<entityId>&mode=chat|tmux
+//   /?project=<id>&newSessionHost=<hostOrInfraId>
+//   /?project=<id>&terminal=<terminalId>
+//   /?project=<id>&openVmTerminal=<hostOrInfraId>
 watch(
-  () => [route.query.project, route.query.agent, route.query.mode, sessions.value] as const,
-  ([qProject, qAgent, qMode, list]) => {
+  () =>
+    [
+      route.query.project,
+      route.query.agent,
+      route.query.mode,
+      route.query.newSessionHost,
+      route.query.terminal,
+      route.query.openVmTerminal,
+      sessions.value,
+    ] as const,
+  ([qProject, qAgent, qMode, qNewSessionHost, qTerminal, qOpenVmTerminal, list]) => {
     const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
     const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
+    const newSessionHost =
+      typeof qNewSessionHost === 'string' && qNewSessionHost.trim() ? qNewSessionHost.trim() : null;
+    const termId = typeof qTerminal === 'string' && qTerminal.trim() ? qTerminal.trim() : null;
+    const openVmTerminalHost =
+      typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
     const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
 
-    if (!projId && !agentId && !mode) return;
+    if (!projId && !agentId && !mode && !newSessionHost && !termId && !openVmTerminalHost) return;
 
     if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
       app.setActiveProject(projId);
@@ -784,6 +944,26 @@ watch(
 
     if (mode) {
       workMode.value = mode;
+    }
+
+    if (newSessionHost) {
+      const targetKey = resolveTargetKeyForHostId(newSessionHost);
+      void router.replace({ path: route.path, query: {} });
+      openSpawnModal(undefined, targetKey);
+      return;
+    }
+
+    if (openVmTerminalHost) {
+      void router.replace({ path: route.path, query: {} });
+      void openWorkspaceTerminalForHostId(openVmTerminalHost);
+      return;
+    }
+
+    if (termId) {
+      selectedTerminalId.value = termId;
+      void refreshWorkspaceTerminals();
+      void router.replace({ path: route.path, query: {} });
+      return;
     }
 
     if (agentId) {
@@ -892,14 +1072,7 @@ interface CachedTranscript {
 
 const transcriptCache = reactive<Record<string, CachedTranscript>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
-const transcriptReloadingIds = ref<Set<string>>(new Set());
 const transcriptFetchedIds = ref<Set<string>>(new Set());
-const reloadShowTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const reloadHideTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const reloadShownAt = new Map<string, number>();
-const reloadPendingTokens = new Map<string, number>();
-const RELOAD_PILL_DELAY_MS = 140;
-const RELOAD_PILL_MIN_VISIBLE_MS = 380;
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>({});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
@@ -932,78 +1105,6 @@ function setTranscriptLoading(agentId: string, isLoading: boolean) {
   if (isLoading) next.add(agentId);
   else next.delete(agentId);
   transcriptLoadingIds.value = next;
-}
-
-function setTranscriptReloadingImmediate(agentId: string, isReloading: boolean) {
-  const has = transcriptReloadingIds.value.has(agentId);
-  if (has === isReloading) return;
-  const next = new Set(transcriptReloadingIds.value);
-  if (isReloading) {
-    next.add(agentId);
-    reloadShownAt.set(agentId, Date.now());
-  } else {
-    next.delete(agentId);
-    reloadShownAt.delete(agentId);
-  }
-  transcriptReloadingIds.value = next;
-}
-
-function beginTranscriptReloadIndicator(agentId: string, token: number) {
-  reloadPendingTokens.set(agentId, token);
-  const existingHide = reloadHideTimers.get(agentId);
-  if (existingHide) {
-    clearTimeout(existingHide);
-    reloadHideTimers.delete(agentId);
-  }
-  if (transcriptReloadingIds.value.has(agentId)) return;
-  const existingShow = reloadShowTimers.get(agentId);
-  if (existingShow) {
-    clearTimeout(existingShow);
-  }
-  const timer = setTimeout(() => {
-    reloadShowTimers.delete(agentId);
-    if (reloadPendingTokens.has(agentId)) {
-      setTranscriptReloadingImmediate(agentId, true);
-    }
-  }, RELOAD_PILL_DELAY_MS);
-  reloadShowTimers.set(agentId, timer);
-}
-
-function finishTranscriptReloadIndicator(agentId: string) {
-  reloadPendingTokens.delete(agentId);
-  const existingShow = reloadShowTimers.get(agentId);
-  if (existingShow) {
-    clearTimeout(existingShow);
-    reloadShowTimers.delete(agentId);
-  }
-  if (!transcriptReloadingIds.value.has(agentId)) return;
-  const shownAt = reloadShownAt.get(agentId) ?? 0;
-  const remaining = Math.max(0, RELOAD_PILL_MIN_VISIBLE_MS - (Date.now() - shownAt));
-  const existingHide = reloadHideTimers.get(agentId);
-  if (existingHide) {
-    clearTimeout(existingHide);
-    reloadHideTimers.delete(agentId);
-  }
-  if (remaining === 0) {
-    setTranscriptReloadingImmediate(agentId, false);
-    return;
-  }
-  const timer = setTimeout(() => {
-    reloadHideTimers.delete(agentId);
-    if (!reloadPendingTokens.has(agentId)) {
-      setTranscriptReloadingImmediate(agentId, false);
-    }
-  }, remaining);
-  reloadHideTimers.set(agentId, timer);
-}
-
-function clearAllTranscriptReloadTimers() {
-  for (const timer of reloadShowTimers.values()) clearTimeout(timer);
-  reloadShowTimers.clear();
-  for (const timer of reloadHideTimers.values()) clearTimeout(timer);
-  reloadHideTimers.clear();
-  reloadPendingTokens.clear();
-  reloadShownAt.clear();
 }
 
 function markTranscriptFetched(agentId: string) {
@@ -1197,22 +1298,15 @@ function toggleActivityGroup(id: string) {
 async function fetchLiveTranscript(
   agentId: string | undefined,
   forceScroll = false,
-  prefetchOnly = false,
-  showReloadStatus = false
+  prefetchOnly = false
 ) {
   if (!agentId) return;
   if (isClientOffline()) {
-    if (!prefetchOnly) {
-      markTranscriptFetched(agentId);
-      finishTranscriptReloadIndicator(agentId);
-    }
+    if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
   }
   if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) {
-    if (!prefetchOnly) {
-      markTranscriptFetched(agentId);
-      finishTranscriptReloadIndicator(agentId);
-    }
+    if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
   }
   let fetchToken = 0;
@@ -1224,9 +1318,6 @@ async function fetchLiveTranscript(
     activeFetchTokenByAgent.set(agentId, fetchToken);
     if (!transcriptCache[agentId]) {
       setTranscriptLoading(agentId, true);
-    }
-    if (showReloadStatus) {
-      beginTranscriptReloadIndicator(agentId, fetchToken);
     }
     activeTranscriptAbort?.abort();
     activeTranscriptAbort = new AbortController();
@@ -1354,7 +1445,6 @@ async function fetchLiveTranscript(
       inFlightPrefetches.delete(agentId);
     } else if (activeFetchTokenByAgent.get(agentId) === fetchToken) {
       setTranscriptLoading(agentId, false);
-      finishTranscriptReloadIndicator(agentId);
       if (activeSession.value?.entityId === agentId && isFinalizingResponse.value) {
         isFinalizingResponse.value = false;
         if (finalizingResetTimer) {
@@ -1558,12 +1648,19 @@ function onStreamScroll() {
   }
 }
 
+function hasActiveDomSelection(): boolean {
+  if (typeof window === 'undefined') return false;
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+}
+
 function scrollChatToBottom(force = false) {
-  if (!force && !isUserNearBottom.value) return;
+  if (!force && (!isUserNearBottom.value || hasActiveDomSelection())) return;
   void nextTick(() => {
     const el = streamEl.value;
     if (!el) return;
     if (!force) {
+      if (hasActiveDomSelection()) return;
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
       if (!isUserNearBottom.value && dist >= 90) return;
     }
@@ -1650,7 +1747,7 @@ watch(
       if (cached) {
         scrollChatToBottom(true);
       }
-      void fetchLiveTranscript(entityId, true, false, true);
+      void fetchLiveTranscript(entityId, true);
     }
   },
   { immediate: true }
@@ -1672,14 +1769,6 @@ const isSessionTranscriptLoading = computed(() => {
   return false;
 });
 
-const isSessionHistoryReloading = computed(() => {
-  const s = activeSession.value;
-  if (!s?.entityId) return false;
-  if (isSessionTranscriptLoading.value) return false;
-  if (isClientOffline()) return false;
-  return transcriptReloadingIds.value.has(s.entityId);
-});
-
 const isWorkspaceHydrating = computed(
   () =>
     !isClientOffline() &&
@@ -1698,7 +1787,7 @@ watch(
       (nextSync === 'live_sse' || nextSync === 'syncing') &&
       (prevSync === 'offline' || prevSync === 'reconnecting' || prevSync === 'ambiguous_retry')
     ) {
-      void fetchLiveTranscript(entityId, !transcriptCache[entityId], false, true);
+      void fetchLiveTranscript(entityId, !transcriptCache[entityId]);
     }
   }
 );
@@ -1909,17 +1998,80 @@ async function commitVoiceTranscript(text: string) {
   }
 }
 
+const isVoiceExtensionEnabled = computed<boolean>(() => {
+  const ext = app.extensions.find((e) => e.id === 'core.stt');
+  if (ext) return ext.enabled;
+  return settings.voiceEnabled;
+});
+
+const isBrowserExtensionEnabled = computed<boolean>(() => {
+  const ext = app.extensions.find((e) => e.id === 'core.browser');
+  if (ext) return ext.enabled;
+  return true;
+});
+
+async function disableVoiceExtension() {
+  showVoicePopover.value = false;
+  capturingHotkey.value = false;
+  stopVoice(true);
+  settings.voiceEnabled = false;
+  const ext = app.extensions.find((e) => e.id === 'core.stt');
+  if (ext && ext.enabled) {
+    try {
+      await app.updateExtension('core.stt', { enabled: false });
+    } catch {
+      // local fallback still hides mic controls immediately
+    }
+  }
+  app.addToast('info', 'Voice & Speech disabled', 'Re-enable anytime in Settings → Extensions & Tools.');
+}
+
+watch(isVoiceExtensionEnabled, (enabled) => {
+  if (!enabled) {
+    showVoicePopover.value = false;
+    capturingHotkey.value = false;
+    if (recordingVoice.value || hotkeyHeld.value) {
+      stopVoice(true);
+    }
+  }
+});
+
+let webSpeechUnavailable = false;
+let startingMediaVoice = false;
+
+watch(
+  () => [settings.voiceHotkey, settings.voiceMode],
+  () => {
+    hotkeyHeld.value = false;
+  }
+);
+
 async function startMediaFallback(): Promise<boolean> {
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    hotkeyHeld.value = false;
+    recordingVoice.value = false;
+    voiceProcessing.value = false;
     app.addToast(
-      'info',
+      'warning',
       'Voice Input',
       'No browser speech recognition or microphone access available.'
     );
     return false;
   }
+  startingMediaVoice = true;
+  recordingVoice.value = true;
+  voiceProcessing.value = false;
+  voiceInterim.value = '';
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    startingMediaVoice = false;
+    if (settings.voiceMode === 'hold' && !keepAliveWhileHeld) {
+      stream.getTracks().forEach((t) => t.stop());
+      recordingVoice.value = false;
+      voiceProcessing.value = false;
+      hotkeyHeld.value = false;
+      return false;
+    }
     activeStream = stream;
     mediaChunks = [];
     const recorder = new MediaRecorder(stream);
@@ -1941,6 +2093,7 @@ async function startMediaFallback(): Promise<boolean> {
       activeRecorder = null;
       voiceEngine.value = null;
       recordingVoice.value = false;
+      hotkeyHeld.value = false;
 
       if (blob.size < 200) {
         voiceProcessing.value = false;
@@ -1953,13 +2106,25 @@ async function startMediaFallback(): Promise<boolean> {
         let bin = '';
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
         const audio_base64 = btoa(bin);
-        await app.invokeToolQueued('stt.transcribe', {
+        const res = (await app.invokeToolQueued('stt.transcribe', {
           audio_base64,
           mime_type: mimeType,
           language: 'en',
           agent_id: activeSession.value?.entityId ?? null,
-        });
-        app.addToast('info', 'Voice Captured', 'Sent audio clip to stt.transcribe.');
+        })) as { result?: { text?: string; transcript?: string }; text?: string } | null;
+        const transcript =
+          res?.result?.text || res?.result?.transcript || res?.text || '';
+        if (transcript.trim()) {
+          await commitVoiceTranscript(transcript);
+        } else {
+          app.addToast('info', 'Voice Captured', 'Sent audio clip to stt.transcribe.');
+        }
+      } catch (err) {
+        app.addToast(
+          'warning',
+          'Transcription Failed',
+          err instanceof Error ? err.message : String(err)
+        );
       } finally {
         voiceProcessing.value = false;
       }
@@ -1967,15 +2132,22 @@ async function startMediaFallback(): Promise<boolean> {
 
     recorder.start();
     return true;
-  } catch {
+  } catch (err) {
+    startingMediaVoice = false;
+    recordingVoice.value = false;
     voiceProcessing.value = false;
-    app.addToast('warning', 'Microphone Blocked', 'Allow microphone access to use voice input.');
+    hotkeyHeld.value = false;
+    app.addToast(
+      'warning',
+      'Microphone Blocked',
+      err instanceof Error ? err.message : 'Allow microphone access to use voice input.'
+    );
     return false;
   }
 }
 
 function startVoice() {
-  if (isAndroidMobile.value) return;
+  if (isAndroidMobile.value || !isVoiceExtensionEnabled.value) return;
   if (!activeSession.value) return;
   // If user re-presses during the post-release grace window, keep the active capture alive!
   if (stopGraceTimer) {
@@ -1985,13 +2157,14 @@ function startVoice() {
     keepAliveWhileHeld = settings.voiceMode === 'hold';
     return;
   }
-  if (recordingVoice.value || voiceProcessing.value) return;
+  if (recordingVoice.value || voiceProcessing.value || startingMediaVoice) return;
 
   keepAliveWhileHeld = settings.voiceMode === 'hold';
 
-  const SpeechRecognitionCtor =
-    (window as unknown as Record<string, unknown>).SpeechRecognition ||
-    (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
+  const SpeechRecognitionCtor = !webSpeechUnavailable
+    ? (window as unknown as Record<string, unknown>).SpeechRecognition ||
+      (window as unknown as Record<string, unknown>).webkitSpeechRecognition
+    : null;
 
   if (typeof SpeechRecognitionCtor === 'function') {
     try {
@@ -2031,17 +2204,27 @@ function startVoice() {
           return;
         }
         clearStopGraceTimer();
-        keepAliveWhileHeld = false;
-        const shouldFallback = err === 'service-not-allowed' || err === 'network';
+        const shouldFallback =
+          err === 'service-not-allowed' ||
+          err === 'network' ||
+          err === 'language-not-supported' ||
+          err === 'bad-grammar';
         activeRecognition = null;
         recordingVoice.value = false;
         voiceProcessing.value = false;
         voiceEngine.value = null;
         voiceInterim.value = '';
         if (shouldFallback) {
+          webSpeechUnavailable = true;
           void startMediaFallback();
-        } else if (err === 'not-allowed') {
-          app.addToast('warning', 'Microphone Blocked', 'Allow microphone permission to talk.');
+        } else {
+          keepAliveWhileHeld = false;
+          hotkeyHeld.value = false;
+          if (err === 'not-allowed') {
+            app.addToast('warning', 'Microphone Blocked', 'Allow microphone permission to talk.');
+          } else if (err && err !== 'aborted' && err !== 'no-speech') {
+            app.addToast('warning', 'Voice Capture Error', `Speech engine returned: ${err}`);
+          }
         }
       };
 
@@ -2073,6 +2256,7 @@ function startVoice() {
         voiceEngine.value = null;
         recordingVoice.value = false;
         voiceProcessing.value = false;
+        hotkeyHeld.value = false;
         if (combined) {
           void commitVoiceTranscript(combined);
         }
@@ -2081,6 +2265,7 @@ function startVoice() {
       rec.start();
       return;
     } catch {
+      webSpeechUnavailable = true;
       recordingVoice.value = false;
       voiceProcessing.value = false;
       activeRecognition = null;
@@ -2166,6 +2351,7 @@ function onMicClick() {
 }
 
 function onKeyDown(e: KeyboardEvent) {
+  if (!isWorkViewActive.value) return;
   if (capturingHotkey.value) {
     e.preventDefault();
     e.stopPropagation();
@@ -2255,13 +2441,15 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if (activeSession.value && matchesHotkeyDown(e, settings.voiceHotkey)) {
+  if (isVoiceExtensionEnabled.value && activeSession.value && matchesHotkeyDown(e, settings.voiceHotkey)) {
     e.preventDefault();
     e.stopPropagation();
+    e.stopImmediatePropagation();
     if (e.repeat) return;
 
     if (settings.voiceMode === 'hold') {
-      if (!hotkeyHeld.value) {
+      // Self-heal if a prior keyup was swallowed by the OS/window menu
+      if (!hotkeyHeld.value || (!recordingVoice.value && !voiceProcessing.value && !startingMediaVoice)) {
         hotkeyHeld.value = true;
         startVoice();
       }
@@ -2272,16 +2460,19 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
-  if (settings.voiceMode === 'hold' && hotkeyHeld.value && matchesHotkeyUp(e, settings.voiceHotkey)) {
+  if (!isWorkViewActive.value) return;
+  if (settings.voiceMode === 'hold' && (hotkeyHeld.value || recordingVoice.value) && matchesHotkeyUp(e, settings.voiceHotkey)) {
     e.preventDefault();
+    e.stopPropagation();
     stopVoice();
   }
 }
 
 function onWindowBlur() {
-  if (settings.voiceMode === 'hold' && recordingVoice.value) {
+  if (hotkeyHeld.value || (settings.voiceMode === 'hold' && recordingVoice.value)) {
     stopVoice();
   }
+  hotkeyHeld.value = false;
 }
 
 // --- Active Goal State & /goal Support ---
@@ -2421,7 +2612,7 @@ function handleWorkResumeSync() {
   void app.refreshAll(true);
   const entityId = activeSession.value?.entityId;
   if (entityId) {
-    void fetchLiveTranscript(entityId, false, false, true);
+    void fetchLiveTranscript(entityId, false);
     if (showBgPanel.value) {
       void fetchBackgroundActivity(entityId);
     }
@@ -2448,11 +2639,6 @@ function onWindowBeforeUnload() {
 }
 
 function onAndroidBackClearPrompt(ev: Event) {
-  if (editingQueuedTarget.value) {
-    cancelEditingQueued();
-    ev.preventDefault();
-    return;
-  }
   if (promptText.value.trim().length > 0) {
     promptText.value = '';
     if (selectedKey.value) {
@@ -2475,7 +2661,24 @@ onMounted(() => {
   scheduleTranscriptPoll();
 });
 
+onActivated(() => {
+  isWorkViewActive.value = true;
+  void refreshWorkspaceTerminals();
+  scheduleTranscriptPoll();
+});
+
+onDeactivated(() => {
+  isWorkViewActive.value = false;
+  if (hotkeyHeld.value || recordingVoice.value) {
+    stopVoice(true);
+  }
+  hotkeyHeld.value = false;
+  stopRailResize();
+  clearTranscriptPoll();
+});
+
 onUnmounted(() => {
+  stopRailResize();
   if (selectedKey.value) {
     flushDraftSync(selectedKey.value, promptText.value);
   }
@@ -2488,7 +2691,6 @@ onUnmounted(() => {
   window.removeEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
-  clearAllTranscriptReloadTimers();
   clearSwipeTimers();
   if (finalizingResetTimer) {
     clearTimeout(finalizingResetTimer);
@@ -2552,14 +2754,12 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
 watch(selectedKey, async (nextKey, prevKey) => {
   // Synchronously flush previous session's draft BEFORE switching
   if (prevKey && prevKey !== nextKey) {
-    const draftToSave = editingQueuedTarget.value
-      ? editingQueuedTarget.value.savedComposerDraft
-      : promptText.value;
-    flushDraftSync(prevKey, draftToSave);
+    flushDraftSync(prevKey, promptText.value);
   }
   showDetails.value = false;
   pastedImages.value = [];
-  editingQueuedTarget.value = null;
+  editingQueueId.value = null;
+  editingPendingId.value = null;
 
   const seq = ++draftLoadSeq;
   if (!nextKey) {
@@ -2677,7 +2877,7 @@ async function handleReconnectNow() {
       await app.refreshAll(true);
     }
     if (activeSession.value?.entityId && !isClientOffline()) {
-      void fetchLiveTranscript(activeSession.value.entityId, false, false, true);
+      void fetchLiveTranscript(activeSession.value.entityId, false);
     }
   } finally {
     reconnectingNow.value = false;
@@ -2703,6 +2903,7 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   const s = activeSession.value;
   const aid = s?.entityId;
   if (!aid || !s) return null;
+  // Never keep displaying a stale interactive prompt card once the session has left needs_input.
   if (s.status && s.status !== 'needs_input') return null;
   const p = liveInteractivePrompts[aid];
   if (!p) return null;
@@ -2734,6 +2935,7 @@ const formattedLiveInteractivePrompt = computed(() => {
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !isNoiseLine(l));
 
+  // If an explicit dialog anchor (`MCP`, `Bash command`, `Tool:`) is present, start there
   const anchorIdx = lines.reduce((acc, l, idx) => {
     const low = l.toLowerCase();
     if (
@@ -2766,6 +2968,7 @@ const formattedLiveInteractivePrompt = computed(() => {
     isMcp = true;
   }
 
+  // Drop redundant line if it merely repeats the tool header
   if (
     toolLabel &&
     lines.length > 1 &&
@@ -2774,6 +2977,7 @@ const formattedLiveInteractivePrompt = computed(() => {
     lines = lines.slice(1);
   }
 
+  // Pick the actual human question line (prefer the last line ending with `?` or matching Allow/Proceed)
   let headlineIdx = lines.findIndex((l) =>
     /allow calling this tool|do you want to proceed|allow tool call|yes, i accept|\?$/i.test(l)
   );
@@ -2963,7 +3167,6 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
 
 // --- Background Shells & Subagents Panel ---
 const showBgPanel = ref(false);
-const bgActivityByAgent = reactive<Record<string, AgentBackgroundActivity>>({});
 const bgLoading = ref(false);
 const bgInputTargetId = ref<string | null>(null);
 const bgInputText = ref('');
@@ -3008,12 +3211,68 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
   }
 }
 
+// Reconcile any session reporting `waiting_on_subagents` against live `/background` activity
+// so stale federated/remote statuses without real background tasks never stay stuck as "waiting".
+const verifiedWaitingBgIds = new Set<string>();
+watch(
+  () =>
+    app.agents
+      .filter((a) => mapEntityStatusToClawtree(a.status) === 'waiting_on_subagents')
+      .map((a) => `${a.entity_id}:${a.updated_at}`)
+      .join(','),
+  () => {
+    for (const a of app.agents) {
+      if (mapEntityStatusToClawtree(a.status) !== 'waiting_on_subagents') continue;
+      const key = `${a.entity_id}:${a.updated_at}`;
+      if (verifiedWaitingBgIds.has(key)) continue;
+      verifiedWaitingBgIds.add(key);
+      void fetchBackgroundActivity(a.entity_id);
+    }
+  },
+  { immediate: true }
+);
+
 function toggleBgPanel() {
   showBgPanel.value = !showBgPanel.value;
   if (showBgPanel.value && activeSession.value?.entityId) {
     void fetchBackgroundActivity(activeSession.value.entityId);
   }
 }
+
+function isKnownChildSession(subagentId: string): boolean {
+  return app.agents.some((a) => a.entity_id === subagentId);
+}
+
+function openSubagentSession(subagentId: string) {
+  const target = app.agents.find((a) => a.entity_id === subagentId);
+  if (!target) {
+    workMode.value = 'tmux';
+    return;
+  }
+  if (target.project_id && target.project_id !== app.activeProject?.id) {
+    app.setActiveProject(target.project_id);
+  }
+  showBgPanel.value = false;
+  selectSession(`agent:${target.entity_id}`);
+}
+
+// Keep background-activity badge fresh when switching sessions or when an agent returns to idle
+// so stale `Bg N` counts never linger once background shells/subagents finish.
+watch(
+  () => [activeSession.value?.entityId, activeSession.value?.status] as const,
+  ([entityId, status], [prevId, prevStatus]) => {
+    if (!entityId) return;
+    if (
+      entityId !== prevId ||
+      status === 'waiting_on_subagents' ||
+      prevStatus === 'waiting_on_subagents' ||
+      (prevStatus === 'working' && status === 'idle') ||
+      (bgActivityByAgent[entityId]?.active_count ?? 0) > 0
+    ) {
+      void fetchBackgroundActivity(entityId);
+    }
+  }
+);
 
 async function sendBgShellInput() {
   const aid = activeSession.value?.entityId;
@@ -3118,6 +3377,14 @@ async function saveNotepadFile() {
 }
 
 function toggleNotesDrawer() {
+  if (!isAndroidMobile.value) {
+    if (showNotesDrawer.value && sideDockOpen.value && activeSidePaneId.value === 'notes') {
+      closeSidePane('notes');
+    } else {
+      openNotesSidePane();
+    }
+    return;
+  }
   showNotesDrawer.value = !showNotesDrawer.value;
   if (showNotesDrawer.value) {
     void loadNotepadList(true);
@@ -3191,17 +3458,14 @@ let swipeOrigin: {
   active: boolean;
   axis: 'none' | 'x' | 'y';
   hapticFired: boolean;
-  targetIdx: number;
-} = { x: 0, y: 0, t: 0, active: false, axis: 'none', hapticFired: false, targetIdx: -1 };
+} = { x: 0, y: 0, t: 0, active: false, axis: 'none', hapticFired: false };
 
-const swipeTrackEl = ref<HTMLElement | null>(null);
-const swipeBarEl = ref<HTMLElement | null>(null);
+const swipeOffsetX = ref(0);
+const swipeOpacity = ref(1);
+const swipeAnimating = ref(false);
 const swipePeek = ref<{ dir: 'prev' | 'next'; label: string; ready: boolean } | null>(null);
 let swipeCommitTimer: ReturnType<typeof setTimeout> | null = null;
 let swipeCleanupTimer: ReturnType<typeof setTimeout> | null = null;
-let swipeRafId: number | null = null;
-let pendingSwipeX = 0;
-let pendingSwipeOpacity = 1;
 
 function clearSwipeTimers() {
   if (swipeCommitTimer) {
@@ -3212,64 +3476,30 @@ function clearSwipeTimers() {
     clearTimeout(swipeCleanupTimer);
     swipeCleanupTimer = null;
   }
-  if (swipeRafId !== null && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(swipeRafId);
-    swipeRafId = null;
-  }
 }
 
-function setSwipeStyles(
-  x: number,
-  opacity: number,
-  transitionTrack: string,
-  transitionBar: string
-) {
-  const track = swipeTrackEl.value;
-  if (track) {
-    track.style.willChange = 'transform, opacity';
-    track.style.transition = transitionTrack;
-    track.style.transform = `translate3d(${x}px, 0, 0)`;
-    track.style.opacity = String(opacity);
+const sessionSwipeStyle = computed(() => {
+  if (swipeOffsetX.value === 0 && swipeOpacity.value === 1 && !swipeAnimating.value) {
+    return undefined;
   }
-  const bar = swipeBarEl.value;
-  if (bar) {
-    bar.style.willChange = 'transform, opacity';
-    bar.style.transition = transitionBar;
-    bar.style.transform = `translate3d(${Math.round(x * 0.22)}px, 0, 0)`;
-    bar.style.opacity = String(Math.max(0.45, opacity));
-  }
-}
+  return {
+    transform: `translate3d(${swipeOffsetX.value}px, 0, 0)`,
+    opacity: swipeOpacity.value,
+  };
+});
 
-function resetSwipeStyles() {
-  const track = swipeTrackEl.value;
-  if (track) {
-    track.style.transition = '';
-    track.style.transform = '';
-    track.style.opacity = '';
-    track.style.willChange = '';
+const sessionBarSwipeStyle = computed(() => {
+  if (swipeOffsetX.value === 0 && swipeOpacity.value === 1 && !swipeAnimating.value) {
+    return undefined;
   }
-  const bar = swipeBarEl.value;
-  if (bar) {
-    bar.style.transition = '';
-    bar.style.transform = '';
-    bar.style.opacity = '';
-    bar.style.willChange = '';
-  }
-}
-
-function flushSwipeDragFrame() {
-  swipeRafId = null;
-  setSwipeStyles(pendingSwipeX, pendingSwipeOpacity, 'none', 'none');
-}
-
-function updateSwipePeekIfChanged(dir: 'prev' | 'next', label: string, ready: boolean) {
-  const cur = swipePeek.value;
-  if (cur && cur.dir === dir && cur.label === label && cur.ready === ready) return;
-  swipePeek.value = { dir, label, ready };
-}
+  return {
+    transform: `translate3d(${Math.round(swipeOffsetX.value * 0.24)}px, 0, 0)`,
+    opacity: Math.max(0.45, swipeOpacity.value),
+  };
+});
 
 function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
-  if (e.touches.length !== 1 || sessions.value.length <= 1) {
+  if (e.touches.length !== 1 || sessions.value.length <= 1 || hasActiveDomSelection()) {
     swipeOrigin.active = false;
     return;
   }
@@ -3281,8 +3511,10 @@ function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
     }
   }
   clearSwipeTimers();
-  resetSwipeStyles();
-  if (swipePeek.value) swipePeek.value = null;
+  swipeAnimating.value = false;
+  swipeOffsetX.value = 0;
+  swipeOpacity.value = 1;
+  swipePeek.value = null;
   const t = e.touches[0];
   swipeOrigin = {
     x: t.clientX,
@@ -3291,12 +3523,15 @@ function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
     active: true,
     axis: 'none',
     hapticFired: false,
-    targetIdx: -1,
   };
 }
 
 function onSessionSwipeMove(e: TouchEvent) {
   if (!swipeOrigin.active || e.touches.length !== 1) return;
+  if (hasActiveDomSelection()) {
+    onSessionSwipeCancel();
+    return;
+  }
   const list = sessions.value;
   if (list.length <= 1) return;
   const t = e.touches[0];
@@ -3315,50 +3550,43 @@ function onSessionSwipeMove(e: TouchEvent) {
   }
   if (swipeOrigin.axis !== 'x') return;
 
-  if (e.cancelable) {
-    e.preventDefault();
-  }
-
   const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
   const maxDrag = Math.min(vw * 0.62, 260);
   const clamped = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.88));
-  pendingSwipeX = clamped;
-  pendingSwipeOpacity = Math.max(0.58, 1 - Math.abs(clamped) / (vw * 1.45));
-  if (swipeRafId === null) {
-    swipeRafId = requestAnimationFrame(flushSwipeDragFrame);
-  }
+  swipeAnimating.value = false;
+  swipeOffsetX.value = clamped;
+  swipeOpacity.value = Math.max(0.55, 1 - Math.abs(clamped) / (vw * 1.35));
 
   const curIdx = list.findIndex((s) => s.key === selectedKey.value);
   const baseIdx = curIdx >= 0 ? curIdx : 0;
   const nextIdx =
     dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
-  swipeOrigin.targetIdx = nextIdx;
-  const ready = Math.abs(dx) >= 60;
+  const ready = Math.abs(dx) >= 62;
   if (ready && !swipeOrigin.hapticFired) {
     swipeOrigin.hapticFired = true;
     triggerHaptic('tick');
   } else if (!ready && swipeOrigin.hapticFired) {
     swipeOrigin.hapticFired = false;
   }
-  updateSwipePeekIfChanged(dx < 0 ? 'next' : 'prev', list[nextIdx].label, ready);
-}
-
-function snapSwipeBack() {
-  clearSwipeTimers();
-  if (swipePeek.value) swipePeek.value = null;
-  const spring = 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out';
-  setSwipeStyles(0, 1, spring, spring);
-  swipeCleanupTimer = setTimeout(() => {
-    swipeCleanupTimer = null;
-    resetSwipeStyles();
-  }, 210);
+  swipePeek.value = {
+    dir: dx < 0 ? 'next' : 'prev',
+    label: list[nextIdx].label,
+    ready,
+  };
 }
 
 function onSessionSwipeCancel() {
-  if (!swipeOrigin.active && !swipePeek.value) return;
+  if (!swipeOrigin.active && swipeOffsetX.value === 0) return;
   swipeOrigin.active = false;
   swipeOrigin.axis = 'none';
-  snapSwipeBack();
+  swipePeek.value = null;
+  swipeAnimating.value = true;
+  swipeOffsetX.value = 0;
+  swipeOpacity.value = 1;
+  clearSwipeTimers();
+  swipeCleanupTimer = setTimeout(() => {
+    swipeAnimating.value = false;
+  }, 220);
 }
 
 function onSessionSwipeEnd(e: TouchEvent) {
@@ -3367,15 +3595,14 @@ function onSessionSwipeEnd(e: TouchEvent) {
   const startX = swipeOrigin.x;
   const startY = swipeOrigin.y;
   const startT = swipeOrigin.t;
-  const hapticAlreadyFired = swipeOrigin.hapticFired;
   swipeOrigin.active = false;
   swipeOrigin.axis = 'none';
-  if (swipePeek.value) swipePeek.value = null;
+  swipePeek.value = null;
 
   const list = sessions.value;
   if (list.length <= 1) {
-    clearSwipeTimers();
-    resetSwipeStyles();
+    swipeOffsetX.value = 0;
+    swipeOpacity.value = 1;
     return;
   }
   const t = e.changedTouches[0];
@@ -3384,12 +3611,17 @@ function onSessionSwipeEnd(e: TouchEvent) {
   const dt = Math.max(1, Date.now() - startT);
   const vx = Math.abs(dx) / dt;
   const shouldCommit =
-    (axis === 'x' && (Math.abs(dx) >= 60 || (Math.abs(dx) >= 32 && vx >= 0.38))) ||
+    (axis === 'x' && (Math.abs(dx) >= 62 || (Math.abs(dx) >= 34 && vx >= 0.42))) ||
     (axis === 'none' && Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.8);
 
   if (!shouldCommit) {
-    if (axis === 'x') snapSwipeBack();
-    else resetSwipeStyles();
+    swipeAnimating.value = true;
+    swipeOffsetX.value = 0;
+    swipeOpacity.value = 1;
+    clearSwipeTimers();
+    swipeCleanupTimer = setTimeout(() => {
+      swipeAnimating.value = false;
+    }, 220);
     return;
   }
 
@@ -3399,92 +3631,46 @@ function onSessionSwipeEnd(e: TouchEvent) {
     dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
   const targetKey = list[nextIdx].key;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-  const exitX = dx < 0 ? -Math.min(vw * 0.42, 180) : Math.min(vw * 0.42, 180);
-  const enterX = dx < 0 ? 44 : -44;
+  const exitX = dx < 0 ? -Math.min(vw * 0.45, 200) : Math.min(vw * 0.45, 200);
+  const enterX = dx < 0 ? 52 : -52;
 
-  if (!hapticAlreadyFired) {
+  if (!swipeOrigin.hapticFired) {
     triggerHaptic('tick');
   }
   clearSwipeTimers();
-  const exitCurve = 'transform 125ms cubic-bezier(0.32, 0.72, 0, 1), opacity 110ms ease-in';
-  setSwipeStyles(exitX, 0, exitCurve, exitCurve);
+  swipeAnimating.value = true;
+  swipeOffsetX.value = exitX;
+  swipeOpacity.value = 0;
 
   swipeCommitTimer = setTimeout(() => {
     swipeCommitTimer = null;
     selectSession(targetKey);
-    void nextTick(() => {
-      setSwipeStyles(enterX, 0, 'none', 'none');
-      void swipeTrackEl.value?.offsetWidth;
-      swipeRafId = requestAnimationFrame(() => {
-        swipeRafId = null;
-        const enterCurve = 'transform 210ms cubic-bezier(0.22, 1, 0.36, 1), opacity 170ms ease-out';
-        setSwipeStyles(0, 1, enterCurve, enterCurve);
+    swipeAnimating.value = false;
+    swipeOffsetX.value = enterX;
+    swipeOpacity.value = 0;
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        swipeAnimating.value = true;
+        swipeOffsetX.value = 0;
+        swipeOpacity.value = 1;
         swipeCleanupTimer = setTimeout(() => {
           swipeCleanupTimer = null;
-          resetSwipeStyles();
-        }, 220);
+          swipeAnimating.value = false;
+        }, 230);
       });
     });
-  }, 125);
+  }, 115);
 }
 
-// --- Queued Prompts (Server Queue + Offline Pending Bubbles) Composer-Reused Edit & Revoke ---
+// --- Queued Prompts (Server Queue + Offline Pending Bubbles) Inline Edit & Revoke ---
 const sendingQueueId = ref<string | null>(null);
+const editingQueueId = ref<string | null>(null);
+const editingQueueDraft = ref('');
 const savingQueueEdit = ref(false);
-const editingQueuedTarget = ref<{
-  kind: 'server' | 'pending';
-  id: string;
-  originalText: string;
-  savedComposerDraft: string;
-} | null>(null);
 
-const editingQueueId = computed(() =>
-  editingQueuedTarget.value?.kind === 'server' ? editingQueuedTarget.value.id : null
-);
-const editingPendingId = computed(() =>
-  editingQueuedTarget.value?.kind === 'pending' ? editingQueuedTarget.value.id : null
-);
-
-function focusComposerAtEnd() {
-  void nextTick(() => {
-    autoResizeComposer();
-    const el = composerEl.value;
-    if (!el) return;
-    el.focus();
-    const len = el.value.length;
-    try {
-      el.setSelectionRange(len, len);
-    } catch {
-      // ignore selection errors on detached elements
-    }
-  });
-}
-
-function beginComposerQueuedEdit(kind: 'server' | 'pending', id: string, text: string) {
-  const savedComposerDraft = editingQueuedTarget.value
-    ? editingQueuedTarget.value.savedComposerDraft
-    : promptText.value;
-  editingQueuedTarget.value = {
-    kind,
-    id,
-    originalText: text,
-    savedComposerDraft,
-  };
-  suppressDraftWatch = true;
-  promptText.value = text;
-  suppressDraftWatch = false;
-  focusComposerAtEnd();
-}
-
-function cancelEditingQueued() {
-  const target = editingQueuedTarget.value;
-  if (!target) return;
-  editingQueuedTarget.value = null;
-  suppressDraftWatch = true;
-  promptText.value = target.savedComposerDraft;
-  suppressDraftWatch = false;
-  void nextTick(() => autoResizeComposer());
-}
+const editingPendingId = ref<string | null>(null);
+const editingPendingDraft = ref('');
 
 const activeQueuedPrompts = computed<QueuedPromptItem[]>(() => {
   const entityId = activeSession.value?.entityId;
@@ -3537,12 +3723,18 @@ async function quickSendQueuedPrompt(item: QueuedPromptItem) {
 }
 
 function startEditQueuedPrompt(item: QueuedPromptItem) {
-  beginComposerQueuedEdit('server', item.id, item.prompt);
+  editingQueueId.value = item.id;
+  editingQueueDraft.value = item.prompt;
 }
 
-async function saveEditQueuedPrompt(item: QueuedPromptItem, nextPromptRaw: string) {
+function cancelEditQueuedPrompt() {
+  editingQueueId.value = null;
+  editingQueueDraft.value = '';
+}
+
+async function saveEditQueuedPrompt(item: QueuedPromptItem) {
   const entityId = activeSession.value?.entityId;
-  const nextPrompt = nextPromptRaw.trim();
+  const nextPrompt = editingQueueDraft.value.trim();
   if (!entityId || !nextPrompt || savingQueueEdit.value) return;
   savingQueueEdit.value = true;
   try {
@@ -3553,7 +3745,7 @@ async function saveEditQueuedPrompt(item: QueuedPromptItem, nextPromptRaw: strin
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
         )
       );
-      cancelEditingQueued();
+      cancelEditQueuedPrompt();
       return;
     }
     const { base, headers } = apiBaseAndHeaders(true);
@@ -3572,12 +3764,12 @@ async function saveEditQueuedPrompt(item: QueuedPromptItem, nextPromptRaw: strin
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
         )
       );
-      cancelEditingQueued();
+      cancelEditQueuedPrompt();
     } else if (resp.status === 404 || resp.status === 405) {
       // Fallback for daemons without PATCH: revoke + re-queue
       await app.deleteQueuedPrompt(entityId, item.id);
       await app.promptAgent(entityId, { prompt: nextPrompt, source: 'workspace' });
-      cancelEditingQueued();
+      cancelEditQueuedPrompt();
       void fetchLiveTranscript(entityId, false);
     } else {
       throw new Error(`Update queued prompt failed (${resp.status})`);
@@ -3593,7 +3785,7 @@ async function removeQueuedPrompt(item: QueuedPromptItem) {
   const entityId = activeSession.value?.entityId;
   if (!entityId) return;
   if (editingQueueId.value === item.id) {
-    cancelEditingQueued();
+    cancelEditQueuedPrompt();
   }
   try {
     if (item.id.startsWith('opt-q-')) {
@@ -3610,11 +3802,17 @@ async function removeQueuedPrompt(item: QueuedPromptItem) {
 }
 
 function startEditPendingBubble(id: string, text: string) {
-  beginComposerQueuedEdit('pending', id, text);
+  editingPendingId.value = id;
+  editingPendingDraft.value = text;
 }
 
-async function saveEditPendingBubble(commandId: string, nextTextRaw: string, originalText: string) {
-  const nextText = nextTextRaw.trim();
+function cancelEditPendingBubble() {
+  editingPendingId.value = null;
+  editingPendingDraft.value = '';
+}
+
+async function saveEditPendingBubble(commandId: string) {
+  const nextText = editingPendingDraft.value.trim();
   if (!nextText) return;
   const entry = app.outbox.find((e) => e.command.command_id === commandId);
   if (entry) {
@@ -3624,40 +3822,23 @@ async function saveEditPendingBubble(commandId: string, nextTextRaw: string, ori
       entry.command.action.message = nextText;
     }
     await durableStorage.upsertOutboxEntry(entry);
-    cancelEditingQueued();
+    cancelEditPendingBubble();
     return;
   }
   // If it matched a server-queued bubble from transcript
   const matchQ = activeQueuedPrompts.value.find(
-    (q) => q.id === commandId || normalizePromptText(q.prompt) === normalizePromptText(originalText)
+    (q) => q.id === commandId || normalizePromptText(q.prompt) === normalizePromptText(editingPendingDraft.value)
   );
   if (matchQ) {
-    await saveEditQueuedPrompt(matchQ, nextText);
-    return;
+    editingQueueDraft.value = nextText;
+    await saveEditQueuedPrompt(matchQ);
   }
-  cancelEditingQueued();
-}
-
-async function saveActiveQueuedEdit() {
-  const target = editingQueuedTarget.value;
-  if (!target) return;
-  const nextText = promptText.value.trim();
-  if (!nextText || savingQueueEdit.value) return;
-  if (target.kind === 'server') {
-    const item = activeQueuedPrompts.value.find((q) => q.id === target.id);
-    if (!item) {
-      cancelEditingQueued();
-      return;
-    }
-    await saveEditQueuedPrompt(item, nextText);
-  } else {
-    await saveEditPendingBubble(target.id, nextText, target.originalText);
-  }
+  cancelEditPendingBubble();
 }
 
 async function revokePendingBubble(commandId: string) {
   if (editingPendingId.value === commandId) {
-    cancelEditingQueued();
+    cancelEditPendingBubble();
   }
   const inOutbox = app.outbox.some((e) => e.command.command_id === commandId);
   if (inOutbox) {
@@ -3671,10 +3852,6 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
 }
 
 async function sendPrompt(immediate = false) {
-  if (editingQueuedTarget.value) {
-    await saveActiveQueuedEdit();
-    return;
-  }
   const s = activeSession.value;
   const rawText = promptText.value.trim();
   const imagesToUpload = [...pastedImages.value];
@@ -4096,6 +4273,7 @@ const spawnProjectVms = ref<ProjectVmTarget[]>([]);
 const spawnInfraEnvs = ref<
   Array<{
     id: string;
+    agent_id?: string;
     name: string;
     driver?: string;
     allocation_mode?: string;
@@ -4117,11 +4295,26 @@ function shortHostFromEndpoint(endpoint?: string | null): string {
 
 const hostEnv = computed(() => app.hostEnvironments);
 
+const usableWslDistros = computed<string[]>(() =>
+  (hostEnv.value?.wsl_distros ?? []).filter((d) => {
+    const clean = d.trim();
+    if (!clean) return false;
+    const lower = clean.toLowerCase();
+    return (
+      !lower.startsWith('docker-desktop') &&
+      !lower.includes('windows subsystem') &&
+      !lower.includes('no installed distributions')
+    );
+  })
+);
+
 const crossBoundaryEnvAvailable = computed(() => {
   const env = hostEnv.value;
   if (!env) return false;
   if (env.daemon_os === 'wsl' && env.windows_interop_available) return true;
-  if (env.daemon_os === 'windows' && env.wsl_available) return true;
+  if (env.daemon_os === 'windows' && env.wsl_available && usableWslDistros.value.length > 0) {
+    return true;
+  }
   return false;
 });
 
@@ -4142,7 +4335,7 @@ function spawnWindowsCliHint(rt: 'agy' | 'claude' | 'codex' | 'custom'): string 
   }
   if (rt === 'custom') return 'PowerShell';
   const found = hostEnv.value?.windows_clis?.[rt];
-  return found ? `${rt}.exe` : 'PowerShell fallback';
+  return found ? `${rt}.exe` : 'Not installed on Windows';
 }
 
 function sessionEnvBadge(
@@ -4209,6 +4402,712 @@ const activeProjectInfraBindings = computed(() => {
       isOffline,
     };
   });
+});
+
+interface SessionVmFolder {
+  id: string;
+  hostId: string;
+  targetKey: string;
+  name: string;
+  kind: 'vm' | 'local';
+  isOffline?: boolean;
+  sessions: UnifiedSession[];
+  terminals: VmTerminalSession[];
+}
+
+const LOCAL_SESSION_HOST_IDS = new Set([
+  'local-default',
+  'local-workspace',
+  'local-pc',
+  'windows-host',
+]);
+
+// Unified Workspace VM Terminals (live SSH / local shells shown directly inside VM folders & focus stage)
+const wsTerminals = ref<VmTerminalSession[]>([]);
+const selectedTerminalId = ref<string | null>(null);
+const spawningWsTerminalHostId = ref<string | null>(null);
+
+const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
+  const pid = activeProject.value?.id;
+  if (!pid) return wsTerminals.value;
+  return wsTerminals.value.filter((t) => !t.project_id || t.project_id === pid);
+});
+
+const activeVmTerminal = computed<VmTerminalSession | null>(() => {
+  if (!selectedTerminalId.value) return null;
+  return (
+    activeProjectWsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
+    wsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
+    null
+  );
+});
+
+function toWsNativeTerminal(s: NativeSshSessionInfo): VmTerminalSession {
+  return {
+    id: s.id,
+    label: s.label,
+    project_id: s.project_id ?? null,
+    host_id: s.host_id ?? s.id,
+    host_name: s.label,
+    provider: 'ssh',
+    transport: 'ssh',
+    target_summary: s.target_summary,
+    status: s.status === 'exited' ? 'exited' : 'running',
+    cols: 80,
+    rows: 24,
+    created_at: s.created_at,
+  };
+}
+
+async function refreshWorkspaceTerminals() {
+  const nativeSessions = isTauriRuntime()
+    ? (await sshNativeList().catch(() => [])).map(toWsNativeTerminal)
+    : [];
+  if (app.syncState === 'offline' || app.isCloudSyncMode) {
+    wsTerminals.value = nativeSessions;
+    return;
+  }
+  try {
+    const pid = activeProject.value?.id ?? null;
+    const [termList, vmList] = await Promise.all([
+      app.listVmTerminals(null).catch(() => []),
+      pid && !pid.startsWith('offline_') ? app.listProjectVms(pid).catch(() => []) : Promise.resolve([]),
+    ]);
+    wsTerminals.value = [...termList, ...nativeSessions];
+    if (vmList.length > 0 && activeProject.value?.id === pid) {
+      spawnProjectVms.value = vmList;
+    }
+  } catch {
+    wsTerminals.value = nativeSessions;
+  }
+}
+
+watch(
+  () => [activeProject.value?.id, app.syncState] as const,
+  () => {
+    void refreshWorkspaceTerminals();
+  },
+  { immediate: true }
+);
+
+function selectWorkspaceTerminal(term: VmTerminalSession) {
+  selectedBrowserTabId.value = null;
+  selectedTerminalId.value = term.id;
+  if (window.innerWidth <= 820) {
+    railOpen.value = false;
+  }
+}
+
+async function openWorkspaceTerminalForHostId(hostId: string, preferredName?: string) {
+  if (spawningWsTerminalHostId.value) return;
+  const pid = activeProject.value?.id ?? null;
+
+  // In offline/cloud-only mode, use the Project VMs page for direct SSH credential prompts
+  if (app.syncState === 'offline' || app.isCloudSyncMode) {
+    void router.push({ path: '/vms', query: { host: hostId, open: '1' } });
+    return;
+  }
+
+  spawningWsTerminalHostId.value = hostId;
+  try {
+    const vmTarget = spawnProjectVms.value.find((v) => v.host_id === hostId) ?? null;
+    if (vmTarget && !vmTarget.can_connect) {
+      void router.push({ path: '/vms', query: { host: hostId, open: '1' } });
+      return;
+    }
+    const baseName =
+      preferredName ??
+      vmTarget?.name ??
+      app.managedInfras.find((m) => m.id === hostId)?.name ??
+      app.hosts.find((h) => h.id === hostId)?.name ??
+      (LOCAL_SESSION_HOST_IDS.has(hostId) ? 'Local' : hostId);
+    const existingCount = wsTerminals.value.filter((t) => t.host_id === hostId).length;
+    const label = existingCount > 0 ? `${baseName} #${existingCount + 1}` : baseName;
+
+    const created = await app.createVmTerminal({
+      project_id: pid,
+      host_id: hostId,
+      label,
+      ssh_target: vmTarget?.ssh_target ?? null,
+    });
+    wsTerminals.value = [...wsTerminals.value, created];
+    selectedBrowserTabId.value = null;
+    selectedTerminalId.value = created.id;
+    // Ensure folder is expanded
+    const folderId = sessionVmFolders.value.find((f) => f.hostId === hostId)?.id;
+    if (folderId && collapsedSessionFolders.value.has(folderId)) {
+      toggleSessionFolder(folderId);
+    }
+    if (window.innerWidth <= 820) {
+      railOpen.value = false;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.toLowerCase().includes('ssh_target')) {
+      void router.push({ path: '/vms', query: { host: hostId, open: '1' } });
+    } else {
+      app.addToast('danger', 'Could not open VM terminal', msg);
+    }
+  } finally {
+    spawningWsTerminalHostId.value = null;
+  }
+}
+
+async function closeWorkspaceVmTerminal(id: string) {
+  try {
+    if (id.startsWith('native-ssh-')) {
+      await sshNativeClose(id);
+    } else {
+      await app.closeVmTerminal(id);
+    }
+  } catch {
+    // ignore if already gone
+  }
+  wsTerminals.value = wsTerminals.value.filter((t) => t.id !== id);
+  if (selectedTerminalId.value === id) {
+    const remaining = activeProjectWsTerminals.value;
+    selectedTerminalId.value = remaining.length > 0 ? remaining[remaining.length - 1].id : null;
+  }
+}
+
+function handleWorkspaceTerminalStatus(id: string, status: 'running' | 'exited') {
+  wsTerminals.value = wsTerminals.value.map((t) => (t.id === id ? { ...t, status } : t));
+}
+
+// Built-in Desktop Browser Preview Tabs (core.browser MCP extension + manual preview)
+const selectedBrowserTabId = ref<string | null>(null);
+const showOpenBrowserModal = ref(false);
+const browserUrlDraft = ref('http://localhost:5173');
+const browserTitleDraft = ref('');
+const openingBrowserTab = ref(false);
+const browserUrlInputRef = ref<HTMLInputElement | null>(null);
+
+const projectBrowserTabs = computed<BrowserPreviewTab[]>(() => {
+  const pid = activeProject.value?.id;
+  if (!pid) return app.browserTabs;
+  return app.browserTabs.filter((t) => !t.project_id || t.project_id === pid);
+});
+
+const activeBrowserTab = computed<BrowserPreviewTab | null>(() => {
+  if (!selectedBrowserTabId.value) return null;
+  return (
+    projectBrowserTabs.value.find((t) => t.id === selectedBrowserTabId.value) ??
+    app.browserTabs.find((t) => t.id === selectedBrowserTabId.value) ??
+    null
+  );
+});
+
+function formatBrowserHostTag(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.port ? `:${parsed.port}` : parsed.hostname.replace(/^www\./, '');
+  } catch {
+    return 'web';
+  }
+}
+
+// Generalized Side-by-Side Workspace Split Dock (Spec Notes + Browser Previews + future extension panes)
+type WorkspaceAuxPaneKind = 'notes' | 'browser';
+interface WorkspaceAuxPane {
+  id: string;
+  kind: WorkspaceAuxPaneKind;
+  title: string;
+  subtitle?: string;
+  browserTabId?: string;
+}
+
+const SIDE_DOCK_WIDTH_KEY = 'ae.work.sideDockWidth';
+const SIDE_DOCK_DEFAULT_WIDTH = 440;
+const SIDE_DOCK_MIN_WIDTH = 300;
+
+function readInitialSideDockWidth(): number {
+  if (typeof window === 'undefined') return SIDE_DOCK_DEFAULT_WIDTH;
+  try {
+    const raw = Number(window.localStorage.getItem(SIDE_DOCK_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= SIDE_DOCK_MIN_WIDTH && raw <= 960) {
+      return Math.round(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return SIDE_DOCK_DEFAULT_WIDTH;
+}
+
+const sideDockWidth = ref<number>(readInitialSideDockWidth());
+const isResizingSideDock = ref(false);
+const sideDockOpen = ref(false);
+const activeSidePaneId = ref<string | null>(null);
+const dockedBrowserTabIds = ref<string[]>([]);
+
+function startSideDockResize(ev: PointerEvent) {
+  if (ev.button !== 0 || isAndroidMobile.value) return;
+  ev.preventDefault();
+  isResizingSideDock.value = true;
+  const startX = ev.clientX;
+  const startW = sideDockWidth.value;
+  const maxW = Math.max(420, Math.floor(window.innerWidth * 0.65));
+
+  const onMove = (e: PointerEvent) => {
+    const next = Math.min(maxW, Math.max(SIDE_DOCK_MIN_WIDTH, startW + (startX - e.clientX)));
+    sideDockWidth.value = Math.round(next);
+  };
+
+  const onUp = () => {
+    isResizingSideDock.value = false;
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    document.body.style.cursor = '';
+    document.body.style.userSelect = '';
+    try {
+      window.localStorage.setItem(SIDE_DOCK_WIDTH_KEY, String(sideDockWidth.value));
+    } catch {
+      // ignore
+    }
+  };
+
+  document.body.style.cursor = 'col-resize';
+  document.body.style.userSelect = 'none';
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function resetSideDockWidth() {
+  sideDockWidth.value = SIDE_DOCK_DEFAULT_WIDTH;
+  try {
+    window.localStorage.setItem(SIDE_DOCK_WIDTH_KEY, String(SIDE_DOCK_DEFAULT_WIDTH));
+  } catch {
+    // ignore
+  }
+}
+
+const sideDockPanes = computed<WorkspaceAuxPane[]>(() => {
+  const panes: WorkspaceAuxPane[] = [];
+  if (showNotesDrawer.value) {
+    panes.push({
+      id: 'notes',
+      kind: 'notes',
+      title: 'Spec Notes',
+      subtitle: notepadSelectedPath.value,
+    });
+  }
+  const seen = new Set<string>();
+  for (const tabId of dockedBrowserTabIds.value) {
+    if (tabId === selectedBrowserTabId.value) continue;
+    const tab =
+      projectBrowserTabs.value.find((t) => t.id === tabId) ??
+      app.browserTabs.find((t) => t.id === tabId);
+    if (!tab || seen.has(tab.id)) continue;
+    seen.add(tab.id);
+    panes.push({
+      id: `browser:${tab.id}`,
+      kind: 'browser',
+      title: tab.title || formatBrowserHostTag(tab.url),
+      subtitle: formatBrowserHostTag(tab.url),
+      browserTabId: tab.id,
+    });
+  }
+  return panes;
+});
+
+const activeSidePane = computed<WorkspaceAuxPane | null>(() => {
+  const panes = sideDockPanes.value;
+  if (panes.length === 0) return null;
+  if (activeSidePaneId.value) {
+    const match = panes.find((p) => p.id === activeSidePaneId.value);
+    if (match) return match;
+  }
+  return panes[0];
+});
+
+const activeSideDockBrowserTab = computed<BrowserPreviewTab | null>(() => {
+  const pane = activeSidePane.value;
+  if (!pane || pane.kind !== 'browser' || !pane.browserTabId) return null;
+  return (
+    projectBrowserTabs.value.find((t) => t.id === pane.browserTabId) ??
+    app.browserTabs.find((t) => t.id === pane.browserTabId) ??
+    null
+  );
+});
+
+const showSideDock = computed(
+  () =>
+    !isAndroidMobile.value &&
+    sideDockOpen.value &&
+    sideDockPanes.value.length > 0 &&
+    !activeBrowserTab.value
+);
+
+function openNotesSidePane() {
+  const wasOpen = showNotesDrawer.value;
+  showNotesDrawer.value = true;
+  selectedBrowserTabId.value = null;
+  sideDockOpen.value = true;
+  activeSidePaneId.value = 'notes';
+  if (!wasOpen) {
+    void loadNotepadList(true);
+  }
+}
+
+function dockBrowserTab(tab: BrowserPreviewTab) {
+  if (!dockedBrowserTabIds.value.includes(tab.id)) {
+    dockedBrowserTabIds.value = [...dockedBrowserTabIds.value, tab.id];
+  }
+  selectedBrowserTabId.value = null;
+  sideDockOpen.value = true;
+  activeSidePaneId.value = `browser:${tab.id}`;
+}
+
+function expandSidePaneToFullStage(pane: WorkspaceAuxPane) {
+  if (pane.kind === 'browser' && pane.browserTabId) {
+    selectedTerminalId.value = null;
+    selectedBrowserTabId.value = pane.browserTabId;
+  }
+}
+
+function closeSidePane(paneId: string) {
+  if (paneId === 'notes') {
+    showNotesDrawer.value = false;
+  } else if (paneId.startsWith('browser:')) {
+    const tabId = paneId.slice('browser:'.length);
+    dockedBrowserTabIds.value = dockedBrowserTabIds.value.filter((id) => id !== tabId);
+    void app.closeBrowserTab(tabId);
+  }
+  const remaining = sideDockPanes.value.filter((p) => p.id !== paneId);
+  if (remaining.length === 0) {
+    sideDockOpen.value = false;
+    activeSidePaneId.value = null;
+  } else if (activeSidePaneId.value === paneId) {
+    activeSidePaneId.value = remaining[remaining.length - 1].id;
+  }
+}
+
+function closeSideDock() {
+  sideDockOpen.value = false;
+  showNotesDrawer.value = false;
+}
+
+function selectBrowserTab(tab: BrowserPreviewTab) {
+  if (!isAndroidMobile.value) {
+    // Open side-by-side next to the active session so you never lose your chat/tmux context
+    dockBrowserTab(tab);
+    return;
+  }
+  selectedTerminalId.value = null;
+  selectedBrowserTabId.value = tab.id;
+  if (typeof window !== 'undefined' && window.innerWidth <= 820) {
+    railOpen.value = false;
+  }
+}
+
+function openNewBrowserModal(prefillUrl?: string) {
+  if (prefillUrl) browserUrlDraft.value = prefillUrl;
+  browserTitleDraft.value = '';
+  showOpenBrowserModal.value = true;
+  void nextTick(() => {
+    browserUrlInputRef.value?.focus();
+    browserUrlInputRef.value?.select();
+  });
+}
+
+async function submitNewBrowserTab() {
+  const url = browserUrlDraft.value.trim();
+  if (!url || openingBrowserTab.value) return;
+  openingBrowserTab.value = true;
+  try {
+    const tab = await app.openBrowserTab({
+      url,
+      title: browserTitleDraft.value.trim() || undefined,
+      project_id: activeProject.value?.id ?? null,
+      focus: true,
+    });
+    if (tab) {
+      dockBrowserTab(tab);
+      showOpenBrowserModal.value = false;
+    }
+  } finally {
+    openingBrowserTab.value = false;
+  }
+}
+
+async function handleBrowserTabNavigate(url: string, targetTab?: BrowserPreviewTab | null) {
+  const current = targetTab ?? activeBrowserTab.value ?? activeSideDockBrowserTab.value;
+  if (!current) return;
+  const updated = await app.openBrowserTab({
+    tab_id: current.id,
+    url,
+    project_id: current.project_id ?? activeProject.value?.id ?? null,
+    viewport:
+      current.viewport === 'mobile' || current.viewport === 'tablet'
+        ? current.viewport
+        : 'desktop',
+    focus: true,
+  });
+  if (updated && selectedBrowserTabId.value === current.id) {
+    selectedBrowserTabId.value = updated.id;
+  }
+}
+
+async function handleCloseBrowserTab(id: string) {
+  dockedBrowserTabIds.value = dockedBrowserTabIds.value.filter((tid) => tid !== id);
+  await app.closeBrowserTab(id);
+  if (selectedBrowserTabId.value === id) {
+    selectedBrowserTabId.value = null;
+  }
+  if (activeSidePaneId.value === `browser:${id}`) {
+    const remaining = sideDockPanes.value.filter((p) => p.id !== `browser:${id}`);
+    activeSidePaneId.value = remaining.length > 0 ? remaining[remaining.length - 1].id : null;
+    if (remaining.length === 0) sideDockOpen.value = false;
+  }
+}
+
+watch(
+  () => app.pendingFocusBrowserTabId,
+  (tabId) => {
+    if (!tabId || isAndroidMobile.value) return;
+    const tab = app.browserTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    if (tab.project_id && activeProject.value?.id !== tab.project_id) {
+      const targetProj = app.projects.find((p) => p.id === tab.project_id);
+      if (targetProj) {
+        app.setActiveProject(targetProj.id);
+      }
+    }
+    dockBrowserTab(tab);
+    app.clearPendingFocusBrowserTab();
+  },
+  { immediate: true }
+);
+
+watch(
+  () => app.browserTabs,
+  (list) => {
+    const validIds = new Set(list.map((t) => t.id));
+    if (selectedBrowserTabId.value && !validIds.has(selectedBrowserTabId.value)) {
+      selectedBrowserTabId.value = null;
+    }
+    if (dockedBrowserTabIds.value.some((id) => !validIds.has(id))) {
+      dockedBrowserTabIds.value = dockedBrowserTabIds.value.filter((id) => validIds.has(id));
+    }
+  }
+);
+
+const collapsedSessionFolders = ref<Set<string>>(new Set());
+
+function isSessionFolderExpanded(id: string): boolean {
+  return !collapsedSessionFolders.value.has(id);
+}
+
+function toggleSessionFolder(id: string) {
+  const next = new Set(collapsedSessionFolders.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  collapsedSessionFolders.value = next;
+}
+
+function resolveTargetKeyForHostId(rawHostId: string): string {
+  if (!rawHostId || LOCAL_SESSION_HOST_IDS.has(rawHostId)) return 'local';
+  if (rawHostId.startsWith('infra:') || rawHostId.startsWith('host:')) return rawHostId;
+  if (app.managedInfras.some((m) => m.id === rawHostId && m.mode !== 'local_hosted')) {
+    return `infra:${rawHostId}`;
+  }
+  return `host:${rawHostId}`;
+}
+
+function openTerminalForSessionFolder(folder: SessionVmFolder) {
+  void openWorkspaceTerminalForHostId(folder.hostId, folder.name);
+}
+
+const sessionVmFolders = computed<SessionVmFolder[]>(() => {
+  const folders: SessionVmFolder[] = [];
+  const byHostId = new Map<string, SessionVmFolder>();
+
+  function ensureFolder(
+    hostId: string,
+    name: string,
+    targetKey: string,
+    kind: 'vm' | 'local',
+    isOffline?: boolean
+  ): SessionVmFolder {
+    const existing = byHostId.get(hostId);
+    if (existing) return existing;
+    const folder: SessionVmFolder = {
+      id: targetKey,
+      hostId,
+      targetKey,
+      name,
+      kind,
+      isOffline,
+      sessions: [],
+      terminals: [],
+    };
+    folders.push(folder);
+    byHostId.set(hostId, folder);
+    return folder;
+  }
+
+  // 1. Seed all VMs / machines already linked to the active project (shown even when empty)
+  const proj = activeProject.value;
+  if (proj) {
+    for (const b of activeProjectInfraBindings.value) {
+      if (!b.infra_id || b.infra_id === 'local-pc' || b.mode === 'local_hosted') continue;
+      ensureFolder(b.infra_id, b.label, `infra:${b.infra_id}`, 'vm', b.isOffline);
+    }
+    if (proj.default_infra_id && proj.default_infra_id !== 'local-pc') {
+      const inf = app.managedInfras.find((m) => m.id === proj.default_infra_id);
+      if (inf && inf.mode !== 'local_hosted') {
+        ensureFolder(
+          inf.id,
+          inf.name,
+          `infra:${inf.id}`,
+          'vm',
+          !app.isInfraReachableLocally(inf) && inf.health === 'offline'
+        );
+      }
+    }
+    for (const r of proj.resources ?? []) {
+      if (r.kind !== 'lock_ai_host') continue;
+      const inf = app.managedInfras.find(
+        (m) => m.id === r.target || m.name.toLowerCase() === r.target.toLowerCase()
+      );
+      if (inf && inf.id !== 'local-pc' && inf.mode !== 'local_hosted') {
+        ensureFolder(
+          inf.id,
+          inf.name,
+          `infra:${inf.id}`,
+          'vm',
+          !app.isInfraReachableLocally(inf) && inf.health === 'offline'
+        );
+        continue;
+      }
+      const host = app.hosts.find(
+        (h) => h.id === r.target || h.name.toLowerCase() === r.target.toLowerCase()
+      );
+      if (host && !LOCAL_SESSION_HOST_IDS.has(host.id)) {
+        ensureFolder(host.id, host.name, `host:${host.id}`, 'vm');
+      }
+    }
+    if (proj.default_host_id && !LOCAL_SESSION_HOST_IDS.has(proj.default_host_id)) {
+      const host = app.hosts.find((h) => h.id === proj.default_host_id);
+      if (host) {
+        ensureFolder(host.id, host.name, `host:${host.id}`, 'vm');
+      }
+    }
+  }
+
+  // Detect when the UI is connected directly to a remote managed machine (e.g. homelab at
+  // http://homelab.local:8420). Sessions native to that daemon have infraId = null / hostId =
+  // 'local-default', so they belong under that remote machine's folder rather than "Local"!
+  const serverUrlNorm = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
+  const isRemoteServer = Boolean(serverUrlNorm) && !isLocalhostUrl(serverUrlNorm);
+  let serverHostname = '';
+  if (isRemoteServer) {
+    try {
+      serverHostname = new URL(serverUrlNorm).hostname.toLowerCase();
+    } catch {
+      serverHostname = '';
+    }
+  }
+  const connectedRemoteInfra = isRemoteServer
+    ? app.managedInfras.find((m) => {
+        if (m.mode === 'local_hosted' || m.id === 'local-pc') return false;
+        const candidateUrls = [
+          m.endpoint,
+          ...(m.endpoints ?? []).map((e) => e.url),
+          app.infraLiveEndpoints[m.id]?.url ?? '',
+        ]
+          .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
+          .filter(Boolean);
+        if (candidateUrls.includes(serverUrlNorm)) return true;
+        if (serverHostname) {
+          return candidateUrls.some((u) => {
+            try {
+              return new URL(u).hostname.toLowerCase() === serverHostname;
+            } catch {
+              return false;
+            }
+          });
+        }
+        return false;
+      }) ?? null
+    : null;
+
+  const ensureNativeDaemonFolder = () => {
+    if (connectedRemoteInfra) {
+      return ensureFolder(
+        connectedRemoteInfra.id,
+        connectedRemoteInfra.name,
+        `infra:${connectedRemoteInfra.id}`,
+        'vm',
+        false
+      );
+    }
+    if (isRemoteServer && serverHostname) {
+      return ensureFolder('local-workspace', serverHostname, 'local', 'vm');
+    }
+    return ensureFolder('local-workspace', 'Local', 'local', 'local');
+  };
+
+  // 2. Group all project agentic sessions into their matching VM folder (or connected machine)
+  for (const s of sessions.value) {
+    const infraId = s.infraId && s.infraId !== 'local-pc' ? s.infraId : null;
+    const remoteHostId =
+      s.hostId && !LOCAL_SESSION_HOST_IDS.has(s.hostId) ? s.hostId : null;
+    const rawVmId = infraId ?? remoteHostId;
+
+    if (rawVmId) {
+      let folder = byHostId.get(rawVmId);
+      if (!folder) {
+        const inf = app.managedInfras.find((m) => m.id === rawVmId);
+        const host = app.hosts.find((h) => h.id === rawVmId);
+        const resolvedName = inf?.name || host?.name || rawVmId;
+        folder =
+          folders.find((f) => f.kind === 'vm' && f.name.toLowerCase() === resolvedName.toLowerCase()) ??
+          ensureFolder(
+            rawVmId,
+            resolvedName,
+            inf && inf.mode !== 'local_hosted' ? `infra:${inf.id}` : `host:${rawVmId}`,
+            'vm'
+          );
+      }
+      folder.sessions.push(s);
+    } else {
+      const nativeFolder = ensureNativeDaemonFolder();
+      nativeFolder.sessions.push(s);
+    }
+  }
+
+  // 3. Group all active project VM SSH terminals into their matching VM folder
+  for (const term of activeProjectWsTerminals.value) {
+    const isLocalTerm =
+      LOCAL_SESSION_HOST_IDS.has(term.host_id) ||
+      term.transport === 'local_shell' ||
+      term.transport === 'windows_host' ||
+      term.transport === 'wsl_distro';
+    if (isLocalTerm) {
+      const nativeFolder = ensureNativeDaemonFolder();
+      nativeFolder.terminals.push(term);
+    } else {
+      let folder = byHostId.get(term.host_id);
+      if (!folder) {
+        const inf = app.managedInfras.find((m) => m.id === term.host_id);
+        const host = app.hosts.find((h) => h.id === term.host_id);
+        const resolvedName = inf?.name || host?.name || term.host_name || term.label;
+        folder =
+          folders.find((f) => f.kind === 'vm' && f.name.toLowerCase() === resolvedName.toLowerCase()) ??
+          ensureFolder(
+            term.host_id,
+            resolvedName,
+            inf && inf.mode !== 'local_hosted' ? `infra:${inf.id}` : `host:${term.host_id}`,
+            'vm'
+          );
+      }
+      folder.terminals.push(term);
+    }
+  }
+
+  return folders;
 });
 
 const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
@@ -4412,43 +5311,229 @@ const selectedSpawnTargetRoleMeta = computed(() => {
   };
 });
 
-const spawnSubVmOptions = computed<Array<{ id: string; label: string }>>(() => {
+const SHARED_HOST_SANDBOX_IDS = new Set([
+  '',
+  'host-default',
+  'shared',
+  'shared-host',
+  'shared_host',
+  'host',
+  'direct',
+  'local',
+  'default',
+]);
+
+function isSharedHostSandboxId(sb?: string | null): boolean {
+  const norm = (sb ?? '').trim().toLowerCase();
+  return SHARED_HOST_SANDBOX_IDS.has(norm);
+}
+
+interface SpawnVmOption {
+  id: string;
+  name: string;
+  meta: string;
+  agents: Array<{ id: string; name: string; runtime: string; status: string }>;
+}
+
+const selectedSpawnUsesSharedHostDefault = computed<boolean>(() => {
+  const mode = (selectedSpawnTarget.value.allocationMode || '').toLowerCase();
+  return !mode || mode === 'shared_host' || mode === 'host' || mode === 'direct';
+});
+
+const spawnTargetAgents = computed(() => {
+  const target = selectedSpawnTarget.value;
+  if (target.kind === 'local') return [];
+  return app.agents.filter(
+    (a) =>
+      (target.kind === 'infra' && a.infra_id === target.id) ||
+      (target.kind === 'host' && a.host_id === target.id)
+  );
+});
+
+function isSharedHostInfraEnv(env: {
+  id?: string;
+  agent_id?: string;
+  driver?: string;
+  allocation_mode?: string;
+}): boolean {
+  const drv = (env.driver || '').trim().toLowerCase();
+  const mode = (env.allocation_mode || '').trim().toLowerCase();
+  if (isSharedHostSandboxId(env.id)) return true;
+  if (drv === 'local' || mode === 'shared_host' || mode === 'host' || mode === 'direct') {
+    return true;
+  }
+  return false;
+}
+
+const spawnSharedHostAgents = computed(() => {
+  const realEnvIds = new Set(
+    spawnInfraEnvs.value.filter((e) => !isSharedHostInfraEnv(e)).map((e) => e.id).filter(Boolean)
+  );
+  const byId = new Map<string, { id: string; name: string; runtime: string; status: string }>();
+
+  for (const a of spawnTargetAgents.value) {
+    const sb = (a.environment_id || a.sandbox_id || '').trim();
+    const onSharedHost =
+      isSharedHostSandboxId(sb) ||
+      (selectedSpawnTarget.value.kind === 'infra' && realEnvIds.size > 0 && !realEnvIds.has(sb)) ||
+      (selectedSpawnTarget.value.kind === 'infra' &&
+        selectedSpawnUsesSharedHostDefault.value &&
+        realEnvIds.size === 0);
+    if (!onSharedHost) continue;
+    byId.set(a.entity_id, {
+      id: a.entity_id,
+      name: a.name || a.clawtree_session || a.entity_id,
+      runtime: formatKind(a.runtime),
+      status: a.status,
+    });
+  }
+
+  // Also include shared-host sessions returned directly by /infra/v1/environments
+  for (const env of spawnInfraEnvs.value) {
+    if (!isSharedHostInfraEnv(env)) continue;
+    const aid = (env.agent_id || env.id || '').trim();
+    if (!aid || byId.has(aid)) continue;
+    byId.set(aid, {
+      id: aid,
+      name: env.name || aid,
+      runtime: env.driver && env.driver !== 'local' ? env.driver : 'session',
+      status: env.status || 'idle',
+    });
+  }
+
+  return Array.from(byId.values());
+});
+
+const spawnSubVmOptions = computed<SpawnVmOption[]>(() => {
   const target = selectedSpawnTarget.value;
   if (target.kind === 'local') return [];
 
-  const out: Array<{ id: string; label: string }> = [];
-  const seen = new Set<string>();
+  const byId = new Map<string, SpawnVmOption>();
 
   if (target.kind === 'infra') {
     for (const env of spawnInfraEnvs.value) {
-      if (!env.id || seen.has(env.id)) continue;
-      seen.add(env.id);
-      const parts = [env.name || env.id];
-      if (env.driver) parts.push(env.driver);
-      if (env.status) parts.push(env.status);
-      out.push({ id: env.id, label: parts.join(' · ') });
+      if (!env.id || isSharedHostInfraEnv(env) || byId.has(env.id)) continue;
+      const metaParts: string[] = [];
+      if (env.driver) metaParts.push(env.driver);
+      if (env.status) metaParts.push(env.status);
+      byId.set(env.id, {
+        id: env.id,
+        name: env.name || env.id,
+        meta: metaParts.join(' · '),
+        agents: [],
+      });
     }
   }
 
-  // Also include any discovered sandbox IDs on this VM/host from project VMs or existing agents
+  // Only include non-host VMs from project VM metadata when not a pure shared-host infra
   const vmMatch = spawnProjectVms.value.find((v) => v.host_id === target.id);
   for (const sb of vmMatch?.sandbox_ids ?? []) {
-    if (!sb || sb === 'host-default' || seen.has(sb)) continue;
-    seen.add(sb);
-    out.push({ id: sb, label: sb });
+    const clean = (sb || '').trim();
+    if (!clean || isSharedHostSandboxId(clean) || byId.has(clean)) continue;
+    if (target.kind === 'infra' && selectedSpawnUsesSharedHostDefault.value && byId.size === 0) {
+      continue;
+    }
+    byId.set(clean, { id: clean, name: clean, meta: '', agents: [] });
   }
-  for (const a of app.agents) {
-    const matchesTarget =
-      (target.kind === 'infra' && a.infra_id === target.id) ||
-      (target.kind === 'host' && a.host_id === target.id);
-    const sb = a.environment_id || a.sandbox_id;
-    if (matchesTarget && sb && sb !== 'host-default' && !seen.has(sb)) {
-      seen.add(sb);
-      out.push({ id: sb, label: `${sb} (${a.name || a.entity_id})` });
+
+  // Attach running agents to their matching VM bucket (deduplicated per VM!)
+  for (const a of spawnTargetAgents.value) {
+    const sb = (a.environment_id || a.sandbox_id || '').trim();
+    if (!sb || isSharedHostSandboxId(sb)) continue;
+    const entry = byId.get(sb);
+    if (entry) {
+      entry.agents.push({
+        id: a.entity_id,
+        name: a.name || a.clawtree_session || a.entity_id,
+        runtime: formatKind(a.runtime),
+        status: a.status,
+      });
     }
   }
 
-  return out;
+  return Array.from(byId.values());
+});
+
+const showRunInAgentsDropdown = ref(false);
+const showRunInPicker = ref(false);
+const runInPickerRef = ref<HTMLElement | null>(null);
+
+function handleRunInPickerOutside(ev: PointerEvent) {
+  if (!showRunInPicker.value) return;
+  const target = ev.target as Node | null;
+  if (runInPickerRef.value && target && runInPickerRef.value.contains(target)) return;
+  showRunInPicker.value = false;
+}
+
+watch(showRunInPicker, (open) => {
+  if (typeof window === 'undefined') return;
+  if (open) {
+    window.addEventListener('pointerdown', handleRunInPickerOutside, true);
+  } else {
+    window.removeEventListener('pointerdown', handleRunInPickerOutside, true);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof window === 'undefined') return;
+  window.removeEventListener('pointerdown', handleRunInPickerOutside, true);
+});
+
+watch(
+  () => [spawnForm.target_key, spawnForm.sandbox_id, showSpawnModal.value],
+  () => {
+    showRunInAgentsDropdown.value = false;
+    showRunInPicker.value = false;
+  }
+);
+
+const selectedRunInLabel = computed<string>(() => {
+  const target = selectedSpawnTarget.value;
+  const sb = spawnForm.sandbox_id;
+  if (!sb) {
+    return selectedSpawnUsesSharedHostDefault.value
+      ? `${target.label} (Host)`
+      : 'New isolated VM (auto)';
+  }
+  if (sb === 'host-default') {
+    return `${target.label} (Host)`;
+  }
+  return spawnSubVmOptions.value.find((e) => e.id === sb)?.name ?? sb;
+});
+
+function pickRunInOption(val: string) {
+  spawnForm.sandbox_id = val;
+  showRunInPicker.value = false;
+}
+
+const selectedRunInAgents = computed(() => {
+  const target = selectedSpawnTarget.value;
+  if (target.kind !== 'infra' && target.kind !== 'host') return [];
+  const sb = spawnForm.sandbox_id;
+  if (!sb) {
+    return selectedSpawnUsesSharedHostDefault.value ? spawnSharedHostAgents.value : [];
+  }
+  if (sb === 'host-default') {
+    return spawnSharedHostAgents.value;
+  }
+  return spawnSubVmOptions.value.find((e) => e.id === sb)?.agents ?? [];
+});
+
+const selectedSpawnRunInHint = computed<string>(() => {
+  const target = selectedSpawnTarget.value;
+  if (target.kind !== 'infra') return '';
+  const sb = spawnForm.sandbox_id;
+  if (!sb) {
+    if (selectedSpawnUsesSharedHostDefault.value) {
+      return `Runs directly on ${target.label}`;
+    }
+    return `Creates a fresh isolated VM on ${target.label}`;
+  }
+  if (sb === 'host-default') {
+    return `Runs directly on ${target.label} (no VM)`;
+  }
+  const match = spawnSubVmOptions.value.find((e) => e.id === sb);
+  return `Runs inside VM “${match?.name || sb}”`;
 });
 
 async function loadSpawnInfraEnvs(infraId: string) {
@@ -4670,7 +5755,7 @@ function nextDefaultSessionName(): string {
   return `${slug}-${count}`;
 }
 
-function openSpawnModal(seedOverride?: string) {
+function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
   spawnForm.name = nextDefaultSessionName();
   spawnForm.role = 'worker';
   spawnForm.integration_id = '';
@@ -4700,7 +5785,16 @@ function openSpawnModal(seedOverride?: string) {
     (isAndroidMobile.value ? linkedResourceInfra?.id ?? firstRemoteInfra?.id ?? null : null) ??
     '';
 
-  if (defaultInfraId && defaultInfraId !== 'local-pc') {
+  if (targetKeyOverride) {
+    spawnForm.target_key = targetKeyOverride;
+    if (targetKeyOverride.startsWith('infra:')) {
+      const infId = targetKeyOverride.slice('infra:'.length);
+      spawnForm.infra_id = infId;
+      void loadSpawnInfraEnvs(infId);
+    } else {
+      spawnForm.infra_id = '';
+    }
+  } else if (defaultInfraId && defaultInfraId !== 'local-pc') {
     spawnForm.target_key = `infra:${defaultInfraId}`;
     spawnForm.infra_id = defaultInfraId;
     void loadSpawnInfraEnvs(defaultInfraId);
@@ -4732,7 +5826,7 @@ function openSpawnModal(seedOverride?: string) {
   spawnForm.yolo = false;
   spawnForm.permission_mode = 'default';
   spawnForm.execution_target = 'native';
-  spawnForm.execution_distro = hostEnv.value?.wsl_distros?.[0] ?? '';
+  spawnForm.execution_distro = usableWslDistros.value[0] ?? '';
   if (!hostEnv.value) {
     void app.refreshHostEnvironments();
   }
@@ -4770,6 +5864,23 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
       spawnForm.integration_id && compatIds.has(spawnForm.integration_id)
         ? spawnForm.integration_id
         : null;
+
+    if (spawnForm.role === 'orchestrator' && activeProject.value?.id) {
+      const { agent } = await app.spawnProjectOrchestrator(activeProject.value.id, {
+        runtime,
+        name: spawnForm.name.trim() || undefined,
+        integration_id: chosenIntegration,
+        force_new: true,
+      });
+      showSpawnModal.value = false;
+      spawnForm.name = '';
+      spawnForm.role = 'worker';
+      spawnForm.initial_prompt = '';
+      spawnForm.yolo = false;
+      spawnForm.permission_mode = 'default';
+      selectSession(`agent:${agent.entity_id}`);
+      return;
+    }
 
     const prevIds = new Set(app.agents.map((a) => a.entity_id));
     const target = selectedSpawnTarget.value;
@@ -5148,8 +6259,23 @@ async function quickApproveSessionReview(approvalId: string) {
         aria-hidden="true"
         @click="railOpen = false"
       />
-      <!-- Collapsible Project-Scoped Sidebar (Sessions & Usage) -->
-      <aside v-if="railOpen" class="session-rail" aria-label="Project Workspace">
+      <!-- Collapsible & Resizable Project-Scoped Sidebar (Sessions & Usage) -->
+      <aside
+        v-if="railOpen"
+        class="session-rail"
+        :class="{ 'session-rail--resizing': isResizingRail }"
+        :style="{ width: `${railWidth}px` }"
+        aria-label="Project Workspace"
+      >
+        <div
+          class="session-rail__resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          title="Drag to resize sidebar (double-click to reset)"
+          @pointerdown="startRailResize"
+          @dblclick="resetRailWidth"
+        />
 
       <!-- Rail Sections Scoped Strictly to the Selected Project -->
       <div class="rail-scroll">
@@ -5159,20 +6285,18 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="rail-heading">Sessions</span>
             <div style="display: flex; align-items: center; gap: 3px">
               <button
-                v-if="activeProject && !projectOrchestrator"
+                v-if="!isAndroidMobile && isBrowserExtensionEnabled"
                 type="button"
-                class="orch-spawn-pill"
-                :disabled="spawningOrchestrator"
-                title="Spawn Project Orchestrator — routes prompts directly into project sessions like Clawtree"
-                @click="handleSpawnOrchestrator"
+                class="rail-mini-btn stage-desktop-only"
+                title="Open built-in browser preview tab"
+                aria-label="Open built-in browser preview tab"
+                @click="openNewBrowserModal()"
               >
-                <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
-                  <circle cx="8" cy="3.5" r="1.8" stroke="currentColor" stroke-width="1.35" />
-                  <circle cx="3.5" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" />
-                  <circle cx="12.5" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" />
-                  <path d="M7.2 5.1 4.4 10.4M8.8 5.1l2.8 5.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
+                  <ellipse cx="8" cy="8" rx="2.7" ry="6" stroke="currentColor" stroke-width="1.2" />
+                  <path d="M2.3 6h11.4M2.3 10h11.4" stroke="currentColor" stroke-width="1.15" />
                 </svg>
-                <span>{{ spawningOrchestrator ? 'Spawning…' : 'Orchestrator' }}</span>
               </button>
               <button
                 type="button"
@@ -5185,88 +6309,261 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
           </div>
 
-          <div v-if="sessions.length === 0" class="rail-muted">
+          <div v-if="sessionVmFolders.length === 0" class="rail-muted">
             {{ isWorkspaceHydrating ? 'Loading sessions…' : 'No sessions yet' }}
           </div>
 
-          <div v-else class="session-list">
-            <button
-              v-for="s in sessions"
-              :key="s.key"
-              type="button"
-              class="session-row"
-              :class="{
-                'session-row--active': selectedKey === s.key,
-                'session-row--completed': isCompleted(s),
-                'session-row--orchestrator': app.isOrchestratorRole(s.role),
-              }"
-              :title="`${s.label}${app.isOrchestratorRole(s.role) ? ' (Project Orchestrator)' : ''} — ${statusLabel(s.status, isCompleted(s))}`"
-              @click="selectSession(s.key)"
-              @contextmenu.prevent="openSessionContextMenu($event, s)"
+          <div v-else class="ws-vm-tree" role="tree" aria-label="Project Sessions by VM">
+            <div
+              v-for="folder in sessionVmFolders"
+              :key="folder.id"
+              class="ws-vm-folder"
+              role="treeitem"
+              :aria-expanded="isSessionFolderExpanded(folder.id)"
             >
-              <div class="session-row__top">
-                <span class="sdot" :class="statusDotClass(s.status, isCompleted(s))" />
-                <span class="session-row__name">{{ s.label }}</span>
-                <span
-                  v-if="app.isOrchestratorRole(s.role)"
-                  class="orch-badge mono"
-                  title="Project Orchestrator"
-                >
-                  orch
-                </span>
-                <span
-                  v-else-if="s.entityId && s.entityId === projectDefaultSessionId"
-                  class="default-target-badge mono"
-                  title="Default quick-send session"
-                >
-                  def
-                </span>
-                <span
-                  v-if="sessionEnvBadge(s)"
-                  class="env-badge mono"
-                  :class="`env-badge--${sessionEnvBadge(s)?.tone}`"
-                  :title="sessionEnvBadge(s)?.title"
-                >
-                  {{ sessionEnvBadge(s)?.label }}
-                </span>
-                <span
-                  v-if="sessionPendingReviewCount(s.entityId) > 0"
-                  class="review-pill-mini mono"
-                  :title="`${sessionPendingReviewCount(s.entityId)} pending code review(s)`"
-                >
-                  PR {{ sessionPendingReviewCount(s.entityId) }}
-                </span>
-                <span
-                  class="session-row__state mono"
-                  :class="isCompleted(s) ? 'state-text--completed' : `state-text--${s.status}`"
-                >
-                  {{
-                    s.status === 'working'
-                      ? 'working'
-                      : s.status === 'needs_input'
-                        ? 'input'
-                        : s.status === 'waiting_on_subagents'
-                          ? 'waiting'
-                          : isCompleted(s)
-                            ? 'done'
-                            : s.runtime
-                  }}
-                </span>
-              </div>
-              <div class="session-row__preview">
-                <template v-if="sessionPreviewFor(s)">
-                  <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
-                  <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
-                </template>
-                <span
-                  v-else-if="isSessionPreviewLoading(s)"
-                  class="session-row__skeleton"
-                  :style="{ width: sessionSkeletonWidth(s.key) }"
+              <!-- VM Folder Header Row (expanded by default; hover shows + session & >_ terminal) -->
+              <div
+                class="ws-vm-folder__row"
+                :class="{ 'ws-vm-folder__row--offline': folder.isOffline }"
+                :title="folder.isOffline ? `${folder.name} (offline)` : folder.name"
+                @click="toggleSessionFolder(folder.id)"
+              >
+                <svg
+                  class="ws-vm-folder__chev"
+                  :class="{ 'ws-vm-folder__chev--open': isSessionFolderExpanded(folder.id) }"
+                  width="11"
+                  height="11"
+                  viewBox="0 0 12 12"
+                  fill="none"
                   aria-hidden="true"
-                />
-                <span v-else class="session-row__preview-empty">No messages yet</span>
+                >
+                  <path d="M4.25 2.75L7.75 6L4.25 9.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+
+                <svg
+                  class="ws-vm-folder__icon"
+                  :class="{ 'ws-vm-folder__icon--active': folder.sessions.length + folder.terminals.length > 0 }"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.55 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+
+                <span class="ws-vm-folder__name">{{ folder.name }}</span>
+
+                <span
+                  v-if="folder.sessions.length + folder.terminals.length > 0"
+                  class="ws-vm-folder__count mono"
+                >
+                  {{ folder.sessions.length + folder.terminals.length }}
+                </span>
+
+                <div class="ws-vm-folder__actions" @click.stop>
+                  <button
+                    type="button"
+                    class="ws-vm-folder__act-btn"
+                    :title="`New session on ${folder.name}`"
+                    :aria-label="`New session on ${folder.name}`"
+                    @click="openSpawnModal(undefined, folder.targetKey)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                      <path d="M7 2.75V11.25M2.75 7H11.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                  <button
+                    v-if="!isAndroidMobile"
+                    type="button"
+                    class="ws-vm-folder__act-btn stage-desktop-only"
+                    :disabled="spawningWsTerminalHostId === folder.hostId"
+                    :title="`Open SSH terminal on ${folder.name}`"
+                    :aria-label="`Open SSH terminal on ${folder.name}`"
+                    @click="openTerminalForSessionFolder(folder)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 4.5L6.75 8L3 11.5M8.5 11.5H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </div>
               </div>
+
+              <!-- Agentic sessions & SSH terminals inside this VM folder (empty if empty) -->
+              <div
+                v-if="isSessionFolderExpanded(folder.id) && (folder.sessions.length > 0 || folder.terminals.length > 0)"
+                class="ws-vm-folder__children session-list"
+                role="group"
+              >
+                <button
+                  v-for="s in folder.sessions"
+                  :key="s.key"
+                  type="button"
+                  class="session-row"
+                  :class="{
+                    'session-row--active': !activeVmTerminal && !activeBrowserTab && selectedKey === s.key,
+                    'session-row--completed': isCompleted(s),
+                    'session-row--orchestrator': app.isOrchestratorRole(s.role),
+                  }"
+                  :title="`${s.label}${app.isOrchestratorRole(s.role) ? ' (Project Orchestrator)' : ''} — ${statusLabel(s.status, isCompleted(s))}`"
+                  @click="selectSession(s.key)"
+                  @contextmenu.prevent="openSessionContextMenu($event, s)"
+                >
+                  <div class="session-row__top">
+                    <span class="sdot" :class="statusDotClass(s.status, isCompleted(s))" />
+                    <span class="session-row__name">{{ s.label }}</span>
+                    <span
+                      v-if="app.isOrchestratorRole(s.role)"
+                      class="orch-badge mono"
+                      title="Project Orchestrator"
+                    >
+                      orch
+                    </span>
+                    <span
+                      v-else-if="s.entityId && s.entityId === projectDefaultSessionId"
+                      class="default-target-badge mono"
+                      title="Default quick-send session"
+                    >
+                      def
+                    </span>
+                    <span
+                      v-if="sessionEnvBadge(s) && !(folder.kind === 'vm' && sessionEnvBadge(s)?.tone === 'vm')"
+                      class="env-badge mono"
+                      :class="`env-badge--${sessionEnvBadge(s)?.tone}`"
+                      :title="sessionEnvBadge(s)?.title"
+                    >
+                      {{ sessionEnvBadge(s)?.label }}
+                    </span>
+                    <span
+                      v-if="sessionPendingReviewCount(s.entityId) > 0"
+                      class="review-pill-mini mono"
+                      :title="`${sessionPendingReviewCount(s.entityId)} pending code review(s)`"
+                    >
+                      PR {{ sessionPendingReviewCount(s.entityId) }}
+                    </span>
+                    <span
+                      class="session-row__state mono"
+                      :class="isCompleted(s) ? 'state-text--completed' : `state-text--${s.status}`"
+                    >
+                      {{
+                        s.status === 'working'
+                          ? 'working'
+                          : s.status === 'needs_input'
+                            ? 'input'
+                            : s.status === 'waiting_on_subagents'
+                              ? 'waiting'
+                              : isCompleted(s)
+                                ? 'done'
+                                : s.runtime
+                      }}
+                    </span>
+                  </div>
+                  <div class="session-row__preview">
+                    <template v-if="sessionPreviewFor(s)">
+                      <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
+                      <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
+                    </template>
+                    <span
+                      v-else-if="isSessionPreviewLoading(s)"
+                      class="session-row__skeleton"
+                      :style="{ width: sessionSkeletonWidth(s.key) }"
+                      aria-hidden="true"
+                    />
+                    <span v-else class="session-row__preview-empty">No messages yet</span>
+                  </div>
+                </button>
+
+                <!-- SSH / VM Terminals on this VM (Desktop unified sidebar; Mobile keeps dedicated Terminals tab) -->
+                <template v-if="!isAndroidMobile">
+                <div
+                  v-for="term in folder.terminals"
+                  :key="term.id"
+                  class="ws-term-row stage-desktop-only"
+                  :class="{ 'ws-term-row--active': activeVmTerminal?.id === term.id }"
+                  role="treeitem"
+                  :aria-selected="activeVmTerminal?.id === term.id"
+                  :title="term.target_summary"
+                  @click="selectWorkspaceTerminal(term)"
+                >
+                  <span
+                    class="ws-term-row__dot"
+                    :class="term.status === 'running' ? 'ws-term-row__dot--live' : 'ws-term-row__dot--dead'"
+                  />
+                  <svg class="ws-term-row__icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M3 4.5L6.75 8L3 11.5M8.5 11.5H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span class="ws-term-row__label">{{ term.label }}</span>
+                  <span class="ws-term-row__tag mono">ssh</span>
+                  <button
+                    type="button"
+                    class="ws-term-row__close"
+                    title="Close terminal"
+                    aria-label="Close terminal"
+                    @click.stop="closeWorkspaceVmTerminal(term.id)"
+                  >
+                    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M3 3L9 9M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. Built-in Desktop Browser Preview Tabs (opened by core.browser MCP tools or manually) -->
+        <div v-if="!isAndroidMobile && projectBrowserTabs.length > 0" class="rail-section ws-browser-section stage-desktop-only">
+          <div class="rail-section__head">
+            <span class="rail-heading">Browser</span>
+            <button
+              type="button"
+              class="rail-mini-btn"
+              title="Open another browser preview tab"
+              aria-label="Open another browser preview tab"
+              @click="openNewBrowserModal()"
+            >
+              +
             </button>
+          </div>
+          <div class="ws-browser-list" role="list" aria-label="Browser Preview Tabs">
+            <div
+              v-for="tab in projectBrowserTabs"
+              :key="tab.id"
+              class="ws-browser-row"
+              :class="{
+                'ws-browser-row--active':
+                  activeBrowserTab?.id === tab.id ||
+                  (showSideDock && activeSidePane?.browserTabId === tab.id),
+              }"
+              role="listitem"
+              :title="tab.url"
+              @click="selectBrowserTab(tab)"
+            >
+              <svg class="ws-browser-row__icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
+                <ellipse cx="8" cy="8" rx="2.7" ry="6" stroke="currentColor" stroke-width="1.2" />
+                <path d="M2.3 6h11.4M2.3 10h11.4" stroke="currentColor" stroke-width="1.15" />
+              </svg>
+              <span class="ws-browser-row__label">{{ tab.title }}</span>
+              <span class="ws-browser-row__tag mono">{{ formatBrowserHostTag(tab.url) }}</span>
+              <button
+                type="button"
+                class="ws-browser-row__close"
+                title="Close browser tab"
+                aria-label="Close browser tab"
+                @click.stop="handleCloseBrowserTab(tab.id)"
+              >
+                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3 3L9 9M9 3L3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -5279,19 +6576,92 @@ async function quickApproveSessionReview(approvalId: string) {
       />
     </aside>
 
-    <!-- Primary Uncluttered Focus Area (Maximum FOV) -->
-    <section class="focus-stage">
+    <!-- Primary Uncluttered Focus Area (Maximum FOV + Generalized Side-by-Side Split Dock) -->
+    <section
+      class="focus-stage"
+      :class="{
+        'focus-stage--split': showSideDock,
+        'focus-stage--resizing': isResizingSideDock,
+      }"
+    >
+      <div class="stage-primary-pane">
+      <!-- Full-Stage Expanded Browser Preview Pane -->
+      <div v-if="activeBrowserTab" class="ws-browser-stage">
+        <AeBrowserPane
+          :tab="activeBrowserTab"
+          :rail-open="railOpen"
+          @toggle-rail="railOpen = !railOpen"
+          @toggle-dock="dockBrowserTab(activeBrowserTab)"
+          @navigate="(u) => handleBrowserTabNavigate(u, activeBrowserTab)"
+          @close="handleCloseBrowserTab"
+        />
+      </div>
+
+      <!-- Live VM SSH Terminal Pane (when an SSH terminal is selected from a VM folder) -->
+      <div v-else-if="activeVmTerminal" class="ws-term-stage">
+        <div class="stage-bar">
+          <div class="stage-bar__left">
+            <button
+              type="button"
+              class="stage-icon-btn stage-desktop-only"
+              :title="railOpen ? 'Hide sidebar (Ctrl+\\)' : 'Show sidebar (Ctrl+\\)'"
+              @click="railOpen = !railOpen"
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+                <path d="M6 2.5v11" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+            </button>
+            <span
+              class="ws-term-row__dot"
+              :class="activeVmTerminal.status === 'running' ? 'ws-term-row__dot--live' : 'ws-term-row__dot--dead'"
+            />
+            <span class="stage-title">{{ activeVmTerminal.label }}</span>
+            <span class="ws-term-stage__hint mono muted">{{ activeVmTerminal.target_summary }}</span>
+          </div>
+          <div class="stage-bar__right">
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              :disabled="spawningWsTerminalHostId === activeVmTerminal.host_id"
+              @click="openWorkspaceTerminalForHostId(activeVmTerminal.host_id, activeVmTerminal.host_name)"
+            >
+              + Shell
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="closeWorkspaceVmTerminal(activeVmTerminal.id)"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+        <div class="ws-term-stage__body">
+          <AeVmTerminalPane
+            :key="activeVmTerminal.id"
+            :terminal="activeVmTerminal"
+            :active="true"
+            :show-header="false"
+            @close="closeWorkspaceVmTerminal"
+            @status="handleWorkspaceTerminalStatus"
+          />
+        </div>
+      </div>
+
+      <template v-else>
       <!-- Slim Stage Header (Horizontal Swipe Switches Sessions on Touch) -->
       <div
         class="stage-bar"
         @touchstart.passive="onSessionSwipeStart($event, false)"
-        @touchmove="onSessionSwipeMove"
+        @touchmove.passive="onSessionSwipeMove"
         @touchend.passive="onSessionSwipeEnd"
         @touchcancel="onSessionSwipeCancel"
       >
         <div
-          ref="swipeBarEl"
           class="stage-bar__left"
+          :class="{ 'stage-swipe-track--anim': swipeAnimating }"
+          :style="sessionBarSwipeStyle"
         >
           <button
             type="button"
@@ -5331,35 +6701,6 @@ async function quickApproveSessionReview(approvalId: string) {
               </svg>
             </button>
             <span class="stage-rt mono">{{ activeSession.runtime }}</span>
-            <select
-              v-if="activeSession.entityId && activeSessionCompatibleAccounts.length > 0"
-              :value="activeSession.integrationId ?? ''"
-              class="stage-account-select"
-              :disabled="switchingAccount"
-              title="Switch account for this session"
-              aria-label="Session Account"
-              @change="handleActiveSessionAccountChange(($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">
-                Default ({{
-                  activeSessionCompatibleAccounts.find((a) => a.is_default)?.account_label ||
-                  activeSessionCompatibleAccounts[0].account_label ||
-                  activeSessionCompatibleAccounts[0].name
-                }})
-              </option>
-              <option
-                v-for="acc in activeSessionCompatibleAccounts"
-                :key="acc.id"
-                :value="acc.id"
-              >
-                {{
-                  acc.account_label ||
-                  (acc.credential_hint && !/^oauth(\s*\(.*\))?$/i.test(acc.credential_hint.trim())
-                    ? acc.credential_hint
-                    : acc.name)
-                }}
-              </option>
-            </select>
             <span
               class="stage-status"
               :class="isCompleted(activeSession) ? 'state-text--completed' : `state-text--${activeSession.status}`"
@@ -5380,8 +6721,8 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
 
         <div class="stage-bar__right">
-          <!-- Tmux Mode Top-Bar Speech-to-Text Controls & Live Indicator (Desktop only; Android uses Gboard) -->
-          <div v-if="activeSession && workMode === 'tmux' && !isAndroidMobile" class="topbar-voice">
+          <!-- Tmux Mode Top-Bar Speech-to-Text Controls & Live Indicator (Desktop only; gated by core.stt) -->
+          <div v-if="activeSession && workMode === 'tmux' && !isAndroidMobile && isVoiceExtensionEnabled" class="topbar-voice">
             <div
               v-if="recordingVoice || voiceProcessing"
               class="topbar-voice-pill"
@@ -5413,14 +6754,15 @@ async function quickApproveSessionReview(approvalId: string) {
               }"
               :title="
                 settings.voiceMode === 'hold'
-                  ? `Hold to speak into tmux (${formatHotkeyLabel(settings.voiceHotkey)})`
-                  : `Toggle voice to tmux (${formatHotkeyLabel(settings.voiceHotkey)})`
+                  ? `Hold to speak into tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  : `Toggle voice to tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
               "
               @pointerdown="onMicPointerDown"
               @pointerup="onMicPointerUp"
               @pointerleave="onMicPointerUp"
               @pointercancel="onMicPointerUp"
               @click="onMicClick"
+              @contextmenu.prevent="openVoicePopover($event, 'below')"
             >
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
                 <rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" stroke="currentColor" stroke-width="1.4" />
@@ -5476,98 +6818,185 @@ async function quickApproveSessionReview(approvalId: string) {
             <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
           </button>
 
-          <!-- Background Shells & Subagents Toggle -->
-          <button
-            v-if="activeSession?.entityId"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm stage-bg-btn"
-            :class="{
-              'stage-bg-btn--open': showBgPanel,
-              'stage-bg-btn--active': activeBgActivity.active_count > 0,
-            }"
-            title="Background shells & subagents"
-            aria-label="Background shells and subagents"
-            @click="toggleBgPanel"
+          <!-- Compact Overflow Menu (Account, Git Pipeline, Background Shells, Notes, VS Code, Session Info) -->
+          <div
+            v-if="activeSession || activeProject"
+            ref="stageMoreRef"
+            class="stage-more-wrap"
           >
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-              <rect x="2" y="2.8" width="12" height="10.4" rx="1.8" stroke="currentColor" stroke-width="1.35" />
-              <path d="M4.8 6.4 7 8.2 4.8 10M8.2 10h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span class="stage-bg-label">Bg</span>
-            <span v-if="activeBgActivity.active_count > 0" class="stage-bg-count mono">
-              {{ activeBgActivity.active_count }}
-            </span>
-          </button>
+            <button
+              type="button"
+              class="stage-icon-btn stage-more-btn"
+              :class="{ 'stage-more-btn--open': stageMoreOpen }"
+              title="Session tools & details"
+              aria-label="Session tools and details"
+              :aria-expanded="stageMoreOpen"
+              @click="stageMoreOpen = !stageMoreOpen"
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <circle cx="3.2" cy="8" r="1.25" />
+                <circle cx="8" cy="8" r="1.25" />
+                <circle cx="12.8" cy="8" r="1.25" />
+              </svg>
+              <span
+                v-if="
+                  activeBgActivity.active_count > 0 ||
+                  showDetails ||
+                  showNotesDrawer ||
+                  activeProjectPipelineMode === 'branch_approval'
+                "
+                class="stage-more-dot"
+                aria-hidden="true"
+              />
+            </button>
 
-          <!-- Quick 1-Tap Spec Notepad Drawer Trigger (Desktop + Mobile) -->
-          <button
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm stage-notes-btn"
-            :class="{ 'stage-notes-btn--open': showNotesDrawer }"
-            title="Open Quick Spec Notepad"
-            @click="toggleNotesDrawer"
-          >
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-              <rect x="3" y="2" width="10" height="12" rx="1.6" stroke="currentColor" stroke-width="1.35" />
-              <path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-            </svg>
-            <span>Notes</span>
-          </button>
+            <div v-if="stageMoreOpen" class="stage-more-menu" role="menu">
+              <div
+                v-if="activeSession?.entityId && activeSessionCompatibleAccounts.length > 0"
+                class="stage-more-section"
+              >
+                <span class="stage-more-label">Account</span>
+                <select
+                  :value="activeSession.integrationId ?? ''"
+                  class="stage-more-select"
+                  :disabled="switchingAccount"
+                  aria-label="Session Account"
+                  @change="handleActiveSessionAccountChange(($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">
+                    Default ({{
+                      activeSessionCompatibleAccounts.find((a) => a.is_default)?.account_label ||
+                      activeSessionCompatibleAccounts[0].account_label ||
+                      activeSessionCompatibleAccounts[0].name
+                    }})
+                  </option>
+                  <option
+                    v-for="acc in activeSessionCompatibleAccounts"
+                    :key="acc.id"
+                    :value="acc.id"
+                  >
+                    {{
+                      acc.account_label ||
+                      (acc.credential_hint && !/^oauth(\s*\(.*\))?$/i.test(acc.credential_hint.trim())
+                        ? acc.credential_hint
+                        : acc.name)
+                    }}
+                  </option>
+                </select>
+              </div>
 
-          <button
-            v-if="activeProject"
-            type="button"
-            class="stage-pipeline-pill stage-desktop-only mono"
-            :class="{
-              'stage-pipeline-pill--protected': activeProjectPipelineMode === 'branch_approval',
-            }"
-            :disabled="togglingPipelineMode"
-            :title="
-              activeProjectPipelineMode === 'branch_approval'
-                ? 'Branch → Approval pipeline active: direct git push is blocked and sessions must submit branches for approval. Click to switch to Direct Push.'
-                : 'Direct Push mode: click to enable Branch → Approval pipeline so sessions must branch and submit for approval.'
-            "
-            @click="toggleProjectPipelineMode"
-          >
-            {{ activeProjectPipelineMode === 'branch_approval' ? 'Branch → Approval' : 'Direct Push' }}
-          </button>
-          <button
-            v-if="activeProject && !isAndroidMobile"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm stage-desktop-only"
-            title="Open workspace in Desktop VS Code (Shift+Click for embedded VS Code tab)"
-            @click="handleOpenProjectVsCode($event)"
-          >
-            VS Code
-          </button>
-          <button
-            v-if="activeProject && activeProjectPipelineMode === 'branch_approval'"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm stage-desktop-only"
-            :disabled="submittingSessionReview"
-            title="Create branch from current edits & submit for review"
-            @click="handleSessionSubmitReview"
-          >
-            {{ submittingSessionReview ? 'Submitting…' : 'Submit PR' }}
-          </button>
-          <button
-            v-if="activeSession"
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm stage-info-btn"
-            @click="showDetails = !showDetails"
-          >
-            {{ showDetails ? 'Hide Info' : 'Info' }}
-          </button>
+              <button
+                v-if="activeProject"
+                type="button"
+                class="stage-more-item"
+                :class="{ 'stage-more-item--active': activeProjectPipelineMode === 'branch_approval' }"
+                :disabled="togglingPipelineMode"
+                role="menuitem"
+                :title="
+                  activeProjectPipelineMode === 'branch_approval'
+                    ? 'Branch → Approval active: click to switch to Direct Push'
+                    : 'Direct Push active: click to require Branch → Approval'
+                "
+                @click="toggleProjectPipelineMode"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <circle cx="4.5" cy="3.8" r="1.6" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="4.5" cy="12.2" r="1.6" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="11.5" cy="6.2" r="1.6" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M4.5 5.4v5.2M6 11.4c2.8-.6 5.5-1.5 5.5-3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
+                <span class="stage-more-item__label">Git Push Mode</span>
+                <span class="stage-more-badge mono">
+                  {{ activeProjectPipelineMode === 'branch_approval' ? 'PR' : 'Direct' }}
+                </span>
+              </button>
+
+              <button
+                v-if="activeProject && activeProjectPipelineMode === 'branch_approval'"
+                type="button"
+                class="stage-more-item"
+                :disabled="submittingSessionReview"
+                role="menuitem"
+                title="Create branch from current edits & submit for review"
+                @click="handleSessionSubmitReview(); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M3 8.5 6.5 12 13 4.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">
+                  {{ submittingSessionReview ? 'Submitting PR…' : 'Submit PR for Review' }}
+                </span>
+              </button>
+
+              <button
+                v-if="activeSession?.entityId"
+                type="button"
+                class="stage-more-item"
+                :class="{ 'stage-more-item--active': showBgPanel }"
+                role="menuitem"
+                @click="toggleBgPanel(); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <rect x="2" y="2.8" width="12" height="10.4" rx="1.8" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M4.8 6.4 7 8.2 4.8 10M8.2 10h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">Background Shells</span>
+                <span v-if="activeBgActivity.active_count > 0" class="stage-more-badge mono">
+                  {{ activeBgActivity.active_count }}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="stage-more-item"
+                :class="{ 'stage-more-item--active': showNotesDrawer }"
+                role="menuitem"
+                @click="toggleNotesDrawer(); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <rect x="3" y="2" width="10" height="12" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                </svg>
+                <span class="stage-more-item__label">Spec Notes</span>
+              </button>
+
+              <button
+                v-if="activeProject && !isAndroidMobile"
+                type="button"
+                class="stage-more-item stage-desktop-only"
+                role="menuitem"
+                title="Open workspace in Desktop VS Code (Shift+Click for embedded VS Code tab)"
+                @click="handleOpenProjectVsCode($event); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5M9 3.2 7 12.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">Open in VS Code</span>
+              </button>
+
+              <button
+                v-if="activeSession"
+                type="button"
+                class="stage-more-item"
+                :class="{ 'stage-more-item--active': showDetails }"
+                role="menuitem"
+                @click="showDetails = !showDetails; stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M8 7.2v3.6M8 5.2h.01" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+                </svg>
+                <span class="stage-more-item__label">{{ showDetails ? 'Hide Session Info' : 'Session Info' }}</span>
+              </button>
+            </div>
+          </div>
+
           <button
             type="button"
             class="ae-btn ae-btn--primary ae-btn--sm stage-session-btn stage-mobile-only"
-            title="New session"
-            aria-label="New session"
             @click="openSpawnModal()"
           >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
-              <path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
-            </svg>
+            + Session
           </button>
         </div>
       </div>
@@ -5739,6 +7168,15 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span v-if="sa.kind" class="bg-item__tag mono">{{ sa.kind }}</span>
                 <span class="bg-item__meta mono">{{ sa.status || 'active' }}</span>
                 <button
+                  v-if="isKnownChildSession(sa.id)"
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--xs"
+                  @click="openSubagentSession(sa.id)"
+                >
+                  Open
+                </button>
+                <button
+                  v-else
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--xs"
                   @click="workMode = 'tmux'"
@@ -5874,8 +7312,9 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
 
         <div
-          ref="swipeTrackEl"
           class="stage-swipe-track"
+          :class="{ 'stage-swipe-track--anim': swipeAnimating }"
+          :style="sessionSwipeStyle"
         >
         <AeTmuxTerminal
           class="stage-layer"
@@ -5890,26 +7329,12 @@ async function quickApproveSessionReview(approvalId: string) {
           class="chat-pane stage-layer"
           :class="{ 'stage-layer--active': workMode !== 'tmux' || !activeSession.entityId }"
         >
-        <Transition name="chat-history-sync">
-          <div
-            v-if="isSessionHistoryReloading"
-            class="chat-history-sync-wrap"
-            role="status"
-            aria-live="polite"
-            aria-busy="true"
-          >
-            <div class="chat-history-sync-pill">
-              <span class="stream-loading__spinner" aria-hidden="true" />
-              <span>Reloading chat history…</span>
-            </div>
-          </div>
-        </Transition>
         <div
           ref="streamEl"
           class="stage-stream"
           @scroll="onStreamScroll"
           @touchstart.passive="onSessionSwipeStart($event, true)"
-          @touchmove="onSessionSwipeMove"
+          @touchmove.passive="onSessionSwipeMove"
           @touchend.passive="onSessionSwipeEnd"
           @touchcancel="onSessionSwipeCancel"
         >
@@ -5922,7 +7347,7 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               <div class="stream-loading__head">
                 <span class="stream-loading__spinner" aria-hidden="true" />
-                <span class="stream-loading__text">Loading chat history…</span>
+                <span class="stream-loading__text">Loading {{ activeSession.label }}…</span>
               </div>
               <div class="stream-skeleton" aria-hidden="true">
                 <div class="skel-turn skel-turn--user">
@@ -6159,29 +7584,56 @@ async function quickApproveSessionReview(approvalId: string) {
               :key="pq.id"
               class="t3-turn t3-turn--user"
             >
-              <div
-                class="t3-user-bubble t3-user-bubble--queued"
-                :class="{ 't3-user-bubble--editing': editingPendingId === pq.id }"
-              >
-                <div
-                  v-if="parseUserMessageParts(pq.text).images.length > 0"
-                  class="t3-bubble-img-chips"
+              <div class="t3-user-bubble t3-user-bubble--queued">
+                <form
+                  v-if="editingPendingId === pq.id"
+                  class="t3-queued-edit-form"
+                  @submit.prevent="saveEditPendingBubble(pq.id)"
                 >
-                  <span
-                    v-for="img in parseUserMessageParts(pq.text).images"
-                    :key="`${img.path}:${img.name}`"
-                    class="t3-img-chip mono"
-                    :title="img.path"
+                  <textarea
+                    v-model="editingPendingDraft"
+                    rows="2"
+                    class="ae-textarea t3-queued-edit-input"
+                    @keydown.escape.prevent="cancelEditPendingBubble"
+                  />
+                  <div class="t3-queued-edit-actions">
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--xs"
+                      @click="cancelEditPendingBubble"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      class="ae-btn ae-btn--primary ae-btn--xs"
+                      :disabled="!editingPendingDraft.trim()"
+                    >
+                      Save
+                    </button>
+                  </div>
+                </form>
+                <template v-else>
+                  <div
+                    v-if="parseUserMessageParts(pq.text).images.length > 0"
+                    class="t3-bubble-img-chips"
                   >
-                    [image: {{ img.name }}]
-                  </span>
-                </div>
-                <div v-if="parseUserMessageParts(pq.text).text" class="msg-line__body">
-                  {{ parseUserMessageParts(pq.text).text }}
-                </div>
+                    <span
+                      v-for="img in parseUserMessageParts(pq.text).images"
+                      :key="`${img.path}:${img.name}`"
+                      class="t3-img-chip mono"
+                      :title="img.path"
+                    >
+                      [image: {{ img.name }}]
+                    </span>
+                  </div>
+                  <div v-if="parseUserMessageParts(pq.text).text" class="msg-line__body">
+                    {{ parseUserMessageParts(pq.text).text }}
+                  </div>
+                </template>
               </div>
               <div class="t3-turn-meta t3-turn-meta--right t3-turn-meta--queued mono">
-                <span>{{ editingPendingId === pq.id ? 'editing' : 'queued' }}</span>
+                <span>queued</span>
                 <button
                   v-if="editingPendingId !== pq.id"
                   type="button"
@@ -6189,14 +7641,6 @@ async function quickApproveSessionReview(approvalId: string) {
                   @click="startEditPendingBubble(pq.id, pq.text)"
                 >
                   Edit
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="t3-queued-inline-btn"
-                  @click="cancelEditingQueued"
-                >
-                  Cancel
                 </button>
                 <button
                   type="button"
@@ -6541,99 +7985,91 @@ async function quickApproveSessionReview(approvalId: string) {
               >
                 <span class="t3-queue-idx mono">{{ qIdx + 1 }}</span>
 
-                <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
-                <span
+                <form
                   v-if="editingQueueId === qItem.id"
-                  class="ae-pill ae-pill--cyan"
-                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                  class="t3-queue-edit-form"
+                  @submit.prevent="saveEditQueuedPrompt(qItem)"
                 >
-                  editing
-                </span>
-                <span
-                  v-else-if="qItem.waiting_for_infra"
-                  class="ae-pill ae-pill--amber"
-                  style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
-                >
-                  waiting for machine
-                </span>
-                <div class="t3-queue-actions">
+                  <input
+                    v-model="editingQueueDraft"
+                    type="text"
+                    class="ae-input t3-queue-edit-input"
+                    @keydown.escape.prevent="cancelEditQueuedPrompt"
+                  />
                   <button
-                    v-if="editingQueueId !== qItem.id"
-                    type="button"
-                    class="t3-queue-send-btn"
-                    :disabled="sendingQueueId === qItem.id"
-                    title="Interrupt current turn & send immediately"
-                    @click="quickSendQueuedPrompt(qItem)"
+                    type="submit"
+                    class="ae-btn ae-btn--primary ae-btn--xs"
+                    :disabled="savingQueueEdit || !editingQueueDraft.trim()"
                   >
-                    <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
-                      <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                    </svg>
-                    <span>{{ sendingQueueId === qItem.id ? 'Sending…' : 'Send now' }}</span>
+                    {{ savingQueueEdit ? 'Saving…' : 'Save' }}
                   </button>
                   <button
                     type="button"
-                    class="t3-queue-icon-btn"
-                    :class="{ 't3-queue-icon-btn--active': editingQueueId === qItem.id }"
-                    :title="editingQueueId === qItem.id ? 'Cancel edit' : 'Edit queued prompt'"
-                    :aria-label="editingQueueId === qItem.id ? 'Cancel edit' : 'Edit queued prompt'"
-                    @click="editingQueueId === qItem.id ? cancelEditingQueued() : startEditQueuedPrompt(qItem)"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="cancelEditQueuedPrompt"
                   >
-                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                      <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                    </svg>
+                    Cancel
                   </button>
-                  <button
-                    type="button"
-                    class="t3-queue-icon-btn t3-queue-icon-btn--danger"
-                    title="Revoke from queue"
-                    aria-label="Revoke queued prompt"
-                    @click="removeQueuedPrompt(qItem)"
+                </form>
+
+                <template v-else>
+                  <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                  <span
+                    v-if="qItem.waiting_for_infra"
+                    class="ae-pill ae-pill--amber"
+                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                   >
-                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-                    </svg>
-                  </button>
-                </div>
+                    waiting for machine
+                  </span>
+                  <div class="t3-queue-actions">
+                    <button
+                      type="button"
+                      class="t3-queue-send-btn"
+                      :disabled="sendingQueueId === qItem.id"
+                      title="Interrupt current turn & send immediately"
+                      @click="quickSendQueuedPrompt(qItem)"
+                    >
+                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+                        <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                      </svg>
+                      <span>{{ sendingQueueId === qItem.id ? 'Sending…' : 'Send now' }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="t3-queue-icon-btn"
+                      title="Edit queued prompt inline"
+                      aria-label="Edit queued prompt"
+                      @click="startEditQueuedPrompt(qItem)"
+                    >
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                        <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="t3-queue-icon-btn t3-queue-icon-btn--danger"
+                      title="Revoke from queue"
+                      aria-label="Revoke queued prompt"
+                      @click="removeQueuedPrompt(qItem)"
+                    >
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                  </div>
+                </template>
               </div>
             </div>
           </div>
 
           <form
             class="t3-composer-box"
-            :class="{
-              't3-composer-box--drag': dragOverComposer,
-              't3-composer-box--editing': Boolean(editingQueuedTarget),
-            }"
+            :class="{ 't3-composer-box--drag': dragOverComposer }"
             @submit.prevent="sendPrompt(false)"
             @dragover="onComposerDragOver"
             @dragleave="onComposerDragLeave"
             @drop="onComposerDrop"
           >
-            <!-- Messaging-App Style Edit Banner when Editing a Queued Message -->
-            <div v-if="editingQueuedTarget" class="t3-edit-banner" role="status" aria-live="polite">
-              <div class="t3-edit-banner__bar" aria-hidden="true" />
-              <div class="t3-edit-banner__body">
-                <div class="t3-edit-banner__label">
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                    <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                  </svg>
-                  <span>Editing queued message</span>
-                </div>
-                <div class="t3-edit-banner__preview">{{ editingQueuedTarget.originalText }}</div>
-              </div>
-              <button
-                type="button"
-                class="t3-edit-banner__close"
-                title="Cancel edit (Esc)"
-                aria-label="Cancel edit"
-                @click="cancelEditingQueued"
-              >
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-                  <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-                </svg>
-              </button>
-            </div>
-
             <!-- Subtle /goal Command Hint Pill -->
             <div v-if="isTypingGoalCommand" class="t3-goal-hint-bar">
               <span class="t3-goal-hint-pill mono">/goal</span>
@@ -6700,7 +8136,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   </svg>
                 </button>
 
-                <div v-if="!isAndroidMobile" class="voice-group">
+                <div v-if="!isAndroidMobile && isVoiceExtensionEnabled" class="voice-group">
                   <button
                     type="button"
                     class="t3-dock-btn"
@@ -6710,14 +8146,15 @@ async function quickApproveSessionReview(approvalId: string) {
                     }"
                     :title="
                       settings.voiceMode === 'hold'
-                        ? `Hold to talk (${formatHotkeyLabel(settings.voiceHotkey)})`
-                        : `Toggle voice (${formatHotkeyLabel(settings.voiceHotkey)})`
+                        ? `Hold to talk (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                        : `Toggle voice (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
                     "
                     @pointerdown="onMicPointerDown"
                     @pointerup="onMicPointerUp"
                     @pointerleave="onMicPointerUp"
                     @pointercancel="onMicPointerUp"
                     @click="onMicClick"
+                    @contextmenu.prevent="openVoicePopover($event, 'above')"
                   >
                     <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
                       <rect x="5.75" y="2" width="4.5" height="7.5" rx="2.25" stroke="currentColor" stroke-width="1.4" />
@@ -6735,123 +8172,18 @@ async function quickApproveSessionReview(approvalId: string) {
                     class="t3-hotkey-pill mono"
                     :class="{ 't3-hotkey-pill--open': showVoicePopover }"
                     title="Voice hotkey & Hold/Toggle mode"
-                    @click="
-                      showVoicePopover = !showVoicePopover;
-                      capturingHotkey = false;
-                    "
+                    @click.stop="toggleVoicePopover($event, 'above')"
+                    @contextmenu.prevent="openVoicePopover($event, 'above')"
                   >
                     <span>{{ settings.voiceMode === 'hold' ? 'Hold' : 'Toggle' }}</span>
                     <span class="t3-hotkey-kbd">{{ formatHotkeyLabel(settings.voiceHotkey) }}</span>
                   </button>
-
-                  <!-- Voice Hotkey Settings Popover -->
-                  <div v-if="showVoicePopover" class="voice-popover">
-                    <div class="voice-popover__head">
-                      <span>Voice Hotkey</span>
-                      <button
-                        type="button"
-                        class="ae-btn ae-btn--ghost ae-btn--sm"
-                        @click="
-                          showVoicePopover = false;
-                          capturingHotkey = false;
-                        "
-                      >
-                        Done
-                      </button>
-                    </div>
-
-                    <div class="voice-popover__row">
-                      <span class="voice-popover__label">Mode</span>
-                      <div class="ae-segmented">
-                        <button
-                          type="button"
-                          class="ae-segmented__btn"
-                          :class="{ 'ae-segmented__btn--active': settings.voiceMode === 'hold' }"
-                          @click="settings.voiceMode = 'hold'"
-                        >
-                          Hold
-                        </button>
-                        <button
-                          type="button"
-                          class="ae-segmented__btn"
-                          :class="{ 'ae-segmented__btn--active': settings.voiceMode === 'toggle' }"
-                          @click="settings.voiceMode = 'toggle'"
-                        >
-                          Toggle
-                        </button>
-                      </div>
-                    </div>
-
-                    <div class="voice-popover__row">
-                      <span class="voice-popover__label">Keybinding</span>
-                      <button
-                        type="button"
-                        class="hotkey-capture-btn mono"
-                        :class="{ 'hotkey-capture-btn--active': capturingHotkey }"
-                        @click="capturingHotkey = !capturingHotkey"
-                      >
-                        {{
-                          capturingHotkey
-                            ? 'Press keys… (Esc)'
-                            : formatHotkeyLabel(settings.voiceHotkey)
-                        }}
-                      </button>
-                    </div>
-
-                    <div class="voice-presets">
-                      <button
-                        v-for="preset in VOICE_HOTKEY_PRESETS"
-                        :key="preset"
-                        type="button"
-                        class="voice-preset-chip mono"
-                        :class="{ 'voice-preset-chip--active': settings.voiceHotkey === preset }"
-                        @click="
-                          settings.voiceHotkey = preset;
-                          capturingHotkey = false;
-                        "
-                      >
-                        {{ formatHotkeyLabel(preset) }}
-                      </button>
-                    </div>
-
-                    <label class="voice-autosend">
-                      <input v-model="settings.voiceAutoSend" type="checkbox" />
-                      <span>Send automatically after speaking</span>
-                    </label>
-                  </div>
                 </div>
 
                 <span class="t3-dock-meta mono">{{ activeSession.runtime }}</span>
               </div>
 
               <div class="t3-composer-bar__right">
-                <template v-if="editingQueuedTarget">
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--sm"
-                    @click="cancelEditingQueued"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    class="t3-send-btn t3-send-btn--save"
-                    :disabled="!promptText.trim() || savingQueueEdit"
-                    title="Save edited message (Enter)"
-                    aria-label="Save edited message"
-                  >
-                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
-                      <path
-                        d="M3.2 8.4l3.1 3.1 6.5-6.8"
-                        stroke="currentColor"
-                        stroke-width="1.9"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                  </button>
-                </template>
-                <template v-else>
                 <button
                   v-if="isSessionActivelyWorking && activeSession.entityId"
                   type="button"
@@ -6901,7 +8233,6 @@ async function quickApproveSessionReview(approvalId: string) {
                     />
                   </svg>
                 </button>
-                </template>
               </div>
             </div>
           </form>
@@ -6942,6 +8273,218 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
         </div>
       </div>
+      </template>
+      </div>
+
+      <!-- Resizable Divider + Generalized Side-by-Side Workspace Split Dock (Spec Notes, Browser Previews, Extensions) -->
+      <div
+        v-if="showSideDock"
+        class="stage-split-resizer"
+        :class="{ 'stage-split-resizer--active': isResizingSideDock }"
+        title="Drag to resize side panel (double-click to reset)"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize side panel"
+        @pointerdown="startSideDockResize"
+        @dblclick="resetSideDockWidth"
+      />
+      <aside
+        v-if="showSideDock && activeSidePane"
+        class="stage-side-dock"
+        :style="{ width: `${sideDockWidth}px` }"
+        aria-label="Workspace Side Panel"
+      >
+        <header class="side-dock-bar">
+          <div class="side-dock-tabs" role="tablist" aria-label="Open side panels">
+            <div
+              v-for="pane in sideDockPanes"
+              :key="pane.id"
+              class="side-dock-tab"
+              :class="{ 'side-dock-tab--active': activeSidePane.id === pane.id }"
+              role="tab"
+              :aria-selected="activeSidePane.id === pane.id"
+              :title="pane.subtitle ? `${pane.title} — ${pane.subtitle}` : pane.title"
+              @click="activeSidePaneId = pane.id"
+            >
+              <svg
+                v-if="pane.kind === 'notes'"
+                viewBox="0 0 16 16"
+                width="12"
+                height="12"
+                fill="none"
+                class="side-dock-tab__icon"
+                aria-hidden="true"
+              >
+                <rect x="3" y="2" width="10" height="12" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+                <path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+              <svg
+                v-else
+                viewBox="0 0 16 16"
+                width="12"
+                height="12"
+                fill="none"
+                class="side-dock-tab__icon"
+                aria-hidden="true"
+              >
+                <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
+                <ellipse cx="8" cy="8" rx="2.7" ry="6" stroke="currentColor" stroke-width="1.2" />
+                <path d="M2.3 6h11.4M2.3 10h11.4" stroke="currentColor" stroke-width="1.15" />
+              </svg>
+              <span class="side-dock-tab__label">{{ pane.title }}</span>
+              <span
+                v-if="pane.kind === 'notes' && notepadDirty"
+                class="side-dock-tab__dirty"
+                title="Unsaved changes"
+              />
+              <button
+                type="button"
+                class="side-dock-tab__close"
+                :title="`Close ${pane.title}`"
+                :aria-label="`Close ${pane.title}`"
+                @click.stop="closeSidePane(pane.id)"
+              >
+                <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                  <path d="M3 3l6 6M9 3 3 9" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="side-dock-actions">
+            <button
+              v-if="!showNotesDrawer"
+              type="button"
+              class="side-dock-icon-btn"
+              title="Open Spec Notes tab"
+              aria-label="Open Spec Notes tab"
+              @click="openNotesSidePane"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                <rect x="3" y="2" width="10" height="12" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+                <path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="side-dock-icon-btn"
+              title="Open another browser preview tab"
+              aria-label="Open another browser preview tab"
+              @click="openNewBrowserModal()"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                <path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button
+              v-if="activeSidePane.kind === 'browser'"
+              type="button"
+              class="side-dock-icon-btn"
+              title="Expand to full stage"
+              aria-label="Expand to full stage"
+              @click="expandSidePaneToFullStage(activeSidePane)"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                <path d="M6 2.75H2.75V6M10 2.75h3.25V6M6 13.25H2.75V10M10 13.25h3.25V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="side-dock-icon-btn"
+              title="Hide side panel"
+              aria-label="Hide side panel"
+              @click="closeSideDock"
+            >
+              <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                <path d="M3 3l6 6M9 3 3 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="side-dock-body">
+          <!-- Spec Notes Pane (Inline Side-by-Side) -->
+          <div v-if="activeSidePane.kind === 'notes'" class="side-dock-notes">
+            <div class="side-dock-notes__toolbar">
+              <select
+                :value="notepadSelectedPath"
+                class="side-dock-notes__select mono"
+                aria-label="Select note or spec file"
+                @change="loadNotepadFile(($event.target as HTMLSelectElement).value)"
+              >
+                <option
+                  v-if="!notepadFiles.some((f) => f.rel_path === 'Scratchpad.md')"
+                  value="Scratchpad.md"
+                >
+                  Scratchpad.md
+                </option>
+                <option v-for="f in notepadFiles" :key="f.rel_path" :value="f.rel_path">
+                  {{ f.rel_path }}
+                </option>
+              </select>
+
+              <div class="ae-segmented">
+                <button
+                  type="button"
+                  class="ae-segmented__btn"
+                  :class="{ 'ae-segmented__btn--active': notepadMode === 'edit' }"
+                  @click="notepadMode = 'edit'"
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  class="ae-segmented__btn"
+                  :class="{ 'ae-segmented__btn--active': notepadMode === 'preview' }"
+                  @click="notepadMode = 'preview'"
+                >
+                  Preview
+                </button>
+              </div>
+
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                :disabled="notepadSaving || !notepadDirty"
+                @click="saveNotepadFile"
+              >
+                {{ notepadSaving ? 'Saving…' : 'Save' }}
+              </button>
+            </div>
+
+            <div v-if="notepadError" class="notepad-error">{{ notepadError }}</div>
+
+            <div class="side-dock-notes__content">
+              <div v-if="notepadLoading" class="notepad-loading muted">Loading note…</div>
+              <textarea
+                v-else-if="notepadMode === 'edit'"
+                v-model="notepadContent"
+                class="notepad-editor mono"
+                placeholder="Write project specs, scratchpad notes, or requirements…"
+                @keydown.ctrl.s.prevent="saveNotepadFile"
+                @keydown.meta.s.prevent="saveNotepadFile"
+              />
+              <div v-else class="notepad-preview">
+                <AeMarkdown
+                  v-if="notepadContent.trim()"
+                  :text="notepadContent"
+                />
+                <div v-else class="muted" style="font-size: 12.5px">Empty note. Switch to Edit to write.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Embedded Browser Preview Pane (Inline Side-by-Side) -->
+          <AeBrowserPane
+            v-else-if="activeSidePane.kind === 'browser' && activeSideDockBrowserTab"
+            :key="activeSideDockBrowserTab.id"
+            :tab="activeSideDockBrowserTab"
+            :embedded="true"
+            @navigate="(u) => handleBrowserTabNavigate(u, activeSideDockBrowserTab)"
+            @close="handleCloseBrowserTab"
+          />
+        </div>
+      </aside>
     </section>
 
     <!-- Custom Session Context Menu (Right-click or Mobile Header Long-press) -->
@@ -7368,6 +8911,41 @@ async function quickApproveSessionReview(approvalId: string) {
                     : 'Prompt before running privileged tools or edits'
               }}
             </div>
+
+            <div v-if="activeProject" class="spawn-env-row spawn-role-row">
+              <span class="spawn-env-label">Session Type</span>
+              <div class="spawn-mode-seg" role="radiogroup" aria-label="Session Type">
+                <button
+                  type="button"
+                  class="spawn-mode-btn"
+                  :class="{ 'spawn-mode-btn--active': spawnForm.role !== 'orchestrator' }"
+                  @click="spawnForm.role = 'worker'"
+                >
+                  Session
+                </button>
+                <span class="spawn-tip-wrap">
+                  <button
+                    type="button"
+                    class="spawn-mode-btn"
+                    :class="{ 'spawn-mode-btn--active': spawnForm.role === 'orchestrator' }"
+                    title="Coordinates prompts, delegates tasks, and manages worker sessions in this project"
+                    @click="spawnForm.role = 'orchestrator'"
+                  >
+                    Orchestrator
+                  </button>
+                  <span class="spawn-tip-bubble" role="tooltip">
+                    Coordinator session that routes prompts, spawns workers, and delegates tasks across this project.
+                  </span>
+                </span>
+              </div>
+            </div>
+            <div v-if="activeProject && spawnForm.role === 'orchestrator'" class="spawn-env-hint mono">
+              {{
+                projectOrchestrator
+                  ? `Project Orchestrator “${projectOrchestrator.name}” is already running — Start will create an additional orchestrator session.`
+                  : 'Opt-in coordinator session — routes prompts, spawns workers, and delegates tasks across this project.'
+              }}
+            </div>
           </div>
 
           <!-- 2. Target Station / VM & Environment Selector -->
@@ -7435,47 +9013,145 @@ async function quickApproveSessionReview(approvalId: string) {
               </button>
             </div>
 
-            <!-- Remote Managed Station: pick Auto new VM, Shared Host, or an existing VM/Environment -->
-            <div
-              v-else-if="selectedSpawnTarget.kind === 'infra'"
-              class="spawn-env-row"
-            >
-              <span class="spawn-env-label">
-                {{ selectedSpawnTarget.targetRole === 'vm_orchestrator' ? 'VM / Env' : 'Run In' }}
-              </span>
-              <div style="display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0">
-                <select
-                  v-model="spawnForm.sandbox_id"
-                  class="ae-select spawn-env-select"
-                  aria-label="VM or Environment on target Machine"
-                  style="max-width: 256px; width: 100%"
-                >
-                  <option value="">
-                    {{
-                      selectedSpawnTarget.targetRole === 'vm_orchestrator'
-                        ? `Negotiate new VM (Auto${selectedSpawnTarget.allocationMode ? ` · ${selectedSpawnTarget.allocationMode}` : ''})`
-                        : `${selectedSpawnTarget.label} (Shared Host)`
-                    }}
-                  </option>
-                  <option v-if="selectedSpawnTarget.targetRole === 'vm_orchestrator'" value="host-default">
-                    Shared Host (direct)
-                  </option>
-                  <option v-for="env in spawnSubVmOptions" :key="env.id" :value="env.id">
-                    {{ env.label }}
-                  </option>
-                </select>
-                <button
-                  type="button"
-                  class="ae-btn ae-btn--ghost ae-btn--sm"
-                  style="padding: 3px 7px; min-width: 28px"
-                  title="Refresh VMs on this Machine"
-                  :disabled="loadingSpawnInfraEnvs"
-                  @click="loadSpawnInfraEnvs(selectedSpawnTarget.id)"
-                >
-                  {{ loadingSpawnInfraEnvs ? '…' : '↻' }}
-                </button>
+            <!-- Remote Managed Station: custom VM selector with per-VM agent counts & expandable agent list -->
+            <template v-else-if="selectedSpawnTarget.kind === 'infra'">
+              <div class="spawn-env-row">
+                <span class="spawn-env-label">Run In</span>
+                <div style="display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0">
+                  <div ref="runInPickerRef" class="spawn-vm-picker">
+                    <button
+                      type="button"
+                      class="spawn-vm-picker__trigger"
+                      :class="{ 'spawn-vm-picker__trigger--open': showRunInPicker }"
+                      aria-haspopup="listbox"
+                      :aria-expanded="showRunInPicker"
+                      @click="showRunInPicker = !showRunInPicker"
+                    >
+                      <span class="spawn-vm-picker__label">{{ selectedRunInLabel }}</span>
+                      <span v-if="selectedRunInAgents.length > 0" class="spawn-vm-picker__count mono">
+                        {{ selectedRunInAgents.length }}
+                      </span>
+                      <svg class="spawn-vm-picker__chev" viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                        <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+
+                    <div v-if="showRunInPicker" class="spawn-vm-picker__menu" role="listbox" aria-label="Select VM">
+                      <button
+                        v-if="!selectedSpawnUsesSharedHostDefault"
+                        type="button"
+                        class="spawn-vm-picker__opt"
+                        :class="{ 'spawn-vm-picker__opt--active': spawnForm.sandbox_id === '' }"
+                        role="option"
+                        :aria-selected="spawnForm.sandbox_id === ''"
+                        @click="pickRunInOption('')"
+                      >
+                        <div class="spawn-vm-picker__opt-main">
+                          <span class="spawn-vm-picker__opt-name">New isolated VM</span>
+                          <span class="spawn-vm-picker__opt-sub">Negotiate &amp; boot a fresh isolated VM</span>
+                        </div>
+                        <span class="spawn-vm-picker__opt-badge mono">auto</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        class="spawn-vm-picker__opt"
+                        :class="{
+                          'spawn-vm-picker__opt--active': selectedSpawnUsesSharedHostDefault
+                            ? spawnForm.sandbox_id === ''
+                            : spawnForm.sandbox_id === 'host-default',
+                        }"
+                        role="option"
+                        :aria-selected="
+                          selectedSpawnUsesSharedHostDefault
+                            ? spawnForm.sandbox_id === ''
+                            : spawnForm.sandbox_id === 'host-default'
+                        "
+                        @click="pickRunInOption(selectedSpawnUsesSharedHostDefault ? '' : 'host-default')"
+                      >
+                        <div class="spawn-vm-picker__opt-main">
+                          <span class="spawn-vm-picker__opt-name">{{ selectedSpawnTarget.label }} (Host)</span>
+                          <span class="spawn-vm-picker__opt-sub">Shared host OS</span>
+                        </div>
+                        <span class="spawn-vm-picker__opt-badge mono">
+                          {{ spawnSharedHostAgents.length }} {{ spawnSharedHostAgents.length === 1 ? 'agent' : 'agents' }}
+                        </span>
+                      </button>
+
+                      <template v-if="spawnSubVmOptions.length > 0">
+                        <div class="spawn-vm-picker__group-lbl">VMs</div>
+                        <button
+                          v-for="env in spawnSubVmOptions"
+                          :key="env.id"
+                          type="button"
+                          class="spawn-vm-picker__opt"
+                          :class="{ 'spawn-vm-picker__opt--active': spawnForm.sandbox_id === env.id }"
+                          role="option"
+                          :aria-selected="spawnForm.sandbox_id === env.id"
+                          @click="pickRunInOption(env.id)"
+                        >
+                          <div class="spawn-vm-picker__opt-main">
+                            <span class="spawn-vm-picker__opt-name">{{ env.name }}</span>
+                            <span v-if="env.meta" class="spawn-vm-picker__opt-sub mono">{{ env.meta }}</span>
+                          </div>
+                          <span class="spawn-vm-picker__opt-badge mono">
+                            {{ env.agents.length }} {{ env.agents.length === 1 ? 'agent' : 'agents' }}
+                          </span>
+                        </button>
+                      </template>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    style="padding: 3px 7px; min-width: 28px"
+                    title="Refresh VMs on this Machine"
+                    :disabled="loadingSpawnInfraEnvs"
+                    @click="loadSpawnInfraEnvs(selectedSpawnTarget.id)"
+                  >
+                    {{ loadingSpawnInfraEnvs ? '…' : '↻' }}
+                  </button>
+                </div>
               </div>
-            </div>
+
+              <div v-if="selectedSpawnRunInHint" class="spawn-runin-meta">
+                <span class="spawn-env-hint mono">{{ selectedSpawnRunInHint }}</span>
+                <button
+                  v-if="selectedRunInAgents.length > 0"
+                  type="button"
+                  class="spawn-vm-agents-pill mono"
+                  :class="{ 'spawn-vm-agents-pill--open': showRunInAgentsDropdown }"
+                  @click="showRunInAgentsDropdown = !showRunInAgentsDropdown"
+                >
+                  <span>{{ selectedRunInAgents.length }} {{ selectedRunInAgents.length === 1 ? 'agent' : 'agents' }}</span>
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                    <path
+                      :d="showRunInAgentsDropdown ? 'M3 7.5 6 4.5 9 7.5' : 'M3 4.5 6 7.5 9 4.5'"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <span v-else class="spawn-env-hint mono muted">0 agents</span>
+              </div>
+
+              <div v-if="showRunInAgentsDropdown && selectedRunInAgents.length > 0" class="spawn-vm-agents-list">
+                <div
+                  v-for="ag in selectedRunInAgents"
+                  :key="ag.id"
+                  class="spawn-vm-agent-item"
+                >
+                  <span
+                    class="sdot"
+                    :class="ag.status === 'working' ? 'sdot--blue sdot--working' : 'sdot--idle'"
+                  />
+                  <span class="spawn-vm-agent-item__name">{{ ag.name }}</span>
+                  <span class="spawn-vm-agent-item__rt mono muted">{{ ag.runtime }}</span>
+                </div>
+              </div>
+            </template>
             <div
               v-if="selectedSpawnTarget.kind === 'infra' && spawnInfraEnvsWarning"
               class="spawn-env-hint mono"
@@ -7506,7 +9182,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   }}
                 </option>
                 <option v-for="sb in spawnSubVmOptions" :key="sb.id" :value="sb.id">
-                  {{ sb.label }}
+                  {{ sb.name }}{{ sb.agents.length > 0 ? ` · ${sb.agents.length} ${sb.agents.length === 1 ? 'agent' : 'agents'}` : '' }}
                 </option>
               </select>
             </div>
@@ -7534,7 +9210,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       Windows Host
                     </button>
                   </template>
-                  <template v-else-if="hostEnv?.daemon_os === 'windows'">
+                  <template v-else-if="hostEnv?.daemon_os === 'windows' && usableWslDistros.length > 0">
                     <button
                       type="button"
                       class="spawn-env-btn"
@@ -7549,8 +9225,8 @@ async function quickApproveSessionReview(approvalId: string) {
                       :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'wsl' }"
                       @click="
                         spawnForm.execution_target = 'wsl';
-                        if (!spawnForm.execution_distro && hostEnv.wsl_distros.length > 0) {
-                          spawnForm.execution_distro = hostEnv.wsl_distros[0];
+                        if (!spawnForm.execution_distro && usableWslDistros.length > 0) {
+                          spawnForm.execution_distro = usableWslDistros[0];
                         }
                       "
                     >
@@ -7564,13 +9240,13 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-if="
                   hostEnv?.daemon_os === 'windows' &&
                   spawnForm.execution_target === 'wsl' &&
-                  hostEnv.wsl_distros.length > 1
+                  usableWslDistros.length > 1
                 "
                 class="spawn-env-distro"
               >
                 <label class="spawn-env-hint">Distro:</label>
                 <select v-model="spawnForm.execution_distro" class="ae-select spawn-env-select">
-                  <option v-for="d in hostEnv.wsl_distros" :key="d" :value="d">{{ d }}</option>
+                  <option v-for="d in usableWslDistros" :key="d" :value="d">{{ d }}</option>
                 </select>
               </div>
 
@@ -7836,7 +9512,9 @@ async function quickApproveSessionReview(approvalId: string) {
               {{
                 spawningRuntime
                   ? 'Starting Session…'
-                  : `Start ${SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime)?.title ?? 'Session'}`
+                  : spawnForm.role === 'orchestrator'
+                    ? `Start ${SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime)?.title ?? ''} Orchestrator`.trim()
+                    : `Start ${SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime)?.title ?? 'Session'}`
               }}
             </button>
           </div>
@@ -7883,10 +9561,10 @@ async function quickApproveSessionReview(approvalId: string) {
       </div>
     </Teleport>
 
-    <!-- Quick 1-Tap Spec Notepad Slide-Over Drawer -->
+    <!-- Quick 1-Tap Spec Notepad Slide-Over Drawer (Mobile only; Desktop uses side-by-side Split Dock) -->
     <Teleport to="body">
       <div
-        v-if="showNotesDrawer"
+        v-if="showNotesDrawer && isAndroidMobile"
         class="drawer-scrim"
         @click.self="showNotesDrawer = false"
       >
@@ -7988,6 +9666,191 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
           </div>
         </aside>
+      </div>
+    </Teleport>
+
+    <!-- Open Built-In Desktop Browser Preview Tab Modal -->
+    <Teleport to="body">
+      <div
+        v-if="showOpenBrowserModal"
+        class="ae-modal-backdrop"
+        @click.self="showOpenBrowserModal = false"
+      >
+        <div class="ae-modal ws-browser-modal" role="dialog" aria-label="Open Browser Preview">
+          <div class="ws-browser-modal__head">
+            <div>
+              <h3 class="ae-modal-title">Open Browser Preview</h3>
+              <p class="ws-browser-modal__sub muted">
+                Render a local dev server or web URL inside Workspace. Agents can also open tabs via MCP <code>browser_open</code>.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="ae-icon-btn"
+              aria-label="Close"
+              @click="showOpenBrowserModal = false"
+            >
+              ×
+            </button>
+          </div>
+          <form class="ws-browser-modal__form" @submit.prevent="submitNewBrowserTab">
+            <label class="ae-field">
+              <span class="ae-field-label">URL</span>
+              <input
+                ref="browserUrlInputRef"
+                v-model="browserUrlDraft"
+                type="text"
+                class="ae-input mono"
+                placeholder="http://localhost:5173"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+            </label>
+            <div class="ws-browser-presets">
+              <button
+                v-for="preset in ['http://localhost:5173', 'http://localhost:3000', 'http://localhost:8080', 'http://localhost:8000']"
+                :key="preset"
+                type="button"
+                class="ws-browser-preset-chip mono"
+                @click="browserUrlDraft = preset"
+              >
+                {{ preset.replace('http://', '') }}
+              </button>
+            </div>
+            <label class="ae-field">
+              <span class="ae-field-label">Tab label <span class="muted">(optional)</span></span>
+              <input
+                v-model="browserTitleDraft"
+                type="text"
+                class="ae-input"
+                placeholder="Frontend Preview"
+                autocomplete="off"
+              />
+            </label>
+            <div class="ws-browser-modal__actions">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost"
+                @click="showOpenBrowserModal = false"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="ae-btn ae-btn--primary"
+                :disabled="!browserUrlDraft.trim() || openingBrowserTab"
+              >
+                {{ openingBrowserTab ? 'Opening…' : 'Open Preview' }}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Voice Hotkey Settings Popover (Teleported so Chat & Tmux triggers never clip) -->
+    <Teleport to="body">
+      <div
+        v-if="showVoicePopover"
+        ref="voicePopoverEl"
+        class="voice-popover voice-popover--floating"
+        :style="voicePopoverStyle"
+        role="dialog"
+        aria-label="Voice Hotkey Options"
+      >
+        <div class="voice-popover__head">
+          <span>Voice Hotkey</span>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            @click="
+              showVoicePopover = false;
+              capturingHotkey = false;
+            "
+          >
+            Done
+          </button>
+        </div>
+
+        <div class="voice-popover__row">
+          <span class="voice-popover__label">Mode</span>
+          <div class="ae-segmented">
+            <button
+              type="button"
+              class="ae-segmented__btn"
+              :class="{ 'ae-segmented__btn--active': settings.voiceMode === 'hold' }"
+              @click="settings.voiceMode = 'hold'"
+            >
+              Hold
+            </button>
+            <button
+              type="button"
+              class="ae-segmented__btn"
+              :class="{ 'ae-segmented__btn--active': settings.voiceMode === 'toggle' }"
+              @click="settings.voiceMode = 'toggle'"
+            >
+              Toggle
+            </button>
+          </div>
+        </div>
+
+        <div class="voice-popover__row">
+          <span class="voice-popover__label">Keybinding</span>
+          <button
+            type="button"
+            class="hotkey-capture-btn mono"
+            :class="{ 'hotkey-capture-btn--active': capturingHotkey }"
+            @click="capturingHotkey = !capturingHotkey"
+          >
+            {{
+              capturingHotkey
+                ? 'Press keys… (Esc)'
+                : formatHotkeyLabel(settings.voiceHotkey)
+            }}
+          </button>
+        </div>
+
+        <div class="voice-presets">
+          <button
+            v-for="preset in VOICE_HOTKEY_PRESETS"
+            :key="preset"
+            type="button"
+            class="voice-preset-chip mono"
+            :class="{ 'voice-preset-chip--active': settings.voiceHotkey === preset }"
+            @click="
+              settings.voiceHotkey = preset;
+              capturingHotkey = false;
+            "
+          >
+            {{ formatHotkeyLabel(preset) }}
+          </button>
+        </div>
+
+        <label class="voice-autosend">
+          <input v-model="settings.voiceAutoSend" type="checkbox" />
+          <span>Send automatically after speaking</span>
+        </label>
+
+        <div class="voice-popover__foot">
+          <button
+            type="button"
+            class="voice-popover__link"
+            @click="
+              showVoicePopover = false;
+              router.push('/tools');
+            "
+          >
+            Extensions &amp; Tools →
+          </button>
+          <button
+            type="button"
+            class="voice-popover__link voice-popover__link--danger"
+            @click="disableVoiceExtension"
+          >
+            Disable Voice
+          </button>
+        </div>
       </div>
     </Teleport>
 
@@ -8168,13 +10031,43 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* Slim Project-Scoped Rail */
 .session-rail {
-  width: 236px;
+  position: relative;
+  width: 252px;
+  min-width: 190px;
+  max-width: 460px;
   flex-shrink: 0;
   background: var(--ae-bg-rail);
   border-right: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+.session-rail__resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 15;
+  touch-action: none;
+}
+
+.session-rail__resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+
+.session-rail__resizer:hover::after,
+.session-rail--resizing .session-rail__resizer::after {
+  background: var(--ae-accent-primary);
 }
 
 .project-picker-bar {
@@ -8348,6 +10241,387 @@ async function quickApproveSessionReview(approvalId: string) {
   padding: 6px 8px;
   font-size: 12px;
   color: var(--ae-text-muted);
+}
+
+.ws-vm-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ws-vm-folder {
+  display: flex;
+  flex-direction: column;
+}
+
+.ws-vm-folder__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--ae-text-secondary);
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard),
+    color var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.ws-vm-folder__row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.ws-vm-folder__row--offline {
+  opacity: 0.72;
+}
+
+.ws-vm-folder__chev {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+  transition: transform 140ms ease;
+}
+
+.ws-vm-folder__chev--open {
+  transform: rotate(90deg);
+}
+
+.ws-vm-folder__icon {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+}
+
+.ws-vm-folder__icon--active {
+  color: var(--ae-accent-primary);
+}
+
+.ws-vm-folder__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-vm-folder__count {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  padding: 0 4px;
+  flex-shrink: 0;
+}
+
+.ws-vm-folder__actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.ws-vm-folder__row:hover .ws-vm-folder__count {
+  display: none;
+}
+
+.ws-vm-folder__row:hover .ws-vm-folder__actions {
+  display: flex;
+}
+
+.ws-vm-folder__act-btn {
+  width: 21px;
+  height: 21px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ws-vm-folder__act-btn:hover {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.ws-vm-folder__children {
+  margin-bottom: 6px;
+}
+
+.ws-term-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--ae-text-secondary);
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard),
+    color var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.ws-term-row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.ws-term-row--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
+}
+
+.ws-term-row__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.ws-term-row__dot--live {
+  background: var(--ae-emerald-fg);
+}
+
+.ws-term-row__dot--dead {
+  background: var(--ae-rose-fg);
+}
+
+.ws-term-row__icon {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+}
+
+.ws-term-row--active .ws-term-row__icon {
+  color: var(--ae-accent-primary);
+}
+
+.ws-term-row__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-term-row__tag {
+  font-size: 9.5px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.ws-term-row:hover .ws-term-row__tag,
+.ws-term-row--active .ws-term-row__tag {
+  display: none;
+}
+
+.ws-term-row__close {
+  display: none;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ws-term-row:hover .ws-term-row__close,
+.ws-term-row--active .ws-term-row__close {
+  display: inline-flex;
+}
+
+.ws-term-row__close:hover {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.ws-term-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.ws-term-stage__hint {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.ws-term-stage__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  background: var(--ae-term-bg, #08080b);
+}
+
+.ws-browser-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.ws-browser-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ws-browser-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--ae-text-secondary);
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.ws-browser-row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.ws-browser-row--active {
+  background: var(--ae-accent-bg);
+  color: var(--ae-text-primary);
+}
+
+.ws-browser-row__icon {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+}
+
+.ws-browser-row--active .ws-browser-row__icon {
+  color: var(--ae-accent-primary);
+}
+
+.ws-browser-row__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-browser-row__tag {
+  font-size: 9.5px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-browser-row:hover .ws-browser-row__tag,
+.ws-browser-row--active .ws-browser-row__tag {
+  display: none;
+}
+
+.ws-browser-row__close {
+  display: none;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ws-browser-row:hover .ws-browser-row__close,
+.ws-browser-row--active .ws-browser-row__close {
+  display: inline-flex;
+}
+
+.ws-browser-row__close:hover {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.ws-browser-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.ws-browser-modal {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.ws-browser-modal__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.ws-browser-modal__sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ws-browser-modal__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ws-browser-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ws-browser-preset-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.ws-browser-preset-chip:hover {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-bg);
+  color: var(--ae-text-primary);
+}
+
+.ws-browser-modal__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .session-list {
@@ -8548,13 +10822,235 @@ async function quickApproveSessionReview(approvalId: string) {
   animation: ae-pulse 1.1s ease-in-out infinite;
 }
 
-/* Main Uncluttered Focus Stage */
+/* Main Uncluttered Focus Stage + Generalized Side-by-Side Split Dock */
 .focus-stage {
   flex: 1;
   min-width: 0;
   display: flex;
+  flex-direction: row;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.stage-primary-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+}
+
+.focus-stage--resizing :deep(iframe) {
+  pointer-events: none;
+}
+
+.stage-split-resizer {
+  width: 5px;
+  margin-left: -2px;
+  margin-right: -3px;
+  cursor: col-resize;
+  position: relative;
+  z-index: 25;
+  flex-shrink: 0;
+}
+
+.stage-split-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--ae-border-subtle);
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard), width 120ms ease;
+}
+
+.stage-split-resizer:hover::after,
+.stage-split-resizer--active::after {
+  width: 2px;
+  background: var(--ae-accent-primary);
+}
+
+.stage-side-dock {
+  flex: 0 0 auto;
+  min-width: 300px;
+  max-width: 68%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--ae-bg-canvas);
+  overflow: hidden;
+}
+
+.side-dock-bar {
+  height: 44px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.side-dock-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.side-dock-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.side-dock-tab {
+  height: 28px;
+  max-width: 170px;
+  padding: 0 6px 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard), color var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.side-dock-tab:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.side-dock-tab--active {
+  background: var(--ae-bg-canvas);
+  border-color: var(--ae-border-subtle);
+  color: var(--ae-text-primary);
+}
+
+.side-dock-tab__icon {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+}
+
+.side-dock-tab--active .side-dock-tab__icon {
+  color: var(--ae-accent-primary);
+}
+
+.side-dock-tab__label {
+  font-size: 11.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-dock-tab__dirty {
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--ae-amber-fg);
+  flex-shrink: 0;
+}
+
+.side-dock-tab__close {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
+.side-dock-tab__close:hover {
+  opacity: 1;
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.side-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.side-dock-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ae-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.side-dock-icon-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.side-dock-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.side-dock-notes {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ae-bg-canvas);
+}
+
+.side-dock-notes__toolbar {
+  height: 38px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.side-dock-notes__select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-size: 11.5px;
+}
+
+.side-dock-notes__content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 
@@ -8594,6 +11090,126 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-icon-btn:hover {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
+}
+
+.stage-more-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.stage-more-btn {
+  position: relative;
+}
+
+.stage-more-btn--open {
+  background: var(--ae-bg-hover);
+  border-color: var(--ae-border-subtle);
+  color: var(--ae-text-primary);
+}
+
+.stage-more-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--ae-accent-primary);
+}
+
+.stage-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 214px;
+  padding: 6px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  box-shadow: var(--ae-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 60;
+}
+
+.stage-more-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 4px 6px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.stage-more-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+}
+
+.stage-more-select {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.stage-more-select:hover {
+  border-color: var(--ae-border-strong);
+}
+
+.stage-more-item {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--ae-radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.stage-more-item:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.stage-more-item--active {
+  background: var(--ae-accent-bg);
+  color: var(--ae-text-primary);
+}
+
+.stage-more-item__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-more-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--ae-accent-bg);
+  color: var(--ae-accent-primary);
+  border: 1px solid var(--ae-accent-border);
 }
 
 .stage-title {
@@ -8653,7 +11269,13 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-swipe-track {
   position: absolute;
   inset: 0;
-  contain: layout style;
+  will-change: transform, opacity;
+}
+
+.stage-swipe-track--anim {
+  transition:
+    transform 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 170ms ease-out;
 }
 
 .session-swipe-peek {
@@ -8725,45 +11347,6 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-.chat-history-sync-wrap {
-  position: absolute;
-  top: 10px;
-  left: 0;
-  right: 0;
-  display: flex;
-  justify-content: center;
-  pointer-events: none;
-  z-index: 14;
-  padding: 0 12px;
-}
-
-.chat-history-sync-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: var(--ae-bg-elevated);
-  border: 1px solid var(--ae-border-default);
-  box-shadow: var(--ae-shadow-card);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  color: var(--ae-text-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.chat-history-sync-enter-active,
-.chat-history-sync-leave-active {
-  transition: opacity 160ms var(--ae-ease-standard), transform 160ms var(--ae-ease-out-expo);
-}
-
-.chat-history-sync-enter-from,
-.chat-history-sync-leave-to {
-  opacity: 0;
-  transform: translateY(-6px);
 }
 
 .stage-stream {
@@ -9473,92 +12056,6 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-composer-box--drag {
   border-color: var(--ae-accent-primary);
   box-shadow: 0 0 0 2px var(--ae-accent-primary-soft);
-}
-
-.t3-composer-box--editing {
-  border-color: var(--ae-accent-border);
-  box-shadow: 0 4px 22px rgba(0, 0, 0, 0.24), 0 0 0 1px var(--ae-accent-primary-soft);
-}
-
-.t3-edit-banner {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 10px 7px 12px;
-  border-bottom: 1px solid var(--ae-border-subtle);
-  background: color-mix(in srgb, var(--ae-accent-primary-soft) 55%, transparent);
-  border-radius: 13px 13px 0 0;
-}
-
-.t3-edit-banner__bar {
-  width: 2.5px;
-  align-self: stretch;
-  border-radius: 99px;
-  background: var(--ae-accent-primary);
-  flex-shrink: 0;
-}
-
-.t3-edit-banner__body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.t3-edit-banner__label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 650;
-  color: var(--ae-accent-primary);
-}
-
-.t3-edit-banner__preview {
-  font-size: 11.5px;
-  color: var(--ae-text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.t3-edit-banner__close {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  border: 0;
-  background: transparent;
-  color: var(--ae-text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.t3-edit-banner__close:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
-}
-
-.t3-queue-item--editing {
-  background: color-mix(in srgb, var(--ae-accent-primary-soft) 65%, transparent);
-}
-
-.t3-queue-icon-btn--active {
-  background: var(--ae-accent-primary-soft);
-  border-color: var(--ae-accent-border);
-  color: var(--ae-accent-primary);
-}
-
-.t3-user-bubble--editing {
-  box-shadow: 0 0 0 1.5px var(--ae-accent-primary);
-}
-
-.t3-send-btn--save {
-  background: var(--ae-accent-primary);
-  color: #ffffff;
 }
 
 .t3-attach-strip {
@@ -10310,6 +12807,12 @@ async function quickApproveSessionReview(approvalId: string) {
   z-index: 45;
 }
 
+.voice-popover--floating {
+  position: fixed;
+  bottom: auto;
+  z-index: 260;
+}
+
 .voice-popover__head {
   display: flex;
   align-items: center;
@@ -10382,6 +12885,36 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: pointer;
   padding-top: 4px;
   border-top: 1px solid var(--ae-border-subtle);
+}
+
+.voice-popover__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.voice-popover__link {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ae-text-muted);
+  cursor: pointer;
+}
+
+.voice-popover__link:hover {
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-hover);
+}
+
+.voice-popover__link--danger:hover {
+  color: var(--ae-rose-fg);
+  background: var(--ae-rose-bg);
 }
 
 .composer-input {
@@ -10582,27 +13115,14 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* Collapsible Background Shells & Subagents Panel */
 .bg-panel {
-  position: relative;
-  z-index: 4;
-  border-top: 1px solid var(--ae-border-default);
-  border-bottom: 2px solid var(--ae-accent-border);
-  background: color-mix(in srgb, var(--ae-accent-primary) 5%, var(--ae-bg-elevated));
-  box-shadow: 0 10px 26px -6px rgba(0, 0, 0, 0.48);
-  padding: 10px 14px 12px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  padding: 9px 14px 11px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 240px;
+  max-height: 230px;
   overflow-y: auto;
-  flex-shrink: 0;
-}
-
-.stage-session-btn {
-  display: none;
-  min-width: 30px;
-  width: 30px;
-  padding: 0;
-  justify-content: center;
   flex-shrink: 0;
 }
 
@@ -10653,16 +13173,15 @@ async function quickApproveSessionReview(approvalId: string) {
 .bg-panel__subhead {
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--ae-accent-primary);
+  letter-spacing: 0.05em;
+  color: var(--ae-text-muted);
 }
 
 .bg-item {
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
   background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-default);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+  border: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -10718,12 +13237,12 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .bg-item__preview {
   margin: 0;
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-radius: 5px;
-  background: var(--ae-bg-canvas);
+  background: var(--ae-bg-sunken);
   border: 1px solid var(--ae-border-subtle);
   font-size: 10.5px;
-  color: var(--ae-text-secondary);
+  color: var(--ae-text-muted);
   max-height: 60px;
   overflow: auto;
   white-space: pre-wrap;
@@ -11409,8 +13928,13 @@ async function quickApproveSessionReview(approvalId: string) {
     top: 0;
     bottom: 0;
     left: 0;
-    width: min(300px, 84vw);
+    width: min(300px, 84vw) !important;
+    max-width: 84vw;
     box-shadow: var(--ae-shadow-popover);
+  }
+
+  .session-rail__resizer {
+    display: none;
   }
 
   .stage-mobile-only {
@@ -11495,20 +14019,12 @@ async function quickApproveSessionReview(approvalId: string) {
     display: none;
   }
 
-  .stage-compact-btn {
+  .stage-compact-btn,
+  .stage-session-btn {
     white-space: nowrap;
     flex-shrink: 0;
     padding-left: 10px;
     padding-right: 10px;
-  }
-
-  .stage-session-btn {
-    display: inline-flex;
-    width: 34px;
-    min-width: 34px;
-    height: 34px;
-    padding: 0;
-    flex-shrink: 0;
   }
 
   .stage-icon-btn {
@@ -11890,6 +14406,250 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-amber, #f59e0b);
   background: color-mix(in srgb, var(--ae-amber, #f59e0b) 12%, transparent);
   border-color: color-mix(in srgb, var(--ae-amber, #f59e0b) 28%, transparent);
+}
+
+.spawn-role-row {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.spawn-tip-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.spawn-tip-bubble {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  width: 240px;
+  padding: 7px 10px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: left;
+  box-shadow: var(--ae-shadow-popover);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 130ms ease, transform 130ms ease;
+  z-index: 40;
+}
+
+.spawn-tip-wrap:hover .spawn-tip-bubble,
+.spawn-tip-wrap:focus-within .spawn-tip-bubble {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.spawn-runin-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.spawn-vm-picker {
+  position: relative;
+  max-width: 256px;
+  width: 100%;
+}
+
+.spawn-vm-picker__trigger {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--ae-duration-instant) var(--ae-ease-standard), background var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.spawn-vm-picker__trigger:hover,
+.spawn-vm-picker__trigger--open {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-bg-elevated);
+}
+
+.spawn-vm-picker__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-vm-picker__count {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  flex-shrink: 0;
+}
+
+.spawn-vm-picker__chev {
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.spawn-vm-picker__menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  width: 280px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  box-shadow: var(--ae-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 60;
+}
+
+.spawn-vm-picker__group-lbl {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+  padding: 6px 8px 3px;
+}
+
+.spawn-vm-picker__opt {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--ae-radius-sm);
+  background: transparent;
+  color: var(--ae-text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.spawn-vm-picker__opt:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.spawn-vm-picker__opt--active {
+  background: var(--ae-accent-bg);
+  border-color: var(--ae-accent-border);
+  color: var(--ae-text-primary);
+}
+
+.spawn-vm-picker__opt-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.spawn-vm-picker__opt-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-vm-picker__opt-sub {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-vm-picker__opt-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  flex-shrink: 0;
+}
+
+.spawn-vm-agents-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 99px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--ae-duration-instant) var(--ae-ease-standard), border-color var(--ae-duration-instant) var(--ae-ease-standard), color var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.spawn-vm-agents-pill:hover,
+.spawn-vm-agents-pill--open {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-bg);
+  color: var(--ae-text-primary);
+}
+
+.spawn-vm-agents-list {
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.spawn-vm-agent-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--ae-text-secondary);
+}
+
+.spawn-vm-agent-item__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ae-text-primary);
+}
+
+.spawn-vm-agent-item__rt {
+  font-size: 10px;
+  flex-shrink: 0;
 }
 
 .spawn-env-label {

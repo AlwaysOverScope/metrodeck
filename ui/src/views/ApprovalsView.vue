@@ -270,6 +270,9 @@ async function triggerDemoInvoice() {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .header-actions {
@@ -361,7 +364,7 @@ async function triggerDemoInvoice() {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 820px;
+  max-width: 100%;
 }
 
 .approval-card--focused {

@@ -85,6 +85,42 @@ function resetToDefault() {
       <AeThemePicker />
     </section>
 
+    <!-- Navigation & Layout Preferences -->
+    <section class="ae-card picker-section">
+      <div class="section-head">
+        <h2>Navigation &amp; Project Switcher</h2>
+        <span class="section-hint">Choose how projects appear on desktop</span>
+      </div>
+
+      <div class="layout-pref-row">
+        <div class="layout-pref-copy">
+          <div class="layout-pref-title">Compact Project Dropdown</div>
+          <p class="layout-pref-desc">
+            Hide the horizontal project tab bar and place a single project dropdown next to the top-left Work / Settings switch.
+          </p>
+        </div>
+
+        <div class="ae-segmented" role="group" aria-label="Project switcher layout">
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': settings.projectSwitcherMode === 'tabs' }"
+            @click="settings.setProjectSwitcherMode('tabs')"
+          >
+            Tab Bar
+          </button>
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': settings.projectSwitcherMode === 'dropdown' }"
+            @click="settings.setProjectSwitcherMode('dropdown')"
+          >
+            Compact Dropdown
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- Live Component & Brand Preview -->
     <section class="ae-card preview-section">
       <div class="section-head">
@@ -129,6 +165,8 @@ function resetToDefault() {
 <style scoped>
 .appearance-page {
   max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -217,6 +255,39 @@ function resetToDefault() {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.layout-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.layout-pref-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.layout-pref-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.layout-pref-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ae-text-secondary);
 }
 
 .section-head h2 {

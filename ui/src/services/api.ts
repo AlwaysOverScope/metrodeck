@@ -6,6 +6,7 @@ import type {
   AgentTranscriptResponse,
   ApplyUpdateRequest,
   ApprovalItem,
+  BrowserPreviewTab,
   BuildVersionInfo,
   ClawtreeSendRequest,
   ClawtreeSendResponse,
@@ -1141,6 +1142,37 @@ export class AeApiClient {
   }
 
   // --------------------------------------------------------------------------
+  // Built-In Desktop Browser Preview Tabs (core.browser extension + MCP)
+  // --------------------------------------------------------------------------
+
+  async listBrowserTabs(projectId?: string | null): Promise<BrowserPreviewTab[]> {
+    const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const data = await this.request<{ tabs: BrowserPreviewTab[] }>(`/api/v1/browser/tabs${q}`);
+    return data.tabs ?? [];
+  }
+
+  async openBrowserTab(payload: {
+    url: string;
+    title?: string;
+    tab_id?: string;
+    project_id?: string | null;
+    viewport?: 'desktop' | 'tablet' | 'mobile';
+    focus?: boolean;
+  }): Promise<{ ok: boolean; tab: BrowserPreviewTab }> {
+    return this.request<{ ok: boolean; tab: BrowserPreviewTab }>('/api/v1/browser/tabs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async closeBrowserTab(id: string): Promise<{ ok: boolean; closed: boolean }> {
+    return this.request<{ ok: boolean; closed: boolean }>(
+      `/api/v1/browser/tabs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  // --------------------------------------------------------------------------
   // Integrated VS Code Workspace & Branch-Approval Code Review Pipeline
   // --------------------------------------------------------------------------
 
@@ -1607,6 +1639,29 @@ export class AeApiClient {
   async deleteExtension(id: string): Promise<{ ok: boolean; deleted_id: string; seq: number }> {
     return this.request(`/api/v1/extensions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    });
+  }
+
+  async upgradeExtension(id: string): Promise<{
+    ok: boolean;
+    upgraded: boolean;
+    previous_version: string;
+    version: string;
+    extension: ExtensionPackage;
+  }> {
+    return this.request(`/api/v1/extensions/${encodeURIComponent(id)}/upgrade`, {
+      method: 'POST',
+    });
+  }
+
+  async upgradeAllExtensions(): Promise<{
+    ok: boolean;
+    upgraded_count: number;
+    upgraded: Array<{ id: string; name: string; from: string; to: string }>;
+    errors: Array<{ id: string; error?: string }>;
+  }> {
+    return this.request('/api/v1/extensions/upgrade-all', {
+      method: 'POST',
     });
   }
 

@@ -7,6 +7,7 @@ import type {
   AgentRuntime,
   AgentSessionSpec,
   ApprovalItem,
+  BrowserPreviewTab,
   ClawtreeSendRequest,
   ClawtreeSendResponse,
   ClawtreeSession,
@@ -229,6 +230,19 @@ export const useAppStore = defineStore('app', () => {
   const storageStatus = ref<StorageStatusResponse | null>(null);
   const extensions = ref<ExtensionPackage[]>([]);
   const extensionCatalog = ref<ExtensionCatalogItem[]>([]);
+  const browserTabs = ref<BrowserPreviewTab[]>([]);
+  const pendingFocusBrowserTabId = ref<string | null>(null);
+
+  function upsertBrowserTabLocal(tab: BrowserPreviewTab) {
+    const idx = browserTabs.value.findIndex((t) => t.id === tab.id);
+    if (idx >= 0) {
+      const next = browserTabs.value.slice();
+      next[idx] = tab;
+      browserTabs.value = next;
+    } else {
+      browserTabs.value = [...browserTabs.value, tab];
+    }
+  }
   const accountProfileRes = ref<AccountProfileResponse | null>(null);
   const accountProfile = computed(() => accountProfileRes.value?.profile ?? null);
   const lastAppliedProfileRevision = ref<number>(0);
@@ -706,6 +720,33 @@ export const useAppStore = defineStore('app', () => {
           lastOAuthError.value = p.error || 'OAuth sign-in failed';
           addToast('danger', `${p.provider || 'OAuth'} sign-in failed`, lastOAuthError.value);
         }
+        if (ev.event_type === 'browser.tab_opened') {
+          const p = (ev.payload ?? {}) as { tab?: BrowserPreviewTab; focus?: boolean };
+          if (p.tab?.id) {
+            upsertBrowserTabLocal(p.tab);
+            if (p.focus !== false) {
+              pendingFocusBrowserTabId.value = p.tab.id;
+            }
+            if (fromLive) {
+              addToast('info', `Browser preview: ${p.tab.title}`, p.tab.url);
+            }
+          }
+        }
+        if (ev.event_type === 'browser.tab_reloaded') {
+          const p = (ev.payload ?? {}) as { tab?: BrowserPreviewTab };
+          if (p.tab?.id) {
+            upsertBrowserTabLocal(p.tab);
+          }
+        }
+        if (ev.event_type === 'browser.tab_closed') {
+          const p = (ev.payload ?? {}) as { tab_id?: string };
+          if (p.tab_id) {
+            browserTabs.value = browserTabs.value.filter((t) => t.id !== p.tab_id);
+            if (pendingFocusBrowserTabId.value === p.tab_id) {
+              pendingFocusBrowserTabId.value = null;
+            }
+          }
+        }
       }
       if (needsFullRefresh && (fromLive || events.length > 0)) {
         scheduleRefresh();
@@ -1173,6 +1214,7 @@ export const useAppStore = defineStore('app', () => {
       }
       extensions.value = extRes.installed;
       extensionCatalog.value = extRes.catalog;
+      void refreshBrowserTabs();
       if (acctRes) {
         accountProfileRes.value = acctRes;
         applySyncedPreferencesIfNewer(acctRes.profile);
@@ -2637,14 +2679,28 @@ export const useAppStore = defineStore('app', () => {
           warning: `${infra.name} is not reachable over Tailscale or LAN right now.`,
         };
       }
-      const bearer = cloudSession.value?.idToken || settings.authToken || '';
-      const headers: Record<string, string> = { Accept: 'application/json' };
-      if (bearer.trim()) headers.Authorization = `Bearer ${bearer.trim()}`;
+      let bearer = cloudSession.value?.idToken || settings.authToken || '';
+      const buildHeaders = (tok: string): Record<string, string> => {
+        const h: Record<string, string> = { Accept: 'application/json' };
+        if (tok.trim()) h.Authorization = `Bearer ${tok.trim()}`;
+        return h;
+      };
       try {
-        const resp = await fetch(`${live.url.replace(/\/+$/, '')}/infra/v1/environments`, {
+        const envUrl = `${live.url.replace(/\/+$/, '')}/infra/v1/environments`;
+        let resp = await fetch(envUrl, {
           method: 'GET',
-          headers,
+          headers: buildHeaders(bearer),
         });
+        if (resp.status === 401) {
+          const fresh = await refreshOidcAuthToken().catch(() => null);
+          if (fresh && fresh.trim()) {
+            bearer = fresh.trim();
+            resp = await fetch(envUrl, {
+              method: 'GET',
+              headers: buildHeaders(bearer),
+            });
+          }
+        }
         if (!resp.ok) {
           return {
             ok: false,
@@ -2659,8 +2715,10 @@ export const useAppStore = defineStore('app', () => {
         const json = (await resp.json().catch(() => ({}))) as {
           environments?: Array<{
             id: string;
+            agent_id?: string;
             name: string;
             driver?: string;
+            allocation_mode?: string;
             status?: string;
             project_id?: string | null;
           }>;
@@ -2685,9 +2743,19 @@ export const useAppStore = defineStore('app', () => {
       return fetchDirectly();
     }
     try {
-      return await api.listInfraEnvironments(infraId);
+      const res = await api.listInfraEnvironments(infraId);
+      const warn = res.warning || '';
+      if (
+        warn &&
+        (/401|missing Authorization|Unauthorized/i.test(warn)) &&
+        (!res.environments || res.environments.length === 0)
+      ) {
+        const direct = await fetchDirectly();
+        if (direct.ok) return direct;
+      }
+      return res;
     } catch (err) {
-      if (String(err).includes('404')) {
+      if (/401|404|missing Authorization/i.test(String(err))) {
         return fetchDirectly();
       }
       throw err;
@@ -2704,6 +2772,115 @@ export const useAppStore = defineStore('app', () => {
 
   async function closeVmTerminal(id: string): Promise<{ ok: boolean; closed: boolean }> {
     return api.closeVmTerminal(id);
+  }
+
+  // --------------------------------------------------------------------------
+  // Built-in Desktop Browser Preview Tabs (core.browser MCP extension)
+  // --------------------------------------------------------------------------
+
+  async function refreshBrowserTabs(projectId?: string | null): Promise<BrowserPreviewTab[]> {
+    try {
+      const list = await api.listBrowserTabs(projectId);
+      if (projectId) {
+        for (const tab of list) upsertBrowserTabLocal(tab);
+      } else {
+        // Keep any purely local fallback tabs while replacing synced daemon tabs
+        const localOnly = browserTabs.value.filter((t) => t.id.startsWith('local-browser-'));
+        browserTabs.value = [...list, ...localOnly];
+      }
+      return browserTabs.value;
+    } catch {
+      return browserTabs.value;
+    }
+  }
+
+  function normalizeBrowserUrl(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return 'http://localhost:5173';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (/^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\d+\.\d+\.\d+\.\d+)(:\d+)?(\/|$)/i.test(trimmed)) {
+      return `http://${trimmed}`;
+    }
+    return `https://${trimmed}`;
+  }
+
+  function deriveBrowserTitle(url: string): string {
+    try {
+      const parsed = new URL(url);
+      const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+      return `${parsed.host}${path}`;
+    } catch {
+      return url;
+    }
+  }
+
+  async function openBrowserTab(req: {
+    url: string;
+    title?: string;
+    project_id?: string | null;
+    viewport?: 'desktop' | 'tablet' | 'mobile';
+    tab_id?: string;
+    focus?: boolean;
+  }): Promise<BrowserPreviewTab | null> {
+    const url = normalizeBrowserUrl(req.url);
+    const title = req.title?.trim() || deriveBrowserTitle(url);
+    const now = new Date().toISOString();
+    try {
+      const res = await api.openBrowserTab({
+        url,
+        title,
+        tab_id: req.tab_id,
+        project_id: req.project_id,
+        viewport: req.viewport,
+        focus: req.focus,
+      });
+      if (res?.tab) {
+        upsertBrowserTabLocal(res.tab);
+        if (req.focus !== false) {
+          pendingFocusBrowserTabId.value = res.tab.id;
+        }
+        return res.tab;
+      }
+    } catch {
+      // Graceful local-only fallback when connected to an older daemon without /api/v1/browser/tabs
+    }
+    const existing = req.tab_id
+      ? browserTabs.value.find((t) => t.id === req.tab_id)
+      : undefined;
+    const localTab: BrowserPreviewTab = {
+      id: existing?.id ?? req.tab_id ?? `local-browser-${Date.now().toString(36)}`,
+      url,
+      title,
+      project_id: req.project_id ?? existing?.project_id ?? null,
+      requester_entity_id: existing?.requester_entity_id ?? null,
+      viewport: req.viewport ?? existing?.viewport ?? 'desktop',
+      reload_seq: (existing?.reload_seq ?? 0) + 1,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    upsertBrowserTabLocal(localTab);
+    if (req.focus !== false) {
+      pendingFocusBrowserTabId.value = localTab.id;
+    }
+    return localTab;
+  }
+
+  async function closeBrowserTab(tabId: string): Promise<void> {
+    browserTabs.value = browserTabs.value.filter((t) => t.id !== tabId);
+    if (pendingFocusBrowserTabId.value === tabId) {
+      pendingFocusBrowserTabId.value = null;
+    }
+    if (!tabId.startsWith('local-browser-')) {
+      try {
+        await api.closeBrowserTab(tabId);
+      } catch {
+        // Best-effort cleanup on older daemons
+      }
+    }
+  }
+
+  function clearPendingFocusBrowserTab() {
+    pendingFocusBrowserTabId.value = null;
   }
 
   // --------------------------------------------------------------------------
@@ -3099,6 +3276,65 @@ export const useAppStore = defineStore('app', () => {
       extensions.value[idx] = res.extension;
     }
     await refreshAll(true);
+    return res;
+  }
+
+  function semverIsNewer(candidate?: string | null, current?: string | null): boolean {
+    if (!candidate || !current) return false;
+    const parse = (raw: string) => {
+      const cleaned = raw.trim().replace(/^[vV]/, '').split(/[-+]/)[0] || '';
+      const parts = cleaned.split('.').map((p) => Number.parseInt(p, 10) || 0);
+      return [parts[0] || 0, parts[1] || 0, parts[2] || 0] as const;
+    };
+    const [a0, a1, a2] = parse(candidate);
+    const [b0, b1, b2] = parse(current);
+    if (a0 !== b0) return a0 > b0;
+    if (a1 !== b1) return a1 > b1;
+    return a2 > b2;
+  }
+
+  function extensionAvailableVersion(ext: ExtensionPackage): string | null {
+    if (ext.available_version) return ext.available_version;
+    const cat = extensionCatalog.value.find((c) => c.id === ext.id);
+    return cat?.version ?? null;
+  }
+
+  function isExtensionUpdateAvailable(ext: ExtensionPackage): boolean {
+    if (ext.update_available) return true;
+    const avail = extensionAvailableVersion(ext);
+    return semverIsNewer(avail, ext.version);
+  }
+
+  const outdatedExtensions = computed<ExtensionPackage[]>(() =>
+    extensions.value.filter((ext) => isExtensionUpdateAvailable(ext))
+  );
+
+  async function upgradeExtension(id: string) {
+    const res = await api.upgradeExtension(id);
+    const idx = extensions.value.findIndex((e) => e.id === id);
+    if (idx >= 0 && res.extension) {
+      extensions.value[idx] = res.extension;
+    }
+    await refreshAll(true);
+    addToast(
+      'success',
+      res.upgraded
+        ? `Updated ${res.extension?.name || id} to v${res.version}`
+        : `${res.extension?.name || id} is already on v${res.version}`,
+      res.upgraded ? `v${res.previous_version} → v${res.version}` : undefined
+    );
+    return res;
+  }
+
+  async function upgradeAllExtensions() {
+    const res = await api.upgradeAllExtensions();
+    await refreshAll(true);
+    if (res.upgraded_count > 0) {
+      const names = res.upgraded.map((u) => `${u.name} (v${u.to})`).join(', ');
+      addToast('success', `Updated ${res.upgraded_count} tool(s)`, names);
+    } else {
+      addToast('info', 'All tools up to date');
+    }
     return res;
   }
 
@@ -4301,6 +4537,12 @@ export const useAppStore = defineStore('app', () => {
     listVmTerminals,
     createVmTerminal,
     closeVmTerminal,
+    browserTabs,
+    pendingFocusBrowserTabId,
+    refreshBrowserTabs,
+    openBrowserTab,
+    closeBrowserTab,
+    clearPendingFocusBrowserTab,
     pendingCodeReviews,
     projectPipelineMode,
     getVsCodeStatus,
@@ -4337,6 +4579,11 @@ export const useAppStore = defineStore('app', () => {
     restoreStorage,
     installExtension,
     updateExtension,
+    upgradeExtension,
+    upgradeAllExtensions,
+    outdatedExtensions,
+    extensionAvailableVersion,
+    isExtensionUpdateAvailable,
     deleteExtension,
     discoverExtension,
     testExtensionAction,

@@ -2,13 +2,16 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
 import { isTauriRuntime } from '@/services/tauriBridge';
 import AeSyncBanner from './AeSyncBanner.vue';
 import AeAccountPopover from './AeAccountPopover.vue';
 import AeBrandLogo from './AeBrandLogo.vue';
+import AeProjectTabsBar from './AeProjectTabsBar.vue';
 
 const router = useRouter();
 const app = useAppStore();
+const settings = useSettingsStore();
 const accountPopoverOpen = ref(false);
 
 export type FocusArea = 'dashboard' | 'work' | 'config';
@@ -162,6 +165,36 @@ async function handleDragMouseDown(e: MouseEvent) {
           </svg>
         </span>
       </button>
+
+      <!-- Compact Project Dropdown (when tab bar is hidden in preferences) -->
+      <AeProjectTabsBar
+        v-if="props.area === 'work' && settings.projectSwitcherMode === 'dropdown'"
+        compact
+      />
+
+      <!-- Ghost landing preview when hovering "Hide tabs" in the Projects dropdown -->
+      <Transition name="ghost-land">
+        <div
+          v-if="
+            props.area === 'work' &&
+            settings.projectSwitcherMode !== 'dropdown' &&
+            settings.projectSwitcherPreview === 'dropdown'
+          "
+          class="titlebar-project-ghost"
+          aria-hidden="true"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <rect x="2" y="2.5" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+            <rect x="9.2" y="2.5" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+            <rect x="2" y="9" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+            <rect x="9.2" y="9" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
+          </svg>
+          <span class="titlebar-project-ghost__name">{{ app.activeProject?.name || 'Projects' }}</span>
+          <svg viewBox="0 0 12 12" width="10" height="10" fill="none">
+            <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+      </Transition>
     </div>
 
     <!-- Center: Clean Uncluttered Drag Region -->
@@ -323,6 +356,48 @@ async function handleDragMouseDown(e: MouseEvent) {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.titlebar-project-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1.5px dashed var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: 0 0 14px -2px rgba(139, 125, 255, 0.35);
+}
+
+.titlebar-project-ghost__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ae-accent-primary);
+  opacity: 0.85;
+}
+
+.titlebar-project-ghost__name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ghost-land-enter-active,
+.ghost-land-leave-active {
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.ghost-land-enter-from,
+.ghost-land-leave-to {
+  opacity: 0;
+  transform: scale(0.95);
 }
 
 .brand-toggle {

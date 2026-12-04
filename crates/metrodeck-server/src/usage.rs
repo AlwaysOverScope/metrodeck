@@ -25,9 +25,17 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 const LIVE_QUOTA_TTL: StdDuration = StdDuration::from_secs(180);
+const CLAUDE_LIVE_QUOTA_TTL: StdDuration = StdDuration::from_secs(300);
 const LIVE_QUOTA_BACKOFF: StdDuration = StdDuration::from_secs(180);
+const CLAUDE_429_MIN_BACKOFF: StdDuration = StdDuration::from_secs(600);
 const DISK_CACHE_MAX_AGE_SECS: i64 = 24 * 3600;
 const ANTIGRAVITY_QUOTA_UA: &str = "antigravity/99.0.0 linux/amd64";
+
+enum LiveProbeOutcome {
+    Ok(LiveQuotaProbe),
+    RateLimited(StdDuration),
+    Unavailable,
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ProbedWindow {
@@ -139,7 +147,11 @@ fn get_cached_live_probe(integration_id: &str, profile_root: &Path) -> Option<Li
     None
 }
 
-fn should_skip_live_probe(integration_id: &str, force_refresh: bool) -> bool {
+fn should_skip_live_probe(
+    integration_id: &str,
+    provider: &AiProviderKind,
+    force_refresh: bool,
+) -> bool {
     let Ok(m) = live_quota_cache().lock() else {
         return false;
     };
@@ -147,18 +159,28 @@ fn should_skip_live_probe(integration_id: &str, force_refresh: bool) -> bool {
         return false;
     };
     let now = Instant::now();
-    // Always respect active 429/error backoff unless explicitly forced AND past 15s cooldown.
+    // Always respect active 429/error backoff unless explicitly forced AND past cooldown.
     if let Some(until) = entry.backoff_until {
         if now < until {
             if !force_refresh {
                 return true;
             }
-            if entry.fetched_at.elapsed() < StdDuration::from_secs(15) {
+            let min_cooldown = if matches!(provider, AiProviderKind::Anthropic) {
+                StdDuration::from_secs(60)
+            } else {
+                StdDuration::from_secs(15)
+            };
+            if entry.fetched_at.elapsed() < min_cooldown {
                 return true;
             }
         }
     }
-    !force_refresh && entry.probe.is_some() && entry.fetched_at.elapsed() < LIVE_QUOTA_TTL
+    let ttl = if matches!(provider, AiProviderKind::Anthropic) {
+        CLAUDE_LIVE_QUOTA_TTL
+    } else {
+        LIVE_QUOTA_TTL
+    };
+    !force_refresh && entry.probe.is_some() && entry.fetched_at.elapsed() < ttl
 }
 
 fn store_live_probe_success(integration_id: &str, profile_root: &Path, probe: LiveQuotaProbe) {
@@ -175,7 +197,11 @@ fn store_live_probe_success(integration_id: &str, profile_root: &Path, probe: Li
     }
 }
 
-fn record_live_probe_backoff(integration_id: &str, profile_root: &Path) {
+fn record_live_probe_backoff(
+    integration_id: &str,
+    profile_root: &Path,
+    backoff: StdDuration,
+) {
     let disk_fallback = load_disk_live_probe(profile_root);
     if let Ok(mut m) = live_quota_cache().lock() {
         let prev_probe = m
@@ -186,7 +212,7 @@ fn record_live_probe_backoff(integration_id: &str, profile_root: &Path) {
             integration_id.to_string(),
             CachedLiveProbe {
                 fetched_at: Instant::now(),
-                backoff_until: Some(Instant::now() + LIVE_QUOTA_BACKOFF),
+                backoff_until: Some(Instant::now() + backoff),
                 probe: prev_probe,
             },
         );
@@ -223,28 +249,34 @@ pub async fn build_usage_summary_live(
             let profile_root = state.integrations.profile_dir(&intg.id);
             // Warm from disk cache before checking freshness
             let _ = get_cached_live_probe(&intg.id, &profile_root);
-            if should_skip_live_probe(&intg.id, force_refresh) {
+            if should_skip_live_probe(&intg.id, &intg.provider, force_refresh) {
                 continue;
             }
             let http_clone = http.clone();
             let intg_id = intg.id.clone();
             let provider = intg.provider.clone();
             futs.push(async move {
-                let probe = match provider {
+                let outcome = match provider {
                     AiProviderKind::Gemini => {
-                        probe_gemini_live_quota(&http_clone, &profile_root).await
+                        match probe_gemini_live_quota(&http_clone, &profile_root).await {
+                            Some(p) => LiveProbeOutcome::Ok(p),
+                            None => LiveProbeOutcome::Unavailable,
+                        }
                     }
                     AiProviderKind::Anthropic => {
                         probe_claude_live_quota(&http_clone, &profile_root).await
                     }
-                    _ => None,
+                    _ => LiveProbeOutcome::Unavailable,
                 };
-                match probe {
-                    Some(p) if p.authoritative => {
+                match outcome {
+                    LiveProbeOutcome::Ok(p) if p.authoritative => {
                         store_live_probe_success(&intg_id, &profile_root, p);
                     }
+                    LiveProbeOutcome::RateLimited(backoff) => {
+                        record_live_probe_backoff(&intg_id, &profile_root, backoff);
+                    }
                     _ => {
-                        record_live_probe_backoff(&intg_id, &profile_root);
+                        record_live_probe_backoff(&intg_id, &profile_root, LIVE_QUOTA_BACKOFF);
                     }
                 }
             });
@@ -451,8 +483,13 @@ pub fn build_usage_summary(state: &AppState) -> Result<UsageSummaryResponse, Str
             .filter(|r| r.integration_id == intg.id)
             .collect();
 
-        // Only surface connected integrations OR integrations that already have recorded usage this period.
-        if intg.status != IntegrationStatus::Connected && int_db_records.is_empty() {
+        // Surface connected or expired-auth integrations (so cached/local usage stays visible
+        // while prompting re-auth), or any integration that already has recorded usage this period.
+        if !matches!(
+            intg.status,
+            IntegrationStatus::Connected | IntegrationStatus::Expired
+        ) && int_db_records.is_empty()
+        {
             continue;
         }
 
@@ -1508,7 +1545,11 @@ fn parse_claude_oauth_windows(body: &Value) -> Vec<ProbedWindow> {
     let mut windows = Vec::new();
     if let Some(limits) = body.get("limits").and_then(|v| v.as_array()) {
         for lim in limits {
-            let Some(pct) = lim.get("percent").and_then(|n| n.as_f64()) else {
+            let Some(pct) = lim
+                .get("percent")
+                .or_else(|| lim.get("percent_precise"))
+                .and_then(|n| n.as_f64())
+            else {
                 continue;
             };
             let is_active = lim
@@ -1677,67 +1718,95 @@ async fn refresh_claude_oauth_token_isolated(
 async fn probe_claude_live_quota(
     http: &reqwest::Client,
     profile_root: &Path,
-) -> Option<LiveQuotaProbe> {
+) -> LiveProbeOutcome {
     let creds_path = profile_root.join("claude").join(".credentials.json");
-    let raw = std::fs::read_to_string(&creds_path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let oauth = v.get("claudeAiOauth")?;
+    let Ok(raw) = std::fs::read_to_string(&creds_path) else {
+        return LiveProbeOutcome::Unavailable;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return LiveProbeOutcome::Unavailable;
+    };
+    let Some(oauth) = v.get("claudeAiOauth") else {
+        return LiveProbeOutcome::Unavailable;
+    };
     let mut access_token = oauth
         .get("accessToken")
         .and_then(|s| s.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let expires_at_ms = oauth.get("expiresAt").and_then(|n| n.as_i64());
     let plan_label = detect_local_plan_label(&AiProviderKind::Anthropic, profile_root);
 
     let mut refreshed = false;
-    if let Some(exp_ms) = expires_at_ms {
-        let now_ms = Utc::now().timestamp_millis();
-        if exp_ms <= now_ms + 60_000 {
-            refreshed = true;
-            if let Some(fresh) = refresh_claude_oauth_token_isolated(http, &creds_path).await {
-                access_token = fresh;
-            }
+    let needs_refresh = access_token.is_none()
+        || expires_at_ms
+            .map(|exp_ms| exp_ms <= Utc::now().timestamp_millis() + 60_000)
+            .unwrap_or(false);
+    if needs_refresh {
+        refreshed = true;
+        if let Some(fresh) = refresh_claude_oauth_token_isolated(http, &creds_path).await {
+            access_token = Some(fresh);
         }
     }
+    let Some(access_token) = access_token else {
+        return LiveProbeOutcome::Unavailable;
+    };
 
-    let mut resp = http
+    let Ok(mut resp) = http
         .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("User-Agent", "claude-code/2.1.0")
         .send()
         .await
-        .ok()?;
+    else {
+        return LiveProbeOutcome::Unavailable;
+    };
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
         if let Some(fresh) = refresh_claude_oauth_token_isolated(http, &creds_path).await {
-            resp = http
+            if let Ok(retried) = http
                 .get("https://api.anthropic.com/api/oauth/usage")
                 .header("Authorization", format!("Bearer {fresh}"))
                 .header("anthropic-beta", "oauth-2025-04-20")
                 .header("User-Agent", "claude-code/2.1.0")
                 .send()
                 .await
-                .ok()?;
+            {
+                resp = retried;
+            }
         }
     }
-    if !resp.status().is_success() {
-        // Return None on 429/error so the caller preserves any previously cached live probe
-        // and enters backoff instead of clobbering real data with fake local estimates!
-        tracing::debug!(status = %resp.status(), "claude oauth usage probe failed; retaining cached probe");
-        return None;
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_secs = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(CLAUDE_429_MIN_BACKOFF.as_secs())
+            .clamp(CLAUDE_429_MIN_BACKOFF.as_secs(), 3600);
+        tracing::debug!(
+            retry_secs,
+            "claude oauth usage returned 429; honoring extended backoff and retaining cached probe"
+        );
+        return LiveProbeOutcome::RateLimited(StdDuration::from_secs(retry_secs));
     }
-    let body: Value = resp.json().await.ok()?;
+    if !resp.status().is_success() {
+        tracing::debug!(status = %resp.status(), "claude oauth usage probe failed; retaining cached probe");
+        return LiveProbeOutcome::Unavailable;
+    }
+    let Ok(body) = resp.json::<Value>().await else {
+        return LiveProbeOutcome::Unavailable;
+    };
     if body.get("error").is_some() {
-        return None;
+        return LiveProbeOutcome::Unavailable;
     }
     let windows = parse_claude_oauth_windows(&body);
     if windows.is_empty() {
-        return None;
+        return LiveProbeOutcome::Unavailable;
     }
 
-    Some(LiveQuotaProbe {
+    LiveProbeOutcome::Ok(LiveQuotaProbe {
         windows,
         plan_label,
         authoritative: true,

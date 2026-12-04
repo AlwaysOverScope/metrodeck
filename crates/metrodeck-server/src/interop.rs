@@ -402,8 +402,54 @@ foreach ($n in $names) {
     map
 }
 
-/// Discover installed WSL distros via `wsl.exe -l -q` (works from both Windows and WSL!).
+/// Check whether WSL is actually enabled and operational on a native Windows host.
+/// Running `wsl.exe -l -q` alone is not enough because `C:\Windows\System32\wsl.exe`
+/// exists as a stub on Windows even when the WSL feature is disabled.
+#[cfg(target_os = "windows")]
+fn is_wsl_enabled_on_windows() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("wsl.exe")
+        .arg("--status")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_wsl_enabled_on_windows() -> bool {
+    true
+}
+
+fn is_usable_wsl_distro_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "docker-desktop"
+        || lower == "docker-desktop-data"
+        || lower.starts_with("docker-desktop")
+        || lower.contains("windows subsystem")
+        || lower.contains("no installed distributions")
+        || lower.contains("wsl --install")
+        || lower.contains("error code")
+        || trimmed.contains(':')
+    {
+        return false;
+    }
+    true
+}
+
+/// Discover installed, usable WSL distros via `wsl.exe -l -q` (works from both Windows and WSL!).
+/// On native Windows, verifies WSL is actually enabled (`wsl.exe --status`) first.
 pub fn discover_wsl_distros() -> Vec<String> {
+    if cfg!(target_os = "windows") && !is_wsl_enabled_on_windows() {
+        return Vec::new();
+    }
+
     let wsl_bin: Option<PathBuf> = if cfg!(target_os = "windows") {
         Some(PathBuf::from("wsl.exe"))
     } else if is_running_in_wsl() {
@@ -419,23 +465,31 @@ pub fn discover_wsl_distros() -> Vec<String> {
 
     let mut distros = Vec::new();
     if let Some(bin) = wsl_bin {
-        if let Ok(out) = std::process::Command::new(&bin)
-            .args(["-l", "-q"])
-            .stdin(Stdio::null())
-            .output()
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(["-l", "-q"]).stdin(Stdio::null());
+        #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
             if out.status.success() {
-                // `wsl.exe -l -q` outputs UTF-16LE on Windows; strip NUL bytes cleanly.
-                let cleaned: String = out
-                    .stdout
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != 0)
-                    .map(|b| b as char)
-                    .collect();
+                // `wsl.exe -l -q` outputs UTF-16LE on Windows; decode cleanly.
+                let cleaned: String = if out.stdout.len() >= 2
+                    && out.stdout.iter().skip(1).step_by(2).any(|&b| b == 0)
+                {
+                    let u16s: Vec<u16> = out
+                        .stdout
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&u16s)
+                } else {
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                };
                 for line in cleaned.lines() {
                     let name = line.trim().trim_start_matches('\u{feff}').trim();
-                    if !name.is_empty() && !distros.iter().any(|d| d == name) {
+                    if is_usable_wsl_distro_name(name) && !distros.iter().any(|d| d == name) {
                         distros.push(name.to_string());
                     }
                 }
@@ -445,7 +499,9 @@ pub fn discover_wsl_distros() -> Vec<String> {
 
     if distros.is_empty() {
         if let Some(cur) = current_wsl_distro() {
-            distros.push(cur);
+            if is_usable_wsl_distro_name(&cur) {
+                distros.push(cur);
+            }
         }
     }
     distros

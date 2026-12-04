@@ -235,17 +235,19 @@ onBeforeUnmount(() => {
 
 .scan-line {
   position: absolute;
+  top: 8%;
   left: 6px;
   right: 6px;
   height: 2px;
   background: linear-gradient(90deg, transparent, var(--ae-accent-primary), transparent);
   box-shadow: 0 0 10px var(--ae-accent-primary);
+  will-change: transform, opacity;
   animation: qr-sweep 2.1s ease-in-out infinite;
 }
 
 @keyframes qr-sweep {
-  0%, 100% { top: 8%; opacity: 0.7; }
-  50% { top: 90%; opacity: 1; }
+  0%, 100% { transform: translate3d(0, 0, 0); opacity: 0.7; }
+  50% { transform: translate3d(0, 170px, 0); opacity: 1; }
 }
 
 .qr-status-pill {

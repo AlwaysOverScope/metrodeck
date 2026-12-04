@@ -61,7 +61,7 @@ export const router = createRouter({
       alias: '/vms',
       name: 'terminals',
       component: TerminalsView,
-      meta: { title: 'VM Terminals', area: 'work' },
+      meta: { title: 'Project VMs', area: 'work' },
     },
     {
       path: '/projects',

@@ -6,12 +6,14 @@ export interface ParsedHotkey {
   key: string; // canonical key token: e.g. 'Space', 'V', 'F9', 'Backquote'
 }
 
-const MODIFIER_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta', 'OS']);
+const MODIFIER_KEYS = new Set(['Control', 'Alt', 'AltGraph', 'Shift', 'Meta', 'OS']);
 
 export function normalizeEventKey(e: KeyboardEvent): string | null {
   if (MODIFIER_KEYS.has(e.key)) return null;
 
-  if (e.code === 'Space' || e.key === ' ') return 'Space';
+  if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.key === '\u00a0') {
+    return 'Space';
+  }
   if (e.code === 'Backquote' || e.key === '`') return 'Backquote';
   if (e.code.startsWith('Key') && e.code.length === 4) {
     return e.code.slice(3).toUpperCase();
@@ -19,7 +21,7 @@ export function normalizeEventKey(e: KeyboardEvent): string | null {
   if (e.code.startsWith('Digit') && e.code.length === 6) {
     return e.code.slice(5);
   }
-  if (/^F([1-9]|1[0-2])$/.test(e.key)) {
+  if (/^F([1-9]|1[0-2])$/i.test(e.key)) {
     return e.key.toUpperCase();
   }
   if (e.key.length === 1) {
@@ -106,7 +108,7 @@ export function matchesHotkeyUp(e: KeyboardEvent, spec: string): boolean {
   if (!target) return false;
 
   if (target.ctrl && e.key === 'Control') return true;
-  if (target.alt && e.key === 'Alt') return true;
+  if (target.alt && (e.key === 'Alt' || e.key === 'AltGraph')) return true;
   if (target.shift && e.key === 'Shift') return true;
   if (target.meta && (e.key === 'Meta' || e.key === 'OS')) return true;
 
