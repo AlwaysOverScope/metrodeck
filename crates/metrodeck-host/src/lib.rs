@@ -7,7 +7,7 @@
 //! - `SshProvider`: remote Linux host over SSH / WireGuard / Tailscale
 //!
 //! Also includes `LockAiClient` for controlling sandboxes, agent PTY sessions (`agy`, `claude`, etc.),
-//! hot-registering `auto-entity` as a `lock-ai` plugin, and approving/denying agent requests.
+//! hot-registering `metrodeck` as a `lock-ai` plugin, and approving/denying agent requests.
 
 pub mod cloud_vm;
 pub mod digitalocean;

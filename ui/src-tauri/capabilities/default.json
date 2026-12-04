@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default least-privilege capability profile for Auto-Entity Mission Control with custom frameless titlebar controls",
+  "description": "Default least-privilege capability profile for MetroDeck Mission Control with custom frameless titlebar controls",
   "platforms": ["linux", "macOS", "windows"],
   "windows": ["main"],
   "permissions": [

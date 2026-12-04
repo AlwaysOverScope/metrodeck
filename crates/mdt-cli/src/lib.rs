@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Return all built-in tool manifests from `aet-invoice` and `aet-stt`.
+/// Return all built-in tool manifests from `mdt-invoice` and `mdt-stt`.
 pub fn builtin_manifests(invoice_url: &str, stt_url: &str) -> Vec<ToolManifest> {
     let mut manifests = Vec::new();
     manifests.extend(mdt_invoice::default_manifests(invoice_url));
@@ -121,16 +121,16 @@ fn validate_manifest(m: &ToolManifest, source: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Concurrently probe `/health` on `auto-entity` core and the standard tool providers.
+/// Concurrently probe `/health` on `metrodeck` core and the standard tool providers.
 pub async fn probe_services(
     core_url: &str,
     invoice_url: &str,
     stt_url: &str,
 ) -> Vec<ServiceHealthCheck> {
     let (core, invoice, stt) = tokio::join!(
-        check_health("auto-entity-core", core_url),
-        check_health("aet-invoice", invoice_url),
-        check_health("aet-stt", stt_url),
+        check_health("metrodeck-core", core_url),
+        check_health("mdt-invoice", invoice_url),
+        check_health("mdt-stt", stt_url),
     );
     vec![core, invoice, stt]
 }
@@ -168,7 +168,7 @@ mod tests {
                     Json(json!({ "tool": { "name": name } }))
                 }),
             )
-            .merge(health_router("auto-entity-core", "0.1.0"));
+            .merge(health_router("metrodeck-core", "0.1.0"));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

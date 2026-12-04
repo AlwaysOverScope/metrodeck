@@ -9,7 +9,7 @@
 //! 3. The operator can review the diff in Inbox (`/approvals?id=...`), in the integrated Code &
 //!    PR Review view (`/code?review=...`), inside VS Code, or directly from the session bar — and
 //!    approve to run the trusted host continuation (`create_pr`, `merge_and_push`, `push_branch`,
-//!    or `merge_local`) using isolated Auto-Entity Git credentials, or request changes which feeds
+//!    or `merge_local`) using isolated MetroDeck Git credentials, or request changes which feeds
 //!    review feedback directly back into the agent's session.
 
 use std::collections::HashMap;
@@ -52,7 +52,7 @@ pub fn project_git_pipeline_mode(project: &Project) -> &'static str {
     }
 }
 
-/// Find the real system `git` binary (skipping any `auto-entity` shim directory).
+/// Find the real system `git` binary (skipping any `metrodeck` shim directory).
 pub fn find_real_git_binary() -> String {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -157,9 +157,9 @@ if [ "$MODE" = "branch_approval" ]; then
 
   if [ "$SUBCMD" = "push" ]; then
     cat >&2 <<'EOF'
-[auto-entity pipeline] Direct 'git push' is blocked because this project is in Branch Approval mode.
+[metrodeck pipeline] Direct 'git push' is blocked because this project is in Branch Approval mode.
 Instead of pushing directly:
-  1. Ensure your changes are saved/committed on a feature branch (or let Auto-Entity create one).
+  1. Ensure your changes are saved/committed on a feature branch (or let MetroDeck create one).
   2. Call the MCP tool `submit_code_review` with a clear title and summary.
   3. The operator will review your diff in Inbox / VS Code and approve the merge, push, or PR.
 EOF
@@ -512,7 +512,7 @@ pub async fn submit_code_review(
         .or(req.title.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Auto-Entity session changes")
+        .unwrap_or("MetroDeck session changes")
         .to_string();
 
     if dirty_before {
@@ -535,9 +535,9 @@ pub async fn submit_code_review(
                     &repo,
                     &[
                         "-c",
-                        "user.name=Auto-Entity Agent",
+                        "user.name=MetroDeck Agent",
                         "-c",
-                        "user.email=agent@auto-entity.local",
+                        "user.email=agent@metrodeck.local",
                         "commit",
                         "-m",
                         &commit_msg,
@@ -894,7 +894,7 @@ async fn try_create_forge_pr(
                     .post(&url)
                     .header("Authorization", format!("Bearer {token}"))
                     .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "auto-entity")
+                    .header("User-Agent", "metrodeck")
                     .json(&json!({
                         "title": title,
                         "head": branch,
@@ -1108,12 +1108,12 @@ pub async fn notify_session_review_feedback(
             .map(|u| format!(" PR: {u}"))
             .unwrap_or_default();
         format!(
-            "[Auto-Entity Code Review APPROVED] Branch '{branch}' ({}) was approved and completed.{pr_hint}",
+            "[MetroDeck Code Review APPROVED] Branch '{branch}' ({}) was approved and completed.{pr_hint}",
             item.title
         )
     } else if let Some(feedback) = note.map(str::trim).filter(|s| !s.is_empty()) {
         format!(
-            "[Auto-Entity Code Review — Changes Requested on branch '{branch}']: {feedback}. Please update branch '{branch}' and call submit_code_review again when ready."
+            "[MetroDeck Code Review — Changes Requested on branch '{branch}']: {feedback}. Please update branch '{branch}' and call submit_code_review again when ready."
         )
     } else {
         return;
@@ -1358,7 +1358,7 @@ mod tests {
             .await
             .unwrap();
         let unblocked_stderr = String::from_utf8_lossy(&unblocked.stderr);
-        assert!(!unblocked_stderr.contains("[auto-entity pipeline]"));
+        assert!(!unblocked_stderr.contains("[metrodeck pipeline]"));
     }
 
     #[tokio::test]

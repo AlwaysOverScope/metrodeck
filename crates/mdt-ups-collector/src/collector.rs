@@ -35,7 +35,7 @@ pub async fn collect_payloads(cfg: &CollectorConfig) -> Vec<InfraTelemetryIngest
     let host = collect_host_metrics();
     let host_health = derive_host_health(&host.compute);
     let host_extra = json!({
-        "collector": "aet-ups-collector",
+        "collector": "mdt-ups-collector",
         "cpu_cores": host.cpu_cores,
         "loadavg": host.loadavg,
         "thermal_zones": host.thermal_zones,
@@ -78,7 +78,7 @@ pub async fn collect_payloads(cfg: &CollectorConfig) -> Vec<InfraTelemetryIngest
                     ups: Some(ups),
                     labels,
                     extra: json!({
-                        "collector": "aet-ups-collector",
+                        "collector": "mdt-ups-collector",
                         "source": "nut-upsc",
                         "target": ups_target,
                     }),
@@ -97,7 +97,7 @@ pub async fn collect_payloads(cfg: &CollectorConfig) -> Vec<InfraTelemetryIngest
                     ups: None,
                     labels,
                     extra: json!({
-                        "collector": "aet-ups-collector",
+                        "collector": "mdt-ups-collector",
                         "source": "nut-upsc",
                         "target": ups_target,
                         "error": e.to_string(),
@@ -110,7 +110,7 @@ pub async fn collect_payloads(cfg: &CollectorConfig) -> Vec<InfraTelemetryIngest
     payloads
 }
 
-/// Collect and push all configured telemetry payloads once to `auto-entity`.
+/// Collect and push all configured telemetry payloads once to `metrodeck`.
 pub async fn push_once(cfg: &CollectorConfig) -> Result<Vec<Value>> {
     let payloads = collect_payloads(cfg).await;
     let mut responses = Vec::with_capacity(payloads.len());
@@ -128,7 +128,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
-    async fn pushes_real_host_telemetry_to_mock_auto_entity_server() {
+    async fn pushes_real_host_telemetry_to_mock_metrodeck_server() {
         let received: Arc<Mutex<Vec<InfraTelemetryIngest>>> = Arc::new(Mutex::new(Vec::new()));
         let rec_clone = received.clone();
 

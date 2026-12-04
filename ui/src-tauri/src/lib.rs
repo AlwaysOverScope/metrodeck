@@ -83,7 +83,7 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
                 reachable: true,
                 address: target,
                 latency_ms: start.elapsed().as_millis(),
-                detail: "TCP listener reachable on auto-entity daemon port".to_string(),
+                detail: "TCP listener reachable on MetroDeck daemon port".to_string(),
             },
             Ok(Err(detail)) => DaemonProbeResult {
                 reachable: false,
@@ -132,5 +132,5 @@ pub fn run() {
             native_ssh::ssh_native_scrollback,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Auto-Entity Tauri application");
+        .expect("error while running MetroDeck Tauri application");
 }

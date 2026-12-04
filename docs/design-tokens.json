@@ -1,9 +1,9 @@
 {
   "$schema": "https://tr.designtokens.org/format/",
   "$metadata": {
-    "name": "auto-entity Design Tokens",
+    "name": "metrodeck Design Tokens",
     "version": "1.0.0",
-    "ecosystem": "auto-entity-dashboards (Tauri v2 Desktop, Tauri v2 Android, Internal Web)",
+    "ecosystem": "metrodeck (Tauri v2 Desktop, Tauri v2 Android, Internal Web)",
     "protocolVersion": "ae-protocol v0.1",
     "description": "W3C Design Tokens manifest supporting Telemetry Dark (default) and Commuter Daylight (high-contrast light) themes, mapped 1:1 to ae-protocol Rust enums and NYC Subway offline sync states."
   },

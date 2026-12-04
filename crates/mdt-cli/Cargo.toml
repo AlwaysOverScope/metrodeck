@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Unified CLI (aet) to register built-in and custom tool manifests and check auto-entity-tools service health"
+description = "Unified CLI (mdt) to register built-in and custom tool manifests and check metrodeck-tools service health"
 
 [[bin]]
 name = "mdt"

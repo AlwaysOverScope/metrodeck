@@ -120,22 +120,22 @@ mod desktop {
         {
             if let Ok(appdata) = std::env::var("APPDATA") {
                 return PathBuf::from(appdata)
-                    .join("auto-entity")
+                    .join("metrodeck")
                     .join("supervisor.json");
             }
         }
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             return PathBuf::from(xdg)
-                .join("auto-entity")
+                .join("metrodeck")
                 .join("supervisor.json");
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
                 .join(".config")
-                .join("auto-entity")
+                .join("metrodeck")
                 .join("supervisor.json");
         }
-        PathBuf::from("auto-entity-supervisor.json")
+        PathBuf::from("metrodeck-supervisor.json")
     }
 
     pub fn load_config() -> DaemonSupervisorConfig {
@@ -221,9 +221,20 @@ mod desktop {
         (true, None, format!("Daemon reachable on {addr_clean}"))
     }
 
+    #[cfg(target_os = "windows")]
+    fn is_wsl_enabled() -> bool {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.arg("--status");
+        apply_no_window(&mut cmd);
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
     pub fn list_wsl_distros() -> Vec<String> {
         #[cfg(target_os = "windows")]
         {
+            if !is_wsl_enabled() {
+                return Vec::new();
+            }
             let mut cmd = Command::new("wsl.exe");
             cmd.args(["-l", "-q"]);
             apply_no_window(&mut cmd);
@@ -237,7 +248,16 @@ mod desktop {
             decoded
                 .lines()
                 .map(|l| l.trim().trim_start_matches('\u{feff}').to_string())
-                .filter(|l| !l.is_empty() && !l.starts_with("docker-desktop"))
+                .filter(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    !l.is_empty()
+                        && !lower.starts_with("docker-desktop")
+                        && !lower.contains("windows subsystem")
+                        && !lower.contains("no installed distributions")
+                        && !lower.contains("wsl --install")
+                        && !lower.contains("error code")
+                        && !l.contains(':')
+                })
                 .collect()
         }
         #[cfg(not(target_os = "windows"))]
@@ -287,29 +307,12 @@ mod desktop {
             if cfg!(target_os = "windows") {
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
                     candidates.push(PathBuf::from(&local).join("metrodeck").join(exe_name));
-                    candidates.push(PathBuf::from(&local).join("auto-entity").join(exe_name));
                 }
-                candidates.push(
-                    PathBuf::from(r"M:\Development\home\auto-entity\main\target\release")
-                        .join(exe_name),
-                );
-                candidates.push(
-                    PathBuf::from(r"M:\Development\home\auto-entity\main\target\debug")
-                        .join(exe_name),
-                );
             } else {
                 if let Ok(home) = std::env::var("HOME") {
                     candidates.push(PathBuf::from(&home).join(".local/bin").join(exe_name));
                 }
                 candidates.push(PathBuf::from("/usr/local/bin").join(exe_name));
-                candidates.push(
-                    PathBuf::from("/mnt/m/Development/home/auto-entity/main/target/release")
-                        .join(exe_name),
-                );
-                candidates.push(
-                    PathBuf::from("/mnt/m/Development/home/auto-entity/main/target/debug")
-                        .join(exe_name),
-                );
             }
         }
 
@@ -329,7 +332,7 @@ mod desktop {
                     return Some(custom.trim().to_string());
                 }
             }
-            let script = r#"for p in "$HOME/.local/bin/metrodeck-daemon" "/usr/local/bin/metrodeck-daemon" "/mnt/m/Development/home/auto-entity/main/target/release/metrodeck-daemon" "/mnt/m/Development/home/auto-entity/main/target/debug/metrodeck-daemon" "$HOME/.local/bin/ae-daemon" "/usr/local/bin/ae-daemon" "/mnt/m/Development/home/auto-entity/main/target/release/ae-daemon" "/mnt/m/Development/home/auto-entity/main/target/debug/ae-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v metrodeck-daemon 2>/dev/null || command -v ae-daemon 2>/dev/null || true"#;
+            let script = r#"for p in "$HOME/.local/bin/metrodeck-daemon" "/usr/local/bin/metrodeck-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v metrodeck-daemon 2>/dev/null || true"#;
             let mut cmd = Command::new("wsl.exe");
             if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["-d", distro]);
@@ -399,7 +402,7 @@ mod desktop {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map(|p| format!(" --db {}", shell_single_quote(p)))
-                .unwrap_or_else(|| " --db /tmp/auto-entity-dev.db".to_string());
+                .unwrap_or_else(|| " --db /tmp/metrodeck-dev.db".to_string());
             let script = format!(
                 "nohup {} --bind {}{} >/tmp/ae-daemon-supervised.log 2>&1 </dev/null &",
                 shell_single_quote(&bin),
@@ -628,7 +631,7 @@ mod mobile_stub {
             update_available: false,
             available_version: None,
             last_action: action,
-            detail: "Local daemon supervision is desktop-only; mobile connects to a remote Auto-Entity daemon or Hosted PC Infra.".to_string(),
+            detail: "Local daemon supervision is desktop-only; mobile connects to a remote MetroDeck daemon or Hosted Machine.".to_string(),
         }
     }
 

@@ -2,7 +2,7 @@
 //!
 //! Shared by both Desktop and Android (`MobileConnectView.vue`):
 //! 1. Sign in with Google -> `fetchGoogleDriveSyncBundle(accessToken)` downloads the secret-free
-//!    `auto-entity-portable-bundle.json` containing all Projects & Managed Infras with `endpoints[]`.
+//!    `metrodeck-portable-bundle.json` containing all Projects & Managed Infras with `endpoints[]`.
 //! 2. `raceInfraEndpoints(infra.endpoints, oidcIdToken)` probes LAN, Tailscale, and Public URLs
 //!    in parallel and automatically picks the fastest healthy route (LAN at home, Tailscale/Public on 5G).
 
@@ -13,12 +13,12 @@ import type {
   SetupSyncBundle,
 } from '@/types/protocol';
 
-const GOOGLE_DRIVE_BUNDLE_NAME = 'auto-entity-portable-bundle.json';
+const GOOGLE_DRIVE_BUNDLE_NAME = 'metrodeck-portable-bundle.json';
 
 export class DesktopNotSetUpError extends Error {
   readonly code = 'DESKTOP_NOT_SET_UP';
   constructor(
-    message = 'The desktop app has not been set up yet. Sign in on the Auto-Entity desktop app first, then try again.'
+    message = 'The desktop app has not been set up yet. Sign in on the MetroDeck desktop app first, then try again.'
   ) {
     super(message);
     this.name = 'DesktopNotSetUpError';
@@ -41,7 +41,7 @@ export interface RaceEndpointOptions {
 
 function looksLikeCoreDaemon(info?: Record<string, unknown>): boolean {
   if (!info || typeof info !== 'object') return false;
-  if (info.service === 'auto-entity') return true;
+  if (info.service === 'metrodeck') return true;
   if (info.ok === true && !info.infra_id && typeof info.latest_seq === 'number') return true;
   return false;
 }
@@ -77,7 +77,7 @@ async function probeSingleEndpoint(
   }
 
   try {
-    // Check /health first — fast on both ae-daemon (service:"auto-entity") and ae-infra (infra_id:...)
+    // Check /health first — fast on both ae-daemon (service:"metrodeck") and ae-infra (infra_id:...)
     const healthResp = await fetch(`${base}/health`, {
       method: 'GET',
       headers,
@@ -121,7 +121,7 @@ async function probeSingleEndpoint(
 }
 
 /**
- * Checks whether a given base URL serves the core `ae-daemon` API (`/health` with `service: "auto-entity"`),
+ * Checks whether a given base URL serves the core `ae-daemon` API (`/health` with `service: "metrodeck"`),
  * as opposed to a standalone `ae-infra` compute node (`/infra/v1/*` only).
  */
 export async function probeIsDaemonEndpoint(
@@ -524,7 +524,7 @@ export async function bootstrapFromGoogleDrive(
   const preferTailscale =
     opts?.preferTailscale ??
     (typeof window !== 'undefined' &&
-      Boolean((window as unknown as { AutoEntityAndroid?: unknown }).AutoEntityAndroid));
+      Boolean((window as unknown as { MetroDeckAndroid?: unknown }).MetroDeckAndroid));
 
   for (const infra of ordered) {
     const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');

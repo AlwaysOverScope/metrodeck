@@ -161,7 +161,7 @@ onBeforeUnmount(() => {
 
     <div class="qr-manual">
       <label class="qr-manual__label" for="ae-qr-manual">
-        Or paste `autoentity://pair?...` / JSON / URL
+        Or paste `metrodeck://pair?...` / JSON / URL
       </label>
       <div class="qr-manual__row">
         <input
@@ -169,7 +169,7 @@ onBeforeUnmount(() => {
           v-model="manualPaste"
           type="text"
           class="ae-input"
-          placeholder="autoentity://pair?url=http://192.168.1.50:8420&token=..."
+          placeholder="metrodeck://pair?url=http://192.168.1.50:8420&token=..."
           @keydown.enter="submitManualPaste"
         />
         <button type="button" class="ae-btn ae-btn--primary" @click="submitManualPaste">

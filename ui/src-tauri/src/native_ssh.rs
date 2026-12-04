@@ -1,4 +1,4 @@
-//! Pure-Rust native SSH PTY terminal client for Auto-Entity (Android & Desktop).
+//! Pure-Rust native SSH PTY terminal client for MetroDeck (Android & Desktop).
 //!
 //! Enables zero-daemon interactive SSH terminals directly from the app to any
 //! homelab / Proxmox / Tailscale / LAN host, resolving linked Bitwarden Secrets
@@ -161,7 +161,7 @@ fn parse_ssh_target(raw: &str) -> Result<(String, String, u16), String> {
         .unwrap_or(raw.trim())
         .trim();
     if trimmed.is_empty() {
-        return Err("SSH target is required (e.g. user@192.0.2.10)".to_string());
+        return Err("SSH target is required (e.g. user@192.168.1.50)".to_string());
     }
 
     let (user, host_port) = match trimmed.split_once('@') {
@@ -265,8 +265,8 @@ pub async fn ssh_native_open(
     }
 
     let config = Arc::new(client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(20)),
+        inactivity_timeout: Some(Duration::from_secs(600)),
+        keepalive_interval: Some(Duration::from_secs(60)),
         keepalive_max: 3,
         ..Default::default()
     });

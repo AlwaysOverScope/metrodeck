@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::{InfraTelemetryIngest, ToolManifest};
 
-/// Default base URL for the local `auto-entity` core daemon.
+/// Default base URL for the local `metrodeck` core daemon.
 pub const DEFAULT_CORE_URL: &str = "http://127.0.0.1:8420";
 
 fn default_http_client() -> Result<Client> {
@@ -16,13 +16,13 @@ fn default_http_client() -> Result<Client> {
         .context("build reqwest HTTP client")
 }
 
-/// Register a single tool manifest with `auto-entity` (`POST <core_url>/api/v1/tools`).
+/// Register a single tool manifest with `metrodeck` (`POST <core_url>/api/v1/tools`).
 pub async fn register_tool(core_url: &str, manifest: &ToolManifest) -> Result<Value> {
     let client = default_http_client()?;
     register_tool_with_client(&client, core_url, manifest).await
 }
 
-/// Register a batch of tool manifests with `auto-entity` (`POST <core_url>/api/v1/tools`).
+/// Register a batch of tool manifests with `metrodeck` (`POST <core_url>/api/v1/tools`).
 pub async fn register_tools(core_url: &str, manifests: &[ToolManifest]) -> Result<Vec<Value>> {
     let client = default_http_client()?;
     let mut results = Vec::with_capacity(manifests.len());
@@ -60,7 +60,7 @@ async fn register_tool_with_client(
     Ok(parsed)
 }
 
-/// Push infrastructure or UPS telemetry to `auto-entity` (`POST <core_url>/api/v1/infra/telemetry`).
+/// Push infrastructure or UPS telemetry to `metrodeck` (`POST <core_url>/api/v1/infra/telemetry`).
 pub async fn push_infra_telemetry(
     core_url: &str,
     payload: &InfraTelemetryIngest,

@@ -807,7 +807,7 @@ exit 0
                     crate::secrets::get_active_default_external_vault(app_state)
                 {
                     let key_name = canonical_integration_vault_key(&integration);
-                    let note = format!("Auto-Entity {} ({})", integration.name, integration.id);
+                    let note = format!("MetroDeck {} ({})", integration.name, integration.id);
                     if let Ok(uri) = crate::secrets::save_secret_to_external_vault(
                         app_state,
                         source,
@@ -1737,12 +1737,12 @@ exit 0
 
         let profile_root = self.ensure_profile_layout(&integration.id)?;
         let safe_id = sanitize_id(&integration.id);
-        let sandbox_cred_root = format!("/etc/auto-entity/creds/{safe_id}");
+        let sandbox_cred_root = format!("/etc/metrodeck/creds/{safe_id}");
 
         let mut env = BTreeMap::new();
-        env.insert("AUTO_ENTITY_INTEGRATION_ID".into(), integration.id.clone());
+        env.insert("METRODECK_INTEGRATION_ID".into(), integration.id.clone());
         env.insert(
-            "AUTO_ENTITY_PROVIDER".into(),
+            "METRODECK_PROVIDER".into(),
             integration.provider.as_str().to_string(),
         );
         env.insert(
@@ -1814,7 +1814,7 @@ exit 0
             }
             AiProviderKind::Custom(custom_name) => {
                 env.insert(
-                    "AUTO_ENTITY_CUSTOM_CRED_DIR".into(),
+                    "METRODECK_CUSTOM_CRED_DIR".into(),
                     sandbox_cred_root.clone(),
                 );
                 if let Some(secret) = vault_secret {
@@ -1880,9 +1880,9 @@ exit 0
 
         let profile_root = self.ensure_profile_layout(&integration.id)?;
         let mut env = self.build_isolated_cli_env(&profile_root, None);
-        env.insert("AUTO_ENTITY_INTEGRATION_ID".into(), integration.id.clone());
+        env.insert("METRODECK_INTEGRATION_ID".into(), integration.id.clone());
         env.insert(
-            "AUTO_ENTITY_PROVIDER".into(),
+            "METRODECK_PROVIDER".into(),
             integration.provider.as_str().to_string(),
         );
 
@@ -2027,7 +2027,7 @@ exit 0
 
         let helper_host_path = bundle_dir.join("git-credential-ae");
         let helper_effective_path = if for_sandbox {
-            format!("/etc/auto-entity/git-bundle/{bundle_key}/git-credential-ae")
+            format!("/etc/metrodeck/git-bundle/{bundle_key}/git-credential-ae")
         } else {
             helper_host_path.to_string_lossy().into_owned()
         };
@@ -2043,14 +2043,14 @@ exit 0
         if for_sandbox {
             mounts.push(SandboxReadOnlyMount {
                 source: bundle_dir.to_string_lossy().into_owned(),
-                target: format!("/etc/auto-entity/git-bundle/{bundle_key}"),
+                target: format!("/etc/metrodeck/git-bundle/{bundle_key}"),
             });
         }
 
         // Build POSIX shell credential helper that dispatches strictly by requested host.
         let mut script = String::from(
             "#!/bin/sh\n\
-             # Auto-Entity isolated Git credential helper (never touches host ~/.git-credentials)\n\
+             # MetroDeck isolated Git credential helper (never touches host ~/.git-credentials)\n\
              [ \"$1\" = \"get\" ] || exit 0\n\
              HOST=\"\"\n\
              PROTO=\"\"\n\
@@ -2069,7 +2069,7 @@ exit 0
             let profile_root = self.ensure_profile_layout(&intg.id)?;
             let safe_id = sanitize_id(&intg.id);
             let effective_profile_root = if for_sandbox {
-                let target = format!("/etc/auto-entity/creds/{safe_id}");
+                let target = format!("/etc/metrodeck/creds/{safe_id}");
                 mounts.push(SandboxReadOnlyMount {
                     source: profile_root.to_string_lossy().into_owned(),
                     target: target.clone(),
@@ -2258,7 +2258,7 @@ exit 0
         env.insert("AE_DAEMON_URL".into(), self.daemon_url.clone());
         env.insert("AE_GIT_BROKER_TOKEN".into(), self.git_broker_token.clone());
         env.insert(
-            "AUTO_ENTITY_GIT_INTEGRATIONS".into(),
+            "METRODECK_GIT_INTEGRATIONS".into(),
             integration_ids.join(","),
         );
 
@@ -2630,7 +2630,7 @@ async fn probe_git_token(integration: &ProviderIntegration, secret: &str) -> Git
             let r = client
                 .get(&url)
                 .header("Authorization", format!("Bearer {secret}"))
-                .header("User-Agent", "auto-entity")
+                .header("User-Agent", "metrodeck")
                 .header("Accept", "application/vnd.github+json");
             (url, r)
         }
@@ -2639,7 +2639,7 @@ async fn probe_git_token(integration: &ProviderIntegration, secret: &str) -> Git
             let r = client
                 .get(&url)
                 .header("PRIVATE-TOKEN", secret)
-                .header("User-Agent", "auto-entity")
+                .header("User-Agent", "metrodeck")
                 .header("Accept", "application/json");
             (url, r)
         }

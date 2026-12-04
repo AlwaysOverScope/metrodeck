@@ -194,7 +194,7 @@ fn load_oauth_client_config(state: &AppState) -> OAuthClientPublicConfig {
         .unwrap_or_default()
 }
 
-pub const DEFAULT_AUTH_BROKER_URL: &str = "https://auto-entity-auth.alwaysoverscope.com";
+pub const DEFAULT_AUTH_BROKER_URL: &str = "https://metrodeck-auth.alwaysoverscope.com";
 
 fn resolve_auth_broker_url(state: &AppState) -> Option<String> {
     if let Some(u) = load_oauth_client_config(state)
@@ -827,7 +827,7 @@ fn build_android_sync_uri(state: &AppState, profile: &SetupSyncProfile) -> Strin
         .or_else(|| urls.first().cloned())
         .unwrap_or_else(|| format!("http://{}", state.config.bind_addr));
     let mut uri = format!(
-        "autoentity://pair?url={}&profile_id={}&name={}&auth_mode={}",
+        "metrodeck://pair?url={}&profile_id={}&name={}&auth_mode={}",
         urlencoding_minimal(&primary_url),
         urlencoding_minimal(&profile.profile_id),
         urlencoding_minimal(&profile.display_name),
@@ -895,7 +895,7 @@ fn collect_project_notes_for_bundle(
     let mut by_project = std::collections::BTreeMap::new();
     for proj in projects {
         if let Some(ws) = proj.workspace_seed.as_deref() {
-            let notes_dir = std::path::Path::new(ws).join(".auto-entity").join("notes");
+            let notes_dir = std::path::Path::new(ws).join(".metrodeck").join("notes");
             if notes_dir.is_dir() {
                 let mut proj_notes = std::collections::BTreeMap::new();
                 walk(&notes_dir, &notes_dir, &mut proj_notes);
@@ -1052,7 +1052,7 @@ pub async fn api_get_profile(State(state): State<AppState>) -> ApiResult<Value> 
 }
 
 /// `PUT /api/v1/account/oauth/config` — Save OAuth Client ID (and optional Client Secret in host 0600 vault)
-/// OR configure a stateless Auto-Entity OAuth Broker URL (`https://auth.autoentity.dev`).
+/// OR configure a stateless MetroDeck OAuth Broker URL (`https://auth.metrodeck.dev`).
 pub async fn api_save_oauth_client_config(
     State(state): State<AppState>,
     Json(req): Json<SaveOAuthClientConfigRequest>,
@@ -1256,7 +1256,7 @@ async fn exchange_oauth_code_for_tokens(
         client
             .post(format!("{broker}/v1/oauth/{}/exchange", pending.provider.as_str()))
             .header("Accept", "application/json")
-            .header("User-Agent", "auto-entity-daemon")
+            .header("User-Agent", "metrodeck-daemon")
             .json(&json!({
                 "code": code,
                 "code_verifier": pending.code_verifier,
@@ -1280,7 +1280,7 @@ async fn exchange_oauth_code_for_tokens(
         client
             .post(&pending.token_endpoint)
             .header("Accept", "application/json")
-            .header("User-Agent", "auto-entity-daemon")
+            .header("User-Agent", "metrodeck-daemon")
             .form(&form)
             .send()
             .await
@@ -1367,7 +1367,7 @@ async fn fetch_verified_oauth_identity(
             .get(ui_ep)
             .bearer_auth(&tokens.access_token)
             .header("Accept", "application/json")
-            .header("User-Agent", "auto-entity-daemon")
+            .header("User-Agent", "metrodeck-daemon")
             .send()
             .await
         {
@@ -1420,7 +1420,7 @@ async fn fetch_verified_oauth_identity(
             .get("https://api.github.com/user/emails")
             .bearer_auth(&tokens.access_token)
             .header("Accept", "application/json")
-            .header("User-Agent", "auto-entity-daemon")
+            .header("User-Agent", "metrodeck-daemon")
             .send()
             .await
         {
@@ -1594,7 +1594,7 @@ pub async fn api_start_oauth_link(
         .mobile_redirect_uri
         .as_deref()
         .map(str::trim)
-        .filter(|s| s.starts_with("autoentity://"))
+        .filter(|s| s.starts_with("metrodeck://"))
         .map(String::from);
 
     if let Ok(mut guard) = pending_oauth_map().lock() {
@@ -1657,7 +1657,7 @@ fn oauth_html_page(title: &str, subtitle: &str, ok: bool) -> Html<String> {
 }
 
 /// `GET /api/v1/account/oauth/callback` — Real OAuth2 + PKCE token exchange, verified UserInfo lookup,
-/// host 0600 token vaulting, live SSE event emission, and mobile `autoentity://auth/callback` redirect.
+/// host 0600 token vaulting, live SSE event emission, and mobile `metrodeck://auth/callback` redirect.
 pub async fn api_oauth_callback(
     State(state): State<AppState>,
     Query(q): Query<OAuthCallbackQuery>,
@@ -1693,7 +1693,7 @@ pub async fn api_oauth_callback(
         }
         return oauth_html_page(
             "Sign-in cancelled",
-            &format!("{detail}. You can close this tab and return to Auto-Entity."),
+            &format!("{detail}. You can close this tab and return to MetroDeck."),
             false,
         )
         .into_response();
@@ -1702,7 +1702,7 @@ pub async fn api_oauth_callback(
     let Some(pending) = pending else {
         return oauth_html_page(
             "Expired OAuth session",
-            "This sign-in link has expired or was already used. Please try again in Auto-Entity.",
+            "This sign-in link has expired or was already used. Please try again in MetroDeck.",
             false,
         )
         .into_response();
@@ -1711,7 +1711,7 @@ pub async fn api_oauth_callback(
     let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return oauth_html_page(
             "Missing authorization code",
-            "The OAuth provider did not return a code. Please try again in Auto-Entity.",
+            "The OAuth provider did not return a code. Please try again in MetroDeck.",
             false,
         )
         .into_response();
@@ -1842,8 +1842,8 @@ pub async fn api_oauth_callback(
         .unwrap_or(pending.provider.as_str());
 
     oauth_html_page(
-        "Signed in to Auto-Entity",
-        &format!("Authenticated as {who}. You can close this tab and return to Auto-Entity."),
+        "Signed in to MetroDeck",
+        &format!("Authenticated as {who}. You can close this tab and return to MetroDeck."),
         true,
     )
     .into_response()
@@ -1879,7 +1879,7 @@ pub async fn api_push_sync_bundle(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Auto-Entity Client")
+                .unwrap_or("MetroDeck Client")
                 .to_string(),
             platform: req
                 .platform

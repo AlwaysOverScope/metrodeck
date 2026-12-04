@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Category of infrastructure resource monitored by `auto-entity` and `auto-entity-dashboards`.
+/// Category of infrastructure resource monitored by `metrodeck` and `metrodeck`.
 /// Wire-compatible with `metrodeck_protocol::InfraKind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +75,7 @@ pub struct ComputeTelemetry {
     pub active_vms: Option<u32>,
 }
 
-/// Telemetry ingest payload pushed to `auto-entity`'s `POST /api/v1/infra/telemetry`.
+/// Telemetry ingest payload pushed to `metrodeck`'s `POST /api/v1/infra/telemetry`.
 /// Wire-compatible with `metrodeck_protocol::InfraTelemetryIngest`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InfraTelemetryIngest {

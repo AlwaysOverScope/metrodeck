@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "mobile-default",
-  "description": "Least-privilege capability profile for Auto-Entity Android mobile app",
+  "description": "Least-privilege capability profile for MetroDeck Android mobile app",
   "platforms": ["android", "iOS"],
   "windows": ["main"],
   "permissions": [

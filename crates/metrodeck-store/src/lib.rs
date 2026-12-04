@@ -38,7 +38,7 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// Thread-safe handle to the durable `auto-entity` SQLite store + live event broadcast bus.
+/// Thread-safe handle to the durable `metrodeck` SQLite store + live event broadcast bus.
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -742,7 +742,7 @@ impl Store {
     }
 
     // -------------------------------------------------------------------------
-    // Managed Infras (auto-entity-infra Registry) & System Settings
+    // Managed Infras (metrodeck-infra Registry) & System Settings
     // -------------------------------------------------------------------------
 
     pub fn upsert_managed_infra(&self, mut spec: ManagedInfraSpec) -> StoreResult<(ManagedInfraSpec, i64)> {

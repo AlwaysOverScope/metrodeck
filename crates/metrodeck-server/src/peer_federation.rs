@@ -201,7 +201,7 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
             }
             let body = resp.json::<Value>().await.ok()?;
             let is_core_daemon =
-                body.get("service").and_then(Value::as_str) == Some("auto-entity");
+                body.get("service").and_then(Value::as_str) == Some("metrodeck");
             if !is_core_daemon {
                 // Standalone ae-infra (:8430) — skip, do not fail the whole node.
                 return None;

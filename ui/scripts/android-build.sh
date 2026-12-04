@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Turnkey Android APK builder for Auto-Entity (Tauri v2 + Vue 3)
+# Turnkey Android APK builder for MetroDeck (Tauri v2 + Vue 3)
 # Usage:
 #   ./scripts/android-build.sh                 # Debug arm64-v8a APK
 #   ./scripts/android-build.sh --release       # Release arm64-v8a APK
@@ -101,9 +101,9 @@ build_abi() {
     cd "$ROOT_DIR/src-tauri"
     env \
       TAURI_ANDROID_PROJECT_PATH="$ANDROID_DIR" \
-      WRY_ANDROID_PACKAGE="dev.autoentity.dashboard" \
-      WRY_ANDROID_LIBRARY="auto_entity_dashboard_lib" \
-      WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$ANDROID_DIR/app/src/main/java/dev/autoentity/dashboard" \
+      WRY_ANDROID_PACKAGE="dev.metrodeck.app" \
+      WRY_ANDROID_LIBRARY="metrodeck_app_lib" \
+      WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$ANDROID_DIR/app/src/main/java/dev/metrodeck/app" \
       "CC_${ENV_TARGET}=$TOOLCHAIN/${CLANG_PREFIX}24-clang" \
       "CXX_${ENV_TARGET}=$TOOLCHAIN/${CLANG_PREFIX}24-clang++" \
       "AR_${ENV_TARGET}=$TOOLCHAIN/llvm-ar" \
@@ -112,10 +112,11 @@ build_abi() {
       cargo ${CARGO_TOOLCHAIN} build "${CARGO_FLAGS[@]}"
   )
 
-  local SO_SRC="$ROOT_DIR/src-tauri/target/$RUST_TARGET/$MODE/libauto_entity_dashboard_lib.so"
+  local TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT_DIR/src-tauri/target}"
+  local SO_SRC="$TARGET_ROOT/$RUST_TARGET/$MODE/libmetrodeck_app_lib.so"
   local JNI_DEST="$ANDROID_DIR/app/src/main/jniLibs/$ABI_DIR"
   mkdir -p "$JNI_DEST"
-  cp "$SO_SRC" "$JNI_DEST/libauto_entity_dashboard_lib.so"
+  cp "$SO_SRC" "$JNI_DEST/libmetrodeck_app_lib.so"
   cp "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$SYSROOT_TRIPLE/libc++_shared.so" \
      "$JNI_DEST/libc++_shared.so"
 }

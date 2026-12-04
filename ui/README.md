@@ -32,4 +32,4 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-By default, the dashboard connects to the local `auto-entity` core daemon at `http://127.0.0.1:8420`. You can change the server URL anytime in the **Setup Wizard** (`/setup`).
+By default, the dashboard connects to the local `metrodeck` core daemon at `http://127.0.0.1:8420`. You can change the server URL anytime in the **Setup Wizard** (`/setup`).

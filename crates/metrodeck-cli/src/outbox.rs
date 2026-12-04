@@ -1,8 +1,8 @@
-//! Local SQLite offline outbox for `ae` CLI (same pattern used by Android/Tauri clients).
+//! Local SQLite offline outbox for `metrodeck` CLI (same pattern used by Android/Tauri clients).
 //!
 //! Commands are persisted locally with a UUIDv7 `command_id` before attempting network delivery.
 //! If the network drops mid-POST (ambiguous signal), the command stays in the outbox and is
-//! safely retried on the next `ae sync` without ever causing duplicate side effects.
+//! safely retried on the next `metrodeck sync` without ever causing duplicate side effects.
 
 use std::path::Path;
 

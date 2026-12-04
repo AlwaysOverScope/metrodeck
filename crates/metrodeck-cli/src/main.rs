@@ -39,15 +39,15 @@ const CLI_LONG_VERSION: &str = concat!(
 )]
 struct Cli {
     /// Core daemon base URL.
-    #[arg(long, env = "AE_SERVER_URL", default_value = "http://127.0.0.1:8420")]
+    #[arg(long, env = "METRODECK_SERVER_URL", default_value = "http://127.0.0.1:8420")]
     server: String,
 
     /// Client identifier for durable sync outbox.
-    #[arg(long, env = "AE_CLIENT_ID", default_value = "ae-cli")]
+    #[arg(long, env = "METRODECK_CLIENT_ID", default_value = "metrodeck-cli")]
     client_id: String,
 
     /// Path to local SQLite offline outbox database.
-    #[arg(long, env = "AE_OUTBOX_DB", default_value = ".ae-cli-outbox.db")]
+    #[arg(long, env = "METRODECK_OUTBOX_DB", default_value = ".metrodeck-cli-outbox.db")]
     outbox_db: PathBuf,
 
     /// Queue the command in the local outbox without contacting the server yet (offline mode).
@@ -73,13 +73,13 @@ enum Cmd {
         /// Also rebuild the sibling dashboard when applying a git source update.
         #[arg(long)]
         rebuild_dashboard: bool,
-        /// Automatically restart ae-daemon after applying an update.
+        /// Automatically restart metrodeck-daemon after applying an update.
         #[arg(long)]
         auto_restart: bool,
-        /// Restore the previous ae-daemon backup binary.
+        /// Restore the previous metrodeck-daemon backup binary.
         #[arg(long)]
         rollback: bool,
-        /// Gracefully restart ae-daemon.
+        /// Gracefully restart metrodeck-daemon.
         #[arg(long)]
         restart: bool,
         /// Change update channel (`stable`, `beta`, `nightly`, or `git`).
@@ -810,7 +810,7 @@ async fn enqueue_or_sync(
     let cmd = outbox.enqueue(&opts.client_id, action)?;
     if opts.offline {
         println!(
-            "Queued offline command {} in {} (run `ae sync` when online)",
+            "Queued offline command {} in {} (run `metrodeck sync` when online)",
             cmd.command_id,
             opts.outbox_db.display()
         );
@@ -820,7 +820,7 @@ async fn enqueue_or_sync(
         Ok(()) => Ok(()),
         Err(e) => {
             eprintln!(
-                "Network unavailable ({e}); command {} safely persisted in local outbox for retry via `ae sync`.",
+                "Network unavailable ({e}); command {} safely persisted in local outbox for retry via `metrodeck sync`.",
                 cmd.command_id
             );
             Ok(())

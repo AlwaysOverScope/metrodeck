@@ -35,7 +35,7 @@ const copiedNotesPath = ref(false);
 const notesSavePath = computed(() => {
   if (info.value?.notes_dir) return info.value.notes_dir;
   if (info.value?.is_local && info.value?.exists && info.value?.local_path) {
-    return `${info.value.local_path.replace(/\/+$/, '')}/.auto-entity/notes`;
+    return `${info.value.local_path.replace(/\/+$/, '')}/.metrodeck/notes`;
   }
   return null;
 });

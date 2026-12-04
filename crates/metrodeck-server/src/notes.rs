@@ -1,4 +1,4 @@
-//! Disk-backed Spec / Scratchpad Markdown Vault (`/.auto-entity/notes/`) with
+//! Disk-backed Spec / Scratchpad Markdown Vault (`/.metrodeck/notes/`) with
 //! per-note version history, session edit attribution, line diffs, and one-click undo/restore.
 //!
 //! Stores user notes as real `.md` files with nested folder support so both the
@@ -215,7 +215,7 @@ pub fn notes_root_path(state: &AppState, project_id: Option<&str>) -> PathBuf {
             if is_local {
                 if let Some(proj_root) = root_opt.filter(|p| p.is_dir()) {
                     let canon_proj = fs::canonicalize(&proj_root).unwrap_or(proj_root);
-                    canon_proj.join(".auto-entity").join("notes")
+                    canon_proj.join(".metrodeck").join("notes")
                 } else {
                     fallback_notes_dir(state, Some(id))
                 }
@@ -1367,7 +1367,7 @@ pub async fn api_export_notes_keep(
             .unwrap_or_else(Utc::now)
             .timestamp_micros();
 
-        let mut labels = vec![json!({ "name": "Auto-Entity" })];
+        let mut labels = vec![json!({ "name": "MetroDeck" })];
         if !project_name.is_empty() {
             labels.push(json!({ "name": project_name }));
         }
@@ -1410,7 +1410,7 @@ pub struct SyncNotesGoogleDriveRequest {
     /// `"both"` (default) | `"push"` | `"pull"`
     #[serde(default)]
     pub direction: Option<String>,
-    /// Optional explicit folder name override under `Auto-Entity Notes/` (defaults to project name).
+    /// Optional explicit folder name override under `MetroDeck Notes/` (defaults to project name).
     #[serde(default)]
     pub folder_name: Option<String>,
 }
@@ -1522,7 +1522,7 @@ async fn drive_find_or_create_folder(
 }
 
 /// `POST /api/v1/notes/sync/google-drive` — Sync project `.md` spec notepads to/from visible
-/// Google Drive folder `Auto-Entity Notes/<project>` (gracefully hinting re-auth if `drive.file`
+/// Google Drive folder `MetroDeck Notes/<project>` (gracefully hinting re-auth if `drive.file`
 /// scope is not granted yet while preserving `appDataFolder` backup sync).
 pub async fn api_sync_notes_google_drive(
     State(state): State<AppState>,
@@ -1579,15 +1579,15 @@ pub async fn api_sync_notes_google_drive(
             )
         })?;
 
-    // Ensure root folder "Auto-Entity Notes", retrying once with a refreshed token on 401.
+    // Ensure root folder "MetroDeck Notes", retrying once with a refreshed token on 401.
     let root_folder_res =
-        match drive_find_or_create_folder(&client, &token, "Auto-Entity Notes", None).await {
+        match drive_find_or_create_folder(&client, &token, "MetroDeck Notes", None).await {
             Err((reqwest::StatusCode::UNAUTHORIZED, _)) => {
                 if let Some(refreshed) =
                     crate::account_sync::load_fresh_google_drive_token(&state, true).await
                 {
                     token = refreshed;
-                    drive_find_or_create_folder(&client, &token, "Auto-Entity Notes", None).await
+                    drive_find_or_create_folder(&client, &token, "MetroDeck Notes", None).await
                 } else {
                     Err((
                         reqwest::StatusCode::UNAUTHORIZED,
@@ -1605,7 +1605,7 @@ pub async fn api_sync_notes_google_drive(
                 "ok": false,
                 "needs_reauth": true,
                 "required_scope": "https://www.googleapis.com/auth/drive.file",
-                "error": "Your connected Google token does not include the visible Google Drive (`drive.file`) scope yet. Re-authorize Google in Settings -> Account Sync to enable visible `Auto-Entity Notes/` sync (your hidden appDataFolder backup sync remains intact).",
+                "error": "Your connected Google token does not include the visible Google Drive (`drive.file`) scope yet. Re-authorize Google in Settings -> Account Sync to enable visible `MetroDeck Notes/` sync (your hidden appDataFolder backup sync remains intact).",
                 "detail": body,
             })));
         }
@@ -1644,7 +1644,7 @@ pub async fn api_sync_notes_google_drive(
         }
     };
 
-    // List remote `.md` files in `Auto-Entity Notes/<project_name>`.
+    // List remote `.md` files in `MetroDeck Notes/<project_name>`.
     let list_q = format!("'{project_folder_id}' in parents and trashed=false");
     let list_url = format!(
         "https://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name,modifiedTime,webViewLink)&pageSize=200",
@@ -1842,7 +1842,7 @@ pub async fn api_sync_notes_google_drive(
         "project_id": pid,
         "project_name": project_name,
         "direction": direction,
-        "folder_path": format!("Auto-Entity Notes/{project_name}"),
+        "folder_path": format!("MetroDeck Notes/{project_name}"),
         "folder_id": project_folder_id,
         "folder_url": format!("https://drive.google.com/drive/folders/{project_folder_id}"),
         "pushed": pushed,

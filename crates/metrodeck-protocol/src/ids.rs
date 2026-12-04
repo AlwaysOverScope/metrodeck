@@ -1,6 +1,6 @@
 //! Unique human-readable ID generation (`<slug(name)>-<randomhash>`).
 //!
-//! Display names in `auto-entity` are strictly descriptive metadata, never primary keys.
+//! Display names in `metrodeck` are strictly descriptive metadata, never primary keys.
 //! Every generated ID combines a sanitized slug of the display name with an 8-hex-character
 //! random suffix from UUIDv4 so multiple resources with identical display names never collide.
 

@@ -1,6 +1,6 @@
-# `auto-entity` UI Design Book
+# `metrodeck` UI Design Book
 
-> **Target Repositories:** `auto-entity-dashboards` (shared Vue 3 + Tauri v2 frontend) consuming `ae-protocol` wire contracts from `auto-entity` core, `auto-entity-tools`, `lock-ai`, and `clawtree`.
+> **Target Repositories:** `metrodeck` (shared Vue 3 + Tauri v2 frontend) consuming `ae-protocol` wire contracts from `metrodeck` core, `metrodeck-tools`, `lock-ai`, and `clawtree`.
 >
 > **Companion Token Manifest:** [`docs/design-tokens.json`](./design-tokens.json) (W3C Design Tokens Community Group format).
 >
@@ -24,12 +24,12 @@
 
 ### 1.1 Aesthetic Direction: "Calm Mission-Critical Telemetry"
 
-`auto-entity` unifies two worlds that usually suffer from noisy, exhausting interfaces: **homelab infrastructure monitoring** (Proxmox nodes, UPS batteries, bare-metal hosts) and **autonomous AI agent supervision** (`agy`, `claude`, `codex` running inside `lock-ai` sandboxes, producing real-world side effects like client invoices).
+`metrodeck` unifies two worlds that usually suffer from noisy, exhausting interfaces: **homelab infrastructure monitoring** (Proxmox nodes, UPS batteries, bare-metal hosts) and **autonomous AI agent supervision** (`agy`, `claude`, `codex` running inside `lock-ai` sandboxes, producing real-world side effects like client invoices).
 
 The UI follows five non-negotiable principles:
 
 1. **Calm by Default, Loud Only When Actionable:** Healthy infrastructure and quietly working agents recede into low-glare slate surfaces. Saturated amber and rose accents are reserved strictly for human-required bottlenecks (`NeedsInput`, `ApprovalStatus::Pending`, UPS `OB`/`OB LB`, `HealthState::Critical`).
-2. **Least-Privilege Visibility:** Because `auto-entity` defaults to `PolicyEffect::Deny`, every permission boundary—what a sandbox can touch vs. what stays on the trusted host (like `required_secrets`)—is rendered explicitly with unmistakable shield iconography and non-ambiguous language.
+2. **Least-Privilege Visibility:** Because `metrodeck` defaults to `PolicyEffect::Deny`, every permission boundary—what a sandbox can touch vs. what stays on the trusted host (like `required_secrets`)—is rendered explicitly with unmistakable shield iconography and non-ambiguous language.
 3. **Subway-Proof Optimism:** Going offline on the NYC subway is treated as a *normal operating state*, never an error modal. Users can read cached telemetry, compose prompts, record voice memos, create tasks, and approve/deny invoices offline; every mutation queues as an idempotent `ClientCommand` (UUIDv7) with clear delivery confidence.
 4. **One-Thumb Commuter Ergonomics on Mobile, Keyboard-First Density on Desktop:** Android layouts push primary actions, navigation, voice STT capture, and swipe-to-approve controls into the bottom 45% thumb zone (`>= 48px` hit targets). Desktop layouts maximize multi-pane telemetry density, live PTY logs, and `Cmd/Ctrl+K` command-palette speed.
 5. **One Frontend Codebase, Three Native-Feeling Targets:** A single Vue 3 + TypeScript + Pinia architecture adapts cleanly across Desktop Tauri, Android Tauri, and Internal Web Hosting without forked UI logic.
@@ -58,7 +58,7 @@ The UI follows five non-negotiable principles:
 
 ## 2. Design Tokens & Visual System
 
-All tokens are machine-readable in [`docs/design-tokens.json`](./design-tokens.json). Build pipelines in `auto-entity-dashboards` transform `design-tokens.json` into CSS custom properties (`:root[data-theme="dark"]`, `:root[data-theme="light"]`) consumed by Tailwind CSS / UnoCSS utilities.
+All tokens are machine-readable in [`docs/design-tokens.json`](./design-tokens.json). Build pipelines in `metrodeck` transform `design-tokens.json` into CSS custom properties (`:root[data-theme="dark"]`, `:root[data-theme="light"]`) consumed by Tailwind CSS / UnoCSS utilities.
 
 ### 2.1 Core Surface, Text & Accent Tokens
 
@@ -165,7 +165,7 @@ Designed for **one-handed NYC subway operation**:
   4. `Projects` (Checklist icon)
   5. `Infra` (Server/Battery icon + red dot on UPS `OB` / `Critical` health)
 - **Thumb-Zone Quick Voice STT FAB (`56px` diameter):** Anchored bottom-right (`16px` right, `80px` above bottom nav).
-  - **Tap:** Opens Quick Action Voice Sheet (records audio -> invokes `stt.transcribe` via `auto-entity-tools` -> lets user route transcript to an Agent Prompt, Clawtree `send_message`, or New Project Task).
+  - **Tap:** Opens Quick Action Voice Sheet (records audio -> invokes `stt.transcribe` via `metrodeck-tools` -> lets user route transcript to an Agent Prompt, Clawtree `send_message`, or New Project Task).
   - **Press-and-Hold:** Push-to-talk capture; if offline in a subway tunnel, saves the compressed audio blob locally in SQLite and queues an optimistic draft to transcribe + dispatch automatically on reconnect!
 
 ### 3.3 Navigation & Route Architecture Diagram
@@ -274,7 +274,7 @@ sequenceDiagram
     actor User as Operator (Android on NYC Subway)
     participant UI as Vue 3 UI + Pinia
     participant DB as Local SQLite Outbox
-    participant Core as auto-entity Core (/api/v1/sync)
+    participant Core as metrodeck Core (/api/v1/sync)
 
     User->>UI: Slides "Approve & Send Invoice #1042"
     UI->>DB: Persist ClientCommand { command_id: "0193a8f2-...", action: decide_approval }
@@ -313,7 +313,7 @@ Launched automatically on first run (or reopened anytime via `/setup`) inside a 
 
 ```text
 +----------------------------------------------------------------------------------+
-|  auto-entity Setup & Provisioning                                  [Skip / Help] |
+|  metrodeck Setup & Provisioning                                  [Skip / Help] |
 +----------------------------------------------------------------------------------+
 |  [1. Core Daemon] --> [2. Hosting & lock-ai] --> [3. Security] --> [4. Tools]    |
 |  --> [5. Mobile Pairing]                                                         |
@@ -322,7 +322,7 @@ Launched automatically on first run (or reopened anytime via `/setup`) inside a 
 
 ### Step 1: Core Daemon Mode
 
-Allows operators to choose whether this Desktop app connects to an existing homelab `auto-entity` core or supervises a local instance directly.
+Allows operators to choose whether this Desktop app connects to an existing homelab `metrodeck` core or supervises a local instance directly.
 
 ```text
 +----------------------------------------------------------------------------------+
@@ -331,7 +331,7 @@ Allows operators to choose whether this Desktop app connects to an existing home
 |  +------------------------------------+   +------------------------------------+ |
 |  | (*) Connect to Remote Homelab      |   | ( ) Manage Local Daemon (Desktop)  | |
 |  |                                    |   |                                    | |
-|  | Connect over LAN, WireGuard, or    |   | Tauri supervises local auto-entity | |
+|  | Connect over LAN, WireGuard, or    |   | Tauri supervises local metrodeck | |
 |  | Tailscale to your always-on core.  |   | binary + SQLite WAL on this box.   | |
 |  +------------------------------------+   +------------------------------------+ |
 |                                                                                  |
@@ -391,7 +391,7 @@ Visualizes and confirms the security contract before any agent or tool can run:
 
 - **Default-Deny Architecture Diagram:** Two side-by-side trust zone cards:
   - **Untrusted Sandbox (`lock-ai`)**: Runs `agy`/`claude`/`codex`. Zero direct internet by default, zero access to host secrets, every external action evaluates against `PolicyEffect::Deny` unless matched by an explicit `PermissionRule` or operator-approved `ApprovalItem`.
-  - **Trusted Host (`auto-entity` core + `-tools`)**: Holds `DeclaredToolPermissions.required_secrets` (Stripe keys, SMTP tokens, PVE API tokens), runs 2-phase `follow_up_tool` executions only after signed human approval.
+  - **Trusted Host (`metrodeck` core + `-tools`)**: Holds `DeclaredToolPermissions.required_secrets` (Stripe keys, SMTP tokens, PVE API tokens), runs 2-phase `follow_up_tool` executions only after signed human approval.
 - **Explicit Baseline Checklist (all checked by default, locked or guarded with warning if weakened):**
   - `[x] Default PolicyEffect = Deny for all newly registered entities and tools`
   - `[x] Never inherit host OS user CLI logins (~/.claude, ~/.gemini, ~/.codex) or inject host tool secrets into sandboxes`
@@ -407,13 +407,13 @@ Dedicated, isolated provider authentication so `agy`, `claude`, and `codex` sess
   - **Google Gemini (`agy`)**: Interactive isolated AGY / Gemini OAuth profile (`AGY_HOME`, `GEMINI_CLI_HOME`, `XDG_CONFIG_HOME`) or isolated vault API key (`GEMINI_API_KEY`).
   - **OpenAI (`codex`)**: Interactive isolated `codex login --device-auth` with live device code copy & verification via `codex login status`, or isolated vault API key (`OPENAI_API_KEY`).
   - **Custom Providers**: Extensible for additional accounts or custom CLI/API providers.
-- **Session Credential Wiring**: Spawning an agent via `POST /api/v1/agents` (or offline sync `SpawnAgent`) resolves the chosen or default connected `ProviderIntegration` and injects ONLY that isolated profile into `lock-ai` (`read_only_mounts` at `/etc/auto-entity/creds/<id>` + provider env vars) or scrubbed local CLI runs.
+- **Session Credential Wiring**: Spawning an agent via `POST /api/v1/agents` (or offline sync `SpawnAgent`) resolves the chosen or default connected `ProviderIntegration` and injects ONLY that isolated profile into `lock-ai` (`read_only_mounts` at `/etc/metrodeck/creds/<id>` + provider env vars) or scrubbed local CLI runs.
 
-### Step 4: Tools & Integrations (`auto-entity-tools` & Custom Manifests)
+### Step 4: Tools & Integrations (`metrodeck-tools` & Custom Manifests)
 
 - **Starter Tool Catalog** (each card maps to `ToolDefinition` and starts `enabled: false`):
-  1. **`auto-entity-tools-stt` (`stt.transcribe`)** — Transport: `http`/`exec`, Default Effect: `allow` (safe read-only voice-to-text for mobile mic).
-  2. **`auto-entity-tools-invoice` (`invoice.create_draft` -> `invoice.send`)** — Transport: `http`/`unix`, Default Effect: `require_approval`, includes **2-Phase `ReviewWorkflowSpec`** (`review_title: "Review & Send Invoice"`, `follow_up_tool: "invoice.send"`, `notify_priority: "high"`).
+  1. **`metrodeck-tools-stt` (`stt.transcribe`)** — Transport: `http`/`exec`, Default Effect: `allow` (safe read-only voice-to-text for mobile mic).
+  2. **`metrodeck-tools-invoice` (`invoice.create_draft` -> `invoice.send`)** — Transport: `http`/`unix`, Default Effect: `require_approval`, includes **2-Phase `ReviewWorkflowSpec`** (`review_title: "Review & Send Invoice"`, `follow_up_tool: "invoice.send"`, `notify_priority: "high"`).
   3. **Custom Manifest Import** — Drag-and-drop JSON/YAML or paste editor supporting `ToolDefinition` or `LockAiPluginManifest`.
 - **Explicit Opt-In Permission Drawer:** Toggling any tool ON opens an inline review panel displaying `declared_permissions`:
   - `lockai_capabilities`: e.g. `["invoice.create_draft"]` (`expose_to_lockai: true`)
@@ -428,7 +428,7 @@ Dedicated, isolated provider authentication so `agy`, `claude`, and `codex` sess
   - Network reachability indicator (`Tailscale IP detected: 100.x.y.z` + LAN fallback).
   - Live status updates to `"Paired: android-pixel-9 (client_id confirmed)"` as soon as the phone scans.
 - **Right Pane — Verification Suite:**
-  1. `[ Send Test Push Notification ]` — Dispatches a `NotificationRecord` (`channel: "android_push"`, `priority: "high"`, `title: "auto-entity Paired"`) and shows delivery confirmation (`delivered: true`).
+  1. `[ Send Test Push Notification ]` — Dispatches a `NotificationRecord` (`channel: "android_push"`, `priority: "high"`, `title: "metrodeck Paired"`) and shows delivery confirmation (`delivered: true`).
   2. `[ Run Offline Sync Verification ]` — Executes a real `SyncRequest` -> `SyncResponse` roundtrip with a test idempotent `command_id` and validates `latest_seq` alignment and deduplication behavior.
 - Primary CTA: `[ Launch Mission Control ]`
 
@@ -444,7 +444,7 @@ Backed by `DashboardOverview` (`server_time`, `latest_seq`, `infra_nodes`, `pend
 
 ```text
 +-------------------+----------------------------------------------------------------------+
-| auto-entity       | [ Overview ]         [ Cmd+K Search or run command... ]  (●) Live #4812 |
+| metrodeck       | [ Overview ]         [ Cmd+K Search or run command... ]  (●) Live #4812 |
 |-------------------|----------------------------------------------------------------------+
 | > Overview        | [!] UPS WARNING: rack-ups-01 ON BATTERY (OB) — 84% • 38m left  [View]|
 |   Approvals  [ 3 ]|                                                                      |
@@ -805,7 +805,7 @@ Backed by `ToolDefinition`, `ToolTransport` (`http`, `unix`, `exec`, `builtin`),
 - **Three Sub-Tabs:**
   1. **Installed Tools (`-tools`)** — Cards showing `name`, `provider_id`, `transport` pill, `expose_to_lockai` badge, `default_effect` pill, `declared_permissions` summary (`lockai_capabilities`, `required_domains`, `required_secrets`), and an interactive **2-Phase Review Workflow Visualizer** whenever `review_workflow` is present:
      ```text
-     [ Sandbox Agent ] --(1. invoice.create_draft)--> [ auto-entity Core ]
+     [ Sandbox Agent ] --(1. invoice.create_draft)--> [ metrodeck Core ]
             |                                                |
             x (No host secrets)               (2. Creates ApprovalItem + Push)
                                                              v
@@ -839,10 +839,10 @@ Backed by `ToolDefinition`, `ToolTransport` (`http`, `unix`, `exec`, `builtin`),
 
 ## 7. Vue 3 + Tauri v2 Component Library & Frontend Architecture Spec
 
-### 7.1 Recommended Repository Structure (`auto-entity-dashboards`)
+### 7.1 Recommended Repository Structure (`metrodeck`)
 
 ```text
-auto-entity-dashboards/
+metrodeck/
 ├── package.json
 ├── vite.config.ts                 # Dual target: Tauri (desktop/android) + Internal Web SPA
 ├── uno.config.ts                  # Consumes design-tokens.json -> CSS custom properties
@@ -1151,21 +1151,21 @@ When `window.__TAURI_INTERNALS__` is absent, `storage.ts` automatically resolves
 
 ### 7.5 Tauri v2 Capabilities & Security Hardening
 
-Adhering to `auto-entity`'s least-permissible philosophy, the Tauri v2 frontend itself runs under strict capability scopes:
+Adhering to `metrodeck`'s least-permissible philosophy, the Tauri v2 frontend itself runs under strict capability scopes:
 
 1. **Strict CSP (`tauri.conf.json`):** `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:* http://100.*:* http://10.*:* http://192.168.*:*;` (further narrowed dynamically at runtime to the paired homelab/Tailscale host).
 2. **Scoped Capability Files:**
-   - `capabilities/default.json` (Desktop): Grants only `core:default`, `sql:allow-load/execute/select` scoped to `sqlite:auto-entity.db`, `http:default` scoped to user-configured daemon URL, `notification:default`, and desktop-only daemon supervisor commands (`start_local_daemon`, `stop_local_daemon`).
+   - `capabilities/default.json` (Desktop): Grants only `core:default`, `sql:allow-load/execute/select` scoped to `sqlite:metrodeck.db`, `http:default` scoped to user-configured daemon URL, `notification:default`, and desktop-only daemon supervisor commands (`start_local_daemon`, `stop_local_daemon`).
    - `capabilities/mobile.json` (Android): Removes local daemon execution entirely; grants `sql` (app-private DB), `http`, `notification`, `biometric` (optional high-impact approval lock), `barcode-scanner` (Step 5 QR pairing), and `haptics`.
 3. **Zero Plaintext Tokens in `localStorage`:** Auth tokens and pairing secrets are stored via OS Keyring / Android Keystore (via Tauri Stronghold or native keystore plugin). Internal Web Hosting prefers `HttpOnly; Secure; SameSite=Strict` session cookies terminated over Tailscale/WireGuard HTTPS.
-4. **No Arbitrary Shell Execution from WebView:** The frontend can *never* spawn local arbitrary binaries; all agent shells execute strictly inside `lock-ai` sandboxes orchestrated by the `auto-entity` core daemon.
+4. **No Arbitrary Shell Execution from WebView:** The frontend can *never* spawn local arbitrary binaries; all agent shells execute strictly inside `lock-ai` sandboxes orchestrated by the `metrodeck` core daemon.
 
 
 ---
 
 ## Addendum: Obsidian Glass Aesthetic, Progressive Disclosure & Reactive Interactions
 
-To keep day-to-day homelab and AI agent supervision effortless, sleek, and immediately reactive, the `auto-entity-dashboards` implementation follows three core rules:
+To keep day-to-day homelab and AI agent supervision effortless, sleek, and immediately reactive, the `metrodeck` implementation follows three core rules:
 
 1. **Obsidian Glass & Porcelain Crisp Surface System**:
    - **Palette**: Atmospheric obsidian dark canvas (`#090B10` with subtle top radial luminance, `#11151E` specular-edge cards, frosted glass overlays `rgba(20,25,36,0.88)` with `backdrop-filter: blur(24px)`, whisper-quiet `rgba(255,255,255,0.068)` hairlines) and Porcelain Crisp light mode (`#F5F6F9` canvas, `#FFFFFF` cards), anchored by Luminous Electric Blue (`#2E8BFF`), Emerald (`#26D496`), Amber (`#F7B733`), and Rose (`#FF6B6B`).

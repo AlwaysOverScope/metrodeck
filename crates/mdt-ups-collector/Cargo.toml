@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Linux homelab & NUT UPS telemetry collector that pushes InfraTelemetryIngest payloads to auto-entity"
+description = "Linux homelab & NUT UPS telemetry collector that pushes InfraTelemetryIngest payloads to metrodeck"
 
 [dependencies]
 mdt-sdk.workspace = true

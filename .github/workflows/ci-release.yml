@@ -425,7 +425,7 @@ jobs:
         run: |
           set -euo pipefail
           VER="$(python3 -c 'import json; print(json.load(open("ui/package.json"))["version"])')"
-          APP_EXE="ui/src-tauri/target/release/auto-entity-dashboard.exe"
+          APP_EXE="ui/src-tauri/target/release/metrodeck-app.exe"
           test -f "${APP_EXE}"
           PAYLOAD_GZ="$(pwd)/ui/win-installer/payload.exe.gz"
           python3 - "${APP_EXE}" "${PAYLOAD_GZ}" <<'PY'

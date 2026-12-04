@@ -246,7 +246,7 @@ pub fn create_task(state: &AppState, req: CreateTaskRequest) -> Result<(TaskItem
 /// Spawn a new AI agent shell (`agy`, `claude`, `codex`, custom) inside a `lock-ai` sandbox
 /// (either reusing an existing shared sandbox pod or provisioning a new isolated one).
 ///
-/// Injects ONLY isolated credentials from an authenticated `auto-entity` AI Provider
+/// Injects ONLY isolated credentials from an authenticated `metrodeck` AI Provider
 /// Integration (never the host OS user's personal `~/.claude`, `~/.gemini`, or shell env).
 pub async fn spawn_agent(
     state: &AppState,
@@ -601,7 +601,7 @@ pub async fn spawn_agent(
             "yolo": req.yolo,
             "permission_mode": req.permission_mode,
             "credential_source": if resolved_integration_id.is_some() {
-                "auto-entity-isolated"
+                "metrodeck-isolated"
             } else {
                 "unauthenticated"
             },
@@ -2943,7 +2943,7 @@ pub async fn decide_approval(
                             &host.lockai_endpoint,
                             &request_id,
                             true,
-                            req.note.as_deref().unwrap_or("approved via auto-entity"),
+                            req.note.as_deref().unwrap_or("approved via metrodeck"),
                             ttl_seconds,
                         )
                         .await
@@ -3172,7 +3172,7 @@ pub async fn decide_approval(
                         .map(|n| format!(" Operator note: {n}"))
                         .unwrap_or_default();
                     let msg = format!(
-                        "[Auto-Entity Access Granted] Your request for {} '{}' (scope: {}, runtime: {}) was APPROVED.{note_suffix} You may proceed.",
+                        "[MetroDeck Access Granted] Your request for {} '{}' (scope: {}, runtime: {}) was APPROVED.{note_suffix} You may proceed.",
                         resource_kind, target, eff_scope, eff_runtime
                     );
                     notified = deliver_approval_message_to_agent(
@@ -3549,7 +3549,7 @@ async fn execute_suggestion_pr(
                                     .map(|u| format!(" PR: {u}"))
                                     .unwrap_or_default();
                                 let msg = format!(
-                                    "[Auto-Entity Suggestion Approved] '{}' committed on branch '{eff_branch}'.{url_hint}",
+                                    "[MetroDeck Suggestion Approved] '{}' committed on branch '{eff_branch}'.{url_hint}",
                                     eff_title
                                 );
                                 let _ = deliver_approval_message_to_agent(
@@ -3589,7 +3589,7 @@ async fn execute_suggestion_pr(
         {
             if let Some(ref aid) = item.requester_entity_id {
                 let msg = format!(
-                    "[Auto-Entity Suggestion Approved] '{}' created GitHub issue: {issue_url}",
+                    "[MetroDeck Suggestion Approved] '{}' created GitHub issue: {issue_url}",
                     eff_title
                 );
                 let _ = deliver_approval_message_to_agent(
@@ -3704,7 +3704,7 @@ async fn try_create_github_suggestion_pr_or_issue(
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "auto-entity")
+        .header("User-Agent", "metrodeck")
         .json(&payload)
         .send()
         .await
@@ -3867,7 +3867,7 @@ async fn execute_approved_extension_install(
     let mut notified = false;
     if let Some(ref req_agent_id) = item.requester_entity_id {
         let msg = format!(
-            "[Auto-Entity Extension Installed] Extension '{}' ({}) was APPROVED and installed. Its tools are now ready.",
+            "[MetroDeck Extension Installed] Extension '{}' ({}) was APPROVED and installed. Its tools are now ready.",
             saved.name, saved.id
         );
         notified = deliver_approval_message_to_agent(

@@ -21,7 +21,6 @@ const APP_VERSION: &str = env!("METRODECK_APP_VERSION");
 const APP_NAME: &str = "MetroDeck";
 const PUBLISHER: &str = "AlwaysOverScope";
 const MAIN_EXE_NAME: &str = "MetroDeck.exe";
-const LEGACY_EXE_NAME: &str = "auto-entity-dashboard.exe";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -146,12 +145,6 @@ fn perform_install(
     fs::rename(&tmp_exe, &main_exe)
         .map_err(|e| format!("Failed activating {}: {e}", main_exe.display()))?;
 
-    // Remove legacy pre-rename binary if upgrading in place
-    let legacy_exe = install_dir.join(LEGACY_EXE_NAME);
-    if legacy_exe.exists() {
-        let _ = fs::remove_file(&legacy_exe);
-    }
-
     on_progress(72, "Installing uninstaller...");
     let uninstall_exe = install_dir.join("uninstall.exe");
     if let Ok(cur_exe) = env::current_exe() {
@@ -217,7 +210,6 @@ fn perform_uninstall(
 
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
-    let _ = fs::remove_file(install_dir.join(LEGACY_EXE_NAME));
 
     on_progress(90, "Cleaning Windows app registry...");
     #[cfg(windows)]
@@ -290,8 +282,7 @@ fn main() {
     let init_info = InitInfo {
         version: APP_VERSION.to_string(),
         install_dir: install_dir.to_string_lossy().into_owned(),
-        already_installed: install_dir.join(MAIN_EXE_NAME).is_file()
-            || install_dir.join(LEGACY_EXE_NAME).is_file(),
+        already_installed: install_dir.join(MAIN_EXE_NAME).is_file(),
         uninstall_mode,
     };
     let init_json = serde_json::to_string(&init_info).unwrap_or_else(|_| "{}".into());
@@ -503,10 +494,7 @@ mod win_impl {
     }
 
     pub fn terminate_running_instances() {
-        let targets = [
-            MAIN_EXE_NAME.to_ascii_lowercase(),
-            LEGACY_EXE_NAME.to_ascii_lowercase(),
-        ];
+        let targets = [MAIN_EXE_NAME.to_ascii_lowercase()];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return;

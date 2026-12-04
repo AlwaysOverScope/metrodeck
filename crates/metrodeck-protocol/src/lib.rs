@@ -1,6 +1,6 @@
-//! Shared protocol, domain models, and wire contracts for the `auto-entity` ecosystem.
+//! Shared protocol, domain models, and wire contracts for the `metrodeck` ecosystem.
 //!
-//! Used by `auto-entity` core, `auto-entity-tools`, `auto-entity-dashboards`,
+//! Used by `metrodeck` core, `metrodeck-tools`, `metrodeck`,
 //! mobile (Android) clients, `lock-ai` SPI bridges, and `clawtree` views.
 
 pub mod account_sync;

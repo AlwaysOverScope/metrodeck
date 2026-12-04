@@ -28,7 +28,7 @@ pub struct ClawtreeSession {
     pub agent: String,
     pub folder: String,
     pub status: ClawtreeStatus,
-    /// Linked `auto-entity` Agent Entity ID, if mirrored.
+    /// Linked `metrodeck` Agent Entity ID, if mirrored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

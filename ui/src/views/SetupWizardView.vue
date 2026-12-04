@@ -139,6 +139,30 @@ async function runSupervisorAction(op: 'start' | 'restart' | 'update') {
   }
 }
 
+const restartingDaemon = ref(false);
+
+async function handleRestartDaemon() {
+  restartingDaemon.value = true;
+  try {
+    if (inTauri && supervisorStatus.value?.supported) {
+      const st = await restartLocalDaemon();
+      if (st?.running) {
+        supervisorStatus.value = st;
+        app.addToast('success', 'Restarted local metrodeck-daemon', st.detail);
+        await app.refreshAll(true);
+        return;
+      }
+    }
+    await app.restartSystemDaemon();
+  } catch (err) {
+    app.addToast('danger', 'Daemon restart failed', String(err));
+  } finally {
+    setTimeout(() => {
+      restartingDaemon.value = false;
+    }, 1800);
+  }
+}
+
 async function testDaemonConnection() {
   testingHealth.value = true;
   settings.setServerUrl(daemonUrlInput.value);
@@ -194,7 +218,7 @@ const hostForm = reactive<{
   pve_node: 'pve-node-1',
   pve_template_vmid: '9100',
   pve_storage: 'local-lvm',
-  docker_image: 'ghcr.io/auto-entity/lock-ai:latest',
+  docker_image: 'ghcr.io/alwaysoverscope/lock-ai:latest',
   ssh_target: 'ae@10.10.20.15:22',
 });
 
@@ -755,6 +779,15 @@ onMounted(() => {
             @click="testDaemonConnection"
           >
             {{ testingHealth ? 'Testing…' : 'Test Connection' }}
+          </button>
+          <button
+            v-if="daemonReady || (inTauri && supervisorStatus?.supported)"
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="restartingDaemon"
+            @click="handleRestartDaemon"
+          >
+            {{ restartingDaemon ? 'Restarting…' : 'Restart Daemon' }}
           </button>
           <span
             v-if="healthResult"

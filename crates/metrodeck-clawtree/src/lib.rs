@@ -1,7 +1,7 @@
 //! Clawtree alternative view and bidirectional session bridge.
 //!
 //! Lets operators view and message coding-agent sessions (`agy`, `claude`, `codex`)
-//! both through `auto-entity`'s primary app/dashboard AND via Clawtree as an alternative view.
+//! both through `metrodeck`'s primary app/dashboard AND via Clawtree as an alternative view.
 
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ impl ClawtreeBridge {
         }
     }
 
-    /// Map an `auto-entity` `EntityStatus` to Clawtree's canonical status enum.
+    /// Map an `metrodeck` `EntityStatus` to Clawtree's canonical status enum.
     pub fn map_status(status: EntityStatus) -> ClawtreeStatus {
         match status {
             EntityStatus::Working | EntityStatus::Provisioning => ClawtreeStatus::Working,
@@ -44,7 +44,7 @@ impl ClawtreeBridge {
         }
     }
 
-    /// List all agent sessions in Clawtree-compatible view format, merging `auto-entity`
+    /// List all agent sessions in Clawtree-compatible view format, merging `metrodeck`
     /// managed agent shells with any live sessions reported by an external Clawtree bridge.
     pub async fn list_sessions(&self) -> Vec<ClawtreeSession> {
         let mut sessions = Vec::new();
@@ -98,7 +98,7 @@ impl ClawtreeBridge {
 
     /// Deliver a message to a session in Clawtree format and append it to the durable event log.
     pub async fn send_message(&self, req: ClawtreeSendRequest) -> ClawtreeSendResponse {
-        let from = req.from.unwrap_or_else(|| "auto-entity".into());
+        let from = req.from.unwrap_or_else(|| "metrodeck".into());
         let formatted = format!("[clawtree message from {from}] {}", req.message);
 
         // Record in durable event log so mobile/dashboard clients see Clawtree messages in sync.
@@ -136,7 +136,7 @@ impl ClawtreeBridge {
                         delivered: false,
                         target: req.to,
                         note: format!(
-                            "external clawtree bridge returned HTTP {}; logged durably in auto-entity",
+                            "external clawtree bridge returned HTTP {}; logged durably in metrodeck",
                             r.status()
                         ),
                     };
@@ -146,7 +146,7 @@ impl ClawtreeBridge {
                         delivered: false,
                         target: req.to,
                         note: format!(
-                            "external clawtree bridge unreachable ({e}); queued durably in auto-entity"
+                            "external clawtree bridge unreachable ({e}); queued durably in metrodeck"
                         ),
                     };
                 }
@@ -156,7 +156,7 @@ impl ClawtreeBridge {
         ClawtreeSendResponse {
             delivered: true,
             target: req.to,
-            note: "queued for session via auto-entity clawtree view".into(),
+            note: "queued for session via metrodeck clawtree view".into(),
         }
     }
 }

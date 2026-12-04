@@ -1,6 +1,6 @@
 import type { CommandAck, OutboxEntry, ServerEvent } from '@/types/protocol';
 
-const DB_NAME = 'auto_entity_durable_v1';
+const DB_NAME = 'metrodeck_durable_v1';
 const DB_VERSION = 1;
 const LS_PREFIX = 'ae_durable_v1:';
 const TRANSCRIPT_SNAP_PREFIX = 'transcript_snap:';

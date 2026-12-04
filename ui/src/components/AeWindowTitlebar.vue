@@ -116,7 +116,7 @@ async function handleDragMouseDown(e: MouseEvent) {
     class="unifi-titlebar"
     @mousedown="handleDragMouseDown"
   >
-    <!-- Left: Interactive Brand Toggle (Click AUTO-ENTITY to flip Work <-> Dashboard) -->
+    <!-- Left: Interactive Brand Toggle (Click METRODECK to flip Work <-> Dashboard) -->
     <div class="titlebar-left">
       <button
         type="button"
@@ -176,7 +176,7 @@ async function handleDragMouseDown(e: MouseEvent) {
         :class="app.daemonRestartRequired ? 'update-pill--restart' : 'update-pill--update'"
         :title="
           app.daemonRestartRequired
-            ? 'Newer ae-daemon build ready — click to open Updates & restart'
+            ? 'Newer metrodeck-daemon build ready — click to open Updates & restart'
             : 'Update available — click to inspect'
         "
         @click="router.push('/updates')"

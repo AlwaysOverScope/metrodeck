@@ -1,4 +1,4 @@
-//! Bridge between `auto-entity`, external tool repositories (`auto-entity-tools`),
+//! Bridge between `metrodeck`, external tool repositories (`metrodeck-tools`),
 //! custom user-defined tools (e.g., invoicing, STT wrappers), and `lock-ai`'s Plugin SPI.
 //!
 //! Key capabilities:
@@ -75,7 +75,7 @@ impl ToolsBridge {
     /// Register or update an external/custom tool definition.
     ///
     /// If the tool declares required permissions with `requires_operator_opt_in = true`
-    /// and is not yet enabled, `auto-entity` automatically creates an operator approval card
+    /// and is not yet enabled, `metrodeck` automatically creates an operator approval card
     /// so the user can inspect and opt-in from their phone or desktop dashboard.
     pub fn register_tool(&self, mut tool: ToolDefinition) -> Result<ToolDefinition, ToolBridgeError> {
         if tool.timeout_ms == 0 {
@@ -121,10 +121,10 @@ impl ToolsBridge {
     }
 
     /// Build a `lock-ai` `PluginManifest` exposing all enabled `expose_to_lockai` tools
-    /// so `lock-ai` sandboxes can invoke them safely through `auto-entity`'s SPI endpoint.
+    /// so `lock-ai` sandboxes can invoke them safely through `metrodeck`'s SPI endpoint.
     pub fn build_lockai_plugin_manifest(
         &self,
-        auto_entity_spi_base_url: &str,
+        metrodeck_spi_base_url: &str,
         auth_token: &str,
     ) -> Result<LockAiPluginManifest, ToolBridgeError> {
         let tools = self.store.list_tools()?;
@@ -134,7 +134,7 @@ impl ToolsBridge {
             .map(|t| LockAiPluginToolDef {
                 name: t.name,
                 category: if t.category.is_empty() {
-                    "auto-entity".into()
+                    "metrodeck".into()
                 } else {
                     t.category
                 },
@@ -145,11 +145,11 @@ impl ToolsBridge {
             .collect();
 
         Ok(LockAiPluginManifest {
-            id: "auto-entity-core".into(),
-            name: "auto-entity Core Tool & Approval Bridge".into(),
+            id: "metrodeck-core".into(),
+            name: "metrodeck Core Tool & Approval Bridge".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             kind: LockAiPluginKind::Http,
-            endpoint: auto_entity_spi_base_url.trim_end_matches('/').to_string(),
+            endpoint: metrodeck_spi_base_url.trim_end_matches('/').to_string(),
             args: Vec::new(),
             auth_token: auth_token.to_string(),
             handles_requests: vec!["permission".into(), "feature".into(), "tool".into()],
@@ -394,8 +394,8 @@ impl ToolsBridge {
             ToolTransport::Exec => {
                 let mut cmd = Command::new(&tool.endpoint);
                 cmd.args(&tool.args)
-                    .env("AUTO_ENTITY_TOOL", &tool.name)
-                    .env("AUTO_ENTITY_PROVIDER", &tool.provider_id)
+                    .env("METRODECK_TOOL", &tool.name)
+                    .env("METRODECK_PROVIDER", &tool.provider_id)
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
@@ -490,7 +490,7 @@ impl ToolsBridge {
 }
 
 /// Built-in reference handlers so custom workflows (like invoicing & STT placeholders)
-/// work out of the box before connecting external `auto-entity-tools` microservices.
+/// work out of the box before connecting external `metrodeck-tools` microservices.
 fn execute_builtin_tool(
     tool: &ToolDefinition,
     req: &ToolInvokeRequest,

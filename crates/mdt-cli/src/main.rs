@@ -18,13 +18,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Register all built-in tool manifests (aet-invoice + aet-stt) with `auto-entity`.
+    /// Register all built-in tool manifests (mdt-invoice + mdt-stt) with `metrodeck`.
     Register {
-        /// Base URL of the core `auto-entity` daemon.
-        #[arg(long, env = "AUTO_ENTITY_URL", default_value = DEFAULT_CORE_URL)]
+        /// Base URL of the core `metrodeck` daemon.
+        #[arg(long, env = "METRODECK_URL", default_value = DEFAULT_CORE_URL)]
         core: String,
 
-        /// Endpoint URL for the `aet-invoice` provider.
+        /// Endpoint URL for the `mdt-invoice` provider.
         #[arg(
             long,
             env = "AET_INVOICE_ENDPOINT",
@@ -32,7 +32,7 @@ enum Command {
         )]
         invoice_url: String,
 
-        /// Endpoint URL for the `aet-stt` provider.
+        /// Endpoint URL for the `mdt-stt` provider.
         #[arg(
             long,
             env = "AET_STT_ENDPOINT",
@@ -46,22 +46,22 @@ enum Command {
         /// Directory containing custom tool manifest files.
         dir: PathBuf,
 
-        /// Base URL of the core `auto-entity` daemon.
-        #[arg(long, env = "AUTO_ENTITY_URL", default_value = DEFAULT_CORE_URL)]
+        /// Base URL of the core `metrodeck` daemon.
+        #[arg(long, env = "METRODECK_URL", default_value = DEFAULT_CORE_URL)]
         core: String,
 
-        /// Validate and print loaded manifests without POSTing to `auto-entity`.
+        /// Validate and print loaded manifests without POSTing to `metrodeck`.
         #[arg(long)]
         dry_run: bool,
     },
 
-    /// Check `/health` status of `auto-entity` core and local tool providers.
+    /// Check `/health` status of `metrodeck` core and local tool providers.
     Status {
-        /// Base URL of the core `auto-entity` daemon.
-        #[arg(long, env = "AUTO_ENTITY_URL", default_value = DEFAULT_CORE_URL)]
+        /// Base URL of the core `metrodeck` daemon.
+        #[arg(long, env = "METRODECK_URL", default_value = DEFAULT_CORE_URL)]
         core: String,
 
-        /// Endpoint URL for `aet-invoice`.
+        /// Endpoint URL for `mdt-invoice`.
         #[arg(
             long,
             env = "AET_INVOICE_ENDPOINT",
@@ -69,7 +69,7 @@ enum Command {
         )]
         invoice_url: String,
 
-        /// Endpoint URL for `aet-stt`.
+        /// Endpoint URL for `mdt-stt`.
         #[arg(
             long,
             env = "AET_STT_ENDPOINT",

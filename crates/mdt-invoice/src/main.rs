@@ -24,11 +24,11 @@ struct Cli {
     #[arg(long, env = "AET_INVOICE_DB", default_value = "./data/invoices.db")]
     db: PathBuf,
 
-    /// Base URL of the core `auto-entity` daemon for `--register`.
-    #[arg(long, env = "AUTO_ENTITY_URL", default_value = DEFAULT_CORE_URL)]
+    /// Base URL of the core `metrodeck` daemon for `--register`.
+    #[arg(long, env = "METRODECK_URL", default_value = DEFAULT_CORE_URL)]
     core: String,
 
-    /// Public/local endpoint URL advertised to `auto-entity` (defaults to `http://<bind>`).
+    /// Public/local endpoint URL advertised to `metrodeck` (defaults to `http://<bind>`).
     #[arg(long, env = "AET_INVOICE_ENDPOINT")]
     endpoint: Option<String>,
 
@@ -36,11 +36,11 @@ struct Cli {
     #[arg(long, env = "AET_INVOICE_AUTH_TOKEN")]
     auth_token: Option<String>,
 
-    /// Hot-register invoice tool manifests (`invoice.create_draft`, `invoice.send`, etc.) with `auto-entity`.
+    /// Hot-register invoice tool manifests (`invoice.create_draft`, `invoice.send`, etc.) with `metrodeck`.
     #[arg(long)]
     register: bool,
 
-    /// Register manifests with `auto-entity` and exit without starting the HTTP server.
+    /// Register manifests with `metrodeck` and exit without starting the HTTP server.
     #[arg(long)]
     register_only: bool,
 }
@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
                 m.auth_token = Some(tok.clone());
             }
         }
-        info!(core = %cli.core, count = manifests.len(), "registering invoice tools with auto-entity");
+        info!(core = %cli.core, count = manifests.len(), "registering invoice tools with metrodeck");
         register_tools(&cli.core, &manifests).await?;
         info!("invoice tool manifests registered (least-privilege default_effect=deny)");
         if cli.register_only {
@@ -80,17 +80,17 @@ async fn main() -> Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
-        .with_context(|| format!("bind aet-invoice on {}", cli.bind))?;
+        .with_context(|| format!("bind mdt-invoice on {}", cli.bind))?;
 
     info!(
         bind = %cli.bind,
         db = %cli.db.display(),
         webhook_configured = webhook_configured,
-        "aet-invoice tool server listening"
+        "mdt-invoice tool server listening"
     );
 
     axum::serve(listener, app)
         .await
-        .context("aet-invoice server exited unexpectedly")?;
+        .context("mdt-invoice server exited unexpectedly")?;
     Ok(())
 }

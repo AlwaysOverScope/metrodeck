@@ -332,7 +332,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         let aad: &[u8] = if archive.version >= 2 {
             b"metrodeck-vault-v2"
         } else {
-            b"auto-entity-vault-v1"
+            b"metrodeck-vault-v1"
         };
         Self::open_bytes(&key_bytes, aad, &nonce, &ct)
     }

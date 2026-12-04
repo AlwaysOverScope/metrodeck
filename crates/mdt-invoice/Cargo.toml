@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "SQLite WAL-backed invoice drafting & trusted host-side sending tool provider for auto-entity"
+description = "SQLite WAL-backed invoice drafting & trusted host-side sending tool provider for metrodeck"
 
 [dependencies]
 mdt-sdk.workspace = true

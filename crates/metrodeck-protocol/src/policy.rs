@@ -4,7 +4,7 @@ use serde_json::Value;
 
 /// Core policy decision for any capability or action evaluation.
 ///
-/// `auto-entity` is strictly least-permissible by default (`Deny`).
+/// `metrodeck` is strictly least-permissible by default (`Deny`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyEffect {
@@ -19,7 +19,7 @@ impl Default for PolicyEffect {
     }
 }
 
-/// Scoped permission rule in `auto-entity`.
+/// Scoped permission rule in `metrodeck`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionRule {
     pub id: String,
@@ -58,7 +58,7 @@ pub enum ApprovalKind {
     /// An agent session committed changes on a feature branch and submitted them for code review
     /// & merge/push/PR approval instead of pushing directly to git.
     CodeReview,
-    /// An agent asked the user a structured question via Auto-Entity's unified Q&A MCP tool.
+    /// An agent asked the user a structured question via MetroDeck's unified Q&A MCP tool.
     UserQuestion,
     /// An agent submitted a product/code suggestion to the Suggestion Box (approve to open PR).
     Suggestion,
@@ -141,7 +141,7 @@ pub enum ApprovalContinuation {
         #[serde(default)]
         ttl_seconds: Option<u64>,
     },
-    /// Activate a temporary permission rule in `auto-entity`.
+    /// Activate a temporary permission rule in `metrodeck`.
     GrantPermission {
         subject: String,
         capability: String,
@@ -213,7 +213,7 @@ pub struct ToolAllowRule {
     /// `"all"`, `"claude"`, `"agy"`, or `"codex"`
     #[serde(default = "default_tool_rule_runtime")]
     pub runtime: String,
-    /// Tool/command pattern (e.g. `"Bash(git *)"`, `"Edit"`, `"mcp__auto-entity__*"`).
+    /// Tool/command pattern (e.g. `"Bash(git *)"`, `"Edit"`, `"mcp__metrodeck__*"`).
     pub tool_pattern: String,
     pub created_at: DateTime<Utc>,
 }

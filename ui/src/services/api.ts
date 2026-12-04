@@ -127,15 +127,24 @@ export class AeApiClient {
   }
 
   private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 20_000): Promise<Response> {
-    if (init.signal) {
-      return fetch(url, init);
-    }
     const controller = new AbortController();
+    const outerSignal = init.signal;
+    const onOuterAbort = () => controller.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) {
+        controller.abort();
+      } else {
+        outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+    }
     const tid = setTimeout(() => controller.abort(), timeoutMs);
     try {
       return await fetch(url, { ...init, signal: controller.signal });
     } finally {
       clearTimeout(tid);
+      if (outerSignal) {
+        outerSignal.removeEventListener('abort', onOuterAbort);
+      }
     }
   }
 
@@ -192,13 +201,14 @@ export class AeApiClient {
     return this.request<DashboardOverview>('/api/v1/dashboard/overview');
   }
 
-  async sync(req: SyncRequest): Promise<SyncResponse> {
+  async sync(req: SyncRequest, signal?: AbortSignal): Promise<SyncResponse> {
     // Tight 10s timeout so subway tunnel blackholes fail fast into durable ambiguous_retry
     return this.request<SyncResponse>(
       '/api/v1/sync',
       {
         method: 'POST',
         body: JSON.stringify(req),
+        signal,
       },
       10_000
     );
@@ -1217,7 +1227,7 @@ export class AeApiClient {
   }
 
   // --------------------------------------------------------------------------
-  // Managed Infras (auto-entity-infra), 1-Button Host PC Mode, Multi-Infra & Storage Sync
+  // Managed Infras (metrodeck-infra), 1-Button Host PC Mode, Multi-Infra & Storage Sync
   // --------------------------------------------------------------------------
 
   async getLocalInfra(): Promise<LocalInfraStatusResponse> {

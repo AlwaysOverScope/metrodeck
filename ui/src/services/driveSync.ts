@@ -2,10 +2,10 @@ import type { SetupSyncBundle } from '@/types/protocol';
 import { DEFAULT_AUTH_BROKER_URL } from './authBroker';
 import { DesktopNotSetUpError, fetchGoogleDriveSyncBundle } from './endpointRace';
 
-const GOOGLE_DRIVE_BUNDLE_NAME = 'auto-entity-portable-bundle.json';
+const GOOGLE_DRIVE_BUNDLE_NAME = 'metrodeck-portable-bundle.json';
 const CLOUD_SESSION_KEY = 'ae_cloud_sync_session_v1';
 const CACHED_BUNDLE_KEY = 'ae_cached_drive_bundle_v1';
-const SETTINGS_STORAGE_KEY = 'auto_entity_settings_v1';
+const SETTINGS_STORAGE_KEY = 'metrodeck_settings_v1';
 
 export interface CloudSyncSession {
   provider: 'google';
@@ -124,7 +124,7 @@ let refreshInFlight: Promise<CloudSyncSession | null> | null = null;
 
 /**
  * Returns a fresh Google OAuth access token, auto-refreshing via the stateless
- * `auto-entity-auth` broker whenever within 2 minutes of expiry or forced.
+ * `metrodeck-auth` broker whenever within 2 minutes of expiry or forced.
  * Deduplicates concurrent refresh calls and never returns an already-expired token on failure.
  */
 export async function getFreshCloudSession(
@@ -204,7 +204,7 @@ export async function getFreshCloudSession(
 }
 
 /**
- * Pulls `auto-entity-portable-bundle.json` directly from Google Drive `appDataFolder`,
+ * Pulls `metrodeck-portable-bundle.json` directly from Google Drive `appDataFolder`,
  * automatically refreshing the token once on HTTP 401 and caching locally for offline use.
  */
 export async function pullDriveBundleDirect(): Promise<{
@@ -260,7 +260,7 @@ async function findExistingDriveFileId(accessToken: string): Promise<string | nu
 
 /**
  * Writes the secret-free `SetupSyncBundle` directly to Google Drive `appDataFolder`
- * (creating `auto-entity-portable-bundle.json` if needed, or updating it in place).
+ * (creating `metrodeck-portable-bundle.json` if needed, or updating it in place).
  */
 export async function pushDriveBundleDirect(
   bundle: SetupSyncBundle

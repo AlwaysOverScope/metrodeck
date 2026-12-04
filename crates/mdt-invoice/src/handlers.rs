@@ -23,15 +23,15 @@ use crate::store::{InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7830";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7830";
-pub const PROVIDER_ID: &str = "auto-entity-tools-invoice";
+pub const PROVIDER_ID: &str = "metrodeck-tools-invoice";
 
-/// Host-side runtime configuration for `aet-invoice`.
+/// Host-side runtime configuration for `mdt-invoice`.
 ///
 /// External API credentials (`webhook_url`, `webhook_api_key`) live strictly on the trusted host
 /// and are never exposed inside `lock-ai` agent sandboxes.
 #[derive(Debug, Clone, Default)]
 pub struct InvoiceServiceConfig {
-    /// Optional bearer token expected on `POST /invoke` calls from `auto-entity`.
+    /// Optional bearer token expected on `POST /invoke` calls from `metrodeck`.
     pub auth_token: Option<String>,
     /// Optional external invoicing webhook URL (`INVOICE_WEBHOOK_URL`).
     pub webhook_url: Option<String>,
@@ -58,7 +58,7 @@ impl InvoiceServiceConfig {
     }
 }
 
-/// Shared Axum state for `aet-invoice`.
+/// Shared Axum state for `mdt-invoice`.
 #[derive(Clone)]
 pub struct InvoiceAppState {
     pub ledger: InvoiceLedger,
@@ -85,11 +85,11 @@ pub fn build_router(state: InvoiceAppState) -> Router {
     Router::new()
         .route("/invoke", post(handle_invoke))
         .with_state(state)
-        .merge(health_router("aet-invoice", env!("CARGO_PKG_VERSION")))
+        .merge(health_router("mdt-invoice", env!("CARGO_PKG_VERSION")))
         .layer(TraceLayer::new_for_http())
 }
 
-/// Canonical `ToolManifest`s registered with `auto-entity` for the invoice provider.
+/// Canonical `ToolManifest`s registered with `metrodeck` for the invoice provider.
 pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
     let endpoint = endpoint.trim_end_matches('/').to_string();
     let now = Utc::now();
@@ -407,7 +407,7 @@ fn handle_create_draft(
         "persisted invoice draft"
     );
 
-    // `summary` and `follow_up_args` plug directly into `auto-entity`'s 2-phase `review_workflow`
+    // `summary` and `follow_up_args` plug directly into `metrodeck`'s 2-phase `review_workflow`
     // so the operator receives a rich phone notification and one-tap Approve -> `invoice.send`.
     let result = json!({
         "draft_id": draft_id,

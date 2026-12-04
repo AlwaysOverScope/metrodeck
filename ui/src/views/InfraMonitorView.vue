@@ -3685,7 +3685,7 @@ onUnmounted(() => {
                 </span>
               </div>
 
-              <!-- 1. Station Agent (ae-infra) -->
+              <!-- 1. Station Agent (metrodeck-infra) -->
               <div class="node-service-row">
                 <div class="node-service-head">
                   <div>
@@ -3709,7 +3709,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- 2. Core Daemon (ae-daemon) when co-hosted on this node -->
+              <!-- 2. Core Daemon (metrodeck-daemon) when co-hosted on this node -->
               <div v-if="getDaemonEndpoints(inspectingInfra).length > 0" class="node-service-row">
                 <div class="node-service-head">
                   <div>

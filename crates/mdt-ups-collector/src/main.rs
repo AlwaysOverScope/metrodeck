@@ -14,8 +14,8 @@ use tracing_subscriber::EnvFilter;
     about = "Linux homelab & NUT UPS telemetry collector for MetroDeck"
 )]
 struct Cli {
-    /// Base URL of the core `auto-entity` daemon (`POST /api/v1/infra/telemetry`).
-    #[arg(long, env = "AUTO_ENTITY_URL", default_value = DEFAULT_CORE_URL)]
+    /// Base URL of the core `metrodeck` daemon (`POST /api/v1/infra/telemetry`).
+    #[arg(long, env = "METRODECK_URL", default_value = DEFAULT_CORE_URL)]
     core: String,
 
     /// Stable node identifier (defaults to system hostname).
@@ -54,7 +54,7 @@ struct Cli {
     #[arg(long)]
     once: bool,
 
-    /// Collect and print JSON payloads to stdout without pushing to `auto-entity`.
+    /// Collect and print JSON payloads to stdout without pushing to `metrodeck`.
     #[arg(long)]
     dry_run: bool,
 
@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
         info!(
             core = %cfg.core_url,
             pushed = resps.len(),
-            "pushed telemetry snapshot to auto-entity"
+            "pushed telemetry snapshot to metrodeck"
         );
         return Ok(());
     }

@@ -1,10 +1,10 @@
-# Least-Privilege Permissions & `auto-entity-tools` Integration
+# Least-Privilege Permissions & `metrodeck-tools` Integration
 
-`auto-entity` starts **least-permissible** (`PolicyEffect::Deny`). Neither AI agents inside `lock-ai` sandboxes nor newly installed tools from `auto-entity-tools` receive implicit authority.
+`metrodeck` starts **least-permissible** (`PolicyEffect::Deny`). Neither AI agents inside `lock-ai` sandboxes nor newly installed tools from `metrodeck-tools` receive implicit authority.
 
 ## 1. Custom Tool Registration (`POST /api/v1/tools`)
 
-Tools provided by `auto-entity-tools` (or user-defined scripts) register a `ToolDefinition` supporting `http`, `exec`, `unix`, or `builtin` transports.
+Tools provided by `metrodeck-tools` (or user-defined scripts) register a `ToolDefinition` supporting `http`, `exec`, `unix`, or `builtin` transports.
 
 Every tool declares its `declared_permissions`:
 - `lockai_capabilities`: capability names to expose inside `lock-ai` sandboxes when enabled.
@@ -17,9 +17,9 @@ Every tool declares its `declared_permissions`:
 ```mermaid
 sequenceDiagram
     participant User as "User (Android / STT)"
-    participant Core as "auto-entity Core"
+    participant Core as "metrodeck Core"
     participant Sandbox as "lock-ai Agent (Zero Internet)"
-    participant Invoice as "auto-entity-tools (Invoice System)"
+    participant Invoice as "metrodeck-tools (Invoice System)"
 
     User->>Core: "Create an invoice for Acme Corp ($2,500)"
     Core->>Sandbox: "Forward prompt to project agent"
@@ -40,6 +40,6 @@ Notice the security boundary:
 - `invoice.create_draft` has `expose_to_lockai: true`, so an authorized project agent can prepare drafts using your exact custom invoicing system.
 - `invoice.send` has `expose_to_lockai: false` and `default_effect: deny`. Even a prompt-injected agent can **never** directly send an invoice—only your signed approval triggers the trusted host continuation.
 
-## 3. Speech-to-Text (STT) Wrapper Contract (`auto-entity-tools`)
+## 3. Speech-to-Text (STT) Wrapper Contract (`metrodeck-tools`)
 
-See [`configs/tools/stt-tool.example.json`](../configs/tools/stt-tool.example.json). The Android/Desktop UI records voice commands, sends audio to `stt.transcribe` via `auto-entity-tools` (local Whisper/faster-whisper on your homelab GPU or CPU), and populates the prompt composer or offline command queue.
+See [`configs/tools/stt-tool.example.json`](../configs/tools/stt-tool.example.json). The Android/Desktop UI records voice commands, sends audio to `stt.transcribe` via `metrodeck-tools` (local Whisper/faster-whisper on your homelab GPU or CPU), and populates the prompt composer or offline command queue.

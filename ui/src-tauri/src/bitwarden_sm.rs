@@ -418,7 +418,7 @@ async fn fetch_decrypted_secrets(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("auto-entity")
+        .user_agent("metrodeck")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -796,7 +796,7 @@ pub async fn bws_native_list_projects(app: AppHandle) -> Result<Vec<BwsProjectMe
         .ok_or_else(|| "Bitwarden Secrets Manager is not configured on this device".to_string())?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("auto-entity")
+        .user_agent("metrodeck")
         .build()
         .map_err(|e| e.to_string())?;
     let sess = authenticate_bws(&client, &cfg).await?;
@@ -857,7 +857,7 @@ pub async fn bws_native_create_secret(
         .ok_or_else(|| "Bitwarden Secrets Manager is not configured on this device".to_string())?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("auto-entity")
+        .user_agent("metrodeck")
         .build()
         .map_err(|e| e.to_string())?;
     let sess = authenticate_bws(&client, &cfg).await?;
@@ -922,7 +922,7 @@ pub async fn bws_native_delete_secret(app: AppHandle, secret_id: String) -> Resu
         .ok_or_else(|| "Bitwarden Secrets Manager is not configured on this device".to_string())?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("auto-entity")
+        .user_agent("metrodeck")
         .build()
         .map_err(|e| e.to_string())?;
     let sess = authenticate_bws(&client, &cfg).await?;

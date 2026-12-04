@@ -1,7 +1,7 @@
 //! Host-side Git & Forge (GitHub / GitLab) operations and Project Git bootstrap.
 //!
 //! All remote `git clone`, `fetch`, `pull`, and `push` calls execute with strictly isolated
-//! `auto-entity` credentials (`GIT_CONFIG_COUNT` + `git-credential-ae`), never leaking tokens
+//! `metrodeck` credentials (`GIT_CONFIG_COUNT` + `git-credential-ae`), never leaking tokens
 //! into `.git/config` and never reading the host OS user's personal `~/.git-credentials`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -952,7 +952,7 @@ pub async fn project_add_git_repo(
                 let readme_path = wt.join("README.md");
                 if !readme_path.exists() {
                     let desc = if description.trim().is_empty() {
-                        "Managed by auto-entity."
+                        "Managed by metrodeck."
                     } else {
                         description.trim()
                     };
@@ -1994,7 +1994,7 @@ async fn list_github_repos_http(
     let resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "auto-entity")
+        .header("User-Agent", "metrodeck")
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -2066,7 +2066,7 @@ async fn create_github_repo_http(
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {token}"))
-        .header("User-Agent", "auto-entity")
+        .header("User-Agent", "metrodeck")
         .header("Accept", "application/vnd.github+json")
         .json(&json!({
             "name": req.name.trim(),
@@ -2158,7 +2158,7 @@ async fn list_gitlab_repos_http(
     let resp = client
         .get(&url)
         .header("PRIVATE-TOKEN", token)
-        .header("User-Agent", "auto-entity")
+        .header("User-Agent", "metrodeck")
         .send()
         .await
         .map_err(|e| format!("GitLab API request failed: {e}"))?;
@@ -2235,7 +2235,7 @@ async fn create_gitlab_repo_http(
         } else if let Ok(ns_resp) = client
             .get(format!("{api_base}/namespaces?search={ns}"))
             .header("PRIVATE-TOKEN", token)
-            .header("User-Agent", "auto-entity")
+            .header("User-Agent", "metrodeck")
             .send()
             .await
         {
@@ -2267,7 +2267,7 @@ async fn create_gitlab_repo_http(
     let resp = client
         .post(&url)
         .header("PRIVATE-TOKEN", token)
-        .header("User-Agent", "auto-entity")
+        .header("User-Agent", "metrodeck")
         .json(&payload)
         .send()
         .await
@@ -3067,7 +3067,7 @@ async fn init_local_repo_dir(
         let readme_path = local_dir.join("README.md");
         if !readme_path.exists() {
             let desc = if project_description.trim().is_empty() {
-                "Managed by auto-entity."
+                "Managed by metrodeck."
             } else {
                 project_description.trim()
             };
@@ -3102,10 +3102,10 @@ async fn init_local_repo_dir(
 async fn apply_repo_author_identity(local_dir: &Path, bundle: Option<&GitCredentialBundle>) {
     let author_name = bundle
         .and_then(|b| b.primary_author_name.as_deref())
-        .unwrap_or("auto-entity");
+        .unwrap_or("metrodeck");
     let author_email = bundle
         .and_then(|b| b.primary_author_email.as_deref())
-        .unwrap_or("auto-entity@local");
+        .unwrap_or("metrodeck@local");
     let _ = run_git_cmd(Some(local_dir), &["config", "user.name", author_name], None).await;
     let _ = run_git_cmd(
         Some(local_dir),
