@@ -1,5 +1,6 @@
 mod bitwarden_sm;
 mod daemon_supervisor;
+mod desktop_oauth;
 mod native_ssh;
 
 use serde::Serialize;
@@ -116,6 +117,8 @@ pub fn run() {
             daemon_supervisor::ensure_local_daemon,
             daemon_supervisor::restart_local_daemon,
             daemon_supervisor::check_daemon_update,
+            desktop_oauth::open_external_url,
+            desktop_oauth::desktop_oauth_loopback_start,
             bitwarden_sm::bws_native_status,
             bitwarden_sm::bws_native_configure,
             bitwarden_sm::bws_native_list_secrets,
