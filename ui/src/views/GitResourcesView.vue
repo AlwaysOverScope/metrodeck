@@ -591,7 +591,7 @@ function resourceTag(kind: ProjectResourceKind): string {
   if (k === 'gitlab_repo') return 'GitLab';
   if (k === 'git_repo') return 'Git';
   if (k === 'lock_ai_sandbox') return 'Sandbox';
-  if (k === 'lock_ai_host') return 'Station';
+  if (k === 'lock_ai_host') return 'Machine';
   return k;
 }
 
@@ -878,7 +878,7 @@ onUnmounted(() => {
               </span>
             </div>
             <p class="card-sub">
-              Stations, <span class="mono">lock-ai</span> sandboxes, tools, and docs
+              Machines, <span class="mono">lock-ai</span> sandboxes, tools, and docs
             </p>
           </div>
           <button

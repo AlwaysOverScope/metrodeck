@@ -148,7 +148,7 @@ async function saveProjectInfras() {
       })),
     });
   } catch (err) {
-    app.addToast('danger', 'Failed to update project Stations', String(err));
+    app.addToast('danger', 'Failed to update project Machines', String(err));
   } finally {
     savingInfras.value = false;
   }
@@ -717,7 +717,7 @@ async function copyPreviewContent() {
               }}
             </span>
             <span v-if="activeProject.default_host_id" class="ae-pill mono">
-              station: {{ activeProject.default_host_id }}
+              machine: {{ activeProject.default_host_id }}
             </span>
           </div>
 
@@ -787,11 +787,11 @@ async function copyPreviewContent() {
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
           <div>
             <div style="display: flex; align-items: center; gap: 8px">
-              <strong style="font-size: 14px">Bound Stations (Multi-Station)</strong>
+              <strong style="font-size: 14px">Bound Machines (Multi-Machine)</strong>
               <span class="ae-pill ae-pill--cyan">{{ draftBindings.length }} bound</span>
             </div>
             <div class="muted" style="font-size: 12px; margin-top: 2px">
-              Attach one or more Stations to this project. When 2+ Stations are bound, the New Session picker lets you choose where each agent runs.
+              Attach one or more Machines to this project. When 2+ Machines are bound, the New Session picker lets you choose where each agent runs.
             </div>
           </div>
           <div style="display: flex; gap: 6px; align-items: center">
@@ -800,7 +800,7 @@ async function copyPreviewContent() {
               class="ae-btn ae-btn--ghost ae-btn--sm"
               @click="router.push('/infra')"
             >
-              Manage Stations →
+              Manage Machines →
             </button>
             <button
               type="button"
@@ -808,13 +808,13 @@ async function copyPreviewContent() {
               :disabled="savingInfras"
               @click="saveProjectInfras"
             >
-              {{ savingInfras ? 'Saving…' : 'Save Stations' }}
+              {{ savingInfras ? 'Saving…' : 'Save Machines' }}
             </button>
           </div>
         </div>
 
         <div v-if="draftBindings.length === 0" class="muted" style="font-size: 12px">
-          Using default active Station. Bind additional Stations below to route sessions across multiple machines or control planes.
+          Using default active Machine. Bind additional Machines below to route sessions across multiple machines or control planes.
         </div>
 
         <div v-else style="display: flex; flex-direction: column; gap: 8px">
@@ -839,7 +839,7 @@ async function copyPreviewContent() {
               v-model="b.workspace_path"
               type="text"
               class="ae-input mono binding-path-input"
-              placeholder="Optional workspace path on this Station"
+              placeholder="Optional workspace path on this Machine"
             />
 
             <AeAllocationModePicker
@@ -873,7 +873,7 @@ async function copyPreviewContent() {
           style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap"
         >
           <select v-model="addInfraSelectId" class="ae-select" style="max-width: 280px">
-            <option value="">Select Station to bind to this project…</option>
+            <option value="">Select Machine to bind to this project…</option>
             <option
               v-for="inf in availableInfrasToBind"
               :key="inf.id"
@@ -888,11 +888,11 @@ async function copyPreviewContent() {
             :disabled="!addInfraSelectId"
             @click="addInfraBinding"
           >
-            + Bind Station
+            + Bind Machine
           </button>
         </div>
         <div v-else-if="app.managedInfras.length === 0" class="muted" style="font-size: 11.5px">
-          No Managed Stations registered yet — add one in <strong>Stations</strong> to enable multi-Station routing.
+          No Managed Machines registered yet — add one in <strong>Machines</strong> to enable multi-Machine routing.
         </div>
       </section>
 
@@ -1381,7 +1381,7 @@ async function copyPreviewContent() {
             The folder <span class="mono">{{ info.local_path }}</span> does not exist on this host yet.
           </template>
           <template v-else>
-            This project is not bound to a local directory on the Station host. Hook up a local Git
+            This project is not bound to a local directory on the Machine host. Hook up a local Git
             folder or set a local <span class="mono">workspace_seed</span> path to browse its subfolders
             and repos here.
           </template>

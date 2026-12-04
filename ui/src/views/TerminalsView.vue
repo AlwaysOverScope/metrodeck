@@ -65,6 +65,34 @@ interface InfraLiveProbe {
 }
 const infraProbes = ref<Record<string, InfraLiveProbe>>({});
 
+// New VM Shell Picker Modal
+const showNewShellModal = ref(false);
+const newShellSearch = ref('');
+
+// Folder-tree sidebar state (all folders expanded by default)
+const collapsedFolderIds = ref<Set<string>>(new Set());
+
+function isFolderExpanded(id: string): boolean {
+  return !collapsedFolderIds.value.has(id);
+}
+
+function toggleFolder(id: string) {
+  const next = new Set(collapsedFolderIds.value);
+  if (next.has(id)) {
+    next.delete(id);
+  } else {
+    next.add(id);
+  }
+  collapsedFolderIds.value = next;
+}
+
+function expandFolder(id: string) {
+  if (!collapsedFolderIds.value.has(id)) return;
+  const next = new Set(collapsedFolderIds.value);
+  next.delete(id);
+  collapsedFolderIds.value = next;
+}
+
 // SSH / Quick Connect Modal
 const showSshModal = ref(false);
 const sshModalVm = ref<ProjectVmTarget | null>(null);
@@ -87,6 +115,98 @@ const projectVms = computed(() =>
 const otherHosts = computed(() =>
   vms.value.filter((v) => v.relation === 'registered_host')
 );
+
+const filteredProjectVms = computed(() => {
+  const q = newShellSearch.value.trim().toLowerCase();
+  if (!q) return projectVms.value;
+  return projectVms.value.filter(
+    (v) =>
+      v.name.toLowerCase().includes(q) ||
+      v.connect_hint.toLowerCase().includes(q) ||
+      providerLabel(v.provider).toLowerCase().includes(q)
+  );
+});
+
+const filteredOtherHosts = computed(() => {
+  const q = newShellSearch.value.trim().toLowerCase();
+  if (!q) return otherHosts.value;
+  return otherHosts.value.filter(
+    (v) =>
+      v.name.toLowerCase().includes(q) ||
+      v.connect_hint.toLowerCase().includes(q) ||
+      providerLabel(v.provider).toLowerCase().includes(q)
+  );
+});
+
+interface VmFolderGroup {
+  id: string;
+  name: string;
+  hint: string;
+  provider: HostProviderKind;
+  vm: ProjectVmTarget | null;
+  shells: VmTerminalSession[];
+  online?: boolean;
+}
+
+const vmFolderGroups = computed<VmFolderGroup[]>(() => {
+  const groups: VmFolderGroup[] = [];
+  const byHostId = new Map<string, VmFolderGroup>();
+
+  // 1. Seed folders for VMs attached to the active project
+  for (const vm of projectVms.value) {
+    const probe = infraProbes.value[vm.host_id];
+    const group: VmFolderGroup = {
+      id: vm.host_id,
+      name: vm.name,
+      hint: vm.connect_hint,
+      provider: vm.provider,
+      vm,
+      shells: [],
+      online: probe?.online,
+    };
+    groups.push(group);
+    byHostId.set(vm.host_id, group);
+  }
+
+  // 2. Place visible SSH terminals into their VM folder (creating folders for ad-hoc / other hosts)
+  for (const term of visibleTabs.value) {
+    let group = byHostId.get(term.host_id);
+    if (!group) {
+      const matchedVm = vms.value.find((v) => v.host_id === term.host_id) ?? null;
+      const probe = matchedVm ? infraProbes.value[matchedVm.host_id] : undefined;
+      group = {
+        id: term.host_id,
+        name: matchedVm?.name ?? term.host_name ?? term.label,
+        hint: matchedVm?.connect_hint ?? term.target_summary,
+        provider: matchedVm?.provider ?? term.provider,
+        vm: matchedVm,
+        shells: [],
+        online: probe?.online,
+      };
+      groups.push(group);
+      byHostId.set(term.host_id, group);
+    }
+    group.shells.push(term);
+  }
+
+  return groups;
+});
+
+function openNewShellModal() {
+  newShellSearch.value = '';
+  showNewShellModal.value = true;
+}
+
+async function pickVmForNewShell(vm: ProjectVmTarget) {
+  showNewShellModal.value = false;
+  expandFolder(vm.host_id);
+  await openTerminalForVm(vm);
+}
+
+function pickCustomSshFromModal() {
+  showNewShellModal.value = false;
+  openSshModal(null);
+}
 
 const projectTerminals = computed<VmTerminalSession[]>(() => {
   const pid = activeProject.value?.id;
@@ -814,14 +934,23 @@ watch(
 );
 
 function handleTerminalsKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && showSshModal.value) {
-    showSshModal.value = false;
+  if (ev.key === 'Escape') {
+    if (showSshModal.value) {
+      showSshModal.value = false;
+    } else if (showNewShellModal.value) {
+      showNewShellModal.value = false;
+    }
   }
 }
 
 function handleTerminalsAndroidBack(ev: Event) {
   if (showSshModal.value) {
     showSshModal.value = false;
+    ev.preventDefault();
+    return;
+  }
+  if (showNewShellModal.value) {
+    showNewShellModal.value = false;
     ev.preventDefault();
     return;
   }
@@ -1017,7 +1146,7 @@ onUnmounted(() => {
             <div class="m-term-empty__icon mono">&gt;_</div>
             <div class="m-term-empty__title">No VMs registered yet</div>
             <div class="m-term-empty__sub muted">
-              Connect via SSH directly or register your homelab / Proxmox hosts in Settings → Infra.
+              Connect via SSH directly or register your homelab / Proxmox hosts in Settings → Machines.
             </div>
           </section>
 
@@ -1031,7 +1160,7 @@ onUnmounted(() => {
               + Custom SSH
             </button>
             <RouterLink to="/infra" class="ae-btn ae-btn--ghost m-term-action-btn">
-              Manage Hosts in Infra
+              Manage Hosts in Machines
             </RouterLink>
           </div>
         </div>
@@ -1288,7 +1417,7 @@ onUnmounted(() => {
           </div>
 
           <div v-if="projectVms.length === 0 && !loadingVms" class="vm-empty muted">
-            No VMs linked to this project yet. Link a host below or add one in Infra.
+            No VMs linked to this project yet. Link a host below or add one in Machines.
           </div>
 
           <div v-for="vm in projectVms" :key="vm.host_id" class="vm-card">
@@ -1544,16 +1673,16 @@ onUnmounted(() => {
         <!-- Mobile Flat Native-Style Launchpad -->
         <div v-if="isMobile" class="m-term-launch">
           <div v-if="daemonUnavailable" class="m-term-notice">
-            <div class="m-term-notice__title">No Infra host online</div>
+            <div class="m-term-notice__title">No Machine online</div>
             <div class="m-term-notice__sub">
-              Connect to your desktop daemon or a homelab Infra host to open live VM terminals.
+              Connect to your desktop daemon or a homelab Machine to open live VM terminals.
             </div>
             <div class="m-term-notice__actions">
               <button type="button" class="ae-btn ae-btn--sm" @click="refreshData(true)">
                 Retry
               </button>
               <RouterLink to="/infra" class="ae-btn ae-btn--ghost ae-btn--sm">
-                Manage Infra →
+                Manage Machines →
               </RouterLink>
             </div>
           </div>
@@ -1625,7 +1754,7 @@ onUnmounted(() => {
             <div class="m-term-empty__icon mono">&gt;_</div>
             <div class="m-term-empty__title">No active terminals</div>
             <div class="m-term-empty__sub muted">
-              Open a persistent SSH shell or register a Proxmox / Cloud host in Infra.
+              Open a persistent SSH shell or register a Proxmox / Cloud host in Machines.
             </div>
           </section>
 
@@ -1639,7 +1768,7 @@ onUnmounted(() => {
               + Connect via SSH
             </button>
             <RouterLink to="/infra" class="ae-btn ae-btn--ghost m-term-action-btn">
-              Manage Hosts in Infra
+              Manage Hosts in Machines
             </RouterLink>
           </div>
         </div>

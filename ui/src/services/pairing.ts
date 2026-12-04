@@ -214,7 +214,7 @@ export async function probeRemoteInfra(
       authMode: 'unknown',
       drivers: [],
       requiresAuth: false,
-      error: 'Enter an Infra URL or scan a pairing QR code.',
+      error: 'Enter a Machine URL or scan a pairing QR code.',
     };
   }
 
@@ -279,7 +279,7 @@ export async function probeRemoteInfra(
         authMode: 'pairing_token',
         drivers: [],
         requiresAuth: true,
-        error: 'Authentication token required by this Infra.',
+        error: 'Authentication token required by this machine.',
       };
     }
   } catch {
@@ -336,7 +336,7 @@ export async function probeRemoteInfra(
         ? 'Connection timed out (check LAN / Tailscale VPN)'
         : err instanceof Error
           ? err.message
-          : 'Unable to reach Infra endpoint';
+          : 'Unable to reach machine endpoint';
     return {
       reachable: false,
       url,

@@ -14,7 +14,7 @@ const props = withDefaults(
   }
 );
 
-const gradId = `md-prong-grad-${++nextLogoId}`;
+const gradId = `md-monolith-grad-${++nextLogoId}`;
 </script>
 
 <template>
@@ -28,9 +28,9 @@ const gradId = `md-prong-grad-${++nextLogoId}`;
     aria-hidden="true"
   >
     <defs>
-      <linearGradient :id="gradId" x1="10" y1="12" x2="54" y2="52" gradientUnits="userSpaceOnUse">
+      <linearGradient :id="gradId" x1="22" y1="14" x2="52" y2="52" gradientUnits="userSpaceOnUse">
         <stop offset="0%" style="stop-color: var(--ae-accent-primary, #8b7dff)" />
-        <stop offset="100%" style="stop-color: var(--ae-accent-voice, #b39dff)" />
+        <stop offset="100%" style="stop-color: var(--ae-accent-voice, #c0b0ff)" />
       </linearGradient>
     </defs>
     <rect
@@ -39,16 +39,31 @@ const gradId = `md-prong-grad-${++nextLogoId}`;
       y="2.5"
       width="59"
       height="59"
-      rx="14"
+      rx="15"
       class="md-brand-logo__tile"
-      stroke-width="3"
+      stroke-width="2.5"
     />
-    <circle cx="32" cy="32" r="19" :stroke="`url(#${gradId})`" stroke-width="7.5" />
-    <rect x="29.75" y="4" width="4.5" height="12.5" rx="1.2" class="md-brand-logo__prong" />
-    <rect x="29.75" y="47.5" width="4.5" height="12.5" rx="1.2" class="md-brand-logo__prong" />
-    <rect x="4" y="29.75" width="12.5" height="4.5" rx="1.2" class="md-brand-logo__prong" />
-    <rect x="47.5" y="29.75" width="12.5" height="4.5" rx="1.2" class="md-brand-logo__prong" />
-    <circle cx="32" cy="32" r="8.5" class="md-brand-logo__core" />
+    <!-- Left Chamfered Monolith -->
+    <path
+      d="M13 17C13 15.3 14.3 14 16 14H17.5L22.5 19V47C22.5 48.7 21.2 50 19.5 50H16C14.3 50 13 48.7 13 47V17Z"
+      class="md-brand-logo__ink"
+    />
+    <!-- Center Deck Monolith -->
+    <rect
+      x="27.25"
+      y="24"
+      width="9.5"
+      height="26"
+      rx="3.2"
+      :fill="`url(#${gradId})`"
+    />
+    <!-- Right Chamfered Monolith -->
+    <path
+      d="M41.5 19L46.5 14H48C49.7 14 51 15.3 51 17V47C51 48.7 49.7 50 48 50H44.5C42.8 50 41.5 48.7 41.5 47V19Z"
+      :fill="`url(#${gradId})`"
+    />
+    <!-- Live Signal Beacon -->
+    <circle cx="32" cy="16.5" r="4.6" class="md-brand-logo__core" />
   </svg>
 </template>
 
@@ -63,8 +78,8 @@ const gradId = `md-prong-grad-${++nextLogoId}`;
   stroke: var(--ae-border-default, rgba(255, 255, 255, 0.16));
 }
 
-.md-brand-logo__prong {
-  fill: var(--ae-accent-primary, #8b7dff);
+.md-brand-logo__ink {
+  fill: var(--ae-text-primary, #f3f4fa);
 }
 
 .md-brand-logo__core {

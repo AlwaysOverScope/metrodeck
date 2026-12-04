@@ -1658,9 +1658,61 @@ async fn session_limits_for_subscriptions_and_unified_segmented_api_cost_bar() {
     let subs = sum_v["subscriptions"].as_array().unwrap();
     let claude_row = subs.iter().find(|s| s["integration_id"] == "int_anthropic").unwrap();
     assert_eq!(claude_row["plan_label"], "Max 5x");
-    assert_eq!(claude_row["session_window"]["source"], "session_logs");
-    assert!(claude_row["session_window"]["used_tokens"].as_u64().unwrap() > 0);
-    assert!(claude_row["session_window"]["remaining_pct"].as_f64().unwrap() < 100.0);
+    // Authoritative-API providers (Claude/Gemini) must NEVER fabricate fake 5h/7d token-guess windows
+    // when no live OAuth quota probe is available, while still aggregating local token/request stats.
+    assert!(claude_row["session_window"].is_null());
+    assert!(claude_row["weekly_window"].is_null());
+    assert_eq!(claude_row["input_tokens"], 200_000);
+    assert_eq!(claude_row["request_count"], 1);
+
+    // Once an authoritative live OAuth probe exists (e.g. Claude Max with 7d + Fable 7d and NO 5h),
+    // MetroDeck surfaces only the real provider windows and still never fabricates a 5h bucket.
+    let claude_cache = json!({
+        "windows": [
+            {
+                "label": "7d",
+                "window_minutes": 10080,
+                "used_pct": 22.0,
+                "resets_at": (now + chrono::Duration::days(4)).to_rfc3339(),
+                "source": "claude_oauth_usage",
+                "is_primary_session": false,
+                "is_primary_weekly": true
+            },
+            {
+                "label": "Fable 7d",
+                "window_minutes": 10080,
+                "used_pct": 5.0,
+                "resets_at": (now + chrono::Duration::days(4)).to_rfc3339(),
+                "source": "claude_oauth_usage",
+                "is_primary_session": false,
+                "is_primary_weekly": false
+            }
+        ],
+        "plan_label": "Max 5x",
+        "authoritative": true,
+        "fetched_at_utc": now.to_rfc3339()
+    });
+    std::fs::write(
+        tmp_creds.join("int_anthropic").join("live_quota_cache.json"),
+        serde_json::to_vec_pretty(&claude_cache).unwrap(),
+    )
+    .unwrap();
+    let (st_sum2, sum_v2) = json_req(&app, "GET", "/api/v1/usage/summary", None).await;
+    assert_eq!(st_sum2, StatusCode::OK);
+    let claude_live = sum_v2["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["integration_id"] == "int_anthropic")
+        .unwrap();
+    assert!(claude_live["session_window"].is_null());
+    assert_eq!(claude_live["weekly_window"]["source"], "claude_oauth_usage");
+    assert_eq!(claude_live["weekly_window"]["used_pct"], 22.0);
+    assert!(claude_live["weekly_window"]["used_tokens"].as_u64().unwrap() > 0);
+    let claude_wins = claude_live["windows"].as_array().unwrap();
+    assert_eq!(claude_wins.len(), 2);
+    assert_eq!(claude_wins[0]["label"], "7d");
+    assert_eq!(claude_wins[1]["label"], "Fable 7d");
 
     let codex_row = subs.iter().find(|s| s["integration_id"] == "int_openai").unwrap();
     assert_eq!(codex_row["session_window"]["source"], "codex_rate_limits");
