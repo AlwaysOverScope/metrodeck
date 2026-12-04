@@ -17,36 +17,40 @@ Run Claude Code, Codex, and Antigravity across your local machine, WSL, Docker, 
 
 ---
 
-## Download MetroDeck
+## Get Started
 
-Releases are split by component so you only grab what you need:
+### 1. Download the MetroDeck App
 
-| What You Need | Download |
+Grab the installer for your platform from the [**MetroDeck App Download**](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0):
+
+| Platform | Download |
 |---|---|
-| **Desktop & Web App** *(Windows `.exe`/`.msi`, macOS `.dmg`, Linux `.deb`/`.AppImage`, Web)* | [**MetroDeck App Releases**](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
-| **Core Server & CLI** *(`metrodeck-daemon` + `metrodeck` for Linux / macOS / Windows)* | [**MetroDeck Core Releases**](https://github.com/AlwaysOverScope/metrodeck/releases/latest) |
-| **Tools Bundle** *(Invoice drafting, Speech-to-Text, UPS telemetry, `mdt` CLI)* | [**MetroDeck Tools Releases**](https://github.com/AlwaysOverScope/metrodeck/releases/tag/tools-v0.1.0) |
-| **Homelab / Remote Node Agent** *(`metrodeck-infra` 1-line Linux installer)* | [**MetroDeck Infra Releases**](https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest) |
+| **Windows** | [Windows Installer (`.exe`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) · [MSI](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
+| **macOS (Apple Silicon)** | [macOS Disk Image (`.dmg`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
+| **Linux** | [Debian / Ubuntu (`.deb`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) · [AppImage](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
+| **Self-Hosted Web** | [Static Web Bundle (`.tar.gz`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
 
----
+### 2. Run the Core Server
 
-## Get Started in 60 Seconds
+Download the server & CLI for your machine from [**MetroDeck Core**](https://github.com/AlwaysOverScope/metrodeck/releases/latest), or install directly on Linux / WSL:
 
-1. **Install the Desktop App** from [MetroDeck App Releases](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) (Windows, macOS, or Linux).
-2. **Start the Core Server** locally (or connect to your homelab):
-   ```bash
-   # Linux x86_64 example (grab your platform binary from Core Releases)
-   curl -fsSL https://github.com/AlwaysOverScope/metrodeck/releases/latest/download/metrodeck-daemon-linux-x86_64 \
-     -o ~/.local/bin/metrodeck-daemon && chmod +x ~/.local/bin/metrodeck-daemon
-   metrodeck-daemon
-   ```
-3. **Open MetroDeck** — the guided setup connects your vault, AI providers, and projects in under a minute.
-
-Want to add a remote Linux / Proxmox homelab machine? Run the 1-line node installer on that host:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh \
-  | sudo bash -s -- --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/AlwaysOverScope/metrodeck/releases/latest/download/metrodeck-daemon-linux-x86_64 \
+  -o ~/.local/bin/metrodeck-daemon && chmod +x ~/.local/bin/metrodeck-daemon
+metrodeck-daemon
 ```
+
+Open **MetroDeck** — the guided setup walks you through linking your vault, AI providers, and projects in under a minute.
+
+### 3. Optional: Connect Homelab Nodes & Extra Tools
+
+- **Add a Linux / Proxmox homelab machine** with one command ([`AlwaysOverScope/metrodeck-infra`](https://github.com/AlwaysOverScope/metrodeck-infra/releases/latest)):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh \
+    | sudo bash -s -- --mode host-node --auth pairing-token --pairing-token "<secret>" --bind 0.0.0.0:8430
+  ```
+- **Add built-in tools** (invoice drafting, speech-to-text, UPS telemetry, and the `mdt` CLI) from [**MetroDeck Tools**](https://github.com/AlwaysOverScope/metrodeck/releases/tag/tools-v0.1.0).
 
 ---
 
@@ -69,7 +73,7 @@ Every custom tool starts locked down (`deny` by default) and can opt into 2-phas
 
 ---
 
-## Building from Source & Deep-Dive Docs
+## Building from Source & Docs
 
 ```bash
 cargo test --workspace                 # Test core + tools
