@@ -25,7 +25,7 @@ Grab the installer for your platform from the [**MetroDeck App Download**](https
 
 | Platform | Download |
 |---|---|
-| **Windows** | [Windows Installer (`.exe`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) · [MSI](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
+| **Windows** | [Windows Installer (`.exe`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
 | **macOS (Apple Silicon)** | [macOS Disk Image (`.dmg`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
 | **Linux** | [Debian / Ubuntu (`.deb`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) · [AppImage](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
 | **Self-Hosted Web** | [Static Web Bundle (`.tar.gz`)](https://github.com/AlwaysOverScope/metrodeck/releases/tag/app-v0.1.0) |
