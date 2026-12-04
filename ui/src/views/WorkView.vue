@@ -6,6 +6,7 @@ import { useSettingsStore } from '@/stores/settings';
 import { durableStorage } from '@/services/storage';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import { isTauriRuntime } from '@/services/tauriBridge';
 import {
   eventToHotkeyString,
   formatHotkeyLabel,
