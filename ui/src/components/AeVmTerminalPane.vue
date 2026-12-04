@@ -397,9 +397,157 @@ function copySelection() {
   });
 }
 
+let lastVmTouchScrollEndedAt = 0;
+let cleanupVmTouchScroll: (() => void) | null = null;
+
 function focusTerminal() {
+  if (Date.now() - lastVmTouchScrollEndedAt < 350) return;
   emit('focus', props.terminal.id);
   term?.focus();
+}
+
+function attachVmTouchScroll(container: HTMLElement) {
+  const STEP_PX = 20;
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let lastTime = 0;
+  let accumY = 0;
+  let velocityY = 0;
+  let verticalDrag = false;
+  let momentumRafId: number | null = null;
+
+  const stopMomentum = () => {
+    if (momentumRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(momentumRafId);
+      momentumRafId = null;
+    }
+  };
+
+  const scrollOneLine = (dir: -1 | 1) => {
+    if (!term || disposed) return;
+    if (term.modes.mouseTrackingMode !== 'none') {
+      const col = Math.max(1, Math.floor((term.cols || 80) / 2));
+      const row = Math.max(1, Math.floor((term.rows || 24) / 2));
+      const btn = dir < 0 ? 64 : 65;
+      sendRawInput(`\x1b[<${btn};${col};${row}M`);
+    } else if (term.buffer.active.type === 'alternate') {
+      sendRawInput(dir < 0 ? '\x1b[A' : '\x1b[B');
+    } else {
+      term.scrollLines(dir);
+    }
+  };
+
+  const drainAccum = () => {
+    while (Math.abs(accumY) >= STEP_PX) {
+      if (accumY > 0) {
+        accumY -= STEP_PX;
+        scrollOneLine(-1);
+      } else {
+        accumY += STEP_PX;
+        scrollOneLine(1);
+      }
+    }
+  };
+
+  const onTouchStart = (ev: TouchEvent) => {
+    stopMomentum();
+    if (ev.touches.length !== 1) {
+      verticalDrag = false;
+      return;
+    }
+    const t = ev.touches[0];
+    startX = t.clientX;
+    startY = t.clientY;
+    lastY = t.clientY;
+    lastTime = performance.now();
+    accumY = 0;
+    velocityY = 0;
+    verticalDrag = false;
+  };
+
+  const onTouchMove = (ev: TouchEvent) => {
+    if (ev.touches.length !== 1) return;
+    const t = ev.touches[0];
+    const dx = t.clientX - startX;
+    const totalDy = t.clientY - startY;
+    if (!verticalDrag && (Math.abs(totalDy) > 6 || Math.abs(dx) > 6)) {
+      if (Math.abs(totalDy) >= Math.abs(dx)) {
+        verticalDrag = true;
+      } else {
+        return;
+      }
+    }
+    if (!verticalDrag) return;
+    if (ev.cancelable) ev.preventDefault();
+    ev.stopPropagation();
+
+    const now = performance.now();
+    const dt = Math.max(4, now - lastTime);
+    const stepDy = t.clientY - lastY;
+    lastY = t.clientY;
+    lastTime = now;
+    velocityY = velocityY * 0.45 + (stepDy / dt) * 0.55;
+    accumY += stepDy;
+    drainAccum();
+  };
+
+  const onTouchEnd = () => {
+    const wasDragging = verticalDrag;
+    verticalDrag = false;
+    if (!wasDragging) {
+      accumY = 0;
+      velocityY = 0;
+      return;
+    }
+    lastVmTouchScrollEndedAt = Date.now();
+    if (Math.abs(velocityY) < 0.22) {
+      accumY = 0;
+      velocityY = 0;
+      return;
+    }
+    let prevFrame = performance.now();
+    const tick = (now: number) => {
+      if (disposed) {
+        momentumRafId = null;
+        return;
+      }
+      const frameDt = Math.min(32, Math.max(4, now - prevFrame));
+      prevFrame = now;
+      accumY += velocityY * frameDt;
+      drainAccum();
+      velocityY *= Math.pow(0.92, frameDt / 16);
+      if (Math.abs(velocityY) >= 0.05) {
+        momentumRafId = requestAnimationFrame(tick);
+      } else {
+        momentumRafId = null;
+        accumY = 0;
+        velocityY = 0;
+      }
+    };
+    momentumRafId = requestAnimationFrame(tick);
+  };
+
+  const onTouchCancel = () => {
+    stopMomentum();
+    if (verticalDrag) lastVmTouchScrollEndedAt = Date.now();
+    verticalDrag = false;
+    accumY = 0;
+    velocityY = 0;
+  };
+
+  container.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
+  container.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
+  container.addEventListener('touchend', onTouchEnd, { passive: true, capture: true });
+  container.addEventListener('touchcancel', onTouchCancel, { passive: true, capture: true });
+
+  return () => {
+    stopMomentum();
+    container.removeEventListener('touchstart', onTouchStart, true);
+    container.removeEventListener('touchmove', onTouchMove, true);
+    container.removeEventListener('touchend', onTouchEnd, true);
+    container.removeEventListener('touchcancel', onTouchCancel, true);
+  };
 }
 
 defineExpose({
@@ -425,6 +573,7 @@ onMounted(() => {
   fitAddon = new FitAddon();
   term.loadAddon(fitAddon);
   term.open(hostEl.value);
+  cleanupVmTouchScroll = attachVmTouchScroll(hostEl.value);
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true;
@@ -483,6 +632,10 @@ watch(
 
 onUnmounted(() => {
   disposed = true;
+  if (cleanupVmTouchScroll) {
+    cleanupVmTouchScroll();
+    cleanupVmTouchScroll = null;
+  }
   if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
   resizeObs?.disconnect();
   window.removeEventListener('resize', handleViewportResize);
@@ -736,6 +889,14 @@ onUnmounted(() => {
 .vm-term-pane--mobile .vm-term-bar {
   padding: 5px 8px;
   gap: 6px;
+}
+
+.vm-term-pane--mobile .vm-term-canvas,
+.vm-term-pane--mobile .vm-term-canvas :deep(.xterm),
+.vm-term-pane--mobile .vm-term-canvas :deep(.xterm-screen),
+.vm-term-pane--mobile .vm-term-canvas :deep(.xterm-viewport) {
+  touch-action: none !important;
+  overscroll-behavior: contain;
 }
 
 .vm-term-pane--mobile .vm-term-label {
