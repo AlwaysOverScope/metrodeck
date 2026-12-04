@@ -660,13 +660,13 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 13px;
+  font-size: 0.86em;
   line-height: 1.35;
-  padding: 1px 6px;
+  padding: 0.12em 0.42em;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--ae-accent-primary) 11%, var(--ae-bg-elevated));
-  border: 1px solid color-mix(in srgb, var(--ae-accent-primary) 24%, var(--ae-border-default));
-  color: var(--ae-text-primary);
+  background: color-mix(in srgb, var(--ae-text-primary) 7.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-text-primary) 6%, transparent);
+  color: color-mix(in srgb, var(--ae-text-primary) 92%, var(--ae-text-secondary));
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -675,14 +675,14 @@ watch(renderedHtml, () => {
   display: inline-flex;
   align-items: baseline;
   gap: 1px;
-  padding: 1px 7px;
+  padding: 0.1em 0.46em;
   margin: 0 1px;
   border-radius: 5px;
-  border: 1px solid var(--ae-cyan-border, var(--ae-accent-border));
-  background: var(--ae-cyan-bg, var(--ae-accent-primary-soft));
-  color: var(--ae-cyan-fg, var(--ae-accent-primary));
+  border: 1px solid color-mix(in srgb, var(--ae-text-primary) 11%, transparent);
+  background: color-mix(in srgb, var(--ae-text-primary) 5.5%, transparent);
+  color: var(--ae-text-secondary);
   font-family: var(--ae-font-mono);
-  font-size: 12.5px;
+  font-size: 0.84em;
   font-weight: 500;
   line-height: 1.35;
   vertical-align: baseline;
@@ -691,8 +691,9 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-file-chip:hover) {
-  border-color: var(--ae-cyan-fg, var(--ae-accent-primary));
-  background: color-mix(in srgb, var(--ae-cyan-fg, var(--ae-accent-primary)) 20%, transparent);
+  color: var(--ae-text-primary);
+  border-color: color-mix(in srgb, var(--ae-text-primary) 22%, transparent);
+  background: color-mix(in srgb, var(--ae-text-primary) 10%, transparent);
 }
 
 .ae-md :deep(.md-file-chip--copied) {
@@ -702,7 +703,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-file-chip__lines) {
-  opacity: 0.78;
+  color: var(--ae-text-muted);
   font-weight: 400;
 }
 
@@ -711,7 +712,7 @@ watch(renderedHtml, () => {
   max-width: 100%;
   min-width: 0;
   border-radius: 8px;
-  border: 1px solid var(--ae-border-default);
+  border: 1px solid var(--ae-border-subtle);
   background: var(--ae-bg-surface);
   overflow: hidden;
 }
@@ -720,10 +721,10 @@ watch(renderedHtml, () => {
   padding: 5px 12px;
   font-family: var(--ae-font-mono);
   font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ae-text-secondary);
-  border-bottom: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-elevated);
+  font-weight: 550;
+  color: var(--ae-text-muted);
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: color-mix(in srgb, var(--ae-text-primary) 3%, var(--ae-bg-surface));
 }
 
 .ae-md :deep(.md-pre) {
@@ -751,16 +752,23 @@ watch(renderedHtml, () => {
   margin: 8px 0;
   padding: 8px 13px;
   border-radius: 0 7px 7px 0;
-  border-left: 3px solid var(--ae-accent-border);
-  background: var(--ae-bg-surface);
+  border-left: 2.5px solid var(--ae-border-strong);
+  background: color-mix(in srgb, var(--ae-text-primary) 3.5%, transparent);
   color: var(--ae-text-secondary);
 }
 
 .ae-md :deep(.md-link) {
-  color: var(--ae-accent-primary);
+  color: var(--ae-text-primary);
   text-decoration: underline;
-  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, var(--ae-accent-primary) 55%, transparent);
+  text-underline-offset: 3px;
   overflow-wrap: anywhere;
+  transition: color 120ms ease, text-decoration-color 120ms ease;
+}
+
+.ae-md :deep(.md-link:hover) {
+  color: var(--ae-accent-primary);
+  text-decoration-color: var(--ae-accent-primary);
 }
 
 .ae-md :deep(.md-hr) {
