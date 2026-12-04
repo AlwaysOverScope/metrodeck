@@ -18,6 +18,8 @@ ui/src-tauri/target/
 ui/src-tauri/gen/android/app/build/
 ui/src-tauri/gen/android/.gradle/
 ui/src-tauri/gen/android/build/
+ui/win-installer/target/
+ui/win-installer/payload.exe.gz
 
 # Marketing / Docs Site
 site/node_modules/

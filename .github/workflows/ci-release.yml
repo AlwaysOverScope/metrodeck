@@ -383,6 +383,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ui/src-tauri -> target
+      - uses: Swatinem/rust-cache@v2
+        if: runner.os == 'Windows'
+        with:
+          workspaces: ui/win-installer -> target
+          prefix-key: win-installer
 
       - name: Install Linux Tauri system libraries
         if: runner.os == 'Linux'
@@ -408,11 +413,33 @@ jobs:
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             npm run tauri:build -- --bundles deb,appimage
           elif [[ "${RUNNER_OS}" == "Windows" ]]; then
-            npm run tauri:build -- --bundles nsis
+            npm run tauri:build -- --no-bundle
           else
             npm run tauri:build -- --bundles dmg
           fi
         shell: bash
+
+      - name: Build custom OLED Ink Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/package.json"))["version"])')"
+          APP_EXE="ui/src-tauri/target/release/auto-entity-dashboard.exe"
+          test -f "${APP_EXE}"
+          PAYLOAD_GZ="$(pwd)/ui/win-installer/payload.exe.gz"
+          python3 - "${APP_EXE}" "${PAYLOAD_GZ}" <<'PY'
+          import gzip, shutil, sys
+          with open(sys.argv[1], "rb") as src, gzip.open(sys.argv[2], "wb", compresslevel=9) as dst:
+              shutil.copyfileobj(src, dst)
+          PY
+          WIN_PAYLOAD_GZ="$(cygpath -w "${PAYLOAD_GZ}")"
+          METRODECK_PAYLOAD_GZ="${WIN_PAYLOAD_GZ}" METRODECK_VERSION="${VER}" \
+            cargo build --release --manifest-path ui/win-installer/Cargo.toml
+          mkdir -p dist-ui-desktop
+          cp ui/win-installer/target/release/metrodeck-setup.exe "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
+          rm -f "${PAYLOAD_GZ}"
+          ls -lh "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
 
       - name: Collect desktop installers
         shell: bash
@@ -423,8 +450,7 @@ jobs:
           for f in \
             ui/src-tauri/target/release/bundle/deb/*.deb \
             ui/src-tauri/target/release/bundle/appimage/*.AppImage \
-            ui/src-tauri/target/release/bundle/dmg/*.dmg \
-            ui/src-tauri/target/release/bundle/nsis/*.exe; do
+            ui/src-tauri/target/release/bundle/dmg/*.dmg; do
             BASE="$(basename "$f" | tr ' ' '-')"
             cp "$f" "dist-ui-desktop/${BASE}"
           done

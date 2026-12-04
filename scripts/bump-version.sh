@@ -122,6 +122,7 @@ if [ -d "$UI_DIR" ]; then
   update_file "$UI_DIR/package.json" "json"
   update_file "$UI_DIR/src-tauri/tauri.conf.json" "json"
   update_file "$UI_DIR/src-tauri/Cargo.toml" "cargo_pkg"
+  update_file "$UI_DIR/win-installer/Cargo.toml" "cargo_pkg"
 else
   echo "  (UI directory not found at $UI_DIR — skipping UI manifests)"
 fi
