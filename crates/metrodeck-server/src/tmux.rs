@@ -132,6 +132,28 @@ fn exact_tmux_pane_target(session_name: &str) -> String {
     format!("={bare}:")
 }
 
+/// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `history-limit 10000`) to a
+/// session. Uses the `=session:` target form so tmux 3.2a (Ubuntu 22.04) and newer accept it
+/// reliably (`set-option -t =name` without a trailing colon fails on tmux 3.2a).
+async fn configure_tmux_session_options(
+    session_name: &str,
+    exec_target: SessionExecutionTarget,
+    exec_distro: Option<&str>,
+) {
+    let opt_target = exact_tmux_pane_target(session_name);
+    for opt in [
+        ["set-option", "-t", opt_target.as_str(), "status", "off"],
+        ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
+        ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
+        ["set-option", "-t", opt_target.as_str(), "default-terminal", "xterm-256color"],
+    ] {
+        let _ = tmux_command_for(exec_target, exec_distro)
+            .args(opt)
+            .output()
+            .await;
+    }
+}
+
 /// Capture the current plain-text contents of a tmux pane for a specific execution target.
 pub async fn capture_pane_plain_for(
     session_name: &str,
@@ -1628,6 +1650,9 @@ pub async fn ensure_tmux_session_detailed(
                     .output()
                     .await;
             } else {
+                // Ensure existing sessions always have mouse scrolling & embedded styling enabled
+                configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
+
                 // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
                 if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
                     let mut updated = spec.clone();
@@ -2167,17 +2192,7 @@ pub async fn ensure_tmux_session_detailed(
     }
 
     // Configure sleek Clawtree-style embedded tmux options (no bottom green status bar, mouse scroll on)
-    for opt in [
-        vec!["set-option", "-t", &exact_target, "status", "off"],
-        vec!["set-option", "-t", &exact_target, "mouse", "on"],
-        vec!["set-option", "-t", &exact_target, "history-limit", "10000"],
-        vec!["set-option", "-t", &exact_target, "default-terminal", "xterm-256color"],
-    ] {
-        let _ = tmux_command_for(exec_target, exec_distro)
-            .args(&opt)
-            .output()
-            .await;
-    }
+    configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
 
     // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
     // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt

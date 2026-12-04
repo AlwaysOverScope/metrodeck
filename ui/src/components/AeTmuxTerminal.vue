@@ -495,14 +495,58 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
     });
 }
 
+let lastTouchScrollEndedAt = 0;
+
+function dispatchPaneScrollStep(pane: TerminalPane, direction: -1 | 1) {
+  if (pane.disposed) return;
+  const col = Math.max(1, Math.floor((pane.term.cols || 80) / 2));
+  const row = Math.max(1, Math.floor((pane.term.rows || 24) / 2));
+
+  if (pane.term.modes.mouseTrackingMode !== 'none') {
+    // SGR mouse wheel: 64 = wheel up (older history), 65 = wheel down (newer output)
+    const btn = direction < 0 ? 64 : 65;
+    sendPaneInput(pane, `\x1b[<${btn};${col};${row}M`);
+  } else if (pane.term.buffer.active.type === 'alternate') {
+    // Fallback for alternate-screen apps without mouse tracking (e.g. less, man)
+    sendPaneInput(pane, direction < 0 ? '\x1b[A' : '\x1b[B');
+  } else {
+    pane.term.scrollLines(direction);
+  }
+}
+
 function attachMobileTouchScroll(pane: TerminalPane) {
   let startX = 0;
   let startY = 0;
   let lastY = 0;
+  let lastTime = 0;
   let accumY = 0;
+  let velocityY = 0;
   let verticalDrag = false;
+  let momentumRafId: number | null = null;
+
+  const stopMomentum = () => {
+    if (momentumRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(momentumRafId);
+      momentumRafId = null;
+    }
+  };
+
+  const drainAccum = () => {
+    while (Math.abs(accumY) >= TOUCH_SCROLL_STEP_PX) {
+      if (accumY > 0) {
+        // Finger drags downward -> scroll UP into older history
+        accumY -= TOUCH_SCROLL_STEP_PX;
+        dispatchPaneScrollStep(pane, -1);
+      } else {
+        // Finger drags upward -> scroll DOWN toward newer output
+        accumY += TOUCH_SCROLL_STEP_PX;
+        dispatchPaneScrollStep(pane, 1);
+      }
+    }
+  };
 
   const onTouchStart = (ev: TouchEvent) => {
+    stopMomentum();
     if (ev.touches.length !== 1) {
       verticalDrag = false;
       return;
@@ -511,7 +555,9 @@ function attachMobileTouchScroll(pane: TerminalPane) {
     startX = touch.clientX;
     startY = touch.clientY;
     lastY = touch.clientY;
+    lastTime = performance.now();
     accumY = 0;
+    velocityY = 0;
     verticalDrag = false;
   };
 
@@ -521,7 +567,7 @@ function attachMobileTouchScroll(pane: TerminalPane) {
     const dx = touch.clientX - startX;
     const totalDy = touch.clientY - startY;
 
-    if (!verticalDrag && (Math.abs(totalDy) > 8 || Math.abs(dx) > 8)) {
+    if (!verticalDrag && (Math.abs(totalDy) > 6 || Math.abs(dx) > 6)) {
       if (Math.abs(totalDy) >= Math.abs(dx)) {
         verticalDrag = true;
       } else {
@@ -530,48 +576,81 @@ function attachMobileTouchScroll(pane: TerminalPane) {
     }
 
     if (!verticalDrag) return;
-    ev.preventDefault();
+    if (ev.cancelable) {
+      ev.preventDefault();
+    }
+    ev.stopPropagation();
 
+    const now = performance.now();
+    const dt = Math.max(4, now - lastTime);
     const stepDy = touch.clientY - lastY;
     lastY = touch.clientY;
+    lastTime = now;
+    // Exponential moving average velocity in px/ms for smooth momentum flicks
+    velocityY = velocityY * 0.45 + (stepDy / dt) * 0.55;
     accumY += stepDy;
-
-    while (Math.abs(accumY) >= TOUCH_SCROLL_STEP_PX) {
-      if (accumY > 0) {
-        // Finger drags downward -> scroll UP into older history
-        accumY -= TOUCH_SCROLL_STEP_PX;
-        if (pane.term.buffer.active.type === 'alternate') {
-          sendPaneInput(pane, '\x1b[<64;1;1M');
-        } else {
-          pane.term.scrollLines(-1);
-        }
-      } else {
-        // Finger drags upward -> scroll DOWN toward newer output
-        accumY += TOUCH_SCROLL_STEP_PX;
-        if (pane.term.buffer.active.type === 'alternate') {
-          sendPaneInput(pane, '\x1b[<65;1;1M');
-        } else {
-          pane.term.scrollLines(1);
-        }
-      }
-    }
+    drainAccum();
   };
 
-  const resetTouch = () => {
+  const onTouchEnd = () => {
+    const wasDragging = verticalDrag;
+    verticalDrag = false;
+    if (!wasDragging) {
+      accumY = 0;
+      velocityY = 0;
+      return;
+    }
+    lastTouchScrollEndedAt = Date.now();
+
+    if (Math.abs(velocityY) < 0.22) {
+      accumY = 0;
+      velocityY = 0;
+      return;
+    }
+
+    let prevFrame = performance.now();
+    const tickMomentum = (now: number) => {
+      if (pane.disposed) {
+        momentumRafId = null;
+        return;
+      }
+      const frameDt = Math.min(32, Math.max(4, now - prevFrame));
+      prevFrame = now;
+      accumY += velocityY * frameDt;
+      drainAccum();
+      velocityY *= Math.pow(0.92, frameDt / 16);
+      if (Math.abs(velocityY) >= 0.05) {
+        momentumRafId = requestAnimationFrame(tickMomentum);
+      } else {
+        momentumRafId = null;
+        accumY = 0;
+        velocityY = 0;
+      }
+    };
+    momentumRafId = requestAnimationFrame(tickMomentum);
+  };
+
+  const onTouchCancel = () => {
+    stopMomentum();
+    if (verticalDrag) {
+      lastTouchScrollEndedAt = Date.now();
+    }
     verticalDrag = false;
     accumY = 0;
+    velocityY = 0;
   };
 
-  pane.el.addEventListener('touchstart', onTouchStart, { passive: true });
-  pane.el.addEventListener('touchmove', onTouchMove, { passive: false });
-  pane.el.addEventListener('touchend', resetTouch, { passive: true });
-  pane.el.addEventListener('touchcancel', resetTouch, { passive: true });
+  pane.el.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
+  pane.el.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
+  pane.el.addEventListener('touchend', onTouchEnd, { passive: true, capture: true });
+  pane.el.addEventListener('touchcancel', onTouchCancel, { passive: true, capture: true });
 
   pane.cleanupFns.push(() => {
-    pane.el.removeEventListener('touchstart', onTouchStart);
-    pane.el.removeEventListener('touchmove', onTouchMove);
-    pane.el.removeEventListener('touchend', resetTouch);
-    pane.el.removeEventListener('touchcancel', resetTouch);
+    stopMomentum();
+    pane.el.removeEventListener('touchstart', onTouchStart, true);
+    pane.el.removeEventListener('touchmove', onTouchMove, true);
+    pane.el.removeEventListener('touchend', onTouchEnd, true);
+    pane.el.removeEventListener('touchcancel', onTouchCancel, true);
   });
 }
 
@@ -915,6 +994,7 @@ async function rebuildFromTranscript() {
 }
 
 function focusActive() {
+  if (Date.now() - lastTouchScrollEndedAt < 350) return;
   const pane = panes.get(props.agentId);
   pane?.term.focus();
 }
@@ -1328,8 +1408,12 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-.tmux-pool--touch {
-  touch-action: none;
+.tmux-pool--touch,
+.tmux-pool--touch :deep(.tmux-pane),
+.tmux-pool--touch :deep(.xterm),
+.tmux-pool--touch :deep(.xterm-screen),
+.tmux-pool--touch :deep(.xterm-viewport) {
+  touch-action: none !important;
   overscroll-behavior: contain;
 }
 
