@@ -11598,20 +11598,13 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--agent {
   align-items: stretch;
-  gap: 10px;
-  padding: 16px 20px;
-  border-radius: 12px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  gap: 8px;
 }
 
 .t3-agent-head {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid var(--ae-border-subtle);
   font-size: 12.5px;
   color: var(--ae-text-muted);
 }
@@ -11652,7 +11645,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-agent-body {
-  padding-left: 2px;
+  padding-left: 13px;
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -11668,7 +11661,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-agent-actions {
-  padding-left: 2px;
+  padding-left: 13px;
   margin-top: 2px;
   display: flex;
   gap: 6px;
@@ -11698,9 +11691,10 @@ async function quickApproveSessionReview(approvalId: string) {
 
 /* ---- T3 Code Minimal Collapsible Work Log ---- */
 .t3-worklog {
+  margin-left: 13px;
   padding: 6px 10px;
   border-radius: 9px;
-  background: color-mix(in srgb, var(--ae-bg-canvas) 74%, var(--ae-bg-sunken));
+  background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
@@ -11780,7 +11774,7 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-secondary);
   padding: 8px 10px;
   border-radius: 7px;
-  background: var(--ae-bg-surface);
+  background: var(--ae-bg-elevated);
   border: 1px solid var(--ae-border-subtle);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -11824,7 +11818,7 @@ async function quickApproveSessionReview(approvalId: string) {
   padding: 4px 8px;
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
-  background: var(--ae-bg-surface);
+  background: var(--ae-bg-elevated);
   color: var(--ae-text-secondary);
   font-size: 12px;
   cursor: pointer;
@@ -13956,15 +13950,13 @@ async function quickApproveSessionReview(approvalId: string) {
     padding: 14px 12px;
   }
 
-  .t3-turn--agent {
-    padding: 11px 12px;
-  }
-
-  .t3-agent-body {
-    padding-left: 0;
+  .t3-agent-body,
+  .t3-agent-actions {
+    padding-left: 4px;
   }
 
   .t3-worklog {
+    margin-left: 4px;
     padding: 6px 8px;
   }
 

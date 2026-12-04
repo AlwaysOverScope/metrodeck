@@ -664,8 +664,8 @@ watch(renderedHtml, () => {
   line-height: 1.35;
   padding: 1px 6px;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--ae-accent-primary) 10%, var(--ae-bg-canvas));
-  border: 1px solid color-mix(in srgb, var(--ae-accent-primary) 24%, var(--ae-border-subtle));
+  background: color-mix(in srgb, var(--ae-accent-primary) 11%, var(--ae-bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--ae-accent-primary) 24%, var(--ae-border-default));
   color: var(--ae-text-primary);
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -712,7 +712,7 @@ watch(renderedHtml, () => {
   min-width: 0;
   border-radius: 8px;
   border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-canvas);
+  background: var(--ae-bg-surface);
   overflow: hidden;
 }
 
@@ -752,7 +752,7 @@ watch(renderedHtml, () => {
   padding: 8px 13px;
   border-radius: 0 7px 7px 0;
   border-left: 3px solid var(--ae-accent-border);
-  background: color-mix(in srgb, var(--ae-bg-canvas) 70%, var(--ae-bg-sunken));
+  background: var(--ae-bg-surface);
   color: var(--ae-text-secondary);
 }
 
@@ -822,7 +822,7 @@ watch(renderedHtml, () => {
   overscroll-behavior-x: contain;
   border-radius: 8px;
   border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-canvas);
+  background: var(--ae-bg-surface);
 }
 
 .ae-md :deep(.md-table-block--fit .md-table-wrap) {
