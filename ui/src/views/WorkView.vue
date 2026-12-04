@@ -3949,6 +3949,7 @@ function resolveAgyModelArg(baseModel: string, effort: string): string | null {
 interface SpawnTargetOption {
   key: string;
   kind: 'local' | 'infra' | 'host';
+  targetRole: 'local' | 'direct_machine' | 'vm_orchestrator';
   id: string;
   label: string;
   detail: string;
@@ -3956,6 +3957,23 @@ interface SpawnTargetOption {
   isDefault: boolean;
   allocationMode?: string;
 }
+
+const ORCHESTRATOR_PROVIDERS_OR_DRIVERS = new Set([
+  'proxmox',
+  'docker',
+  'podman',
+  'digitalocean',
+  'digital_ocean',
+  'cloud_vm',
+  'kubernetes',
+  'k8s',
+  'firecracker',
+  'qemu',
+  'libvirt',
+  'aws',
+  'gcp',
+  'hetzner',
+]);
 
 const spawnProjectVms = ref<ProjectVmTarget[]>([]);
 const spawnInfraEnvs = ref<
@@ -4113,6 +4131,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     out.push({
       key: 'local',
       kind: 'local',
+      targetRole: 'local',
       id: 'local-pc',
       label: isAndroidMobile.value ? 'Host Daemon' : 'Local PC',
       detail: localDetail,
@@ -4143,9 +4162,16 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
         : inf.health === 'offline'
           ? 'offline'
           : inf.health || 'online';
+    const isVmOrchestrator = Boolean(
+      (inf.allocation_mode && inf.allocation_mode !== 'shared_host') ||
+      (inf.drivers ?? []).some((d) =>
+        ORCHESTRATOR_PROVIDERS_OR_DRIVERS.has(d.trim().toLowerCase())
+      )
+    );
     out.push({
       key: `infra:${inf.id}`,
       kind: 'infra',
+      targetRole: isVmOrchestrator ? 'vm_orchestrator' : 'direct_machine',
       id: inf.id,
       label: b?.label || inf.name || inf.id,
       detail: hostHint ? `${hostHint} · ${healthLabel}` : healthLabel,
@@ -4162,6 +4188,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     out.push({
       key: `infra:${b.infra_id}`,
       kind: 'infra',
+      targetRole: 'direct_machine',
       id: b.infra_id,
       label: b.label || b.infra_id,
       detail: 'bound machine',
@@ -4177,9 +4204,11 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     if (skipHostIds.has(vm.host_id) || seenHostIds.has(vm.host_id)) continue;
     seenHostIds.add(vm.host_id);
     const prov = String(vm.provider);
+    const isOrch = ORCHESTRATOR_PROVIDERS_OR_DRIVERS.has(prov.trim().toLowerCase());
     out.push({
       key: `host:${vm.host_id}`,
       kind: 'host',
+      targetRole: isOrch ? 'vm_orchestrator' : 'direct_machine',
       id: vm.host_id,
       label: vm.name,
       detail: vm.ssh_target ? `${prov} · ${vm.ssh_target}` : prov,
@@ -4191,9 +4220,13 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     if (skipHostIds.has(h.id) || seenHostIds.has(h.id)) continue;
     seenHostIds.add(h.id);
     const prov = String(h.provider);
+    const isOrch =
+      ORCHESTRATOR_PROVIDERS_OR_DRIVERS.has(prov.trim().toLowerCase()) ||
+      ORCHESTRATOR_PROVIDERS_OR_DRIVERS.has(String(h.default_driver || '').trim().toLowerCase());
     out.push({
       key: `host:${h.id}`,
       kind: 'host',
+      targetRole: isOrch ? 'vm_orchestrator' : 'direct_machine',
       id: h.id,
       label: h.name,
       detail: `${prov} · ${h.default_driver}`,
@@ -4212,6 +4245,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     out.push({
       key: 'none',
       kind: 'infra',
+      targetRole: 'direct_machine',
       id: '',
       label: 'No Machine Host',
       detail: 'Add a Machine in Settings → Machines',
@@ -4223,11 +4257,42 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
   return out;
 });
 
+const spawnDirectTargets = computed(() =>
+  spawnTargetOptions.value.filter((t) => t.targetRole !== 'vm_orchestrator')
+);
+
+const spawnOrchestratorTargets = computed(() =>
+  spawnTargetOptions.value.filter((t) => t.targetRole === 'vm_orchestrator')
+);
+
 const selectedSpawnTarget = computed<SpawnTargetOption>(() => {
   return (
     spawnTargetOptions.value.find((t) => t.key === spawnForm.target_key) ??
     spawnTargetOptions.value[0]
   );
+});
+
+const selectedSpawnTargetRoleMeta = computed(() => {
+  const role = selectedSpawnTarget.value.targetRole;
+  if (role === 'vm_orchestrator') {
+    return {
+      badge: 'VM Orchestrator',
+      tone: 'amber' as const,
+      summary: 'Negotiates & boots an isolated VM / sandbox',
+    };
+  }
+  if (role === 'local') {
+    return {
+      badge: 'Direct Host',
+      tone: 'cyan' as const,
+      summary: 'Runs directly on this machine OS',
+    };
+  }
+  return {
+    badge: 'Direct Machine',
+    tone: 'cyan' as const,
+    summary: 'Static OS host · runs directly on shared filesystem',
+  };
 });
 
 const spawnSubVmOptions = computed<Array<{ id: string; label: string }>>(() => {
@@ -7178,11 +7243,39 @@ async function quickApproveSessionReview(approvalId: string) {
                   aria-label="Target Machine or Host"
                   style="max-width: 290px; width: 100%"
                 >
-                  <option v-for="t in spawnTargetOptions" :key="t.key" :value="t.key">
-                    {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
-                  </option>
+                  <template v-if="spawnOrchestratorTargets.length > 0">
+                    <optgroup v-if="spawnDirectTargets.length > 0" label="Direct Machines">
+                      <option v-for="t in spawnDirectTargets" :key="t.key" :value="t.key">
+                        {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
+                      </option>
+                    </optgroup>
+                    <optgroup label="VM Orchestrators">
+                      <option v-for="t in spawnOrchestratorTargets" :key="t.key" :value="t.key">
+                        {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
+                      </option>
+                    </optgroup>
+                  </template>
+                  <template v-else>
+                    <option v-for="t in spawnTargetOptions" :key="t.key" :value="t.key">
+                      {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
+                    </option>
+                  </template>
                 </select>
               </div>
+            </div>
+
+            <!-- Execution mode badge: Direct Host / Machine vs VM Orchestrator -->
+            <div
+              v-if="spawnTargetOptions.length > 1 && selectedSpawnTarget.key !== 'none' && !selectedSpawnInfraOffline"
+              class="spawn-target-role-row"
+            >
+              <span
+                class="spawn-target-role-pill"
+                :class="`spawn-target-role-pill--${selectedSpawnTargetRoleMeta.tone}`"
+              >
+                {{ selectedSpawnTargetRoleMeta.badge }}
+              </span>
+              <span class="spawn-env-hint">{{ selectedSpawnTargetRoleMeta.summary }}</span>
             </div>
 
             <!-- Offline warning for unreachable remote Station -->
@@ -7206,7 +7299,9 @@ async function quickApproveSessionReview(approvalId: string) {
               v-else-if="selectedSpawnTarget.kind === 'infra'"
               class="spawn-env-row"
             >
-              <span class="spawn-env-label">VM / Env</span>
+              <span class="spawn-env-label">
+                {{ selectedSpawnTarget.targetRole === 'vm_orchestrator' ? 'VM / Env' : 'Run In' }}
+              </span>
               <div style="display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0">
                 <select
                   v-model="spawnForm.sandbox_id"
@@ -7215,9 +7310,15 @@ async function quickApproveSessionReview(approvalId: string) {
                   style="max-width: 256px; width: 100%"
                 >
                   <option value="">
-                    New VM / Env (Auto{{ selectedSpawnTarget.allocationMode ? ` · ${selectedSpawnTarget.allocationMode}` : '' }})
+                    {{
+                      selectedSpawnTarget.targetRole === 'vm_orchestrator'
+                        ? `Negotiate new VM (Auto${selectedSpawnTarget.allocationMode ? ` · ${selectedSpawnTarget.allocationMode}` : ''})`
+                        : `${selectedSpawnTarget.label} (Shared Host)`
+                    }}
                   </option>
-                  <option value="host-default">Shared Host (direct)</option>
+                  <option v-if="selectedSpawnTarget.targetRole === 'vm_orchestrator'" value="host-default">
+                    Shared Host (direct)
+                  </option>
                   <option v-for="env in spawnSubVmOptions" :key="env.id" :value="env.id">
                     {{ env.label }}
                   </option>
@@ -7242,19 +7343,27 @@ async function quickApproveSessionReview(approvalId: string) {
               {{ spawnInfraEnvsWarning }}
             </div>
 
-            <!-- Registered Direct Host / VM: pick Auto new sandbox or existing sandbox -->
+            <!-- Registered Direct Host / VM Orchestrator: pick Auto new VM/sandbox or existing sandbox -->
             <div
               v-if="selectedSpawnTarget.kind === 'host'"
               class="spawn-env-row"
             >
-              <span class="spawn-env-label">Sandbox</span>
+              <span class="spawn-env-label">
+                {{ selectedSpawnTarget.targetRole === 'vm_orchestrator' ? 'VM / Sandbox' : 'Sandbox' }}
+              </span>
               <select
                 v-model="spawnForm.sandbox_id"
                 class="ae-select spawn-env-select"
                 aria-label="Sandbox on target Host"
                 style="max-width: 290px; width: 100%"
               >
-                <option value="">New Sandbox (Auto)</option>
+                <option value="">
+                  {{
+                    selectedSpawnTarget.targetRole === 'vm_orchestrator'
+                      ? 'Negotiate new VM / Sandbox (Auto)'
+                      : 'New Sandbox (Auto)'
+                  }}
+                </option>
                 <option v-for="sb in spawnSubVmOptions" :key="sb.id" :value="sb.id">
                   {{ sb.label }}
                 </option>
@@ -11541,6 +11650,37 @@ async function quickApproveSessionReview(approvalId: string) {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.spawn-target-role-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.spawn-target-role-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.spawn-target-role-pill--cyan {
+  color: var(--ae-cyan, #22d3ee);
+  background: color-mix(in srgb, var(--ae-cyan, #22d3ee) 10%, transparent);
+  border-color: color-mix(in srgb, var(--ae-cyan, #22d3ee) 26%, transparent);
+}
+
+.spawn-target-role-pill--amber {
+  color: var(--ae-amber, #f59e0b);
+  background: color-mix(in srgb, var(--ae-amber, #f59e0b) 12%, transparent);
+  border-color: color-mix(in srgb, var(--ae-amber, #f59e0b) 28%, transparent);
 }
 
 .spawn-env-label {

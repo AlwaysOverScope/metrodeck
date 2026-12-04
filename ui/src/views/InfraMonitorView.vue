@@ -411,6 +411,13 @@ function openAddInfraWizard() {
   void loadBitwardenHelpersIfReady();
 }
 
+function openAddOrchestratorWizard() {
+  openAddInfraWizard();
+  addStationMode.value = 'detailed';
+  addInfraTab.value = 'provider';
+  addInfraStep.value = 2;
+}
+
 const canSubmitSimple = computed(() => {
   if (!simpleForm.name.trim()) return false;
   if (simpleForm.method === 'ssh') {
@@ -455,7 +462,7 @@ async function submitSimpleStation() {
       addInfraOutput.value = {
         ok: res.infra.health === 'healthy',
         title: `Connected Machine "${res.infra.name}"`,
-        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)}`,
+        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra)}`,
         steps: [`Registered Machine at ${res.infra.endpoint}`, `Health: ${res.infra.health}`],
         infraId: res.infra.id,
       };
@@ -514,7 +521,7 @@ async function submitSimpleStation() {
         : res.infra.health === 'warning'
           ? `Machine "${res.infra.name}" installed — still starting`
           : `Machine "${res.infra.name}" registered — check SSH output`,
-      subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)} · ${authLabel(res.infra.auth_mode)}`,
+      subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra)} · ${authLabel(res.infra.auth_mode)}`,
       steps: rawSteps.length > 0 ? rawSteps : ['Registered Machine record.'],
       manualCommand: isOnline ? null : res.install_command || null,
       token: res.pairing_token,
@@ -1440,7 +1447,7 @@ const localPcInfra = computed(
 );
 
 /**
- * External/remote machines shown in "Managed Machines".
+ * External/remote machines shown in "Direct Machines" and "VM Orchestrators".
  * On Desktop, "This Machine" (local-pc / local_hosted) is always shown in its own
  * dedicated "This Machine" group so an unhosted PC is never mislabeled as a hosted Machine.
  */
@@ -1450,6 +1457,38 @@ const remoteManagedInfras = computed(() => {
     (i) => i.id !== 'local-pc' && i.mode !== 'local_hosted'
   );
 });
+
+const VM_ORCHESTRATOR_DRIVERS = new Set([
+  'proxmox',
+  'docker',
+  'podman',
+  'digitalocean',
+  'digital_ocean',
+  'cloud_vm',
+  'kubernetes',
+  'k8s',
+  'firecracker',
+  'qemu',
+  'libvirt',
+]);
+
+function isVmOrchestratorInfra(
+  inf: Pick<ManagedInfraSpec, 'mode' | 'allocation_mode' | 'drivers'>
+): boolean {
+  if (inf.mode === 'local_hosted') return false;
+  if (inf.allocation_mode && inf.allocation_mode !== 'shared_host') return true;
+  return (inf.drivers ?? []).some((d) =>
+    VM_ORCHESTRATOR_DRIVERS.has(d.trim().toLowerCase())
+  );
+}
+
+const directMachineInfras = computed(() =>
+  remoteManagedInfras.value.filter((i) => !isVmOrchestratorInfra(i))
+);
+
+const vmOrchestratorInfras = computed(() =>
+  remoteManagedInfras.value.filter((i) => isVmOrchestratorInfra(i))
+);
 
 interface LocalSubHostCard {
   id: string;
@@ -1563,12 +1602,22 @@ const localMachineSubHosts = computed<LocalSubHostCard[]>(() => {
   return cards;
 });
 
-function modeLabel(mode: ManagedInfraMode): string {
-  if (mode === 'control_plane') return 'Control Plane';
-  if (mode === 'local_hosted') {
+function modeLabel(
+  target:
+    | ManagedInfraMode
+    | Pick<ManagedInfraSpec, 'mode' | 'allocation_mode' | 'drivers'>
+): string {
+  if (typeof target !== 'string') {
+    if (target.mode === 'local_hosted') {
+      return isLocalMachineHosted.value ? 'This Machine (Hosted)' : 'This Machine (Local)';
+    }
+    return isVmOrchestratorInfra(target) ? 'VM Orchestrator' : 'Direct Machine';
+  }
+  if (target === 'local_hosted') {
     return isLocalMachineHosted.value ? 'This Machine (Hosted)' : 'This Machine (Local)';
   }
-  return 'Host Node';
+  if (target === 'control_plane') return 'VM Orchestrator';
+  return 'Direct Machine';
 }
 
 function authLabel(auth: InfraAuthMode): string {
@@ -1945,7 +1994,7 @@ async function submitAddInfra() {
           : res.infra.health === 'warning'
             ? `Machine "${res.infra.name}" installed — still starting`
             : `Machine "${res.infra.name}" registered — check SSH output`,
-        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)} · ${authLabel(res.infra.auth_mode)}`,
+        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra)} · ${authLabel(res.infra.auth_mode)}`,
         steps: rawSteps.length > 0 ? rawSteps : ['Registered Machine record.'],
         manualCommand: isOnline ? null : res.install_command || null,
         token: res.pairing_token,
@@ -1988,7 +2037,7 @@ async function submitAddInfra() {
       addInfraOutput.value = {
         ok: true,
         title: `Provisioned Machine "${res.infra.name}" (${providerInstallForm.provider})`,
-        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra.mode)}`,
+        subtitle: `${res.infra.endpoint} · ${modeLabel(res.infra)}`,
         steps: res.provider_status ? [res.provider_status] : ['Registered provider Machine.'],
         detail: res.cloud_init || undefined,
         token: res.pairing_token,
@@ -2978,20 +3027,27 @@ onUnmounted(() => {
       </div>
     </Transition>
 
-    <!-- Managed Stations Fleet -->
+    <!-- Direct Machines (Static OS Hosts) -->
     <section class="infra-section">
-      <div class="section-label">
-        Managed Machines ({{ remoteManagedInfras.length }})
+      <div class="section-head-row">
+        <div>
+          <div class="section-label" style="margin-bottom: 2px">
+            Direct Machines ({{ directMachineInfras.length }})
+          </div>
+          <div class="section-sublabel">
+            Static OS hosts — agents run directly on the machine filesystem
+          </div>
+        </div>
       </div>
-      <div v-if="remoteManagedInfras.length === 0" class="ae-card empty-infra-hint">
+      <div v-if="directMachineInfras.length === 0" class="ae-card empty-infra-hint">
         <div class="muted" style="font-size: 12.5px">
-          No external Machines connected yet. Click
-          <strong>+ Add Machine</strong> for 1-click SSH install, Provider API deploy (Proxmox / Docker / Cloud), or to connect an existing Machine.
+          No remote Direct Machines connected yet. Click
+          <strong>+ Add Machine</strong> to pair a Linux server, workstation, or VPS over SSH.
         </div>
       </div>
       <div v-else class="device-grid">
         <div
-          v-for="inf in remoteManagedInfras"
+          v-for="inf in directMachineInfras"
           :key="inf.id"
           class="ae-card device-card"
           @click="openInfraInspector(inf)"
@@ -3020,7 +3076,7 @@ onUnmounted(() => {
             <AeStatusBadge v-else :value="inf.health" variant="health" />
           </div>
           <div style="display: flex; flex-wrap: wrap; gap: 5px">
-            <span class="ae-pill ae-pill--cyan">{{ modeLabel(inf.mode) }}</span>
+            <span class="ae-pill ae-pill--cyan">{{ modeLabel(inf) }}</span>
             <span
               v-if="getDaemonEndpoints(inf).length > 0"
               class="ae-pill ae-pill--emerald"
@@ -3061,6 +3117,113 @@ onUnmounted(() => {
               style="cursor: help"
             >
               {{ inf.version ? `v${inf.version}` : inf.allocation_mode }}
+            </span>
+            <div style="display: flex; gap: 6px">
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="busyInfraId === inf.id"
+                @click="probeInfra(inf.id)"
+              >
+                {{ busyInfraId === inf.id ? '…' : 'Probe' }}
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="openInfraInspector(inf)"
+              >
+                {{ getStationSetupState(inf) === 'failed' ? 'Fix & Retry' : 'Configure' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VM Orchestrators (Hypervisors & Cloud Provisioners) -->
+    <section class="infra-section">
+      <div class="section-head-row">
+        <div>
+          <div class="section-label" style="margin-bottom: 2px">
+            VM Orchestrators ({{ vmOrchestratorInfras.length }})
+          </div>
+          <div class="section-sublabel">
+            Hypervisors &amp; provisioners — negotiate isolated VMs per project or session
+          </div>
+        </div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="openAddOrchestratorWizard"
+        >
+          + Add Orchestrator
+        </button>
+      </div>
+      <div v-if="vmOrchestratorInfras.length === 0" class="ae-card empty-infra-hint">
+        <div class="muted" style="font-size: 12.5px">
+          No VM orchestrators configured yet. Connect <strong>Proxmox VE</strong>, <strong>Docker / Podman</strong>, or a <strong>Cloud VM</strong> provider to negotiate dedicated isolated VMs when spawning agents.
+        </div>
+      </div>
+      <div v-else class="device-grid">
+        <div
+          v-for="inf in vmOrchestratorInfras"
+          :key="inf.id"
+          class="ae-card device-card"
+          @click="openInfraInspector(inf)"
+        >
+          <div class="device-top">
+            <div class="device-name">{{ inf.name }}</div>
+            <span
+              v-if="getStationSetupState(inf) === 'installing'"
+              class="ae-pill ae-pill--cyan station-pill--installing"
+            >
+              <span class="station-pulse-dot" />
+              Installing…
+            </span>
+            <span
+              v-else-if="getStationSetupState(inf) === 'failed'"
+              class="ae-pill ae-pill--rose"
+            >
+              Setup Failed
+            </span>
+            <AeStatusBadge v-else :value="inf.health" variant="health" />
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 5px">
+            <span class="ae-pill ae-pill--amber">{{ modeLabel(inf) }}</span>
+            <span
+              v-if="getDaemonEndpoints(inf).length > 0"
+              class="ae-pill ae-pill--emerald"
+            >
+              Core Daemon
+            </span>
+            <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
+              Strict Mode
+            </span>
+            <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
+            <span
+              v-for="drv in inf.drivers"
+              :key="drv"
+              class="ae-pill mono"
+            >
+              {{ drv }}
+            </span>
+          </div>
+          <div
+            v-if="getStationSetupState(inf) === 'failed' && getStationSetupError(inf)"
+            class="setup-failed-hint mono"
+          >
+            {{ getStationSetupError(inf) }}
+          </div>
+          <div class="muted mono" style="font-size: 11.5px; word-break: break-all">
+            {{ app.infraLiveEndpoints[inf.id]?.online ? app.infraLiveEndpoints[inf.id].url : inf.endpoint }}
+          </div>
+          <div class="device-foot" @click.stop>
+            <span
+              class="mono"
+              :title="describeAllocationMode(inf.allocation_mode)"
+              style="cursor: help"
+            >
+              {{ inf.version ? `v${inf.version} · ${inf.allocation_mode}` : inf.allocation_mode }}
             </span>
             <div style="display: flex; gap: 6px">
               <button
@@ -3380,7 +3543,7 @@ onUnmounted(() => {
         <aside class="drawer-panel">
           <div class="drawer-head">
             <div>
-              <div class="overline">{{ modeLabel(inspectingInfra.mode) }}</div>
+              <div class="overline">{{ modeLabel(inspectingInfra) }}</div>
               <h2 style="margin: 2px 0 0; font-size: 16px">{{ inspectingInfra.name }}</h2>
               <div class="muted mono" style="font-size: 11.5px; margin-top: 2px">
                 {{
@@ -3685,7 +3848,7 @@ onUnmounted(() => {
                 </span>
               </div>
 
-              <!-- 1. Station Agent (metrodeck-infra) -->
+              <!-- 1. Station Agent (ae-infra) -->
               <div class="node-service-row">
                 <div class="node-service-head">
                   <div>
@@ -3709,7 +3872,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- 2. Core Daemon (metrodeck-daemon) when co-hosted on this node -->
+              <!-- 2. Core Daemon (ae-daemon) when co-hosted on this node -->
               <div v-if="getDaemonEndpoints(inspectingInfra).length > 0" class="node-service-row">
                 <div class="node-service-head">
                   <div>
@@ -4539,11 +4702,11 @@ onUnmounted(() => {
                 @click="chooseInfraConnectionType('provider')"
               >
                 <div class="conn-type-head">
-                  <strong>Provider API Deploy (VM Host)</strong>
-                  <span class="ae-pill ae-pill--cyan">Docker / Proxmox / Cloud</span>
+                  <strong>Provider API Deploy (VM Orchestrator)</strong>
+                  <span class="ae-pill ae-pill--amber">Proxmox / Docker / Cloud</span>
                 </div>
                 <p class="conn-type-desc">
-                  Provision a VM Host or Control Plane via Proxmox VE, Docker / Podman, DigitalOcean, or cloud-init bootstrap with tenant isolation policies.
+                  Connect Proxmox VE, Docker / Podman, DigitalOcean, or cloud-init to negotiate &amp; provision isolated VMs with tenant isolation policies.
                 </p>
               </button>
             </div>
@@ -4993,8 +5156,8 @@ onUnmounted(() => {
               <div class="ae-field">
                 <label class="ae-label">Host Type</label>
                 <select v-model="sshInstallForm.mode" class="ae-select">
-                  <option value="host_node">Shared Host (Direct Host + Monitoring + Agents)</option>
-                  <option value="control_plane">VM Host / Control Plane (Docker / Proxmox / Cloud)</option>
+                  <option value="host_node">Direct Machine (Runs agents directly on this OS)</option>
+                  <option value="control_plane">VM Orchestrator (Provisions isolated VMs via Proxmox / Docker / Cloud)</option>
                 </select>
               </div>
               <div class="ae-field">
@@ -5313,7 +5476,7 @@ onUnmounted(() => {
               </div>
               <div>
                 Login: {{ selectedSshCredentialLabel }}
-                · Role: {{ sshInstallForm.mode === 'control_plane' ? 'Control Plane' : 'Host Node' }}
+                · Role: {{ sshInstallForm.mode === 'control_plane' || sshInstallForm.allocation_mode !== 'shared_host' ? 'VM Orchestrator' : 'Direct Machine' }}
                 · Paths: {{ sshInstallForm.connectivity_methods.map(connectivityMethodLabel).join(' + ') }}
                 (preferred: {{ connectivityMethodLabel(sshInstallForm.preferred_connectivity) }})
               </div>
@@ -5350,8 +5513,8 @@ onUnmounted(() => {
               <div class="ae-field">
                 <label class="ae-label">Machine Role</label>
                 <select v-model="connectForm.mode" class="ae-select">
-                  <option value="host_node">Host Node (Single VM / Server)</option>
-                  <option value="control_plane">Control Plane (Hypervisor / Multi-VM)</option>
+                  <option value="host_node">Direct Machine (Single OS Host / Server)</option>
+                  <option value="control_plane">VM Orchestrator (Hypervisor / Multi-VM Provisioner)</option>
                 </select>
               </div>
               <div class="ae-field">
@@ -5429,14 +5592,14 @@ onUnmounted(() => {
                   v-model="providerInstallForm.name"
                   type="text"
                   class="ae-input"
-                  placeholder="e.g. Proxmox Control Plane"
+                  placeholder="e.g. Homelab Proxmox VE"
                   required
                 />
               </div>
               <div class="ae-field">
                 <label class="ae-label">Provider</label>
                 <select v-model="providerInstallForm.provider" class="ae-select">
-                  <option value="proxmox">Proxmox VE Control Plane</option>
+                  <option value="proxmox">Proxmox VE Orchestrator</option>
                   <option value="docker">Docker / Podman Engine</option>
                   <option value="digitalocean">DigitalOcean API</option>
                   <option value="cloud_vm">Cloud VM (cloud-init)</option>
@@ -5856,12 +6019,26 @@ onUnmounted(() => {
   gap: 10px;
 }
 
+.section-head-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .section-label {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--ae-text-muted);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+
+.section-sublabel {
+  font-size: 12px;
+  color: var(--ae-text-muted);
+  line-height: 1.35;
 }
 
 .sim-bar {
