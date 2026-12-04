@@ -1,147 +1,231 @@
 <script setup>
-import { ref, computed } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 
-// 'ready' | 'offline_queued' | 'ambiguous_retry' | 'verified_once'
-const syncPhase = ref("ready");
-const memoText = ref("November sprint — Net 15");
+const syncPhase = ref("station"); // station | choppy | tunnel
 
-const statusBadge = computed(() => {
-  if (syncPhase.value === "offline_queued") {
-    return { cls: "pill--muted", label: "Offline · 1 queued" };
-  }
-  if (syncPhase.value === "ambiguous_retry") {
-    return { cls: "pill--voice", label: "Verifying safely..." };
-  }
-  if (syncPhase.value === "verified_once") {
-    return { cls: "pill--ok", label: "Sent once ✓" };
-  }
-  return { cls: "pill--ok", label: "Live" };
-});
+const BAR_COUNT = 54;
+const WHEEL_FRAMES = ["|", "\\", "-", "/"]; // Counter-clockwise spin matching leftward train motion
+const wheelStep = ref(0);
+const wheelSpoke = computed(() => WHEEL_FRAMES[wheelStep.value % WHEEL_FRAMES.length]);
+let tickCounter = 0;
+let intervalId = 0;
 
-const buttonLabel = computed(() => {
-  if (syncPhase.value === "offline_queued") return "Queued Offline — Tap to Reconnect";
-  if (syncPhase.value === "ambiguous_retry") return "Confirming Delivery (No Duplicate)...";
-  if (syncPhase.value === "verified_once") return "Sent Once Safely — Reset";
-  return "Approve & Send ($4,250) →";
-});
-
-function handlePrimaryAction() {
-  if (syncPhase.value === "ready") {
-    syncPhase.value = "ambiguous_retry";
-  } else if (syncPhase.value === "offline_queued" || syncPhase.value === "ambiguous_retry") {
-    syncPhase.value = "verified_once";
-  } else {
-    syncPhase.value = "ready";
+function sampleForPhase(phase, step) {
+  if (phase === "tunnel") {
+    // Dead-zone tunnel: mostly flat 1s with rare faint blip
+    const level = step % 11 === 0 ? 2 : 1;
+    return { level, tone: "tunnel" };
   }
+  if (phase === "choppy") {
+    // Choppy subway signal: erratic drops to 1 mixed with brief spikes
+    const pattern = [1, 5, 1, 1, 3, 1, 6, 1, 1, 2, 1, 4, 1, 1];
+    return { level: pattern[step % pattern.length], tone: "choppy" };
+  }
+  // Station: strong steady live signal
+  const pattern = [6, 7, 8, 7, 7, 8, 6, 8];
+  return { level: pattern[step % pattern.length], tone: "station" };
 }
+
+// Deterministic SSR-safe initial time-series buffer
+const trackBars = ref(
+  Array.from({ length: BAR_COUNT }, (_, idx) => sampleForPhase("station", idx))
+);
+
+function setPhase(nextPhase) {
+  syncPhase.value = nextPhase;
+  tickCounter += 1;
+  const next = sampleForPhase(syncPhase.value, tickCounter);
+  trackBars.value = [next, ...trackBars.value.slice(0, BAR_COUNT - 1)];
+}
+
+onMounted(() => {
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+  intervalId = window.setInterval(() => {
+    tickCounter += 1;
+    wheelStep.value = tickCounter;
+    const next = sampleForPhase(syncPhase.value, tickCounter);
+    // New samples enter from the LEFT (ahead of the left-facing train) and flow RIGHT underneath the wheels
+    trackBars.value = [next, ...trackBars.value.slice(0, BAR_COUNT - 1)];
+  }, 105);
+});
+
+onUnmounted(() => {
+  if (intervalId) window.clearInterval(intervalId);
+});
+
+const signalLabel = computed(() => {
+  if (syncPhase.value === "tunnel") return "TUNNEL";
+  if (syncPhase.value === "choppy") return "CHOPPY";
+  return "STATION";
+});
+
+const phoneStatus = computed(() => {
+  if (syncPhase.value === "tunnel") {
+    return {
+      title: "Offline",
+      sub: "Queued locally",
+      dotCls: "is-warn",
+    };
+  }
+  if (syncPhase.value === "choppy") {
+    return {
+      title: "Retrying",
+      sub: "Safe retry",
+      dotCls: "is-voice",
+    };
+  }
+  return {
+    title: "Connected",
+    sub: "Live sync",
+    dotCls: "is-ok",
+  };
+});
 </script>
 
 <template>
   <section id="subway-mode" class="section">
     <div class="container">
       <div class="subway-grid">
-        <div class="phone-bezel" role="region" aria-label="Interactive Android offline approval preview">
-          <div class="phone-screen">
-            <div class="phone-status">
-              <span>&larr; Approval 1 of 3</span>
-              <span id="phone-sync-pill" class="pill" :class="statusBadge.cls">
-                {{ statusBadge.label }}
-              </span>
-            </div>
+        <!-- Interactive ASCII NYC Subway Train with Minimal Status Phone + Live Time-Series Signal Track -->
+        <div
+          class="ascii-train-stage"
+          :class="{
+            'is-tunnel': syncPhase === 'tunnel',
+            'is-choppy': syncPhase === 'choppy',
+            'is-synced': syncPhase === 'station',
+          }"
+          role="region"
+          aria-label="Interactive ASCII NYC subway train with live signal-bar time-series track"
+        >
+          <!-- Tunnel Ceiling Telemetry -->
+          <div class="ascii-tunnel-bar mono" aria-hidden="true">
+            <span class="ascii-tunnel-tag">M LINE</span>
+            <span class="ascii-signal">{{ signalLabel }}</span>
+          </div>
 
-            <div class="phone-body">
-              <div class="invoice-sheet" :class="{ 'is-verified': syncPhase === 'verified_once' }">
-                <div class="mc-box-head">
-                  <span class="pill pill--warn">INVOICE REVIEW</span>
-                  <span class="mono" style="font-size: 10.5px; color: var(--ae-text-muted)">#1042</span>
+          <!-- Precision 88ch ASCII Subway Train (Car 1 + Coupler + Trailing Car 2 going offscreen) -->
+          <div class="ascii-train-rig">
+            <div class="ascii-headlight-beam" aria-hidden="true"></div>
+
+            <pre class="ascii-art ascii-art--roof" aria-hidden="true">                  .-------------.         .-------------.                 .-------------.
+             .____|  <span class="ascii-dim">=========</span>  |_________|  <span class="ascii-dim">=========</span>  |_____.     .____|  <span class="ascii-dim">=========</span>  |
+           ./  <span class="ascii-badge">(M)</span>  METRODECK                                 |<span class="ascii-coupler">###</span>|  <span class="ascii-badge">(M)</span>  METRODECK     
+         ./   .------.========================================|<span class="ascii-coupler">###</span>|======================</pre>
+
+            <!-- Cabin Row: Angled Front Cab (22ch) + Clean Status Phone Window (32ch) + Rear Door + Coupler + Car 2 -->
+            <div class="ascii-train-body">
+              <pre class="ascii-cab" aria-hidden="true">        /   /|      ||
+       /   / |      ||
+      |<span class="ascii-headlight">(O)</span>|  |      ||
+      |<span class="ascii-stripe">===</span>|  |______||
+      |   |  |      ||
+      |   |  |  <span class="ascii-dim">[]</span>  ||
+      |   |  |      ||
+      |___|__|______||</pre>
+
+              <!-- Minimal Status Phone Shape Riding Inside the Window -->
+              <div class="train-window">
+                <div class="train-phone train-phone--minimal">
+                  <div class="train-phone-notch" aria-hidden="true"></div>
+
+                  <div class="train-phone-screen-body">
+                    <span class="train-phone-orb" :class="phoneStatus.dotCls" aria-hidden="true"></span>
+                    <strong class="train-phone-title">{{ phoneStatus.title }}</strong>
+                    <span class="train-phone-sub mono">{{ phoneStatus.sub }}</span>
+                  </div>
+
+                  <div class="train-phone-homebar" aria-hidden="true"></div>
                 </div>
-
-                <div>
-                  <strong style="font-size: 14.5px; display: block">XYZ Corp &mdash; $4,250</strong>
-                  <span style="font-size: 12px; color: var(--ae-text-secondary)">
-                    Drafted by agy &middot; Contract A
-                  </span>
-                </div>
-
-                <div class="invoice-table">
-                  <div class="invoice-row"><span>Backend API (20h)</span><span>$3,500</span></div>
-                  <div class="invoice-row"><span>Sync Hardening (5h)</span><span>$750</span></div>
-                  <div class="invoice-row invoice-row--total"><span>Total</span><span>$4,250</span></div>
-                </div>
-
-                <div>
-                  <label for="phone-memo" class="mc-kpi-label" style="display: block; margin-bottom: 4px">
-                    Note
-                  </label>
-                  <input id="phone-memo" v-model="memoText" type="text" class="memo-input" />
-                </div>
-
-                <button
-                  type="button"
-                  id="phone-approve-btn"
-                  class="slide-approve-btn"
-                  :class="{
-                    'is-ambiguous': syncPhase === 'ambiguous_retry',
-                    'is-verified': syncPhase === 'verified_once',
-                  }"
-                  @click="handlePrimaryAction"
-                >
-                  {{ buttonLabel }}
-                </button>
               </div>
 
-              <div class="phone-sim-bar">
-                <button type="button" class="mc-mini-btn mc-mini-btn--ghost" @click="syncPhase = 'offline_queued'">
-                  Simulate Offline
-                </button>
-                <button type="button" class="mc-mini-btn mc-mini-btn--ghost" @click="syncPhase = 'ambiguous_retry'">
-                  Simulate Drop
-                </button>
-              </div>
+              <pre class="ascii-rear" aria-hidden="true">|.----.||<span class="ascii-coupler">###</span>||  .-------.  .-------
+||    |||<span class="ascii-coupler">###</span>||  |       |  |       
+|| <span class="ascii-dim">[]</span> |||<span class="ascii-coupler">###</span>||  |  <span class="ascii-dim">[ ]</span>  |  |  <span class="ascii-dim">[ ]</span>  
+||    |||<span class="ascii-coupler">###</span>||  |       |  |       
+||    |||<span class="ascii-coupler">###</span>||  '-------'  '-------
+||    |||<span class="ascii-coupler">###</span>||_____________________
+||    |||<span class="ascii-coupler">###</span>||                     
+|'----'||<span class="ascii-coupler">###</span>||_____________________</pre>
             </div>
 
-            <div class="phone-bottom-nav" aria-hidden="true">
-              <span>Home</span>
-              <span class="is-active">Approvals</span>
-              <span>Agents</span>
-              <span>Projects</span>
-              <span>Infra</span>
-            </div>
+            <!-- Undercarriage, Rotating Steel Bogie Wheels & Trailing Car -->
+            <pre class="ascii-art ascii-art--chassis" aria-hidden="true">      |==+-----------+=========================+-----------+==|<span class="ascii-coupler">###</span>|==+-----------+=====
+      `-/| <span class="ascii-wheel-rim">.-.</span>   <span class="ascii-wheel-rim">.-.</span> |\_______________________/| <span class="ascii-wheel-rim">.-.</span>   <span class="ascii-wheel-rim">.-.</span> |\_<span class="ascii-coupler">===</span>_/| <span class="ascii-wheel-rim">.-.</span>   <span class="ascii-wheel-rim">.-.</span> |\____
+        <span class="ascii-wheel">( <span class="ascii-spoke">{{ wheelSpoke }}</span> )=( <span class="ascii-spoke">{{ wheelSpoke }}</span> )</span>                             <span class="ascii-wheel">( <span class="ascii-spoke">{{ wheelSpoke }}</span> )=( <span class="ascii-spoke">{{ wheelSpoke }}</span> )</span>       <span class="ascii-wheel">( <span class="ascii-spoke">{{ wheelSpoke }}</span> )=( <span class="ascii-spoke">{{ wheelSpoke }}</span> )</span>      
+         <span class="ascii-wheel-rim">`-'</span>   <span class="ascii-wheel-rim">`-'</span>                               <span class="ascii-wheel-rim">`-'</span>   <span class="ascii-wheel-rim">`-'</span>         <span class="ascii-wheel-rim">`-'</span>   <span class="ascii-wheel-rim">`-'</span>       </pre>
+          </div>
+
+          <!-- Live Flowing Time-Series Signal-Bar Train Track (new bars enter left, flow right under wheels) -->
+          <div class="ts-track" aria-hidden="true">
+            <span
+              v-for="(bar, idx) in trackBars"
+              :key="idx"
+              class="ts-bar"
+              :class="`ts-bar--${bar.tone}`"
+              :style="{ height: `${bar.level * 2}px` }"
+            ></span>
+          </div>
+
+          <!-- Interactive Train Signal Controls (3 distinct subway states) -->
+          <div class="train-controls train-controls--3" role="tablist" aria-label="Simulate subway signal">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="syncPhase === 'station'"
+              class="train-ctrl-btn train-ctrl-btn--station"
+              :class="{ 'is-selected': syncPhase === 'station' }"
+              @click="setPhase('station')"
+            >
+              <span class="train-ctrl-dot" aria-hidden="true"></span>
+              Station
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="syncPhase === 'choppy'"
+              class="train-ctrl-btn train-ctrl-btn--choppy"
+              :class="{ 'is-selected': syncPhase === 'choppy' }"
+              @click="setPhase('choppy')"
+            >
+              <span class="train-ctrl-dot" aria-hidden="true"></span>
+              Choppy
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="syncPhase === 'tunnel'"
+              class="train-ctrl-btn train-ctrl-btn--tunnel"
+              :class="{ 'is-selected': syncPhase === 'tunnel' }"
+              @click="setPhase('tunnel')"
+            >
+              <span class="train-ctrl-dot" aria-hidden="true"></span>
+              Tunnel
+            </button>
           </div>
         </div>
 
-        <div>
-          <div class="section-head" style="margin-bottom: 0">
-            <span class="overline">02 // SUBWAY-PROOF MOBILE</span>
-            <h2>Approve from your phone. Even underground.</h2>
-            <p>
-              Lose signal on your commute? Your decisions save locally and sync cleanly the moment you reconnect.
-            </p>
+        <div class="subway-copy-col">
+          <div class="section-head" style="margin-bottom: 20px">
+            <h2>Develop on the go, with your phone.</h2>
           </div>
+
+          <blockquote class="founder-note">
+            <p>
+              &ldquo;Commuting around NYC taught me that choppy subway signal breaks almost every dev tool.
+              MetroDeck handles the tunnels cleanly &mdash; and lets you keep shipping half-asleep from bed
+              (you might have an addiction).&rdquo;
+            </p>
+          </blockquote>
 
           <div class="subway-steps">
             <div class="subway-step">
-              <span class="subway-step-num">01</span>
-              <div>
-                <strong>Works with zero signal</strong>
-                <p>Send prompts, create tasks, or approve invoices offline without losing a tap.</p>
-              </div>
+              <strong>Built for choppy subway signal</strong>
             </div>
-
             <div class="subway-step">
-              <span class="subway-step-num">02</span>
-              <div>
-                <strong>Never double-sends</strong>
-                <p>If signal drops mid-tap, retries are automatically deduplicated.</p>
-              </div>
+              <strong>Keeps app state intact &mdash; no duplicate sends on retry</strong>
             </div>
-
             <div class="subway-step">
-              <span class="subway-step-num">03</span>
-              <div>
-                <strong>Instant catch-up</strong>
-                <p>Flushes queued actions and pulls missed updates in one fast roundtrip.</p>
-              </div>
+              <strong>Catches up cleanly the instant signal returns</strong>
             </div>
           </div>
         </div>

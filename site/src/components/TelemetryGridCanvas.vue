@@ -1,45 +1,22 @@
 <script setup>
-import { ref, onMounted, onUnmounted, watch } from "vue";
-
-const props = defineProps({
-  theme: {
-    type: String,
-    default: "dark",
-  },
-});
+import { ref, onMounted, onUnmounted } from "vue";
 
 const canvasRef = ref(null);
 let rafId = 0;
 let stopFn = null;
 
-function createThemePalette(theme) {
-  if (theme === "light") {
-    return {
-      grid: "rgba(15, 23, 42, 0.055)",
-      tick: "rgba(15, 23, 42, 0.13)",
-      colors: [
-        [2, 132, 199],   // cerulean primary
-        [79, 70, 229],   // indigo agent
-        [4, 120, 87],    // emerald ok
-      ],
-      headAlpha: 0.42,
-      trailAlpha: 0.19,
-      pingAlpha: 0.16,
-    };
-  }
-  return {
-    grid: "rgba(148, 163, 184, 0.058)",
-    tick: "rgba(148, 163, 184, 0.14)",
-    colors: [
-      [56, 189, 248],  // cerulean primary
-      [129, 140, 248], // indigo agent
-      [52, 211, 153],  // emerald ok
-    ],
-    headAlpha: 0.62,
-    trailAlpha: 0.32,
-    pingAlpha: 0.22,
-  };
-}
+const PALETTE = {
+  grid: "rgba(161, 164, 179, 0.052)",
+  tick: "rgba(161, 164, 179, 0.13)",
+  colors: [
+    [139, 125, 255], // OLED Ink indigo-violet primary
+    [88, 180, 255],  // telemetry cyan
+    [52, 211, 153],  // semantic emerald
+  ],
+  headAlpha: 0.62,
+  trailAlpha: 0.30,
+  pingAlpha: 0.22,
+};
 
 onMounted(() => {
   const canvas = canvasRef.value;
@@ -54,9 +31,10 @@ onMounted(() => {
   let viewW = 0;
   let viewH = 0;
   let docH = 0;
+  let originX = 0;
   let dpr = 1;
   let scrollY = window.scrollY || 0;
-  let palette = createThemePalette(props.theme);
+  const palette = PALETTE;
   let particles = [];
   let pings = [];
   let lastTs = 0;
@@ -67,6 +45,16 @@ onMounted(() => {
     { dx: 0, dy: 1 },
     { dx: 0, dy: -1 },
   ];
+
+  function measureOriginX() {
+    const el = document.querySelector(".main .container");
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    const cs = window.getComputedStyle(el);
+    const padLeft = parseFloat(cs.paddingLeft) || 0;
+    const contentLeft = Math.round(rect.left + padLeft);
+    return ((contentLeft % CELL) + CELL) % CELL;
+  }
 
   function measureDocHeight() {
     return Math.max(
@@ -80,7 +68,7 @@ onMounted(() => {
     const cols = Math.max(4, Math.floor(viewW / CELL));
     const rows = Math.max(4, Math.floor(docH / CELL));
     const dir = DIRS[Math.floor(Math.random() * DIRS.length)];
-    const gx = Math.floor(Math.random() * (cols + 1)) * CELL;
+    const gx = originX + Math.floor(Math.random() * (cols + 1)) * CELL;
     const gy = Math.floor(Math.random() * (rows + 1)) * CELL;
     const x = randomProgress ? gx + dir.dx * Math.random() * CELL : gx;
     const y = randomProgress ? gy + dir.dy * Math.random() * CELL : gy;
@@ -112,6 +100,7 @@ onMounted(() => {
     viewW = window.innerWidth;
     viewH = window.innerHeight;
     docH = measureDocHeight();
+    originX = measureOriginX();
     scrollY = window.scrollY || 0;
 
     canvas.width = Math.floor(viewW * dpr);
@@ -130,11 +119,11 @@ onMounted(() => {
     const startY = Math.floor(scrollY / CELL) * CELL;
     const endY = scrollY + viewH + CELL;
 
-    // Orthogonal grid lines locked to document coordinates (scrolls 1:1 with page)
+    // Orthogonal grid lines locked to container X & document Y (scrolls 1:1 with page)
     ctx.beginPath();
     ctx.strokeStyle = palette.grid;
     ctx.lineWidth = 1;
-    for (let x = 0; x <= viewW; x += CELL) {
+    for (let x = originX; x <= viewW; x += CELL) {
       ctx.moveTo(x + 0.5, 0);
       ctx.lineTo(x + 0.5, viewH);
     }
@@ -151,7 +140,7 @@ onMounted(() => {
     ctx.beginPath();
     ctx.strokeStyle = palette.tick;
     ctx.lineWidth = 1;
-    for (let x = CELL; x < viewW; x += crossStep) {
+    for (let x = originX; x < viewW; x += crossStep) {
       for (let wy = firstCrossY; wy <= endY; wy += crossStep) {
         const sy = wy - scrollY;
         ctx.moveTo(x - 2.5, sy + 0.5);
@@ -172,7 +161,7 @@ onMounted(() => {
       p.distSinceTurn += move;
 
       if (p.distSinceTurn >= p.nextTurnDist) {
-        const snappedX = Math.round(p.x / CELL) * CELL;
+        const snappedX = originX + Math.round((p.x - originX) / CELL) * CELL;
         const snappedY = Math.round(p.y / CELL) * CELL;
         if (Math.abs(p.x - snappedX) < 3 && Math.abs(p.y - snappedY) < 3) {
           p.x = snappedX;
@@ -356,16 +345,7 @@ onMounted(() => {
     }
   });
 
-  const stopThemeWatch = watch(
-    () => props.theme,
-    (next) => {
-      palette = createThemePalette(next);
-      if (!rafId) render();
-    }
-  );
-
   stopFn = () => {
-    stopThemeWatch();
     if (rafId) cancelAnimationFrame(rafId);
     window.removeEventListener("resize", resize);
     window.removeEventListener("scroll", onScroll);

@@ -1,0 +1,41 @@
+# MetroDeck — Complete Product & Architecture Reference
+
+**MetroDeck** (by **AlwaysOverScope**) is a free, open-source (`MIT OR Apache-2.0`), self-hosted Rust control plane for supervising AI coding agents and homelab infrastructure from one unified interface across Desktop (Tauri v2), Android, and LAN/Tailscale web.
+
+- Canonical URL: __SITE_URL__/
+- Source Repository: https://github.com/AlwaysOverScope/metrodeck
+- Releases: https://github.com/AlwaysOverScope/metrodeck/releases
+
+## What Problem MetroDeck Solves
+Running autonomous coding agents (such as Claude Code, Codex CLI, and Antigravity) alongside real homelab infrastructure and client work creates three problems: credential exposure, runaway side effects, and flaky mobile connectivity. MetroDeck solves all three by isolating agents inside zero-egress sandboxes, locking every permission to Deny by default, requiring human approval on the trusted host for high-impact actions, and backing every command with an offline-first SQLite WAL idempotency ledger.
+
+## Security Model (Two Trust Zones)
+1. **Untrusted Sandbox (`lock-ai`):** Runs AI agent shells inside Firecracker microVMs, Bubblewrap, or QEMU with zero direct internet access. Provider credentials are isolated per profile and mounted read-only; MetroDeck never reads a host user's personal `~/.claude`, `~/.gemini`, `~/.codex`, or `~/.git-credentials`.
+2. **Trusted Host (`metrodeck-daemon`):** Evaluates every request through a fail-closed Policy Prover (explicit deny precedence, scoped TTL grants). Host secrets (billing API keys, Proxmox tokens) remain strictly on the host. High-impact workflows (such as invoicing) split into a sandbox-callable draft phase (`invoice.create_draft`) and a host-only execution phase (`invoice.send`) triggered only after signed human approval.
+
+## Offline-First Durable Sync ("NYC Subway Mode")
+- Every mutation (prompting an agent, creating a task, approving an action) is persisted locally in a SQLite/IndexedDB outbox with a client-generated UUIDv7 `command_id` before any network call.
+- `POST /api/v1/sync` flushes queued commands and fetches missed events in a single gzip roundtrip for brief station signal windows.
+- Ambiguous mid-request drops safely retry the exact same `command_id`; the server's idempotency ledger returns the cached acknowledgment (`deduplicated: true`) so actions never execute twice.
+- Live updates stream via resumable SSE (`GET /api/v1/events/stream` with `Last-Event-ID`) backed by a strictly monotonic SQLite WAL event log.
+
+## Supported Agents, Hosts & Tools
+- **Agents:** Claude Code (`claude`), Codex CLI (`codex`), and Antigravity (`agy`).
+- **Hosting Providers (`crates/metrodeck-host`):** Local bare-metal Linux, Docker/Podman, Proxmox VE (KVM VM template cloning + nested Firecracker), and VPN & Remote SSH over NetBird, Tailscale, or WireGuard. Supports either a single shared VM or dedicated VM-per-project isolation.
+- **Built-in & Custom Tools (`crates/mdt-*`):** `mdt-sdk` (wire-compatible Rust SDK), `mdt-invoice` (2-phase phone-approved invoicing), `mdt-stt` (Whisper/local speech-to-text), `mdt-ups-collector` (Linux compute & NUT UPS telemetry), and `mdt` CLI for registering drop-in HTTP or exec tools in any language.
+
+## Quickstart Commands
+```bash
+git clone https://github.com/AlwaysOverScope/metrodeck.git
+cd metrodeck
+cargo test --workspace
+cargo run --bin metrodeck-daemon -- --config configs/metrodeck.example.toml
+cargo run --bin metrodeck -- --offline project-create "Contract A" --category contract
+cargo run --bin metrodeck -- sync
+```
+
+## Frequently Asked Questions
+- **What is MetroDeck?** An open-source, self-hosted Rust control plane by AlwaysOverScope for supervising AI coding agents inside isolated sandboxes alongside homelab infrastructure like Proxmox VE and UPS power monitoring.
+- **How does MetroDeck keep AI agents safe?** Every capability starts denied by default. Agents run in zero-direct-internet `lock-ai` sandboxes with isolated profiles, and sensitive actions pause for explicit operator approval on the trusted host.
+- **Does MetroDeck work offline?** Yes. A local SQLite outbox with UUIDv7 idempotency keys queues actions offline and retries safely on reconnect without duplicate execution.
+- **Is MetroDeck free and open source?** Yes, dual-licensed under MIT OR Apache-2.0 with zero cloud lock-in or token markup.
