@@ -102,6 +102,11 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
     }
 }
 
+#[tauri::command]
+fn restart_desktop_app(app: tauri::AppHandle) {
+    app.restart();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -112,6 +117,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             check_local_daemon,
+            restart_desktop_app,
             daemon_supervisor::get_daemon_supervisor_status,
             daemon_supervisor::set_daemon_backend,
             daemon_supervisor::ensure_local_daemon,

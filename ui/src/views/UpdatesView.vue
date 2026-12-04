@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
 import { APP_BUILD_TIME, APP_GIT_SHA, APP_VERSION, formatShortVersion } from '@/services/version';
-import { isTauriRuntime, restartLocalDaemon } from '@/services/tauriBridge';
+import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/services/tauriBridge';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { isLocalhostUrl } from '@/services/endpointRace';
+import AeMarkdown from '@/components/AeMarkdown.vue';
 import type { UpdateChannel } from '@/types/protocol';
 
 const app = useAppStore();
+const settings = useSettingsStore();
 const isAndroid = isAndroidNativeApp();
 const inTauri = isTauriRuntime() && !isAndroid;
 
@@ -166,25 +170,50 @@ async function handleRollback() {
   }
 }
 
-async function handleRestartDaemon() {
-  restarting.value = true;
-  try {
-    if (inTauri) {
-      const st = await restartLocalDaemon();
-      if (st?.running) {
-        app.addToast('success', 'Restarted local metrodeck-daemon', st.detail);
-        await app.refreshAll(true);
-        await app.refreshUpdateStatus(true);
-        return;
+async function waitForDaemonReady(prevInstanceId?: string, maxWaitMs = 15_000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  await new Promise((r) => setTimeout(r, 1100));
+  while (Date.now() < deadline) {
+    const res = await app.checkDaemonHealth().catch(() => ({ ok: false, latencyMs: 0 }));
+    if (res.ok) {
+      const nextId = (res as { health?: { instance_id?: string } }).health?.instance_id;
+      if (!prevInstanceId || !nextId || nextId !== prevInstanceId || Date.now() > deadline - 4000) {
+        return true;
       }
     }
-    await app.restartSystemDaemon();
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
+async function handleRestartDaemon() {
+  if (restarting.value) return;
+  restarting.value = true;
+  const prevInstanceId = (info.value as { instance_id?: string } | null)?.instance_id;
+  const targetingLocal = isLocalhostUrl(settings.serverUrl);
+  try {
+    if (inTauri && targetingLocal) {
+      const st = await restartLocalDaemon();
+      if (!st?.running) {
+        await app.restartSystemDaemon();
+      }
+    } else {
+      await app.restartSystemDaemon();
+    }
+
+    await waitForDaemonReady(prevInstanceId, 15_000);
+    await app.forceReconnect().catch(() => {});
+    await app.refreshUpdateStatus(true).catch(() => {});
+
+    // Relaunch Desktop app (or reload Web/Android UI) so the frontend activates cleanly too
+    if (inTauri) {
+      await restartDesktopApp();
+    } else if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
   } catch (err) {
     app.addToast('danger', 'Daemon restart failed', String(err));
-  } finally {
-    setTimeout(() => {
-      restarting.value = false;
-    }, 1800);
+    restarting.value = false;
   }
 }
 
@@ -346,8 +375,10 @@ function copyText(text: string) {
         </div>
       </div>
       <div v-else-if="check?.release_notes" class="notes-panel">
-        <div class="overline" style="margin-bottom: 6px">Release Notes</div>
-        <pre class="notes-pre">{{ check.release_notes }}</pre>
+        <div class="overline" style="margin-bottom: 8px">Release Notes</div>
+        <div class="notes-md">
+          <AeMarkdown :text="check.release_notes" />
+        </div>
       </div>
     </section>
 
@@ -663,7 +694,9 @@ function copyText(text: string) {
       <div class="card-head">
         <h3 class="card-title">Changelog</h3>
       </div>
-      <pre class="changelog-pre mono">{{ info.changelog_excerpt }}</pre>
+      <div class="changelog-md">
+        <AeMarkdown :text="info.changelog_excerpt" />
+      </div>
     </section>
   </div>
 </template>
@@ -776,6 +809,15 @@ function copyText(text: string) {
 
 .commit-subj {
   flex: 1;
+}
+
+.notes-md,
+.changelog-md {
+  max-height: 320px;
+  overflow: auto;
+  padding-right: 4px;
+  font-size: 13px;
+  line-height: 1.55;
 }
 
 .notes-pre,

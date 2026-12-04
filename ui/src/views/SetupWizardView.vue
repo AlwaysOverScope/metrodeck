@@ -144,7 +144,7 @@ const restartingDaemon = ref(false);
 async function handleRestartDaemon() {
   restartingDaemon.value = true;
   try {
-    if (inTauri && supervisorStatus.value?.supported) {
+    if (inTauri && isLocalhostUrl(settings.serverUrl) && supervisorStatus.value?.supported) {
       const st = await restartLocalDaemon();
       if (st?.running) {
         supervisorStatus.value = st;
