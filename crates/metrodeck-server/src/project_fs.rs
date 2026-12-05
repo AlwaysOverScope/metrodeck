@@ -3,10 +3,12 @@
 //! Strictly sandboxed to the resolved canonical local root directory of a Project so
 //! path-traversal (`..`) or symlink escapes outside the project folder are impossible.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
-use metrodeck_protocol::Project;
+use metrodeck_protocol::{Project, ProjectResourceKind};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +33,11 @@ const SKIP_SCAN_DIRS: &[&str] = &[
 
 const MAX_REPO_SCAN_DEPTH: usize = 3;
 const MAX_ENTRIES: usize = 400;
+const MAX_CODE_FILES: usize = 6000;
+const MAX_CODE_SCAN_DEPTH: usize = 12;
 const MAX_README_BYTES: usize = 24 * 1024;
 const MAX_FILE_PREVIEW_BYTES: usize = 128 * 1024;
+const MAX_CODE_DIFF_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BreadcrumbItem {
@@ -99,6 +104,73 @@ pub struct ProjectWorkspaceInfo {
     pub entries: Vec<FsEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readme: Option<FilePreviewResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeRepoSummary {
+    pub id: String,
+    pub name: String,
+    pub abs_path: String,
+    pub is_git_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub dirty_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeFileItem {
+    pub rel_path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TouchedCodeFile {
+    pub rel_path: String,
+    /// `"M" | "A" | "D" | "R" | "U"`
+    pub status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub insertions: usize,
+    pub deletions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_subject: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCodeOverview {
+    pub project_id: String,
+    pub project_name: String,
+    pub repos: Vec<CodeRepoSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo_path: Option<String>,
+    pub working_changes: Vec<TouchedCodeFile>,
+    pub recent_changes: Vec<TouchedCodeFile>,
+    pub files: Vec<CodeFileItem>,
+    pub total_files: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeFileDiffResponse {
+    pub repo_id: String,
+    pub rel_path: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    pub diff: String,
+    pub truncated: bool,
 }
 
 fn looks_like_remote_url(raw: &str) -> bool {
@@ -579,15 +651,788 @@ pub fn read_project_file(
     project_id: &str,
     subpath: &str,
 ) -> Result<FilePreviewResponse, String> {
+    read_project_file_in_repo(state, project_id, None, subpath)
+}
+
+pub fn read_project_file_in_repo(
+    state: &AppState,
+    project_id: &str,
+    repo_id: Option<&str>,
+    subpath: &str,
+) -> Result<FilePreviewResponse, String> {
     let project = state
         .store
         .get_project(project_id)
         .map_err(|e| e.to_string())?;
-    let (_, local_root_opt) = resolve_project_local_root_for_state(state, &project);
-    let local_root = local_root_opt
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| "project has no accessible local folder".to_string())?;
-    let canonical_root = fs::canonicalize(&local_root).unwrap_or(local_root);
+    let canonical_root = if let Some(rid) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let roots = resolve_project_code_roots(state, &project);
+        roots
+            .into_iter()
+            .find(|r| r.id == rid)
+            .map(|r| r.canonical_path)
+            .ok_or_else(|| format!("repository '{rid}' not found in project"))?
+    } else {
+        let (_, local_root_opt) = resolve_project_local_root_for_state(state, &project);
+        let local_root = local_root_opt
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| "project has no accessible local folder".to_string())?;
+        fs::canonicalize(&local_root).unwrap_or(local_root)
+    };
     let (normalized, target) = resolve_sandboxed_subpath(&canonical_root, subpath)?;
     read_file_preview_inner(&target, normalized, MAX_FILE_PREVIEW_BYTES)
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedCodeRoot {
+    id: String,
+    name: String,
+    canonical_path: PathBuf,
+    is_git_repo: bool,
+    branch: Option<String>,
+}
+
+fn extract_repo_slug_from_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_seg = trimmed
+        .rsplit(|c| c == '/' || c == '\\' || c == ':')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(metrodeck_protocol::slugify_name(last_seg, "repo"))
+}
+
+fn resolve_project_code_roots(state: &AppState, project: &Project) -> Vec<ResolvedCodeRoot> {
+    let default_branch = project
+        .metadata
+        .get("git_default_branch")
+        .map(String::as_str);
+    let mut roots: Vec<ResolvedCodeRoot> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    let mut push_candidate = |raw_path: PathBuf, preferred_name: Option<String>| {
+        if !raw_path.is_dir() {
+            return;
+        }
+        let worktree_dir = crate::git::resolve_bare_root_to_worktree(&raw_path, default_branch);
+        if !worktree_dir.is_dir() {
+            return;
+        }
+        let canonical = fs::canonicalize(&worktree_dir).unwrap_or(worktree_dir);
+        if !seen_paths.insert(canonical.clone()) {
+            return;
+        }
+        let git_meta = read_git_metadata(&canonical);
+        let is_git_repo = git_meta.is_some();
+        let branch = git_meta.and_then(|(_, b, _)| b);
+
+        // Derive a clean human name: if the worktree folder is `main`/`master`, prefer its parent repo name.
+        let folder_name = canonical
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "repo".into());
+        let parent_name = canonical
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned());
+        let fallback_name = if matches!(folder_name.as_str(), "main" | "master" | "develop") {
+            parent_name.unwrap_or(folder_name)
+        } else {
+            folder_name
+        };
+        let name = preferred_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+
+        let base_id = metrodeck_protocol::slugify_name(&name, "repo");
+        let mut id = base_id.clone();
+        let mut suffix = 2usize;
+        while !used_ids.insert(id.clone()) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+
+        roots.push(ResolvedCodeRoot {
+            id,
+            name,
+            canonical_path: canonical,
+            is_git_repo,
+            branch,
+        });
+    };
+
+    // 1. Primary project local root (if accessible on this host)
+    let (_, primary_opt) = resolve_project_local_root_for_state(state, project);
+    if let Some(primary) = primary_opt.clone() {
+        push_candidate(primary, None);
+    }
+
+    // 2. Every linked repository / folder resource on the project
+    for res in &project.resources {
+        let is_repo_resource = match &res.kind {
+            ProjectResourceKind::GithubRepo
+            | ProjectResourceKind::GitlabRepo
+            | ProjectResourceKind::GitRepo => true,
+            ProjectResourceKind::Custom(k) => matches!(
+                k.to_ascii_lowercase().as_str(),
+                "local_path" | "folder" | "repo" | "bitbucket_repo" | "git_worktree"
+            ),
+            _ => false,
+        };
+        if !is_repo_resource {
+            continue;
+        }
+        let label_name = if !res.label.trim().is_empty() {
+            let trimmed = res.label.trim();
+            Some(
+                trimmed
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(trimmed)
+                    .trim_end_matches(".git")
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        // Check explicit local_path metadata first
+        if let Some(local_meta) = res
+            .metadata
+            .get("local_path")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !looks_like_remote_url(s))
+        {
+            push_candidate(expand_tilde(local_meta), label_name.clone());
+        }
+
+        // Check direct local target path
+        let target_trimmed = res.target.trim();
+        if !target_trimmed.is_empty() && !looks_like_remote_url(target_trimmed) {
+            let p = expand_tilde(target_trimmed);
+            if p.is_dir() {
+                push_candidate(p, label_name.clone());
+            }
+        }
+
+        // Check host workspaces_dir/<repo-slug> (for multi-repo GitHub clones on homelab/desktop)
+        if let Some(slug) = extract_repo_slug_from_target(target_trimmed)
+            .or_else(|| label_name.as_deref().and_then(extract_repo_slug_from_target))
+        {
+            let ws_cand = state.config.workspaces_dir.join(&slug);
+            if ws_cand.is_dir() {
+                push_candidate(ws_cand, label_name.clone());
+            }
+        }
+    }
+
+    // 3. Any nested git repos discovered inside the primary project root
+    if let Some(primary) = primary_opt.filter(|p| p.is_dir()) {
+        let canonical_primary = fs::canonicalize(&primary).unwrap_or(primary);
+        let mut discovered = Vec::new();
+        scan_repos_recursive(&canonical_primary, &canonical_primary, 0, &mut discovered);
+        for d in discovered {
+            if !d.is_bare_container {
+                push_candidate(PathBuf::from(&d.abs_path), Some(d.name));
+            }
+        }
+    }
+
+    roots
+}
+
+fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn parse_numstat_map(raw: &str) -> HashMap<String, (usize, usize)> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(ins_s) = parts.next() else { continue };
+        let Some(del_s) = parts.next() else { continue };
+        let Some(path_s) = parts.next() else { continue };
+        let path = path_s.trim().replace('\\', "/");
+        if path.is_empty() {
+            continue;
+        }
+        let ins = ins_s.trim().parse::<usize>().unwrap_or(0);
+        let del = del_s.trim().parse::<usize>().unwrap_or(0);
+        let entry = map.entry(path).or_insert((0usize, 0usize));
+        entry.0 += ins;
+        entry.1 += del;
+    }
+    map
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    stripped.replace('\\', "/")
+}
+
+fn collect_working_changes(repo_dir: &Path) -> Vec<TouchedCodeFile> {
+    let Some(porcelain) = run_git_sync(repo_dir, &["status", "--porcelain=v1", "-uall"]) else {
+        return Vec::new();
+    };
+    let mut numstats = HashMap::new();
+    if let Some(unstaged) = run_git_sync(repo_dir, &["diff", "--numstat"]) {
+        for (k, (i, d)) in parse_numstat_map(&unstaged) {
+            let e = numstats.entry(k).or_insert((0usize, 0usize));
+            e.0 += i;
+            e.1 += d;
+        }
+    }
+    if let Some(staged) = run_git_sync(repo_dir, &["diff", "--cached", "--numstat"]) {
+        for (k, (i, d)) in parse_numstat_map(&staged) {
+            let e = numstats.entry(k).or_insert((0usize, 0usize));
+            e.0 += i;
+            e.1 += d;
+        }
+    }
+
+    let mut out = Vec::new();
+    for line in porcelain.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let raw_path = &line[3..];
+        let rel_path = if let Some((_, rhs)) = raw_path.split_once(" -> ") {
+            unquote_git_path(rhs)
+        } else {
+            unquote_git_path(raw_path)
+        };
+        if rel_path.is_empty() {
+            continue;
+        }
+        let is_untracked = x == '?' && y == '?';
+        let staged = !is_untracked && x != ' ' && x != '!';
+        let unstaged = is_untracked || (y != ' ' && y != '!');
+        let status = if is_untracked {
+            "U".to_string()
+        } else if x == 'A' || y == 'A' {
+            "A".to_string()
+        } else if x == 'D' || y == 'D' {
+            "D".to_string()
+        } else if x == 'R' || y == 'R' {
+            "R".to_string()
+        } else {
+            "M".to_string()
+        };
+        let (mut insertions, deletions) = numstats.get(&rel_path).copied().unwrap_or((0, 0));
+        if is_untracked && insertions == 0 {
+            if let Ok(text) = fs::read_to_string(repo_dir.join(&rel_path)) {
+                insertions = text.lines().count();
+            }
+        }
+        out.push(TouchedCodeFile {
+            rel_path,
+            status,
+            staged,
+            unstaged,
+            insertions,
+            deletions,
+            commit_sha: None,
+            commit_subject: None,
+        });
+    }
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    out
+}
+
+fn collect_recent_commit_changes(repo_dir: &Path, max_commits: usize) -> Vec<TouchedCodeFile> {
+    let limit = format!("-n{max_commits}");
+    let Some(raw) = run_git_sync(
+        repo_dir,
+        &[
+            "log",
+            &limit,
+            "--no-merges",
+            "--numstat",
+            "--format=@@COMMIT@@%h\t%s",
+        ],
+    ) else {
+        return Vec::new();
+    };
+
+    let mut cur_sha: Option<String> = None;
+    let mut cur_subject: Option<String> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<TouchedCodeFile> = Vec::new();
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("@@COMMIT@@") {
+            let mut parts = rest.splitn(2, '\t');
+            cur_sha = parts.next().map(|s| s.trim().to_string());
+            cur_subject = parts.next().map(|s| s.trim().to_string());
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let Some(ins_s) = parts.next() else { continue };
+        let Some(del_s) = parts.next() else { continue };
+        let Some(path_s) = parts.next() else { continue };
+        let rel_path = unquote_git_path(path_s);
+        if rel_path.is_empty() || !seen.insert(rel_path.clone()) {
+            continue;
+        }
+        let insertions = ins_s.trim().parse::<usize>().unwrap_or(0);
+        let deletions = del_s.trim().parse::<usize>().unwrap_or(0);
+        let status = if deletions == 0 && insertions > 0 && !repo_dir.join(&rel_path).exists() {
+            "D".to_string()
+        } else if !repo_dir.join(&rel_path).exists() {
+            "D".to_string()
+        } else {
+            "M".to_string()
+        };
+        out.push(TouchedCodeFile {
+            rel_path,
+            status,
+            staged: false,
+            unstaged: false,
+            insertions,
+            deletions,
+            commit_sha: cur_sha.clone(),
+            commit_subject: cur_subject.clone(),
+        });
+        if out.len() >= 150 {
+            break;
+        }
+    }
+    out
+}
+
+fn walk_repo_files_fs(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<String>,
+    total_seen: &mut usize,
+) {
+    if depth > MAX_CODE_SCAN_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname == ".DS_Store" || SKIP_SCAN_DIRS.contains(&fname.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            walk_repo_files_fs(root, &path, depth + 1, out, total_seen);
+        } else if ft.is_file() {
+            *total_seen += 1;
+            if out.len() < MAX_CODE_FILES {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+}
+
+fn collect_all_repo_files(
+    repo_dir: &Path,
+    is_git_repo: bool,
+    status_map: &HashMap<String, String>,
+) -> (Vec<CodeFileItem>, usize, bool) {
+    let mut rel_paths: Vec<String> = Vec::new();
+    let mut total_files = 0usize;
+
+    let listed_via_git = if is_git_repo {
+        run_git_sync(
+            repo_dir,
+            &["ls-files", "--cached", "--others", "--exclude-standard"],
+        )
+        .map(|raw| {
+            let mut seen = HashSet::new();
+            for line in raw.lines() {
+                let rel = unquote_git_path(line);
+                if rel.is_empty() || !seen.insert(rel.clone()) {
+                    continue;
+                }
+                total_files += 1;
+                if rel_paths.len() < MAX_CODE_FILES {
+                    rel_paths.push(rel);
+                }
+            }
+            true
+        })
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if !listed_via_git {
+        walk_repo_files_fs(repo_dir, repo_dir, 0, &mut rel_paths, &mut total_files);
+    }
+
+    rel_paths.sort();
+    let truncated = total_files > rel_paths.len();
+
+    let files = rel_paths
+        .into_iter()
+        .map(|rel_path| {
+            let name = rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&rel_path)
+                .to_string();
+            let size_bytes = fs::metadata(repo_dir.join(&rel_path))
+                .ok()
+                .map(|m| m.len());
+            let git_status = status_map.get(&rel_path).cloned();
+            CodeFileItem {
+                rel_path,
+                name,
+                size_bytes,
+                git_status,
+            }
+        })
+        .collect();
+
+    (files, total_files, truncated)
+}
+
+fn quick_dirty_count(repo_dir: &Path, is_git_repo: bool) -> usize {
+    if !is_git_repo {
+        return 0;
+    }
+    run_git_sync(repo_dir, &["status", "--porcelain=v1", "-uall"])
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+/// Inspect a project's complete multi-repo Code View: all linked/discovered repositories,
+/// live uncommitted changes, recently committed touched files, and full recursive repo files.
+pub fn inspect_project_code(
+    state: &AppState,
+    project_id: &str,
+    repo_id: Option<&str>,
+) -> Result<ProjectCodeOverview, String> {
+    let project = state
+        .store
+        .get_project(project_id)
+        .map_err(|e| e.to_string())?;
+    let roots = resolve_project_code_roots(state, &project);
+    if roots.is_empty() {
+        return Ok(ProjectCodeOverview {
+            project_id: project.id,
+            project_name: project.name,
+            repos: Vec::new(),
+            active_repo_id: None,
+            active_repo_name: None,
+            active_repo_branch: None,
+            active_repo_path: None,
+            working_changes: Vec::new(),
+            recent_changes: Vec::new(),
+            files: Vec::new(),
+            total_files: 0,
+            truncated: false,
+        });
+    }
+
+    let selected = repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|rid| roots.iter().find(|r| r.id == rid))
+        .unwrap_or(&roots[0]);
+
+    let working_changes = if selected.is_git_repo {
+        collect_working_changes(&selected.canonical_path)
+    } else {
+        Vec::new()
+    };
+    let recent_changes = if selected.is_git_repo {
+        collect_recent_commit_changes(&selected.canonical_path, 10)
+    } else {
+        Vec::new()
+    };
+
+    let status_map: HashMap<String, String> = working_changes
+        .iter()
+        .map(|c| (c.rel_path.clone(), c.status.clone()))
+        .collect();
+    let (files, total_files, truncated) =
+        collect_all_repo_files(&selected.canonical_path, selected.is_git_repo, &status_map);
+
+    let repos: Vec<CodeRepoSummary> = roots
+        .iter()
+        .map(|r| {
+            let dirty_count = if r.id == selected.id {
+                working_changes.len()
+            } else {
+                quick_dirty_count(&r.canonical_path, r.is_git_repo)
+            };
+            CodeRepoSummary {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                abs_path: r.canonical_path.to_string_lossy().into_owned(),
+                is_git_repo: r.is_git_repo,
+                branch: r.branch.clone(),
+                dirty_count,
+            }
+        })
+        .collect();
+
+    Ok(ProjectCodeOverview {
+        project_id: project.id,
+        project_name: project.name,
+        repos,
+        active_repo_id: Some(selected.id.clone()),
+        active_repo_name: Some(selected.name.clone()),
+        active_repo_branch: selected.branch.clone(),
+        active_repo_path: Some(selected.canonical_path.to_string_lossy().into_owned()),
+        working_changes,
+        recent_changes,
+        files,
+        total_files,
+        truncated,
+    })
+}
+
+fn sanitize_rel_subpath_for_git(raw_subpath: &str) -> Result<String, String> {
+    let cleaned = raw_subpath.trim().trim_start_matches('/').trim_end_matches('/');
+    if cleaned.is_empty() {
+        return Err("subpath is required".into());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(cleaned).components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path traversal outside repository is not permitted".into());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("subpath is required".into());
+    }
+    Ok(parts.join("/"))
+}
+
+/// Fetch a live unified diff for a working-tree file (staged + unstaged + untracked) or
+/// a specific commit's changes to that file inside an authorized project repository.
+pub fn read_project_code_diff(
+    state: &AppState,
+    project_id: &str,
+    repo_id: Option<&str>,
+    subpath: &str,
+    scope: Option<&str>,
+    commit_sha: Option<&str>,
+) -> Result<CodeFileDiffResponse, String> {
+    let project = state
+        .store
+        .get_project(project_id)
+        .map_err(|e| e.to_string())?;
+    let roots = resolve_project_code_roots(state, &project);
+    if roots.is_empty() {
+        return Err("project has no accessible local repository".into());
+    }
+    let selected = repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|rid| roots.iter().find(|r| r.id == rid))
+        .unwrap_or(&roots[0]);
+
+    let rel_path = sanitize_rel_subpath_for_git(subpath)?;
+    let eff_scope = scope.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("working");
+
+    let mut raw_diff = if eff_scope == "commit" {
+        let sha = commit_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| "valid commit sha is required for commit diff".to_string())?;
+        run_git_sync(
+            &selected.canonical_path,
+            &["show", "--no-color", "--format=", sha, "--", &rel_path],
+        )
+        .unwrap_or_default()
+    } else {
+        // Working tree diff against HEAD captures BOTH staged and unstaged edits
+        let mut d = run_git_sync(
+            &selected.canonical_path,
+            &["diff", "--no-color", "HEAD", "--", &rel_path],
+        )
+        .unwrap_or_default();
+        if d.trim().is_empty() {
+            d = run_git_sync(
+                &selected.canonical_path,
+                &["diff", "--no-color", "--", &rel_path],
+            )
+            .unwrap_or_default();
+        }
+        // If still empty and the file exists on disk (e.g. newly created untracked file), build a synthetic unified diff
+        if d.trim().is_empty() {
+            if let Ok((norm, safe_target)) =
+                resolve_sandboxed_subpath(&selected.canonical_path, &rel_path)
+            {
+                if let Ok(preview) =
+                    read_file_preview_inner(&safe_target, norm, MAX_FILE_PREVIEW_BYTES)
+                {
+                    if preview.is_binary {
+                        d = format!("diff --git a/{rel_path} b/{rel_path}\nnew file\nBinary file ({} bytes)\n", preview.size_bytes);
+                    } else {
+                        let line_count = preview.content.lines().count();
+                        let mut synth = format!(
+                            "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{line_count} @@\n"
+                        );
+                        for line in preview.content.lines() {
+                            synth.push('+');
+                            synth.push_str(line);
+                            synth.push('\n');
+                        }
+                        d = synth;
+                    }
+                }
+            }
+        }
+        d
+    };
+
+    let truncated = raw_diff.len() > MAX_CODE_DIFF_BYTES;
+    if truncated {
+        let mut cut = MAX_CODE_DIFF_BYTES;
+        while cut > 0 && !raw_diff.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        raw_diff.truncate(cut);
+    }
+
+    Ok(CodeFileDiffResponse {
+        repo_id: selected.id.clone(),
+        rel_path,
+        scope: eff_scope.to_string(),
+        commit_sha: commit_sha.map(String::from),
+        diff: raw_diff,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use metrodeck_store::Store;
+
+    #[test]
+    fn inspect_project_code_lists_nested_repo_files_touched_changes_and_multi_repo_roots() {
+        let tmp = std::env::temp_dir().join(format!("ae-code-view-{}", uuid::Uuid::now_v7().simple()));
+        let repo_a = tmp.join("repo-alpha");
+        let repo_b = tmp.join("repo-beta");
+        std::fs::create_dir_all(repo_a.join("src/nested")).unwrap();
+        std::fs::create_dir_all(repo_b.join("lib")).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+
+        git(&repo_a, &["init", "-b", "main"]);
+        git(&repo_a, &["config", "user.name", "Test"]);
+        git(&repo_a, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo_a.join("src/nested/main.rs"), "fn main() {}\n").unwrap();
+        git(&repo_a, &["add", "-A"]);
+        git(&repo_a, &["commit", "-m", "init alpha"]);
+
+        // Modify a nested tracked file AND add a brand-new untracked nested file
+        std::fs::write(repo_a.join("src/nested/main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        std::fs::write(repo_a.join("src/nested/new_mod.rs"), "pub fn added() {}\n").unwrap();
+
+        git(&repo_b, &["init", "-b", "main"]);
+        git(&repo_b, &["config", "user.name", "Test"]);
+        git(&repo_b, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo_b.join("lib/helper.ts"), "export const ok = true;\n").unwrap();
+        git(&repo_b, &["add", "-A"]);
+        git(&repo_b, &["commit", "-m", "init beta"]);
+
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let prj = Project {
+            id: "prj-code".into(),
+            name: "MultiRepo".into(),
+            description: String::new(),
+            category: String::new(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: Some(repo_a.to_string_lossy().into_owned()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![metrodeck_protocol::ProjectResource {
+                id: "res-beta".into(),
+                kind: ProjectResourceKind::GitRepo,
+                label: "repo-beta".into(),
+                target: repo_b.to_string_lossy().into_owned(),
+                metadata: Default::default(),
+            }],
+            metadata: Default::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.create_project(prj).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let overview = inspect_project_code(&state, "prj-code", None).unwrap();
+        assert_eq!(overview.repos.len(), 2);
+        assert!(overview.files.iter().any(|f| f.rel_path == "src/nested/main.rs"));
+        assert!(overview.files.iter().any(|f| f.rel_path == "src/nested/new_mod.rs"));
+        assert!(overview.working_changes.iter().any(|c| c.rel_path == "src/nested/main.rs" && c.status == "M"));
+        assert!(overview.working_changes.iter().any(|c| c.rel_path == "src/nested/new_mod.rs" && c.status == "U"));
+        assert!(overview.recent_changes.iter().any(|c| c.rel_path == "src/nested/main.rs"));
+
+        let diff_mod = read_project_code_diff(&state, "prj-code", None, "src/nested/main.rs", Some("working"), None).unwrap();
+        assert!(diff_mod.diff.contains("println!"));
+
+        let diff_new = read_project_code_diff(&state, "prj-code", None, "src/nested/new_mod.rs", Some("working"), None).unwrap();
+        assert!(diff_new.diff.contains("+pub fn added()"));
+
+        let beta_id = overview.repos[1].id.clone();
+        let beta_overview = inspect_project_code(&state, "prj-code", Some(&beta_id)).unwrap();
+        assert!(beta_overview.files.iter().any(|f| f.rel_path == "lib/helper.ts"));
+        let beta_file = read_project_file_in_repo(&state, "prj-code", Some(&beta_id), "lib/helper.ts").unwrap();
+        assert!(beta_file.content.contains("export const ok = true"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

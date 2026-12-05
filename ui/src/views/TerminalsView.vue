@@ -71,6 +71,79 @@ const infraProbes = ref<Record<string, InfraLiveProbe>>({});
 const showNewShellModal = ref(false);
 const newShellSearch = ref('');
 
+// Right-Click Context Menus for VM Terminal Sessions and VM Cards
+const termCtxMenu = ref<{
+  x: number;
+  y: number;
+  terminal: VmTerminalSession;
+} | null>(null);
+const vmCtxMenu = ref<{
+  x: number;
+  y: number;
+  vm: ProjectVmTarget;
+} | null>(null);
+
+function closeContextMenus() {
+  termCtxMenu.value = null;
+  vmCtxMenu.value = null;
+}
+
+function openTermContextMenu(ev: MouseEvent, terminal: VmTerminalSession) {
+  vmCtxMenu.value = null;
+  const menuW = 220;
+  const menuH = 230;
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  termCtxMenu.value = { x, y, terminal };
+}
+
+function openVmContextMenu(ev: MouseEvent, vm: ProjectVmTarget) {
+  termCtxMenu.value = null;
+  const menuW = 224;
+  const menuH = 240;
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  vmCtxMenu.value = { x, y, vm };
+}
+
+async function copyCtxText(label: string, text: string) {
+  closeContextMenus();
+  try {
+    await navigator.clipboard.writeText(text);
+    app.addToast('success', `Copied ${label}`, text);
+  } catch {
+    app.addToast('warning', 'Copy failed', text);
+  }
+}
+
+function ctxOpenTerm(term: VmTerminalSession) {
+  closeContextMenus();
+  if (isMobile.value) {
+    openExistingMobileShell(term);
+  } else {
+    openExistingTerminalInWorkspace(term);
+  }
+}
+
+function ctxNewShellForTerm(term: VmTerminalSession) {
+  closeContextMenus();
+  const vm = vms.value.find((v) => v.host_id === term.host_id);
+  if (vm) {
+    if (isMobile.value) {
+      void openTerminalForVm(vm);
+    } else {
+      openVmTerminalInWorkspace(vm);
+    }
+  } else {
+    openSshModal(null);
+  }
+}
+
+function ctxCloseTerm(term: VmTerminalSession) {
+  closeContextMenus();
+  void closeTerminal(term.id);
+}
+
 // Folder-tree sidebar state (all folders expanded by default)
 const collapsedFolderIds = ref<Set<string>>(new Set());
 
@@ -1148,7 +1221,10 @@ watch(
 
 function handleTerminalsKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
-    if (showSshModal.value) {
+    if (termCtxMenu.value || vmCtxMenu.value) {
+      ev.preventDefault();
+      closeContextMenus();
+    } else if (showSshModal.value) {
       showSshModal.value = false;
     } else if (showNewShellModal.value) {
       showNewShellModal.value = false;
@@ -1244,6 +1320,7 @@ onUnmounted(() => {
                 :key="shell.id"
                 class="m-term-row m-term-row--split"
                 @click="openExistingMobileShell(shell)"
+                @contextmenu.prevent="openTermContextMenu($event, shell)"
               >
                 <div class="m-term-row__body">
                   <div class="m-term-row__top">
@@ -1426,6 +1503,7 @@ onUnmounted(() => {
                 :key="shell.id"
                 class="m-term-row m-term-row--split"
                 @click="openExistingMobileShell(shell)"
+                @contextmenu.prevent="openTermContextMenu($event, shell)"
               >
                 <div class="m-term-row__body">
                   <div class="m-term-row__top">
@@ -1661,7 +1739,12 @@ onUnmounted(() => {
           </div>
 
           <div v-if="projectVms.length > 0" class="vm-mgr-grid">
-            <article v-for="vm in projectVms" :key="vm.host_id" class="vm-mgr-card">
+            <article
+              v-for="vm in projectVms"
+              :key="vm.host_id"
+              class="vm-mgr-card"
+              @contextmenu.prevent="openVmContextMenu($event, vm)"
+            >
               <div class="vm-mgr-card__top">
                 <div class="vm-mgr-card__identity">
                   <span
@@ -1712,8 +1795,9 @@ onUnmounted(() => {
                   :key="term.id"
                   type="button"
                   class="vm-mgr-chip"
-                  :title="`Open SSH terminal ${term.label} in Workspace`"
+                  :title="`Open SSH terminal ${term.label} in Workspace — right-click for actions`"
                   @click="openExistingTerminalInWorkspace(term)"
+                  @contextmenu.prevent.stop="openTermContextMenu($event, term)"
                 >
                   <span
                     class="vm-shell-row__dot"
@@ -1799,7 +1883,12 @@ onUnmounted(() => {
           </div>
 
           <div class="vm-mgr-fleet-list">
-            <div v-for="vm in otherHosts" :key="vm.host_id" class="vm-mgr-fleet-row">
+            <div
+              v-for="vm in otherHosts"
+              :key="vm.host_id"
+              class="vm-mgr-fleet-row"
+              @contextmenu.prevent="openVmContextMenu($event, vm)"
+            >
               <div class="vm-mgr-fleet-row__info">
                 <div class="vm-mgr-card__identity">
                   <span
@@ -2134,6 +2223,195 @@ onUnmounted(() => {
           </form>
         </div>
       </Transition>
+
+      <!-- Right-Click Context Menu for VM Terminal Sessions -->
+      <div
+        v-if="termCtxMenu"
+        class="vm-ctx-backdrop"
+        @click="closeContextMenus"
+        @contextmenu.prevent="closeContextMenus"
+      >
+        <div
+          class="vm-ctx-menu"
+          role="menu"
+          aria-label="VM shell session actions"
+          :style="{ left: `${termCtxMenu.x}px`, top: `${termCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="vm-ctx-menu__header">
+            <span class="vm-ctx-menu__title">{{ termCtxMenu.terminal.label }}</span>
+            <span class="vm-ctx-menu__sub mono">{{ termCtxMenu.terminal.target_summary }}</span>
+          </div>
+
+          <button type="button" class="vm-ctx-item" role="menuitem" @click="ctxOpenTerm(termCtxMenu.terminal)">
+            <span>Open Terminal</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxNewShellForTerm(termCtxMenu.terminal)"
+          >
+            <span>New Shell on {{ termCtxMenu.terminal.host_name || 'VM' }}</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="copyCtxText('SSH Target', termCtxMenu.terminal.target_summary)"
+          >
+            <span>Copy Target</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="copyCtxText('Terminal ID', termCtxMenu.terminal.id)"
+          >
+            <span>Copy Terminal ID</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item vm-ctx-item--danger"
+            role="menuitem"
+            @click="ctxCloseTerm(termCtxMenu.terminal)"
+          >
+            <span>Close Terminal</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Right-Click Context Menu for Project / Fleet VMs -->
+      <div
+        v-if="vmCtxMenu"
+        class="vm-ctx-backdrop"
+        @click="closeContextMenus"
+        @contextmenu.prevent="closeContextMenus"
+      >
+        <div
+          class="vm-ctx-menu"
+          role="menu"
+          aria-label="VM actions"
+          :style="{ left: `${vmCtxMenu.x}px`, top: `${vmCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="vm-ctx-menu__header">
+            <span class="vm-ctx-menu__title">{{ vmCtxMenu.vm.name }}</span>
+            <span class="vm-ctx-menu__sub mono">{{ vmCtxMenu.vm.connect_hint }}</span>
+          </div>
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="
+              openVmTerminalInWorkspace(vmCtxMenu.vm);
+              closeContextMenus();
+            "
+          >
+            <span>{{ vmCtxMenu.vm.can_connect ? 'Open Terminal' : 'Configure SSH…' }}</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="
+              openNewAgentSessionForHost(vmCtxMenu.vm.host_id);
+              closeContextMenus();
+            "
+          >
+            <span>New Agent Session</span>
+          </button>
+          <button
+            v-if="vmCtxMenu.vm.provider !== 'local' && vmCtxMenu.vm.provider !== 'docker'"
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="
+              openSshModal(vmCtxMenu.vm);
+              closeContextMenus();
+            "
+          >
+            <span>SSH Target &amp; Credentials…</span>
+          </button>
+          <button
+            v-if="
+              activeProject &&
+              vmCtxMenu.vm.relation === 'registered_host'
+            "
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            :disabled="linkingHostId === vmCtxMenu.vm.host_id"
+            @click="
+              linkVmToProject(vmCtxMenu.vm);
+              closeContextMenus();
+            "
+          >
+            <span>Attach to {{ activeProject.name }}</span>
+          </button>
+          <button
+            v-if="
+              activeProject &&
+              vmCtxMenu.vm.relation !== 'default_host' &&
+              vmCtxMenu.vm.relation !== 'registered_host' &&
+              vmCtxMenu.vm.provider !== 'local' &&
+              app.managedInfras.some((m) => m.id === vmCtxMenu!.vm.host_id)
+            "
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            :disabled="linkingHostId === vmCtxMenu.vm.host_id"
+            @click="
+              setDefaultVmForProject(vmCtxMenu.vm);
+              closeContextMenus();
+            "
+          >
+            <span>Set as Project Default</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="copyCtxText('Connection Target', vmCtxMenu.vm.ssh_target || vmCtxMenu.vm.connect_hint)"
+          >
+            <span>Copy Connection Target</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="copyCtxText('Host ID', vmCtxMenu.vm.host_id)"
+          >
+            <span>Copy Host ID</span>
+          </button>
+
+          <template v-if="activeProject && (vmCtxMenu.vm.relation === 'linked_resource' || vmCtxMenu.vm.relation === 'default_host')">
+            <div class="vm-ctx-sep" />
+            <button
+              type="button"
+              class="vm-ctx-item vm-ctx-item--danger"
+              role="menuitem"
+              :disabled="linkingHostId === vmCtxMenu.vm.host_id"
+              @click="
+                unlinkVmFromProject(vmCtxMenu.vm);
+                closeContextMenus();
+              "
+            >
+              <span>Unlink from Project</span>
+            </button>
+          </template>
+        </div>
+      </div>
     </Teleport>
   </div>
 </template>
@@ -3907,5 +4185,91 @@ onUnmounted(() => {
     display: grid;
     grid-template-columns: 1fr 1fr;
   }
+}
+
+.vm-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+}
+
+.vm-ctx-menu {
+  position: fixed;
+  width: 224px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vm-ctx-menu__header {
+  padding: 5px 8px 7px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  margin-bottom: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vm-ctx-menu__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-ctx-menu__sub {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-ctx-item {
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  transition: background var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.vm-ctx-item:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.vm-ctx-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.vm-ctx-item--danger {
+  color: var(--ae-rose-fg);
+}
+
+.vm-ctx-item--danger:hover:not(:disabled) {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.vm-ctx-sep {
+  height: 1px;
+  background: var(--ae-border-subtle);
+  margin: 4px 2px;
 }
 </style>
