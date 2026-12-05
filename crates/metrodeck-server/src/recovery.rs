@@ -1126,12 +1126,15 @@ async fn run_supervisor_pass(state: &AppState) {
             harvest_live_session(state, &spec, &sess_name).await;
         }
 
-        // Self-heal any session stuck in `Working` or `WaitingOnSubagents` (even if its tmux
-        // session already exited/became dormant).
-        if matches!(
-            spec.status,
-            EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
-        ) {
+        // Reconcile live tmux sessions (including `Idle` sessions that woke up reactively or
+        // survived a daemon restart) and self-heal stale `Working` / `WaitingOnSubagents` /
+        // `NeedsInput` sessions even if their tmux session already exited/became dormant.
+        if live_opt.is_some()
+            || matches!(
+                spec.status,
+                EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
+            )
+        {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
         }
 

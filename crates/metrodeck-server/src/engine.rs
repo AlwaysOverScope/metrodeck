@@ -1776,12 +1776,8 @@ fn is_tui_prompt_line(line: &str) -> bool {
 }
 
 fn line_looks_busy_chrome(line: &str) -> bool {
-    if line.chars().any(|c| {
-        matches!(
-            c,
-            '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
-        )
-    }) {
+    // Match both 6-dot (`⠋..⠏`) and 8-dot (`⣾⣽⣻⢿⡿⣟⣯⣷` used by AGY) Braille spinner chars.
+    if line.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)) {
         return true;
     }
     let lower = line.to_lowercase();
@@ -1857,21 +1853,102 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
     })
 }
 
-/// Reconcile a session stuck in `EntityStatus::Working`, `EntityStatus::WaitingOnSubagents`,
-/// or `EntityStatus::NeedsInput` against its live tmux pane, background activity & JSONL state.
-/// Returns `(authoritative_status, live_interactive_prompt)` and updates SQLite + SSE if healed.
+/// Reconcile an agent session's status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`)
+/// against its live tmux pane, background activity & JSONL state.
+/// Returns `(authoritative_status, live_interactive_prompt)` and updates SQLite + SSE if changed.
 pub async fn reconcile_status_and_prompt_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
 ) -> (EntityStatus, Option<metrodeck_protocol::InteractivePromptInfo>) {
     if !matches!(
         spec.status,
-        EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
+        EntityStatus::Idle
+            | EntityStatus::Working
+            | EntityStatus::WaitingOnSubagents
+            | EntityStatus::NeedsInput
     ) {
         return (spec.status, None);
     }
 
     let age_secs = Utc::now().signed_duration_since(spec.updated_at).num_seconds();
+
+    // Handle `Idle`: if the live tmux pane is actually actively working (e.g. after a daemon
+    // restart, terminal input, or reactive AGY subagent wakeup), waiting on live AGY subagents,
+    // or showing a real interactive permission dialog, promote status immediately so Chat & sidebar
+    // reflect live execution instead of staying stuck on `idle`.
+    if spec.status == EntityStatus::Idle {
+        let sess_name =
+            crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+        let Ok(pane) = crate::tmux::capture_pane_plain_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        else {
+            return (EntityStatus::Idle, None);
+        };
+
+        if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
+            let mut updated = spec.clone();
+            updated.status = EntityStatus::NeedsInput;
+            updated.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(spec.entity_id.clone()),
+                spec.project_id.clone(),
+                json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
+            );
+            return (EntityStatus::NeedsInput, Some(prompt_info));
+        }
+
+        if pane_looks_busy(&pane) {
+            let mut updated = spec.clone();
+            updated.status = EntityStatus::Working;
+            updated.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_entity_status(&spec.entity_id, EntityStatus::Working);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(spec.entity_id.clone()),
+                spec.project_id.clone(),
+                json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
+            );
+            return (EntityStatus::Working, None);
+        }
+
+        if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
+            let (_, _, bg_total) = crate::tmux::parse_tui_background_dock(&pane);
+            if bg_total > 0 {
+                let mut updated = spec.clone();
+                updated.status = EntityStatus::WaitingOnSubagents;
+                updated.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::WaitingOnSubagents);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "status": EntityStatus::WaitingOnSubagents,
+                        "reconciled_from_tmux": true,
+                        "background_active_count": bg_total,
+                    }),
+                );
+                return (EntityStatus::WaitingOnSubagents, None);
+            }
+        }
+
+        return (EntityStatus::Idle, None);
+    }
 
     // Handle `NeedsInput`: verify whether an MCP ask_user/access_request is still pending OR
     // whether a live interactive permission dialog is still present in the tmux pane.
@@ -1937,9 +2014,53 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         return (next_status, None);
     }
 
-    // Handle `WaitingOnSubagents`: verify whether any real background shells or direct child
-    // subagents are still active. If not, heal cleanly back to `NeedsInput` or `Idle`.
+    // Handle `WaitingOnSubagents`: if the main turn woke up reactively (busy chrome visible),
+    // promote back to `Working`; otherwise verify whether any real background shells or subagents
+    // are still active and heal back to `NeedsInput` or `Idle` once finished.
     if spec.status == EntityStatus::WaitingOnSubagents {
+        let sess_name =
+            crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+        let pane_opt = crate::tmux::capture_pane_plain_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        .ok();
+        if let Some(ref pane) = pane_opt {
+            if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(pane) {
+                let mut updated = spec.clone();
+                updated.status = EntityStatus::NeedsInput;
+                updated.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
+                );
+                return (EntityStatus::NeedsInput, Some(prompt_info));
+            }
+            if pane_looks_busy(pane) {
+                let mut updated = spec.clone();
+                updated.status = EntityStatus::Working;
+                updated.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
+                );
+                return (EntityStatus::Working, None);
+            }
+        }
         if age_secs < 3 {
             return (EntityStatus::WaitingOnSubagents, None);
         }
@@ -1947,20 +2068,12 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         if act.active_count > 0 {
             return (EntityStatus::WaitingOnSubagents, None);
         }
-        let sess_name =
-            crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-        let (next_status, live_prompt) = match crate::tmux::capture_pane_plain_for(
-            &sess_name,
-            spec.execution_target,
-            spec.execution_distro.as_deref(),
-        )
-        .await
-        {
-            Ok(pane) => match crate::tmux::detect_interactive_prompt_in_pane(&pane) {
+        let (next_status, live_prompt) = match pane_opt.as_deref() {
+            Some(pane) => match crate::tmux::detect_interactive_prompt_in_pane(pane) {
                 Some(info) => (EntityStatus::NeedsInput, Some(info)),
                 None => (EntityStatus::Idle, None),
             },
-            _ => (EntityStatus::Idle, None),
+            None => (EntityStatus::Idle, None),
         };
         cancel_watcher(&spec.entity_id);
         let mut updated = spec.clone();
@@ -1983,14 +2096,6 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         return (next_status, live_prompt);
     }
 
-    // Grace window right after a prompt is submitted so tmux has time to render busy chrome.
-    if age_secs < 4 {
-        return (EntityStatus::Working, None);
-    }
-    if !list_queued_prompts(&spec.entity_id).is_empty() {
-        return (EntityStatus::Working, None);
-    }
-
     let sess_name =
         crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
     let Ok(pane) = crate::tmux::capture_pane_plain_for(
@@ -2001,7 +2106,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
     .await
     else {
         // If tmux is completely gone/dormant and this Working state is stale, self-heal to Idle.
-        if age_secs >= 15 {
+        if age_secs >= 15 && list_queued_prompts(&spec.entity_id).is_empty() {
             cancel_watcher(&spec.entity_id);
             let mut updated = spec.clone();
             updated.status = EntityStatus::Idle;
@@ -2043,6 +2148,12 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         return (EntityStatus::NeedsInput, Some(prompt_info));
     }
 
+    // Grace window right after a prompt is submitted (or while follow-ups are queued) so tmux
+    // has time to render busy chrome before we ever downgrade `Working` back to `Idle`.
+    if age_secs < 4 || !list_queued_prompts(&spec.entity_id).is_empty() {
+        return (EntityStatus::Working, None);
+    }
+
     if pane_looks_idle_prompt(&pane) {
         let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
         let jsonl_quiet = match runtime_turn {
@@ -2050,21 +2161,28 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             Some(ref ct) => (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500) || ct.mtime_age_ms >= 5000,
         };
         if jsonl_quiet {
+            let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+                && crate::tmux::parse_tui_background_dock(&pane).2 > 0;
+            let next_status = if has_dock_bg {
+                EntityStatus::WaitingOnSubagents
+            } else {
+                EntityStatus::Idle
+            };
             cancel_watcher(&spec.entity_id);
             let mut updated = spec.clone();
-            updated.status = EntityStatus::Idle;
+            updated.status = next_status;
             updated.updated_at = Utc::now();
             let _ = state.store.upsert_agent_session(updated);
             let _ = state
                 .store
-                .update_entity_status(&spec.entity_id, EntityStatus::Idle);
+                .update_entity_status(&spec.entity_id, next_status);
             let _ = state.store.append_event(
                 "agent.status_changed",
                 Some(spec.entity_id.clone()),
                 spec.project_id.clone(),
-                json!({ "status": EntityStatus::Idle, "reconciled_from_tmux": true }),
+                json!({ "status": next_status, "reconciled_from_tmux": true }),
             );
-            return (EntityStatus::Idle, None);
+            return (next_status, None);
         }
     }
 
@@ -4134,5 +4252,23 @@ Summary of changes:
 ";
         assert!(pane_looks_busy(busy_pane));
         assert!(!pane_looks_idle_prompt(busy_pane));
+    }
+
+    #[test]
+    fn pane_busy_detects_active_agy_eight_dot_braille_spinner_and_subagents() {
+        let agy_busy = "\
+● ManageSubagents(list) (ctrl+o to expand)
+⣻  Relying on external hashing utilities causes silent verification bypasses... 3s
+──────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────
+  ● Agent(research: Lock-AI Sandbox Kernel Auditor) · Gemini 4 Neon  Reading file · 2h14m9s
+  ● Agent(research: Auth Broker and Infra Auditor) · Gemini 4 Neon  Reading file · 2h14m9s
+  ↓ 3 more
+──────────────────────────────────────────────────────────────────────────────
+esc to cancel                                auto · Gemini 4 Neon · high · 5 subagent(s)
+";
+        assert!(pane_looks_busy(agy_busy));
+        assert!(!pane_looks_idle_prompt(agy_busy));
     }
 }

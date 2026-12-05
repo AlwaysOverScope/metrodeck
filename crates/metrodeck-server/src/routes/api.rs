@@ -862,6 +862,17 @@ pub async fn fork_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/fork"),
+            None,
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
     let source = state
         .store
         .get_agent_session(&id)
@@ -1802,6 +1813,18 @@ pub async fn set_agent_integration(
     Path(id): Path<String>,
     Json(req): Json<SetAgentIntegrationRequest>,
 ) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        let res = crate::peer_federation::proxy_peer_patch(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/integration"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
     let (agent, seq) = engine::set_agent_integration(&state, &id, req)
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;

@@ -5243,25 +5243,27 @@ const selectedWordCount = computed(() =>
 
 .md-prose :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 0.88em;
-  padding: 1px 6px;
+  font-size: 0.87em;
+  line-height: 1.38;
+  padding: 0.12em 0.44em;
   border-radius: 5px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-  color: var(--ae-accent-primary);
+  background: var(--ae-md-code-bg);
+  border: 1px solid var(--ae-md-code-border);
+  color: var(--ae-md-code-fg);
 }
 
 .md-prose :deep(.md-code-wrap) {
   margin: 6px 0;
   border-radius: var(--ae-radius-sm);
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-term-bg);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-md-block-bg);
   overflow: hidden;
 }
 
 .md-prose :deep(.md-code-lang) {
-  font-size: 10px;
-  color: var(--ae-text-muted);
+  font-size: 10.5px;
+  color: var(--ae-text-secondary);
+  background: var(--ae-md-block-header);
   padding: 4px 12px;
   border-bottom: 1px solid var(--ae-border-subtle);
   text-transform: uppercase;
@@ -5274,16 +5276,16 @@ const selectedWordCount = computed(() =>
   overflow-x: auto;
   font-size: 12.5px;
   line-height: 1.55;
-  color: var(--ae-term-fg);
+  color: var(--ae-md-block-fg);
 }
 
 .md-prose :deep(.md-quote) {
   margin: 4px 0;
-  padding: 6px 14px;
-  border-left: 3px solid var(--ae-accent-primary);
-  background: var(--ae-accent-primary-soft);
+  padding: 8px 14px;
+  border-left: 3px solid var(--ae-md-quote-border);
+  background: var(--ae-md-quote-bg);
   border-radius: 0 7px 7px 0;
-  color: var(--ae-text-secondary);
+  color: var(--ae-md-quote-fg);
 }
 
 .md-prose :deep(.md-hr) {
