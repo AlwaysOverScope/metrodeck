@@ -2437,7 +2437,16 @@ watch(
   { flush: 'post', immediate: true }
 );
 
-// Detect working -> idle transition on active session to show "Syncing final response…" while fetching
+// Detect working -> idle transition on active session to keep fast-syncing until the final reply lands
+const showFinalizingSkeleton = computed(() => {
+  if (!isFinalizingResponse.value) return false;
+  const last = feedItems.value[feedItems.value.length - 1];
+  if (last && last.role === 'assistant' && Boolean(last.text?.trim())) {
+    return false;
+  }
+  return true;
+});
+
 watch(
   () => [activeSession.value?.entityId, activeSession.value?.status] as const,
   ([entityId, nextStatus], prev) => {
@@ -8500,9 +8509,17 @@ async function quickApproveSessionReview(approvalId: string) {
                 {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
               </button>
             </div>
-            <div v-else-if="isFinalizingResponse" class="t3-finalizing-pill" role="status" aria-live="polite">
-              <span class="stream-loading__spinner" aria-hidden="true" />
-              <span>Syncing final response…</span>
+            <div
+              v-else-if="showFinalizingSkeleton"
+              class="t3-finalizing-skeleton skel-turn skel-turn--agent"
+              role="status"
+              aria-live="polite"
+              aria-label="Loading response"
+            >
+              <span class="skel-bar skel-bar--meta" aria-hidden="true" />
+              <span class="skel-bar skel-bar--lg" aria-hidden="true" />
+              <span class="skel-bar skel-bar--md" aria-hidden="true" />
+              <span class="skel-bar skel-bar--sm" aria-hidden="true" />
             </div>
           </div>
         </div>
@@ -14425,19 +14442,11 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 12px;
 }
 
-/* Finalizing Syncing Status Pill */
-.t3-finalizing-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  align-self: flex-start;
-  margin-left: 13px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
-  color: var(--ae-text-secondary);
-  font-size: 11.5px;
+/* Subtle Assistant Skeleton while waiting on the final reply after working -> idle */
+.t3-finalizing-skeleton {
+  width: 100%;
+  max-width: 560px;
+  padding: 6px 0 4px 13px;
 }
 
 /* Floating Bottom Jump-to-Bottom Pill */
