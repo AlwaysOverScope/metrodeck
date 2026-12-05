@@ -2095,6 +2095,123 @@ export class AeApiClient {
     });
   }
 
+  // 1Password (Connect Server HTTP API + Service Account / Desktop CLI)
+  async getOnePasswordStatus(): Promise<import('@/types/protocol').OnePasswordStatusResponse> {
+    return this.request('/api/v1/secrets/onepassword/status');
+  }
+
+  async configureOnePassword(req: {
+    mode?: string;
+    connect_host?: string;
+    default_vault?: string;
+    account?: string;
+    tls_skip_verify?: boolean;
+    token?: string;
+  }): Promise<{
+    ok: boolean;
+    connected: boolean;
+    mode: string;
+    connect_host: string;
+    default_vault: string;
+    vault_count: number;
+    vaults: import('@/types/protocol').OnePasswordVaultSummary[];
+  }> {
+    return this.request('/api/v1/secrets/onepassword/configure', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async testOnePassword(secret_ref?: string): Promise<{
+    ok: boolean;
+    connected?: boolean;
+    resolved?: boolean;
+    length?: number;
+    vault_count?: number;
+    detail: string;
+  }> {
+    return this.request('/api/v1/secrets/onepassword/test', {
+      method: 'POST',
+      body: JSON.stringify(secret_ref ? { secret_ref } : {}),
+    });
+  }
+
+  async disconnectOnePassword(): Promise<{ ok: boolean; connected: boolean }> {
+    return this.request('/api/v1/secrets/onepassword/disconnect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async listOnePasswordVaults(): Promise<{
+    ok: boolean;
+    vaults: import('@/types/protocol').OnePasswordVaultSummary[];
+  }> {
+    return this.request('/api/v1/secrets/onepassword/vaults');
+  }
+
+  // HashiCorp Vault / OpenBao (Pure-Rust KV v2/v1 HTTP API + CLI fallback)
+  async getHashiCorpVaultStatus(): Promise<
+    import('@/types/protocol').HashiCorpVaultStatusResponse
+  > {
+    return this.request('/api/v1/secrets/hashicorp-vault/status');
+  }
+
+  async configureHashiCorpVault(req: {
+    address?: string;
+    namespace?: string;
+    kv_mount?: string;
+    kv_version?: number;
+    path_prefix?: string;
+    auth_method?: string;
+    approle_mount?: string;
+    role_id?: string;
+    tls_skip_verify?: boolean;
+    token?: string;
+    secret_id?: string;
+  }): Promise<{
+    ok: boolean;
+    connected: boolean;
+    address: string;
+    namespace: string;
+    kv_mount: string;
+    kv_version: number;
+    path_prefix: string;
+    auth_method: string;
+  }> {
+    return this.request('/api/v1/secrets/hashicorp-vault/configure', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async testHashiCorpVault(secret_ref?: string): Promise<{
+    ok: boolean;
+    connected?: boolean;
+    resolved?: boolean;
+    length?: number;
+    detail: string;
+  }> {
+    return this.request('/api/v1/secrets/hashicorp-vault/test', {
+      method: 'POST',
+      body: JSON.stringify(secret_ref ? { secret_ref } : {}),
+    });
+  }
+
+  async disconnectHashiCorpVault(): Promise<{ ok: boolean; connected: boolean }> {
+    return this.request('/api/v1/secrets/hashicorp-vault/disconnect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async listHashiCorpVaultSecrets(): Promise<{
+    ok: boolean;
+    secrets: import('@/types/protocol').HashiCorpVaultSecretEntry[];
+  }> {
+    return this.request('/api/v1/secrets/hashicorp-vault/secrets');
+  }
+
   async getDefaultSecretVault(): Promise<DefaultSecretVaultResponse> {
     return this.request('/api/v1/secrets/default-vault');
   }

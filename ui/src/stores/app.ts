@@ -4334,6 +4334,83 @@ export const useAppStore = defineStore('app', () => {
     return api.listBitwardenSmProjects();
   }
 
+  const onePasswordStatus = ref<import('@/types/protocol').OnePasswordStatusResponse | null>(null);
+  const hashiCorpVaultStatus = ref<import('@/types/protocol').HashiCorpVaultStatusResponse | null>(
+    null
+  );
+
+  async function refreshOnePasswordStatus() {
+    try {
+      const res = await api.getOnePasswordStatus();
+      onePasswordStatus.value = res;
+      return res;
+    } catch {
+      return onePasswordStatus.value;
+    }
+  }
+
+  async function configureOnePassword(req: Parameters<typeof api.configureOnePassword>[0]) {
+    const res = await api.configureOnePassword(req);
+    await Promise.all([
+      refreshOnePasswordStatus().catch(() => {}),
+      refreshDefaultSecretVault().catch(() => {}),
+    ]);
+    return res;
+  }
+
+  async function testOnePassword(secretRef?: string) {
+    return api.testOnePassword(secretRef);
+  }
+
+  async function disconnectOnePassword() {
+    const res = await api.disconnectOnePassword();
+    await Promise.all([
+      refreshOnePasswordStatus().catch(() => {}),
+      refreshDefaultSecretVault().catch(() => {}),
+    ]);
+    return res;
+  }
+
+  async function listOnePasswordVaults() {
+    return api.listOnePasswordVaults();
+  }
+
+  async function refreshHashiCorpVaultStatus() {
+    try {
+      const res = await api.getHashiCorpVaultStatus();
+      hashiCorpVaultStatus.value = res;
+      return res;
+    } catch {
+      return hashiCorpVaultStatus.value;
+    }
+  }
+
+  async function configureHashiCorpVault(req: Parameters<typeof api.configureHashiCorpVault>[0]) {
+    const res = await api.configureHashiCorpVault(req);
+    await Promise.all([
+      refreshHashiCorpVaultStatus().catch(() => {}),
+      refreshDefaultSecretVault().catch(() => {}),
+    ]);
+    return res;
+  }
+
+  async function testHashiCorpVault(secretRef?: string) {
+    return api.testHashiCorpVault(secretRef);
+  }
+
+  async function disconnectHashiCorpVault() {
+    const res = await api.disconnectHashiCorpVault();
+    await Promise.all([
+      refreshHashiCorpVaultStatus().catch(() => {}),
+      refreshDefaultSecretVault().catch(() => {}),
+    ]);
+    return res;
+  }
+
+  async function listHashiCorpVaultSecrets() {
+    return api.listHashiCorpVaultSecrets();
+  }
+
   async function refreshDefaultSecretVault(): Promise<DefaultSecretVaultResponse | null> {
     try {
       const res = await api.getDefaultSecretVault();
@@ -4947,6 +5024,18 @@ export const useAppStore = defineStore('app', () => {
     installBitwardenCli,
     listBitwardenSmSecrets,
     listBitwardenSmProjects,
+    onePasswordStatus,
+    refreshOnePasswordStatus,
+    configureOnePassword,
+    testOnePassword,
+    disconnectOnePassword,
+    listOnePasswordVaults,
+    hashiCorpVaultStatus,
+    refreshHashiCorpVaultStatus,
+    configureHashiCorpVault,
+    testHashiCorpVault,
+    disconnectHashiCorpVault,
+    listHashiCorpVaultSecrets,
     defaultSecretVault,
     refreshDefaultSecretVault,
     setDefaultSecretVault,

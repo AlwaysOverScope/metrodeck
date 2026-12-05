@@ -512,6 +512,48 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/secrets/bitwarden/secrets/{id}",
             delete(crate::secrets::api_bitwarden_delete_bws_secret),
         )
+        // 1Password (Connect Server HTTP API + Service Account / Desktop `op` CLI)
+        .route(
+            "/api/v1/secrets/onepassword/status",
+            get(crate::secrets_providers::api_onepassword_status),
+        )
+        .route(
+            "/api/v1/secrets/onepassword/configure",
+            post(crate::secrets_providers::api_onepassword_configure),
+        )
+        .route(
+            "/api/v1/secrets/onepassword/test",
+            post(crate::secrets_providers::api_onepassword_test),
+        )
+        .route(
+            "/api/v1/secrets/onepassword/disconnect",
+            post(crate::secrets_providers::api_onepassword_disconnect),
+        )
+        .route(
+            "/api/v1/secrets/onepassword/vaults",
+            get(crate::secrets_providers::api_onepassword_list_vaults),
+        )
+        // HashiCorp Vault / OpenBao (Pure-Rust KV v2/v1 HTTP API + CLI fallback)
+        .route(
+            "/api/v1/secrets/hashicorp-vault/status",
+            get(crate::secrets_providers::api_hashicorp_vault_status),
+        )
+        .route(
+            "/api/v1/secrets/hashicorp-vault/configure",
+            post(crate::secrets_providers::api_hashicorp_vault_configure),
+        )
+        .route(
+            "/api/v1/secrets/hashicorp-vault/test",
+            post(crate::secrets_providers::api_hashicorp_vault_test),
+        )
+        .route(
+            "/api/v1/secrets/hashicorp-vault/disconnect",
+            post(crate::secrets_providers::api_hashicorp_vault_disconnect),
+        )
+        .route(
+            "/api/v1/secrets/hashicorp-vault/secrets",
+            get(crate::secrets_providers::api_hashicorp_vault_list_secrets),
+        )
         // Setup Sync Account, Linked Identities (Google/GitHub/GitLab/OIDC) & Desktop<->Android Settings Sync
         .route(
             "/api/v1/account/profile",

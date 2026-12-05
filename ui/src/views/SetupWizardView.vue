@@ -774,8 +774,17 @@ const vaultBusy = ref(false);
 const vaultMigrating = ref(false);
 const vaultFeedback = ref<string | null>(null);
 const vaultBwsProjects = ref<Array<{ id: string; name: string; read: boolean; write: boolean }>>([]);
+const vaultOpVaults = ref<Array<{ id: string; name: string; items?: number }>>([]);
 
 const vaultSummary = computed(() => app.defaultSecretVault?.summary ?? null);
+
+const selectedVaultConnected = computed(() => {
+  const v = vaultForm.default_secret_vault;
+  if (v === 'bitwarden') return Boolean(app.defaultSecretVault?.bitwarden_connected);
+  if (v === 'one_password') return Boolean(app.defaultSecretVault?.onepassword_connected);
+  if (v === 'hashicorp_vault') return Boolean(app.defaultSecretVault?.hashicorp_vault_connected);
+  return true;
+});
 
 function vaultDisplayName(v: string): string {
   switch (v) {
@@ -808,6 +817,14 @@ async function loadVaultSetupState() {
         }
       } catch {
         vaultBwsProjects.value = [];
+      }
+    }
+    if (res.onepassword_connected) {
+      try {
+        const opRes = await app.listOnePasswordVaults();
+        vaultOpVaults.value = opRes.vaults ?? [];
+      } catch {
+        vaultOpVaults.value = [];
       }
     }
   }
@@ -1673,13 +1690,10 @@ onMounted(() => {
                 </p>
               </div>
               <span
-                v-if="
-                  vaultForm.default_secret_vault === 'bitwarden' &&
-                  app.defaultSecretVault?.bitwarden_connected
-                "
+                v-if="vaultForm.default_secret_vault !== 'local_host' && selectedVaultConnected"
                 class="ae-pill ae-pill--emerald"
               >
-                Bitwarden Connected
+                {{ vaultDisplayName(vaultForm.default_secret_vault) }} Connected
               </span>
             </div>
 
@@ -1738,9 +1752,50 @@ onMounted(() => {
               <button
                 type="button"
                 class="ae-btn ae-btn--primary ae-btn--sm"
-                @click="router.push('/integrations')"
+                @click="router.push({ path: '/integrations', query: { action: 'bitwarden' } })"
               >
                 Connect Bitwarden
+              </button>
+            </div>
+
+            <div
+              v-else-if="
+                vaultForm.default_secret_vault === 'one_password' &&
+                !app.defaultSecretVault?.onepassword_connected
+              "
+              class="callout-row"
+            >
+              <span class="section-lead">
+                Connect 1Password via Connect Server (no CLI needed) or a Service Account token.
+              </span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                @click="router.push({ path: '/integrations', query: { action: 'onepassword' } })"
+              >
+                Connect 1Password
+              </button>
+            </div>
+
+            <div
+              v-else-if="
+                vaultForm.default_secret_vault === 'hashicorp_vault' &&
+                !app.defaultSecretVault?.hashicorp_vault_connected
+              "
+              class="callout-row"
+            >
+              <span class="section-lead">
+                Connect HashiCorp Vault or OpenBao directly over HTTP (KV v2 / v1, Token or
+                AppRole).
+              </span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                @click="
+                  router.push({ path: '/integrations', query: { action: 'hashicorp-vault' } })
+                "
+              >
+                Connect Vault
               </button>
             </div>
 
@@ -1757,12 +1812,33 @@ onMounted(() => {
             </div>
 
             <div v-else-if="vaultForm.default_secret_vault === 'one_password'" class="ae-field">
-              <label class="ae-label">1Password Vault Name</label>
+              <label class="ae-label">1Password Vault</label>
+              <select
+                v-if="vaultOpVaults.length > 0"
+                v-model="vaultForm.default_vault_target"
+                class="ae-select"
+              >
+                <option value="">Default vault</option>
+                <option v-for="v in vaultOpVaults" :key="v.id" :value="v.name">
+                  {{ v.name }}
+                </option>
+              </select>
               <input
+                v-else
                 v-model="vaultForm.default_vault_target"
                 type="text"
                 class="ae-input mono"
                 placeholder="Private"
+              />
+            </div>
+
+            <div v-else-if="vaultForm.default_secret_vault === 'hashicorp_vault'" class="ae-field">
+              <label class="ae-label">Default KV Path Prefix (optional)</label>
+              <input
+                v-model="vaultForm.default_vault_target"
+                type="text"
+                class="ae-input mono"
+                placeholder="secret/metrodeck"
               />
             </div>
 
@@ -1798,11 +1874,7 @@ onMounted(() => {
                 v-if="vaultForm.default_secret_vault !== 'local_host'"
                 type="button"
                 class="ae-btn ae-btn--primary ae-btn--sm"
-                :disabled="
-                  vaultMigrating ||
-                  (vaultForm.default_secret_vault === 'bitwarden' &&
-                    !app.defaultSecretVault?.bitwarden_connected)
-                "
+                :disabled="vaultMigrating || !selectedVaultConnected"
                 @click="runMigrateAllSecretsToVault"
               >
                 {{
