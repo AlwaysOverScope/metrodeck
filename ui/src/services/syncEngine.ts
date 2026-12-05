@@ -12,6 +12,11 @@ import { isAndroidNativeApp } from './androidBridge';
 import { isLocalhostUrl } from './endpointRace';
 import { durableStorage } from './storage';
 import { generateUuidV7 } from './uuid7';
+import {
+  reconcileCursorWithServerLatest,
+  resolveInitialCursor,
+  switchServerCursor,
+} from '@/utils/syncCursor';
 
 export interface SyncStateMeta {
   authExpired: boolean;
@@ -89,6 +94,8 @@ export class DurableSyncEngine {
   private outbox: OutboxEntry[] = [];
   private recentAcks: CommandAck[] = [];
   private lastSeenSeq = 0;
+  private activeServerKey = '';
+  private seqByServer: Record<string, number> = {};
   private lastSyncedAt: string | null = null;
   private serverTime: string | undefined;
   private state: SyncConnectionState = 'offline';
@@ -174,7 +181,10 @@ export class DurableSyncEngine {
       durableStorage.listCachedEvents(150),
       durableStorage.getRecentAcks(),
     ]);
-    this.lastSeenSeq = meta.lastSeenSeq;
+    const cursor = resolveInitialCursor(meta, this.cb.getServerUrl());
+    this.activeServerKey = cursor.activeServerKey;
+    this.lastSeenSeq = cursor.lastSeenSeq;
+    this.seqByServer = cursor.seqByServer;
     this.lastSyncedAt = meta.lastSyncedAt;
     // Any command previously left in_flight across a browser reload/crash enters ambiguous_retry
     this.outbox = outbox.map((entry) =>
@@ -183,6 +193,29 @@ export class DurableSyncEngine {
     this.recentAcks = acks;
     this.emitSnapshot();
     return events;
+  }
+
+  private alignCursorToActiveServer(): boolean {
+    const switched = switchServerCursor(
+      {
+        activeServerKey: this.activeServerKey,
+        lastSeenSeq: this.lastSeenSeq,
+        seqByServer: this.seqByServer,
+      },
+      this.cb.getServerUrl()
+    );
+    if (!switched.changed) return false;
+    this.activeServerKey = switched.activeServerKey;
+    this.lastSeenSeq = switched.lastSeenSeq;
+    this.seqByServer = switched.seqByServer;
+    void durableStorage
+      .setSyncMeta({
+        lastSeenSeq: this.lastSeenSeq,
+        seqByServer: { ...this.seqByServer },
+      })
+      .catch(() => {});
+    this.emitSnapshot();
+    return true;
   }
 
   start(): void {
@@ -503,9 +536,13 @@ export class DurableSyncEngine {
       }
       this.emitSnapshot();
 
+      // Ensure cursor matches the currently selected daemon before sending after_seq
+      this.alignCursorToActiveServer();
+
       let hasMore = true;
       let batchCommands = deliverable.map((d) => d.command);
       let safetyLoops = 0;
+      let didResetCursor = false;
 
       while (hasMore && safetyLoops < 10) {
         safetyLoops += 1;
@@ -546,25 +583,40 @@ export class DurableSyncEngine {
           this.cb.onAcks(resp.acks);
         }
 
+        const maxEvSeq =
+          resp.events.length > 0 ? resp.events[resp.events.length - 1].seq : null;
         if (resp.events.length > 0) {
           await durableStorage.appendCachedEvents(resp.events).catch(() => {});
-          const maxEvSeq = resp.events[resp.events.length - 1].seq;
-          if (maxEvSeq > this.lastSeenSeq) {
-            this.lastSeenSeq = maxEvSeq;
-          }
           this.cb.onEvents(resp.events, false);
         }
 
-        if (resp.latest_seq > this.lastSeenSeq && !resp.has_more) {
-          this.lastSeenSeq = resp.latest_seq;
+        const reconciled = reconcileCursorWithServerLatest(
+          this.lastSeenSeq,
+          resp.latest_seq,
+          maxEvSeq,
+          resp.has_more,
+          didResetCursor
+        );
+        this.lastSeenSeq = reconciled.nextSeq;
+        if (this.activeServerKey) {
+          this.seqByServer[this.activeServerKey] = this.lastSeenSeq;
         }
 
         await durableStorage
           .setSyncMeta({
             lastSeenSeq: this.lastSeenSeq,
             lastSyncedAt: this.lastSyncedAt,
+            seqByServer: { ...this.seqByServer },
           })
           .catch(() => {});
+
+        if (reconciled.resetDetected) {
+          didResetCursor = true;
+          // Immediately replay from seq 0 on the same sync pass so we catch up to the
+          // daemon's real latest_seq and open SSE from the exact right cursor.
+          hasMore = true;
+          continue;
+        }
 
         hasMore = resp.has_more;
       }
@@ -857,11 +909,15 @@ export class DurableSyncEngine {
               if (typeof ev.seq === 'number') {
                 if (ev.seq > this.lastSeenSeq) {
                   this.lastSeenSeq = ev.seq;
+                  if (this.activeServerKey) {
+                    this.seqByServer[this.activeServerKey] = this.lastSeenSeq;
+                  }
                   this.lastSyncedAt = new Date().toISOString();
                   await durableStorage
                     .setSyncMeta({
                       lastSeenSeq: this.lastSeenSeq,
                       lastSyncedAt: this.lastSyncedAt,
+                      seqByServer: { ...this.seqByServer },
                     })
                     .catch(() => {});
                 }

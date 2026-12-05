@@ -174,7 +174,7 @@ class FlowHarness:
             (() => {{
               if (!localStorage.getItem('__e2e_seeded')) {{
                 localStorage.setItem('__e2e_seeded', '1');
-                localStorage.setItem('ae_settings_v1', JSON.stringify({{
+                const seededSettings = JSON.stringify({{
                   schemaVersion: 2,
                   serverUrl: {json.dumps(self.daemon_url)},
                   authToken: '',
@@ -184,7 +184,8 @@ class FlowHarness:
                   setupComplete: true,
                   simulatedOffline: false,
                   developerMode: false
-                }}));
+                }});
+                localStorage.setItem('metrodeck_settings_v1', seededSettings);
                 localStorage.setItem('md_desktop_core_setup_done_v1', '1');
               }}
               sessionStorage.setItem('ae_first_run_dismissed', '1');
@@ -205,8 +206,15 @@ class FlowHarness:
 
 def test_01_boot_and_setup_connection(page: Page, h: FlowHarness) -> None:
     h.goto_hash(page, "/setup")
-    # Ensure Setup view loaded and daemon URL points to ephemeral daemon
+    # Expand the Core Daemon section if it collapsed automatically once connected
     url_input = page.locator("input[placeholder*='8420'], input[type='url']").first
+    if not url_input.is_visible():
+        core_btn = page.get_by_role("button", name="Core Daemon").first
+        if core_btn.count() > 0:
+            core_btn.click()
+        else:
+            page.locator("text=Core Daemon").first.click()
+        page.wait_for_timeout(300)
     expect(url_input).to_be_visible(timeout=10_000)
     url_input.fill(h.daemon_url)
 
@@ -713,6 +721,73 @@ def test_13_tauri_lna_and_cors_preflight(page: Page, h: FlowHarness) -> None:
     assert "connected" in result["sseFirstChunk"], f"Unexpected SSE handshake chunk: {result}"
 
 
+def test_14_cursor_rewind_on_lower_daemon_seq(page: Page, h: FlowHarness) -> None:
+    """Verify DurableSyncEngine automatically rewinds an inflated lastSeenSeq (e.g., after
+    switching from a high-seq homelab daemon to a fresh local daemon or recreated DB) so live
+    SSE events on the lower-seq daemon are never silently skipped.
+    """
+    # Inflate persisted sync_meta.lastSeenSeq in IndexedDB well above the ephemeral daemon's latest_seq
+    page.evaluate(
+        """async () => {
+            await new Promise((resolve) => {
+                const req = indexedDB.open('metrodeck_durable_v1', 1);
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('meta', 'readwrite');
+                    tx.objectStore('meta').put({
+                        key: 'sync_meta',
+                        value: { lastSeenSeq: 999999, lastSyncedAt: new Date().toISOString() },
+                    });
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => { db.close(); resolve(); };
+                };
+                req.onerror = () => resolve();
+            });
+        }"""
+    )
+
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(1200)
+
+    # Open Sync & Outbox drawer and verify Cursor automatically clamped down to the daemon's real latest_seq
+    status_btn = page.locator("button.status-btn").first
+    expect(status_btn).to_be_visible(timeout=10_000)
+    status_btn.click()
+    page.wait_for_timeout(400)
+    expect(page.locator("body")).to_contain_text("Sync & Outbox", timeout=5_000)
+    cursor_text = page.locator(".sync-meta-strip .meta-cell").nth(1).inner_text()
+    nums = [int(x) for x in cursor_text.replace("#", " ").split() if x.isdigit()]
+    assert nums, f"Could not parse cursor sequence from: {cursor_text!r}"
+    cur_seq = nums[-1]
+    assert 0 < cur_seq < 10_000, (
+        f"Expected cursor to automatically rewind from 999999 to real daemon seq, got #{cur_seq}"
+    )
+
+    # Emit a brand-new event on the daemon and verify the UI cursor advances live via SSE
+    http_json(
+        f"{h.daemon_url}/api/v1/projects",
+        method="POST",
+        body={
+            "name": "Cursor Rewind Live Check",
+            "description": "Verifies live SSE delivery after cursor rewind",
+            "category": "e2e",
+        },
+    )
+    deadline = time.time() + 6.0
+    advanced = False
+    while time.time() < deadline:
+        txt = page.locator(".sync-meta-strip .meta-cell").nth(1).inner_text()
+        parsed = [int(x) for x in txt.replace("#", " ").split() if x.isdigit()]
+        if parsed and parsed[-1] > cur_seq:
+            advanced = True
+            break
+        page.wait_for_timeout(200)
+    assert advanced, f"Expected live SSE to advance cursor beyond #{cur_seq} after project creation"
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    h.assert_no_runtime_errors("cursor_rewind_on_lower_daemon_seq")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -727,6 +802,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("11_all_desktop_routes_smoke", test_11_all_desktop_routes_smoke),
     ("12_mobile_responsive_viewport_smoke", test_12_mobile_responsive_viewport_smoke),
     ("13_tauri_lna_and_cors_preflight", test_13_tauri_lna_and_cors_preflight),
+    ("14_cursor_rewind_on_lower_daemon_seq", test_14_cursor_rewind_on_lower_daemon_seq),
 ]
 
 
