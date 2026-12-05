@@ -1415,9 +1415,21 @@ fn collect_vault_files_recursive(
 /// Targeted list of auth/credential files stored inside each isolated `credentials/<integration_id>/`
 /// profile. Explicitly allowlisted so we never sweep `.npm`, `.local`, `plugins`, or `sessions`
 /// caches into `vault.enc` and keep export/unlock sub-second!
-const INTEGRATION_AUTH_REL_PATHS: &[&str] = &[
-    "vault.json",
-    "git/token",
+/// Integration credential files that MAY travel inside the E2EE vault: user-owned API keys and
+/// personal access tokens that MetroDeck stores itself.
+///
+/// CLI OAuth sessions (everything in [`CLI_OAUTH_SESSION_REL_PATHS`]) are deliberately excluded.
+/// They are sessions a provider issued to one user's CLI on one machine; provider terms treat
+/// them as personal, non-transferable credentials, and many providers rotate refresh tokens, so
+/// a copied session can breach those terms, get the account flagged, and break the original
+/// device's sign-in. Each device signs in on its own instead (the UI asks for this when it finds
+/// accounts linked on another device; see `ui/src/utils/linkedAccounts.ts`).
+const SYNCABLE_INTEGRATION_REL_PATHS: &[&str] = &["vault.json", "git/token"];
+
+/// CLI OAuth session files. By default they are never exported to, or restored from, the E2EE
+/// vault (see [`CliSessionSyncPolicy`] to opt back in, globally or per provider). Listed
+/// explicitly so older archives that still contain them are recognised and skipped.
+const CLI_OAUTH_SESSION_REL_PATHS: &[&str] = &[
     "claude/.credentials.json",
     "claude/.claude.json",
     "codex/auth.json",
@@ -1435,8 +1447,76 @@ const INTEGRATION_AUTH_REL_PATHS: &[&str] = &[
     "home/.config/glab-cli/config.yml",
 ];
 
+/// System-setting key for [`CliSessionSyncPolicy`].
+pub const CLI_SESSION_SYNC_SETTING_KEY: &str = "cli_session_sync_policy";
+
+/// Whether CLI OAuth sessions travel inside the E2EE vault. Stored per device.
+///
+/// Default (`sync_cli_sessions: false`, no overrides) is per-device sign-in, for the
+/// terms-of-service reasons on [`SYNCABLE_INTEGRATION_REL_PATHS`]. Setting
+/// `sync_cli_sessions: true` restores the previous behaviour for every provider; `per_provider`
+/// overrides the default for one provider (`anthropic`, `openai`, `gemini`, `github`, `gitlab`).
+/// Both the exporting and the importing device must allow a provider for its session to move.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSessionSyncPolicy {
+    #[serde(default)]
+    pub sync_cli_sessions: bool,
+    #[serde(default)]
+    pub per_provider: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+impl CliSessionSyncPolicy {
+    pub fn allows(&self, provider: &str) -> bool {
+        self.per_provider
+            .get(provider)
+            .copied()
+            .unwrap_or(self.sync_cli_sessions)
+    }
+}
+
+pub fn load_cli_session_sync_policy(state: &AppState) -> CliSessionSyncPolicy {
+    state
+        .store
+        .get_system_setting::<CliSessionSyncPolicy>(CLI_SESSION_SYNC_SETTING_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Provider whose CLI session a credential file belongs to (`None` if it isn't a CLI session).
+fn cli_session_provider(rel: &str) -> Option<&'static str> {
+    if !CLI_OAUTH_SESSION_REL_PATHS.contains(&rel) {
+        return None;
+    }
+    let r = rel.strip_prefix("home/").unwrap_or(rel);
+    let r = r.strip_prefix(".config/").unwrap_or(r);
+    let r = r.strip_prefix('.').unwrap_or(r);
+    if r.starts_with("claude/") {
+        Some("anthropic")
+    } else if r.starts_with("codex/") {
+        Some("openai")
+    } else if r.starts_with("gemini/") || r.starts_with("agy/") {
+        Some("gemini")
+    } else if r.starts_with("gh/") {
+        Some("github")
+    } else if r.starts_with("glab/") || r.starts_with("glab-cli/") {
+        Some("gitlab")
+    } else {
+        None
+    }
+}
+
+/// True when an integration file (path relative to its profile dir) may travel in the vault.
+fn is_syncable_integration_rel(rel: &str, policy: &CliSessionSyncPolicy) -> bool {
+    SYNCABLE_INTEGRATION_REL_PATHS.contains(&rel)
+        || cli_session_provider(rel).map(|p| policy.allows(p)).unwrap_or(false)
+}
+
 fn collect_integration_credentials_targeted(
     creds_root: &Path,
+    policy: &CliSessionSyncPolicy,
     out: &mut BTreeMap<String, String>,
 ) {
     let Ok(entries) = std::fs::read_dir(creds_root) else {
@@ -1453,7 +1533,11 @@ fn collect_integration_credentials_targeted(
         if id_name.starts_with('_') || id_name.starts_with('.') {
             continue;
         }
-        for rel in INTEGRATION_AUTH_REL_PATHS {
+        let candidates = SYNCABLE_INTEGRATION_REL_PATHS
+            .iter()
+            .chain(CLI_OAUTH_SESSION_REL_PATHS.iter())
+            .filter(|rel| is_syncable_integration_rel(rel, policy));
+        for rel in candidates {
             let full = profile_dir.join(rel);
             if !full.is_file() {
                 continue;
@@ -1482,11 +1566,14 @@ pub fn export_encrypted_vault(
     let vault_dir = vault_root_dir(state);
     let mut entries = BTreeMap::new();
     collect_vault_files_recursive(&vault_dir, &vault_dir, &mut entries);
-    // Also encrypt isolated AI & Git integration vault/OAuth auth files so unlocking
-    // E2EE envelopes on a new machine or remote Station restores integration auth seamlessly.
+    // Also encrypt user-owned integration keys (API keys, personal access tokens) so unlocking
+    // E2EE envelopes on a new machine or remote Station restores them. CLI OAuth sessions are
+    // excluded: each machine, including a remote Station, signs in on its own
+    // (see SYNCABLE_INTEGRATION_REL_PATHS).
     let creds_dir = state.integrations.credentials_dir();
     if creds_dir.is_dir() {
-        collect_integration_credentials_targeted(creds_dir, &mut entries);
+        let policy = load_cli_session_sync_policy(state);
+        collect_integration_credentials_targeted(creds_dir, &policy, &mut entries);
     }
 
     let storage_cfg = crate::storage_sync::get_storage_config(state);
@@ -1540,16 +1627,30 @@ pub fn export_encrypted_vault(
     Ok((vault_enc_path, entries.len()))
 }
 
+/// `cred_rel` is `<integration-id>/<path>` (the part after `__credentials__/`). User-owned key
+/// files may always be restored; CLI OAuth sessions only when this device's policy allows them.
+fn is_syncable_credential_rel(cred_rel: &str, policy: &CliSessionSyncPolicy) -> bool {
+    match cred_rel.split_once('/') {
+        Some((id, rel)) => !id.is_empty() && is_syncable_integration_rel(rel, policy),
+        None => false,
+    }
+}
+
 fn write_restored_vault_entry(
     vault_dir: &Path,
     creds_dir: &Path,
     rel: &str,
     bytes: &[u8],
+    policy: &CliSessionSyncPolicy,
 ) -> Option<bool> {
     if rel.contains("..") || rel.starts_with('/') {
         return None;
     }
     let (dst, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
+        if !is_syncable_credential_rel(cred_rel, policy) {
+            // A CLI OAuth session this device does not accept: never install it.
+            return None;
+        }
         (creds_dir.join(cred_rel), true)
     } else {
         (vault_dir.join(rel), false)
@@ -1577,6 +1678,7 @@ pub fn import_encrypted_vault(
     let vault_dir = vault_root_dir(state);
     let pdir = default_portable_dir(state);
     let creds_dir = state.integrations.credentials_dir();
+    let session_policy = load_cli_session_sync_policy(state);
 
     let mut restored = 0usize;
     let mut restored_integration_files = 0usize;
@@ -1594,6 +1696,10 @@ pub fn import_encrypted_vault(
             for env in &merged {
                 if env.deleted {
                     let target = if let Some(cred_rel) = env.rel_path.strip_prefix("__credentials__/") {
+                        if !is_syncable_credential_rel(cred_rel, &session_policy) {
+                            // Never let a synced tombstone sign this device out of a CLI session.
+                            continue;
+                        }
                         creds_dir.join(cred_rel)
                     } else {
                         vault_dir.join(&env.rel_path)
@@ -1602,7 +1708,9 @@ pub fn import_encrypted_vault(
                     continue;
                 }
                 let pt = provider.open_entry(env).map_err(|e| e.to_string())?;
-                if let Some(is_cred) = write_restored_vault_entry(&vault_dir, creds_dir, &env.rel_path, &pt) {
+                if let Some(is_cred) =
+                    write_restored_vault_entry(&vault_dir, creds_dir, &env.rel_path, &pt, &session_policy)
+                {
                     restored += 1;
                     if is_cred {
                         restored_integration_files += 1;
@@ -1650,7 +1758,9 @@ pub fn import_encrypted_vault(
 
     for (rel, b64_val) in entries {
         if let Ok(bytes) = B64.decode(&b64_val) {
-            if let Some(is_cred) = write_restored_vault_entry(&vault_dir, creds_dir, &rel, &bytes) {
+            if let Some(is_cred) =
+                write_restored_vault_entry(&vault_dir, creds_dir, &rel, &bytes, &session_policy)
+            {
                 restored += 1;
                 if is_cred {
                     restored_integration_files += 1;
@@ -1981,6 +2091,24 @@ pub async fn api_verify_secret(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct VerifyAllSecretsQuery {
+    /// Optional backend family filter (`bitwarden`, `one_password`, `hashicorp_vault`,
+    /// `infisical`, `host_env`, `local_vault`).
+    #[serde(default)]
+    pub backend: Option<String>,
+}
+
+/// `POST /api/v1/secrets/verify-all` — Resolve every Project Secret and vault-backed Integration
+/// on this host and report which ones are inaccessible (values are never returned).
+pub async fn api_verify_all_secrets(
+    State(state): State<AppState>,
+    Query(q): Query<VerifyAllSecretsQuery>,
+) -> ApiResult<Value> {
+    let filter = q.backend.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    Ok(Json(crate::secret_access::verify_secret_access(&state, filter).await))
+}
+
 /// `POST /api/v1/secrets/vault/export-e2ee` — Encrypt local Vault into per-entry Argon2id E2EE envelopes + `vault.enc`.
 pub async fn api_export_e2ee_vault(
     State(state): State<AppState>,
@@ -2145,6 +2273,14 @@ async fn build_bitwarden_status_json(state: &AppState) -> Value {
                 if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
                     bws_secret_count = Some(arr.len());
                     cli_status = "unlocked".to_string();
+                    if arr.is_empty() {
+                        detail = Some(
+                            "The access token works, but its machine account cannot see any secrets. \
+                             In Bitwarden Secrets Manager, give this machine account access to the \
+                             project(s) holding your secrets."
+                                .to_string(),
+                        );
+                    }
                 }
             }
             Err(e) => {
@@ -2311,7 +2447,12 @@ pub async fn api_bitwarden_configure(
     }
 
     state.integrations.reconcile_restored_vault_integrations();
-    Ok(Json(build_bitwarden_status_json(&state).await))
+    let mut status = build_bitwarden_status_json(&state).await;
+    // Verify every stored Bitwarden reference right away, so a token or session that is valid
+    // but lacks access to the secrets this workspace uses is reported at setup time.
+    status["access_check"] =
+        crate::secret_access::verify_secret_access(&state, Some("bitwarden")).await;
+    Ok(Json(status))
 }
 
 /// `POST /api/v1/secrets/bitwarden/unlock` — Unlock Bitwarden vault and save ONLY `BW_SESSION`
@@ -2791,6 +2932,34 @@ fn build_vault_audit_summary(state: &AppState, default_vault: &str) -> Value {
 
 /// `GET /api/v1/secrets/default-vault` — Get the synced default secret vault preference and
 /// live audit of how many integration/project secrets are in the default vault vs local disk.
+/// `GET /api/v1/secrets/session-sync-policy` — whether CLI OAuth sessions travel in the E2EE
+/// vault on this device (default: no, each device signs in on its own).
+pub async fn api_get_cli_session_sync_policy(State(state): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!({ "ok": true, "policy": load_cli_session_sync_policy(&state) })))
+}
+
+/// `PUT /api/v1/secrets/session-sync-policy` — opt back in to syncing CLI OAuth sessions,
+/// globally (`sync_cli_sessions`) or per provider (`per_provider`). Send `{}` to reset to the
+/// per-device default.
+pub async fn api_set_cli_session_sync_policy(
+    State(state): State<AppState>,
+    Json(mut policy): Json<CliSessionSyncPolicy>,
+) -> ApiResult<Value> {
+    const KNOWN: &[&str] = &["anthropic", "openai", "gemini", "github", "gitlab"];
+    if let Some(bad) = policy.per_provider.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown provider '{bad}' (expected one of: {})", KNOWN.join(", ")),
+        ));
+    }
+    policy.updated_at = Some(Utc::now().to_rfc3339());
+    state
+        .store
+        .set_system_setting(CLI_SESSION_SYNC_SETTING_KEY, &policy)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "policy": policy })))
+}
+
 pub async fn api_get_default_vault(State(state): State<AppState>) -> ApiResult<Value> {
     let profile = crate::account_sync::get_or_init_profile(&state);
     let (effective_vault, target) = get_default_secret_vault(&state);
@@ -2927,6 +3096,11 @@ pub async fn api_migrate_integrations_to_vault(
         if intg.status != metrodeck_protocol::IntegrationStatus::Connected {
             continue;
         }
+        // CLI OAuth sign-ins (Claude Code, Codex, Gemini/AGY, gh, glab) are sessions issued to one
+        // user's CLI on one machine. Provider terms treat them as personal, non-transferable
+        // credentials, and many providers rotate refresh tokens, so a shared copy would break the
+        // other device's session. They are never copied into a shared vault; each device signs in
+        // on its own (the UI asks for this when it finds accounts linked on another device).
         if intg.auth_method == metrodeck_protocol::IntegrationAuthMethod::CliOAuth {
             skipped_oauth.push(intg.name.clone());
             continue;
@@ -3166,5 +3340,85 @@ mod tests {
         assert!(load_local_secret_value(&state, "sec-vm-ssh").unwrap().contains("TESTKEY"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn e2ee_vault_never_carries_cli_oauth_sessions() {
+        let default_policy = CliSessionSyncPolicy::default();
+        for rel in CLI_OAUTH_SESSION_REL_PATHS {
+            assert!(
+                !SYNCABLE_INTEGRATION_REL_PATHS.contains(rel),
+                "{rel} is a CLI OAuth session and must not be exported by default"
+            );
+            assert!(cli_session_provider(rel).is_some(), "{rel} must map to a provider");
+            assert!(
+                !is_syncable_credential_rel(&format!("int_x/{rel}"), &default_policy),
+                "{rel} must not be restored by default"
+            );
+        }
+    }
+
+    #[test]
+    fn e2ee_vault_still_carries_user_owned_keys() {
+        let p = CliSessionSyncPolicy::default();
+        assert!(is_syncable_credential_rel("int_openai/vault.json", &p));
+        assert!(is_syncable_credential_rel("int_github_1/git/token", &p));
+        assert!(!is_syncable_credential_rel("vault.json", &p));
+        assert!(!is_syncable_credential_rel("/vault.json", &p));
+    }
+
+    #[test]
+    fn restore_skips_cli_oauth_files_from_older_archives() {
+        let tmp = std::env::temp_dir().join(format!("mdt-e2ee-oauth-{}", uuid::Uuid::new_v4()));
+        let vault = tmp.join("vault");
+        let creds = tmp.join("credentials");
+        let written = write_restored_vault_entry(
+            &vault,
+            &creds,
+            "__credentials__/int_anthropic_1/claude/.credentials.json",
+            b"{}",
+            &CliSessionSyncPolicy::default(),
+        );
+        assert!(written.is_none());
+        assert!(!creds.join("int_anthropic_1/claude/.credentials.json").exists());
+
+        let written = write_restored_vault_entry(
+            &vault,
+            &creds,
+            "__credentials__/int_openai/vault.json",
+            b"{}",
+            &CliSessionSyncPolicy::default(),
+        );
+        assert_eq!(written, Some(true));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_sync_policy_can_be_reverted_globally_or_per_provider() {
+        let all = CliSessionSyncPolicy { sync_cli_sessions: true, ..Default::default() };
+        for rel in CLI_OAUTH_SESSION_REL_PATHS {
+            assert!(is_syncable_credential_rel(&format!("int_x/{rel}"), &all), "{rel}");
+        }
+
+        let mut only_github = CliSessionSyncPolicy::default();
+        only_github.per_provider.insert("github".into(), true);
+        assert!(is_syncable_credential_rel("int_gh/gh/hosts.yml", &only_github));
+        assert!(is_syncable_credential_rel("int_gh/home/.config/gh/hosts.yml", &only_github));
+        assert!(!is_syncable_credential_rel("int_c/claude/.credentials.json", &only_github));
+
+        let mut all_but_claude = all.clone();
+        all_but_claude.per_provider.insert("anthropic".into(), false);
+        assert!(!is_syncable_credential_rel("int_c/home/.claude/.credentials.json", &all_but_claude));
+        assert!(is_syncable_credential_rel("int_o/codex/auth.json", &all_but_claude));
+    }
+
+    #[test]
+    fn cli_session_files_map_to_their_provider() {
+        assert_eq!(cli_session_provider("claude/.claude.json"), Some("anthropic"));
+        assert_eq!(cli_session_provider("home/.codex/auth.json"), Some("openai"));
+        assert_eq!(cli_session_provider("agy/credentials.json"), Some("gemini"));
+        assert_eq!(cli_session_provider("home/.gemini/oauth_creds.json"), Some("gemini"));
+        assert_eq!(cli_session_provider("home/.config/glab-cli/config.yml"), Some("gitlab"));
+        assert_eq!(cli_session_provider("vault.json"), None);
     }
 }

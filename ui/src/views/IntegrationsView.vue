@@ -26,6 +26,7 @@ import {
   shouldRequestRemoteOAuthClient,
 } from '@/utils/oauthHelpers';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
+import { accountsLinkedElsewhere, linkedElsewhereHeadline } from '@/utils/linkedAccounts';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 
 const app = useAppStore();
@@ -446,6 +447,7 @@ onMounted(() => {
   void app.refreshOnePasswordStatus().catch(() => {});
   void app.refreshHashiCorpVaultStatus().catch(() => {});
   void app.refreshDefaultSecretVault().catch(() => {});
+  void loadSessionSyncPolicy();
   syncLoginPolling();
   applyIntegrationsRouteAction();
 });
@@ -543,6 +545,69 @@ async function addAndLoginAccount(group: IntegrationGroup) {
     app.addToast('danger', `Failed to add ${group.title} account`, msg);
   } finally {
     busyKey.value = null;
+  }
+}
+
+// Accounts synced from another device that are not signed in here. OAuth sessions are never
+// copied between devices (see utils/linkedAccounts.ts for why), so each needs a sign-in here.
+const linkedElsewhere = computed(() => accountsLinkedElsewhere(app.integrations));
+
+// Per-device switch: carry CLI sign-ins in the encrypted vault (off by default for the
+// terms-of-service reasons in utils/linkedAccounts.ts). Can be enabled per agent/provider.
+const SESSION_SYNC_PROVIDERS: Array<{ id: import('@/types/protocol').CliSessionProvider; label: string }> = [
+  { id: 'anthropic', label: 'Claude Code' },
+  { id: 'openai', label: 'OpenAI Codex' },
+  { id: 'gemini', label: 'Gemini / AGY' },
+  { id: 'github', label: 'GitHub CLI' },
+  { id: 'gitlab', label: 'GitLab CLI' },
+];
+const sessionSyncPolicy = ref<import('@/types/protocol').CliSessionSyncPolicy | null>(null);
+const sessionSyncSaving = ref(false);
+
+function sessionSyncAllowed(id: import('@/types/protocol').CliSessionProvider): boolean {
+  const p = sessionSyncPolicy.value;
+  if (!p) return false;
+  return p.per_provider[id] ?? p.sync_cli_sessions;
+}
+
+async function loadSessionSyncPolicy() {
+  try {
+    sessionSyncPolicy.value = await app.getCliSessionSyncPolicy();
+  } catch {
+    sessionSyncPolicy.value = null; // older daemon without the setting
+  }
+}
+
+async function toggleSessionSync(id: import('@/types/protocol').CliSessionProvider, on: boolean) {
+  const cur = sessionSyncPolicy.value;
+  if (!cur) return;
+  sessionSyncSaving.value = true;
+  try {
+    const per_provider = { ...cur.per_provider };
+    if (on === cur.sync_cli_sessions) delete per_provider[id];
+    else per_provider[id] = on;
+    sessionSyncPolicy.value = await app.setCliSessionSyncPolicy({
+      sync_cli_sessions: cur.sync_cli_sessions,
+      per_provider,
+    });
+  } catch (err) {
+    app.addToast('danger', err instanceof Error ? err.message : String(err));
+  } finally {
+    sessionSyncSaving.value = false;
+  }
+}
+
+async function resetSessionSync() {
+  sessionSyncSaving.value = true;
+  try {
+    sessionSyncPolicy.value = await app.setCliSessionSyncPolicy({
+      sync_cli_sessions: false,
+      per_provider: {},
+    });
+  } catch (err) {
+    app.addToast('danger', err instanceof Error ? err.message : String(err));
+  } finally {
+    sessionSyncSaving.value = false;
   }
 }
 
@@ -1127,6 +1192,21 @@ const bwForm = reactive({
 });
 
 const bwStatus = computed(() => app.bitwardenStatus);
+// Bulk check that every stored Bitwarden reference resolves on this host.
+const bwAccessCheck = ref<import('@/types/protocol').SecretAccessCheckResponse | null>(null);
+const bwAccessChecking = ref(false);
+const bwAccessFailures = computed(() => bwAccessCheck.value?.items.filter((i) => !i.ok) ?? []);
+
+async function verifyBitwardenAccess() {
+  bwAccessChecking.value = true;
+  try {
+    bwAccessCheck.value = await app.verifyAllSecrets('bitwarden');
+  } catch {
+    bwAccessCheck.value = null;
+  } finally {
+    bwAccessChecking.value = false;
+  }
+}
 
 const bwServerHost = computed(() => {
   const raw = bwStatus.value?.server_url || 'https://vault.bitwarden.com';
@@ -1143,6 +1223,7 @@ const bwStateSummary = computed(() => {
   if (st.mode === 'secrets_manager') {
     if (st.connected) {
       const n = st.bws_secret_count ?? 0;
+      if (n === 0) return 'Secrets Manager · connected, but no secrets visible';
       return `Secrets Manager · ${n} secret${n === 1 ? '' : 's'}`;
     }
     return 'Not connected';
@@ -1346,6 +1427,7 @@ async function saveAndConnectBitwarden() {
       bwEditSettings.value = false;
       await app.refreshProjectSecrets();
       await loadBwsSecretsPreview();
+      await verifyBitwardenAccess();
       return;
     }
 
@@ -1354,6 +1436,7 @@ async function saveAndConnectBitwarden() {
       await app.unlockBitwarden({ master_password: bwForm.master_password });
       bwForm.master_password = '';
       await app.refreshProjectSecrets();
+      await verifyBitwardenAccess();
       return;
     }
 
@@ -1381,6 +1464,7 @@ async function saveAndConnectBitwarden() {
     await app.refreshProjectSecrets();
     if (bwStatus.value?.connected) {
       bwEditSettings.value = false;
+      await verifyBitwardenAccess();
     }
   } catch (err) {
     bwError.value = err instanceof Error ? err.message : String(err);
@@ -1738,6 +1822,41 @@ const defaultVaultIsConnected = computed(() => {
           {{ expiredAccounts.map((a) => accountDisplay(a)).join(', ') }} — sign in again to restore sessions and live usage.
         </span>
       </div>
+    </div>
+
+    <div v-if="linkedElsewhere.length > 0" class="ae-card expired-banner linked-banner">
+      <div class="expired-banner__copy">
+        <strong>{{ linkedElsewhereHeadline(linkedElsewhere.length) }}</strong>
+        <span class="muted">
+          Sign-ins stay on the device where they were made. Sign in to each account here to use
+          it on this device, or remove it if you don't need it here.
+        </span>
+      </div>
+      <ul class="linked-banner__list">
+        <li v-for="acc in linkedElsewhere" :key="acc.id" class="linked-banner__item">
+          <AeProviderLogo :provider="formatKind(acc.provider)" :name="acc.name" size="sm" />
+          <span class="linked-banner__name">
+            {{ acc.name }}
+            <span v-if="acc.account_label" class="muted">· {{ acc.account_label }}</span>
+          </span>
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            :disabled="busyKey === acc.id"
+            @click="reloginAccount(acc)"
+          >
+            Sign in
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busyKey === acc.id"
+            @click="handleRemoveAccount(acc)"
+          >
+            Remove
+          </button>
+        </li>
+      </ul>
     </div>
 
     <div class="integrations-usage-desktop">
@@ -2355,6 +2474,36 @@ const defaultVaultIsConnected = computed(() => {
       </section>
     </div>
 
+    <section v-if="sessionSyncPolicy" class="ae-card session-sync-card">
+      <div class="session-sync-card__head">
+        <strong>Sign-in sync across devices</strong>
+        <span class="muted">
+          Off by default: each device signs in to agent CLIs on its own, because providers treat
+          these sign-ins as personal to one device. Turn one on to carry it in your encrypted
+          vault again. The receiving device must allow it too.
+        </span>
+      </div>
+      <label v-for="p in SESSION_SYNC_PROVIDERS" :key="p.id" class="check-inline session-sync-card__row">
+        <input
+          type="checkbox"
+          :checked="sessionSyncAllowed(p.id)"
+          :disabled="sessionSyncSaving"
+          @change="toggleSessionSync(p.id, ($event.target as HTMLInputElement).checked)"
+        />
+        <span>{{ p.label }}</span>
+      </label>
+      <div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="sessionSyncSaving"
+          @click="resetSessionSync"
+        >
+          Reset to per-device sign-in
+        </button>
+      </div>
+    </section>
+
     <!-- 1Password Configuration & Vaults Modal -->
     <Teleport to="body">
       <Transition name="ae-modal">
@@ -2928,13 +3077,35 @@ const defaultVaultIsConnected = computed(() => {
                     <div style="font-size: 13px; font-weight: 600">{{ bwStateSummary }}</div>
                     <div class="muted mono" style="font-size: 11.5px">{{ bwServerHost }}</div>
                   </div>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--sm"
-                    @click="bwEditSettings = true"
-                  >
-                    Connection
-                  </button>
+                  <div style="display: flex; gap: 6px">
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      :disabled="bwAccessChecking"
+                      @click="verifyBitwardenAccess"
+                    >
+                      {{ bwAccessChecking ? 'Checking…' : 'Verify access' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="bwEditSettings = true"
+                    >
+                      Connection
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="bwStatus.detail" class="err-inline">{{ bwStatus.detail }}</div>
+                <div v-if="bwAccessCheck" :class="bwAccessCheck.ok ? 'muted' : 'err-inline'" style="font-size: 11.5px">
+                  <div>{{ bwAccessCheck.message }}</div>
+                  <ul v-if="bwAccessFailures.length" style="margin: 4px 0 0; padding-left: 16px">
+                    <li v-for="item in bwAccessFailures" :key="item.kind + item.id">
+                      <strong>{{ item.name }}</strong>
+                      <span v-if="item.reference" class="mono"> · {{ item.reference }}</span>
+                      <div v-if="item.hint">{{ item.hint }}</div>
+                    </li>
+                  </ul>
                 </div>
 
                 <!-- Secrets Manager Tabs: Secrets List vs + Add Secret -->
@@ -4383,6 +4554,50 @@ const defaultVaultIsConnected = computed(() => {
 .account-label {
   font-size: 13px;
   font-weight: 550;
+}
+
+.session-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.session-sync-card__head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.session-sync-card__row {
+  font-size: 12.5px;
+}
+
+.linked-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.linked-banner__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.linked-banner__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.linked-banner__name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .err-inline {

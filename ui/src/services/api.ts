@@ -1972,6 +1972,30 @@ export class AeApiClient {
     });
   }
 
+  /** Resolve every stored secret / vault-backed integration on the host; optionally one backend. */
+  async verifyAllSecrets(
+    backend?: import('@/types/protocol').SecretAccessBackend | null
+  ): Promise<import('@/types/protocol').SecretAccessCheckResponse> {
+    const qs = backend ? `?backend=${encodeURIComponent(backend)}` : '';
+    return this.request(`/api/v1/secrets/verify-all${qs}`, { method: 'POST' });
+  }
+
+  async getCliSessionSyncPolicy(): Promise<{
+    ok: boolean;
+    policy: import('@/types/protocol').CliSessionSyncPolicy;
+  }> {
+    return this.request('/api/v1/secrets/session-sync-policy');
+  }
+
+  async setCliSessionSyncPolicy(
+    policy: Omit<import('@/types/protocol').CliSessionSyncPolicy, 'updated_at'>
+  ): Promise<{ ok: boolean; policy: import('@/types/protocol').CliSessionSyncPolicy }> {
+    return this.request('/api/v1/secrets/session-sync-policy', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    });
+  }
+
   async exportE2eeVault(
     passphrase: string,
     copyToPortable = true
