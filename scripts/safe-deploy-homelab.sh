@@ -7,8 +7,15 @@ set -euo pipefail
 # and automatically rolls back to `.prev` if anything fails.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIVE_BIN="${LIVE_BIN:-$HOME/.local/bin/metrodeck-daemon}"
 SERVICE_NAME="${SERVICE_NAME:-ae-daemon.service}"
+if [[ -z "${LIVE_BIN:-}" ]]; then
+  SYSTEMD_EXEC="$(systemctl --user show -p ExecStart --value "$SERVICE_NAME" 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n 1 || true)"
+  if [[ -n "$SYSTEMD_EXEC" ]]; then
+    LIVE_BIN="$SYSTEMD_EXEC"
+  else
+    LIVE_BIN="$(command -v metrodeck-daemon 2>/dev/null || command -v ae-daemon 2>/dev/null || echo "${HOME}/.local/bin/metrodeck-daemon")"
+  fi
+fi
 PROFILE="${PROFILE:-debug}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
 

@@ -8,7 +8,7 @@ Because MetroDeck agents run *inside* a live daemon (`:8420`), follow these rule
 1. **Never touch production DB or `:8420` directly during dev**:
    - Always test dev binaries against an ephemeral port and temporary DB, e.g.:
      `./target/debug/metrodeck-daemon --bind 127.0.0.1:8429 --db /tmp/mdt-dev.db`
-   - Never run destructive SQL or file deletes against `auto-entity.db` or `credentials/`.
+   - Never run destructive SQL or file deletes against the live production DB (`auto-entity.db`) or `credentials/` directory.
 2. **Test before every deploy**:
    - Backend: `cargo test --workspace`
    - Frontend: `cd ui && npx vue-tsc --noEmit && npm run build`
@@ -16,10 +16,10 @@ Because MetroDeck agents run *inside* a live daemon (`:8420`), follow these rule
    - Run `bash scripts/safe-deploy-homelab.sh` — it runs a staging smoke check against a temp DB/port, backs up the live binary to `.prev`, swaps atomically, restarts `ae-daemon.service`, verifies `http://127.0.0.1:8420/healthz`, and automatically rolls back to `.prev` if health checks fail.
    - Note: detached `tmux` sessions survive daemon restarts, and the local Windows/WSL workspace remains an independent recovery control plane.
 
-## Toolchains on `homelab`
+## Toolchains
 - **Rust**: `rustc` stable with `x86_64-unknown-linux-gnu` and `aarch64-linux-android` targets.
 - **Node / Vue**: `node` 24 / `npm` 11 (`cd ui && npm install && npm run build`).
-- **Android APK builds**: `ANDROID_HOME=$HOME/Android/Sdk`, `NDK_HOME=$HOME/Android/Sdk/ndk/current`, `GRADLE_USER_HOME=$HOME/.gradle`, and `adb` are pre-installed and exported. Build an APK with:
+- **Android APK builds**: Requires `ANDROID_HOME`, `NDK_HOME`, and `adb` exported in your environment (or installed under `~/Android/Sdk`). Build an APK with:
   ```bash
   cd ui && bash scripts/android-build.sh
   ```
