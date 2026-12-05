@@ -1142,6 +1142,32 @@ mod tests {
     }
 
     #[test]
+    fn prompt_matches_expected_guards_stale_cross_pc_clicks() {
+        let prompt_1 = "Allow calling this tool?\nMCP metrodeck/notes_read\n1. Yes, allow once";
+        let prompt_2 = "Allow calling this tool?\nBash command: rm -rf /tmp/foo\n1. Yes, allow once";
+
+        // Exact & whitespace-normalized matches pass
+        assert!(prompt_matches_expected(prompt_1, Some(prompt_1)));
+        assert!(prompt_matches_expected(
+            prompt_1,
+            Some("  Allow   calling this tool? MCP metrodeck/notes_read 1. Yes, allow once ")
+        ));
+        // Partial substring match passes (e.g. stripped banner vs full dialog)
+        assert!(prompt_matches_expected(
+            prompt_1,
+            Some("MCP metrodeck/notes_read")
+        ));
+        // Stale click for Prompt #1 MUST NOT match a subsequent Prompt #2
+        assert!(!prompt_matches_expected(prompt_2, Some(prompt_1)));
+        assert!(!prompt_matches_expected(prompt_1, Some(prompt_2)));
+        // Omitted expected prompt remains backwards-compatible
+        assert!(prompt_matches_expected(prompt_1, None));
+        assert!(prompt_matches_expected(prompt_1, Some("   ")));
+        // Empty live pane never matches an expected prompt
+        assert!(!prompt_matches_expected("", Some(prompt_1)));
+    }
+
+    #[test]
     fn sync_fleet_rules_writes_and_clears_all_runtime_profiles() {
         let tmp = std::env::temp_dir().join(format!("ae-tmux-rules-{}", uuid::Uuid::new_v4()));
         let creds_dir = tmp.join("credentials");
