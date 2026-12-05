@@ -32,6 +32,8 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("unsupported database schema version v{found} (this build supports up to v{max_supported}; please upgrade MetroDeck)")]
+    UnsupportedSchemaVersion { found: u32, max_supported: u32 },
     #[error("store lock poisoned")]
     LockPoisoned,
 }
@@ -48,34 +50,41 @@ pub struct Store {
 impl Store {
     /// Open (or create) a durable WAL-mode SQLite database at `path`.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        if let Some(parent) = path.as_ref().parent() {
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let conn = Connection::open(path)?;
-        Self::init_connection(conn)
+        let conn = Connection::open(path_ref)?;
+        Self::init_connection(conn, Some(path_ref))
     }
 
     /// Open an isolated in-memory SQLite database (great for tests and ephemeral sandboxes).
     pub fn open_in_memory() -> StoreResult<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn)
+        Self::init_connection(conn, None)
     }
 
-    fn init_connection(conn: Connection) -> StoreResult<Self> {
+    fn init_connection(conn: Connection, db_path: Option<&Path>) -> StoreResult<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        migrations::run_migrations(&conn)?;
+        migrations::run_migrations_with_backup(&conn, db_path)?;
         let (event_tx, _) = broadcast::channel(2048);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             event_tx,
         })
+    }
+
+    /// Inspect the current SQLite schema version and applied migration history.
+    pub fn schema_info(&self) -> StoreResult<migrations::StoreSchemaInfo> {
+        let conn = self.lock()?;
+        migrations::inspect_schema_info(&conn)
     }
 
     /// Subscribe to live server events as they are durably appended.
@@ -2779,5 +2788,104 @@ mod tests {
             .unwrap();
         assert_eq!(snap.health, HealthState::Critical);
         assert!(snap.alerts.len() >= 2);
+    }
+
+    #[test]
+    fn sqlite_migrations_upgrade_legacy_v0_db_with_backup_and_reject_future_schema() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mig-test-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("legacy.db");
+
+        // 1. Seed a legacy unversioned (user_version=0) DB missing new project columns & schema_migrations
+        {
+            let raw_conn = Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TABLE projects (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        workspace_seed TEXT,
+                        default_host_id TEXT,
+                        allowed_capabilities_json TEXT NOT NULL,
+                        metadata_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE extensions (
+                        id TEXT PRIMARY KEY,
+                        payload_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+            let now = Utc::now().to_rfc3339();
+            raw_conn
+                .execute(
+                    "INSERT INTO projects (id, name, description, category, status, allowed_capabilities_json, metadata_json, created_at, updated_at)
+                     VALUES ('prj_legacy', 'Legacy Project', 'Before migrations', 'app', 'active', '[]', '{}', ?1, ?1)",
+                    params![now],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO extensions (id, payload_json, updated_at)
+                     VALUES ('core.stt', ?1, ?2)",
+                    params![
+                        r#"{"id":"core.stt","name":"Voice","version":"1.0.0","config_values":{"backend":"mock"}}"#,
+                        now
+                    ],
+                )
+                .unwrap();
+        }
+
+        // 2. Opening with Store::open auto-backs up and upgrades cleanly to CURRENT_SCHEMA_VERSION
+        let store = Store::open(&db_path).expect("open & migrate legacy v0 db");
+        let info = store.schema_info().unwrap();
+        assert_eq!(info.schema_version, migrations::CURRENT_SCHEMA_VERSION);
+        assert_eq!(info.applied_migrations.len(), 2);
+
+        // Pre-migration backup file was created automatically!
+        let has_backup = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("legacy.db.pre-v") && n.ends_with(".bak")
+            });
+        assert!(has_backup, "expected automatic pre-migration .bak file");
+
+        // Legacy project row survived intact with newly added default columns!
+        let proj = store.get_project("prj_legacy").unwrap();
+        assert_eq!(proj.name, "Legacy Project");
+
+        // Legacy core.stt backend="mock" was normalized to "whisper_cli" and compatibility added!
+        let stt = store.get_extension("core.stt").unwrap();
+        assert_eq!(
+            stt.config_values.get("backend").and_then(|v| v.as_str()),
+            Some("whisper_cli")
+        );
+        drop(store);
+
+        // 3. Future schema version (user_version=999) MUST be rejected to prevent downgrade corruption
+        {
+            let raw_conn = Connection::open(&db_path).unwrap();
+            raw_conn.execute_batch("PRAGMA user_version = 999;").unwrap();
+        }
+        let err = match Store::open(&db_path) {
+            Ok(_) => panic!("expected future schema DB to fail"),
+            Err(e) => e,
+        };
+        match err {
+            StoreError::UnsupportedSchemaVersion { found, max_supported } => {
+                assert_eq!(found, 999);
+                assert_eq!(max_supported, migrations::CURRENT_SCHEMA_VERSION);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

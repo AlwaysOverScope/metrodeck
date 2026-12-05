@@ -24,19 +24,42 @@ impl LocalOutbox {
             }
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS outbox (
-                 command_id TEXT PRIMARY KEY,
-                 payload_json TEXT NOT NULL,
-                 queued_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS sync_cursor (
-                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                 last_seq INTEGER NOT NULL DEFAULT 0
-             );
-             INSERT OR IGNORE INTO sync_cursor (id, last_seq) VALUES (1, 0);",
-        )?;
+        const OUTBOX_SCHEMA_VERSION: u32 = 1;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")?;
+        let cur_ver: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u32;
+        if cur_ver > OUTBOX_SCHEMA_VERSION {
+            anyhow::bail!(
+                "unsupported CLI outbox schema version v{cur_ver} (max supported: v{OUTBOX_SCHEMA_VERSION})"
+            );
+        }
+        if cur_ver < 1 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     applied_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS outbox (
+                     command_id TEXT PRIMARY KEY,
+                     payload_json TEXT NOT NULL,
+                     queued_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS sync_cursor (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     last_seq INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT OR IGNORE INTO sync_cursor (id, last_seq) VALUES (1, 0);
+                 PRAGMA user_version = 1;",
+            )?;
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at)
+                 VALUES (1, 'baseline_outbox', ?1)",
+                params![Utc::now().to_rfc3339()],
+            );
+        }
         Ok(Self { conn })
     }
 
