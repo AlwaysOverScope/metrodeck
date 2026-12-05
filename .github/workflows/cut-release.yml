@@ -1,0 +1,226 @@
+name: Cut Release
+
+# Manual release trigger: bumps every monorepo version manifest + lockfile + CHANGELOG.md
+# and merges/pushes the version-bump commit to `main` using an org release token
+# (GitHub App `ORG_RELEASE_APP_ID` + `ORG_RELEASE_APP_PRIVATE_KEY`, or org PAT
+# `ORG_RELEASE_TOKEN` / `RELEASE_SYNC_TOKEN`).
+#
+# Landing the version-bump commit on `main` automatically triggers the main
+# `CI & Selective Release` workflow, which verifies all version files match,
+# builds all platforms (including Apple macOS notarization), cuts the `vX.Y.Z` tag,
+# and publishes the split GitHub Releases from those exact build artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version increment (or 'custom' to use explicit version below)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - beta
+          - custom
+      version:
+        description: "Explicit SemVer (e.g. 0.2.4 or 0.3.0-beta.1) — required only when bump=custom"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: cut-release-main
+  cancel-in-progress: false
+
+jobs:
+  cut-release:
+    name: Bump Versions & Merge Release Commit to main
+    runs-on: ubuntu-latest
+    steps:
+      # 1. Mint a short-lived org GitHub App token if configured (preferred — triggers downstream CI cleanly).
+      - name: Mint Org Release GitHub App token
+        id: app_token
+        if: ${{ secrets.ORG_RELEASE_APP_ID != '' && secrets.ORG_RELEASE_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.ORG_RELEASE_APP_ID }}
+          private-key: ${{ secrets.ORG_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Resolve release authentication token
+        id: auth
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          ORG_PAT: ${{ secrets.ORG_RELEASE_TOKEN }}
+          SYNC_PAT: ${{ secrets.RELEASE_SYNC_TOKEN }}
+          DEFAULT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APP_TOKEN}" ]]; then
+            echo "::add-mask::${APP_TOKEN}"
+            echo "token=${APP_TOKEN}" >> "$GITHUB_OUTPUT"
+            echo "has_org_token=true" >> "$GITHUB_OUTPUT"
+            echo "mode=github_app" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${ORG_PAT}" ]]; then
+            echo "::add-mask::${ORG_PAT}"
+            echo "token=${ORG_PAT}" >> "$GITHUB_OUTPUT"
+            echo "has_org_token=true" >> "$GITHUB_OUTPUT"
+            echo "mode=org_pat" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${SYNC_PAT}" ]]; then
+            echo "::add-mask::${SYNC_PAT}"
+            echo "token=${SYNC_PAT}" >> "$GITHUB_OUTPUT"
+            echo "has_org_token=true" >> "$GITHUB_OUTPUT"
+            echo "mode=release_sync_pat" >> "$GITHUB_OUTPUT"
+          else
+            echo "token=${DEFAULT_TOKEN}" >> "$GITHUB_OUTPUT"
+            echo "has_org_token=false" >> "$GITHUB_OUTPUT"
+            echo "mode=github_token_fallback" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.auth.outputs.token }}
+
+      - name: Validate current manifests & compute next release version
+        id: ver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.auth.outputs.token }}
+          BUMP_MODE: ${{ inputs.bump }}
+          CUSTOM_VER: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/check-version-consistency.sh
+
+          CUR="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' Cargo.toml)"
+          LAST_TAG="$(git tag -l 'v[0-9]*' | sed 's/^v//' | sort -V | tail -n1 || true)"
+
+          if [[ "${BUMP_MODE}" == "custom" ]]; then
+            NEXT="${CUSTOM_VER#v}"
+            if [[ -z "${NEXT}" ]]; then
+              echo "::error::bump=custom requires an explicit version input (e.g. 0.2.4)"
+              exit 1
+            fi
+          else
+            # Compute bump target starting from the newer of CUR and LAST_TAG
+            BASE="${CUR}"
+            if [[ -n "${LAST_TAG}" && "$(printf '%s\n' "${CUR}" "${LAST_TAG}" | sort -V | tail -n1)" == "${LAST_TAG}" ]]; then
+              BASE="${LAST_TAG}"
+            fi
+            CORE="${BASE%%-*}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${CORE}"
+            case "${BUMP_MODE}" in
+              patch) NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))" ;;
+              minor) NEXT="${MAJOR}.$((MINOR + 1)).0" ;;
+              major) NEXT="$((MAJOR + 1)).0.0" ;;
+              beta)
+                if [[ "${BASE}" == *"-beta."* ]]; then
+                  BN="${BASE##*-beta.}"
+                  NEXT="${CORE}-beta.$((BN + 1))"
+                else
+                  NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))-beta.1"
+                fi
+                ;;
+            esac
+          fi
+
+          if [[ ! "${NEXT}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Computed version '${NEXT}' is not valid SemVer"
+            exit 1
+          fi
+
+          newest() { printf '%s\n' "$@" | sort -V | tail -n1; }
+          if [[ "${NEXT}" == "${CUR}" || "$(newest "${NEXT}" "${CUR}")" != "${NEXT}" ]]; then
+            echo "::error::Target version v${NEXT} must be strictly newer than current main version v${CUR}."
+            exit 1
+          fi
+          if [[ -n "${LAST_TAG}" && ( "${NEXT}" == "${LAST_TAG}" || "$(newest "${NEXT}" "${LAST_TAG}")" != "${NEXT}" ) ]]; then
+            echo "::error::Target version v${NEXT} must be strictly newer than latest git tag v${LAST_TAG}."
+            exit 1
+          fi
+          if gh release view "v${NEXT}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::Release v${NEXT} already exists. Choose a newer version."
+            exit 1
+          fi
+
+          echo "current=${CUR}" >> "$GITHUB_OUTPUT"
+          echo "next=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "Release cut plan: v${CUR} -> v${NEXT} (latest tag: v${LAST_TAG:-none})"
+
+      - name: Bump all version manifests & verify consistency
+        shell: bash
+        env:
+          NEXT_VER: ${{ steps.ver.outputs.next }}
+        run: |
+          set -euo pipefail
+          bash scripts/bump-version.sh "${NEXT_VER}"
+          bash scripts/check-version-consistency.sh "${NEXT_VER}"
+
+      - name: Commit & merge release bump to main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.auth.outputs.token }}
+          NEXT_VER: ${{ steps.ver.outputs.next }}
+          HAS_ORG_TOKEN: ${{ steps.auth.outputs.has_org_token }}
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
+        run: |
+          set -euo pipefail
+          git config user.name "metrodeck-release[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          # Do NOT include [skip ci] — pushing this commit to main triggers the main CI & Release
+          # pipeline, which builds, notarizes macOS, cuts the v${NEXT_VER} tag, and publishes releases.
+          git commit -m "chore(release): v${NEXT_VER}"
+
+          if [[ "${HAS_ORG_TOKEN}" == "true" ]]; then
+            if git push origin HEAD:main; then
+              SHA="$(git rev-parse --short HEAD)"
+              echo "Merged release bump commit ${SHA} (v${NEXT_VER}) to main via ${AUTH_MODE}."
+              {
+                echo "### Release \`v${NEXT_VER}\` started"
+                echo ""
+                echo "- Bumped all manifests & lockfiles to \`${NEXT_VER}\` and pushed commit \`${SHA}\` to \`main\` (via \`${AUTH_MODE}\`)."
+                echo "- The **CI & Selective Release** workflow on \`main\` will now verify version consistency, build all platforms (with Apple macOS notarization), cut tag \`v${NEXT_VER}\`, and publish the split GitHub Releases."
+              } >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+            echo "::warning::Direct push to main with ${AUTH_MODE} was rejected; opening release PR branch instead."
+          fi
+
+          BRANCH="chore/release-v${NEXT_VER}"
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+          COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
+
+          if PR_URL="$(gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(release): v${NEXT_VER}" \
+            --body "Prepares release \`v${NEXT_VER}\`. Merging this PR into \`main\` automatically runs the full release build, Apple notarization, tag creation, and GitHub Release publishing." 2>&1)"; then
+            echo "Opened release PR: ${PR_URL}"
+            {
+              echo "### Release PR opened for \`v${NEXT_VER}\`"
+              echo ""
+              echo "- PR: ${PR_URL}"
+              echo "- Merging this PR into \`main\` automatically builds, notarizes macOS, cuts \`v${NEXT_VER}\`, and publishes all releases."
+              echo "- To merge directly to \`main\` automatically on future runs, configure org secret \`ORG_RELEASE_TOKEN\` (or \`ORG_RELEASE_APP_ID\` + \`ORG_RELEASE_APP_PRIVATE_KEY\`)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::notice::Pushed ${BRANCH}, but automatic PR creation was blocked (${PR_URL}). Open PR: ${COMPARE_URL}"
+            {
+              echo "### Release branch ready: \`${BRANCH}\` (\`v${NEXT_VER}\`)"
+              echo ""
+              echo "- [Open & merge PR for \`${BRANCH}\`](${COMPARE_URL}) to trigger the automatic \`v${NEXT_VER}\` release build, notarization, and tag cut."
+              echo "- Configure org secret \`ORG_RELEASE_TOKEN\` (or \`ORG_RELEASE_APP_ID\` + \`ORG_RELEASE_APP_PRIVATE_KEY\`) so **Cut Release** merges straight to \`main\` automatically."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
