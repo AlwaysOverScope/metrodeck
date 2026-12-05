@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::{HealthState, PolicyEffect, ReviewWorkflowSpec};
+use crate::{
+    CompatibilityReport, CompatibilityRequirements, HealthState, PolicyEffect, ReviewWorkflowSpec,
+};
 
 /// Whether an Extension is a first-party Core extension (GitHub, GitLab, Local Git, Invoicing, STT, WoL)
 /// or a user-installed / custom extension built against Core extensions, MCP, scripts, or HTTP webhooks.
@@ -184,6 +186,15 @@ pub struct ExtensionPackage {
     pub actions: Vec<ExtensionActionSpec>,
     #[serde(default)]
     pub required_domains: Vec<String>,
+    /// Declared MetroDeck daemon version, protocol, and API surface requirements.
+    #[serde(default)]
+    pub compatibility: CompatibilityRequirements,
+    /// Live compatibility report evaluated against the running daemon (computed on read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_report: Option<CompatibilityReport>,
+    /// Set when MetroDeck automatically disabled this extension because of broken compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_disabled_reason: Option<String>,
     #[serde(default)]
     pub health: HealthState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +230,9 @@ pub struct ExtensionCatalogItem {
     pub config_schema: Vec<ExtensionConfigField>,
     #[serde(default)]
     pub secret_fields: Vec<ExtensionSecretField>,
+    /// Declared MetroDeck daemon version, protocol, and API surface requirements.
+    #[serde(default)]
+    pub compatibility: CompatibilityRequirements,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -280,6 +294,8 @@ pub struct InstallExtensionRequest {
     #[serde(default)]
     pub required_domains: Vec<String>,
     #[serde(default)]
+    pub compatibility: Option<CompatibilityRequirements>,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -311,6 +327,8 @@ pub struct UpdateExtensionRequest {
     pub config_values: Option<BTreeMap<String, Value>>,
     #[serde(default)]
     pub actions: Option<Vec<ExtensionActionSpec>>,
+    #[serde(default)]
+    pub compatibility: Option<CompatibilityRequirements>,
     /// Secret updates stored strictly in local `vault/extensions/<id>/secrets.json`. Empty string clears a key.
     #[serde(default)]
     pub secrets: Option<BTreeMap<String, String>>,

@@ -1201,6 +1201,20 @@ const simulatedDecision = computed(() => {
                 </span>
                 <span class="ae-pill mono">{{ ext.actions.length }} actions</span>
                 <span
+                  v-if="ext.compatibility?.uses_apis?.length"
+                  class="ae-pill mono"
+                  :title="`Uses: ${ext.compatibility.uses_apis.join(', ')}`"
+                >
+                  Uses {{ ext.compatibility.uses_apis.length }} APIs
+                </span>
+                <span
+                  v-if="ext.compatibility_report?.compatible === false || ext.auto_disabled_reason"
+                  class="ae-pill ae-pill--danger"
+                  :title="ext.auto_disabled_reason || ext.compatibility_report?.reasons?.join('; ')"
+                >
+                  Disabled · Incompatible
+                </span>
+                <span
                   v-if="missingRequiredSecretsCount(ext) > 0"
                   class="ae-pill ae-pill--amber"
                 >
@@ -1336,6 +1350,20 @@ const simulatedDecision = computed(() => {
                 </span>
                 <span class="ae-pill mono">{{ ext.actions.length }} {{ ext.actions.length === 1 ? 'tool' : 'tools' }}</span>
                 <span
+                  v-if="ext.compatibility?.uses_apis?.length"
+                  class="ae-pill mono"
+                  :title="`Uses: ${ext.compatibility.uses_apis.join(', ')}`"
+                >
+                  Uses {{ ext.compatibility.uses_apis.length }} APIs
+                </span>
+                <span
+                  v-if="ext.compatibility_report?.compatible === false || ext.auto_disabled_reason"
+                  class="ae-pill ae-pill--danger"
+                  :title="ext.auto_disabled_reason || ext.compatibility_report?.reasons?.join('; ')"
+                >
+                  Disabled · Incompatible
+                </span>
+                <span
                   v-if="missingRequiredSecretsCount(ext) > 0"
                   class="ae-pill ae-pill--amber"
                 >
@@ -1447,6 +1475,13 @@ const simulatedDecision = computed(() => {
               </span>
               <span v-if="item.actions.length > 3" class="ae-pill mono muted">
                 +{{ item.actions.length - 3 }} more
+              </span>
+              <span
+                v-if="item.compatibility?.uses_apis?.length"
+                class="ae-pill mono muted"
+                :title="`Uses: ${item.compatibility.uses_apis.join(', ')}`"
+              >
+                Uses {{ item.compatibility.uses_apis.length }} APIs
               </span>
             </div>
           </article>
@@ -1796,10 +1831,92 @@ const simulatedDecision = computed(() => {
                 type="button"
                 class="toggle-switch"
                 :class="{ 'toggle-switch--on': drawerDraft.enabled }"
+                :disabled="selectedExt.compatibility_report?.compatible === false && !drawerDraft.enabled"
+                :title="
+                  selectedExt.compatibility_report?.compatible === false
+                    ? 'Incompatible with current daemon — update to a compatible version to re-enable'
+                    : undefined
+                "
                 @click="drawerDraft.enabled = !drawerDraft.enabled"
               >
                 <span class="toggle-knob" />
               </button>
+            </div>
+
+            <!-- Declared Compatibility & Daemon APIs Used -->
+            <div class="drawer-box">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap">
+                <span class="overline">Compatibility &amp; APIs Used</span>
+                <span
+                  class="ae-pill mono"
+                  :class="
+                    selectedExt.compatibility_report?.state === 'auto_upgrade_available'
+                      ? 'ae-pill--amber'
+                      : selectedExt.compatibility_report?.compatible === false || selectedExt.auto_disabled_reason
+                        ? 'ae-pill--danger'
+                        : 'ae-pill--emerald'
+                  "
+                >
+                  {{
+                    selectedExt.compatibility_report?.state === 'auto_upgrade_available'
+                      ? `Update → v${selectedExt.compatibility_report.auto_upgrade_version}`
+                      : selectedExt.compatibility_report?.compatible === false || selectedExt.auto_disabled_reason
+                        ? 'Incompatible · Auto-Disabled'
+                        : 'Compatible'
+                  }}
+                </span>
+              </div>
+
+              <div class="mono muted" style="font-size: 11px; display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 8px">
+                <span v-if="selectedExt.compatibility?.min_daemon_version">
+                  Min Daemon: v{{ selectedExt.compatibility.min_daemon_version }}
+                </span>
+                <span v-if="selectedExt.compatibility?.max_daemon_version">
+                  Max Daemon: v{{ selectedExt.compatibility.max_daemon_version }}
+                </span>
+                <span>Protocol: v{{ selectedExt.compatibility?.protocol_version ?? 1 }}</span>
+              </div>
+
+              <div v-if="selectedExt.compatibility?.uses_apis?.length" style="display: flex; gap: 5px; flex-wrap: wrap">
+                <span
+                  v-for="apiName in selectedExt.compatibility.uses_apis"
+                  :key="apiName"
+                  class="ae-pill mono"
+                  :class="
+                    selectedExt.compatibility_report?.missing_apis?.includes(apiName)
+                      ? 'ae-pill--danger'
+                      : 'ae-pill--emerald'
+                  "
+                >
+                  {{ apiName }}
+                </span>
+              </div>
+              <div v-else class="muted" style="font-size: 11.5px">
+                No explicit API list declared (uses baseline runtime contract).
+              </div>
+
+              <div
+                v-if="selectedExt.auto_disabled_reason || (selectedExt.compatibility_report && !selectedExt.compatibility_report.compatible)"
+                class="compat-alert mono"
+              >
+                <div>
+                  {{ selectedExt.auto_disabled_reason || selectedExt.compatibility_report?.reasons?.join('; ') }}
+                </div>
+                <button
+                  v-if="app.isExtensionUpdateAvailable(selectedExt)"
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--xs"
+                  style="margin-top: 8px"
+                  :disabled="upgradingExtId === selectedExt.id"
+                  @click="handleUpgradeExtension(selectedExt)"
+                >
+                  {{
+                    upgradingExtId === selectedExt.id
+                      ? 'Updating…'
+                      : `Update to Compatible v${app.extensionAvailableVersion(selectedExt)}`
+                  }}
+                </button>
+              </div>
             </div>
 
             <!-- Dedicated Desktop Voice Hotkey Controls when configuring core.stt -->
@@ -3101,6 +3218,16 @@ const simulatedDecision = computed(() => {
   gap: 8px;
   padding-top: 6px;
   border-top: 1px solid var(--ae-border-subtle);
+}
+
+.compat-alert {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.1);
+  border: 1px solid rgba(244, 63, 94, 0.28);
 }
 
 @media (max-width: 760px) {

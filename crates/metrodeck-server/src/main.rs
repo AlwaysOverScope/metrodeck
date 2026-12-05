@@ -182,6 +182,34 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
+    {
+        let compat_state = state.clone();
+        tokio::spawn(async move {
+            let has_remote_disabled = compat_state
+                .store
+                .list_extensions()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| {
+                    e.auto_disabled_reason.is_some()
+                        && e.source_url
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                });
+            if has_remote_disabled {
+                let target = metrodeck_server::compat::DaemonCompatProfile::current();
+                let _ = metrodeck_server::compat::reconcile_compatibility(
+                    &compat_state,
+                    &target,
+                    None,
+                    true,
+                    true,
+                )
+                .await;
+            }
+        });
+    }
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;

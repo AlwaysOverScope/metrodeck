@@ -15,6 +15,6 @@ pub use client::{
 pub use infra::{ComputeTelemetry, HealthState, InfraKind, InfraTelemetryIngest, UpsTelemetry};
 pub use server::{HealthPayload, health_handler, health_router, verify_bearer_token};
 pub use wire::{
-    DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect, ReviewWorkflow, ToolManifest,
-    ToolTransport,
+    CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
+    ReviewWorkflow, ToolManifest, ToolTransport,
 };

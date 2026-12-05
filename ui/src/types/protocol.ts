@@ -674,9 +674,124 @@ export interface ReviewWorkflowSpec {
   notify_priority: string;
 }
 
+export interface CompatibilityRequirements {
+  min_daemon_version?: string | null;
+  max_daemon_version?: string | null;
+  protocol_version?: number | null;
+  uses_apis: string[];
+  min_sdk_version?: string | null;
+}
+
+export type CompatibilityState = 'compatible' | 'auto_upgrade_available' | 'incompatible';
+
+export interface CompatibilityReport {
+  state: CompatibilityState;
+  compatible: boolean;
+  target_daemon_version: string;
+  target_protocol_version: number;
+  reasons: string[];
+  missing_apis: string[];
+  auto_upgrade_version?: string | null;
+  auto_upgrade_source?: string | null;
+}
+
+export interface DaemonCompatProfile {
+  daemon_version: string;
+  protocol_version: number;
+  supported_apis: string[];
+}
+
+export interface ExtensionCompatibilityAction {
+  id: string;
+  name: string;
+  kind: ExtensionKind;
+  current_version: string;
+  uses_apis: string[];
+  min_daemon_version?: string | null;
+  max_daemon_version?: string | null;
+  protocol_version?: number | null;
+  extends_core: string[];
+  enabled_before: boolean;
+  enabled_after: boolean;
+  action_taken:
+    | 'kept'
+    | 'would_upgrade'
+    | 'upgraded'
+    | 'would_disable'
+    | 'disabled'
+    | 'already_disabled'
+    | 're_enabled'
+    | string;
+  upgraded_to?: string | null;
+  report: CompatibilityReport;
+}
+
+export interface ToolCompatibilityAction {
+  name: string;
+  provider_id: string;
+  version: string;
+  uses_apis: string[];
+  min_daemon_version?: string | null;
+  max_daemon_version?: string | null;
+  protocol_version?: number | null;
+  enabled_before: boolean;
+  enabled_after: boolean;
+  action_taken:
+    | 'kept'
+    | 'would_disable'
+    | 'disabled'
+    | 'already_disabled'
+    | 're_enabled'
+    | string;
+  report: CompatibilityReport;
+}
+
+export interface CompatibilitySummary {
+  total_checked: number;
+  compatible_count: number;
+  auto_upgraded_count: number;
+  auto_disabled_count: number;
+  already_disabled_count: number;
+  re_enabled_count: number;
+}
+
+export interface CompatibilityReconciliationResult {
+  target: DaemonCompatProfile;
+  applied: boolean;
+  extensions: ExtensionCompatibilityAction[];
+  tools: ToolCompatibilityAction[];
+  summary: CompatibilitySummary;
+}
+
+export interface SelfTestScenarioResult {
+  id: string;
+  title: string;
+  passed: boolean;
+  expected: string;
+  actual: string;
+  uses_apis: string[];
+}
+
+export interface CompatibilitySelfTestReport {
+  ok: boolean;
+  duration_ms: number;
+  simulated_target: DaemonCompatProfile;
+  scenarios: SelfTestScenarioResult[];
+}
+
+export interface SimulateCompatibilityRequest {
+  target_daemon_version?: string | null;
+  target_protocol_version?: number | null;
+  supported_apis?: string[] | null;
+  removed_apis?: string[];
+  apply?: boolean;
+  fetch_remote?: boolean;
+}
+
 export interface ToolDefinition {
   name: string;
   provider_id: string;
+  version?: string;
   category: string;
   description: string;
   args_hint: string;
@@ -689,6 +804,9 @@ export interface ToolDefinition {
   expose_to_lockai: boolean;
   declared_permissions: DeclaredToolPermissions;
   review_workflow?: ReviewWorkflowSpec | null;
+  compatibility?: CompatibilityRequirements;
+  compatibility_report?: CompatibilityReport | null;
+  auto_disabled_reason?: string | null;
   enabled: boolean;
   metadata: Record<string, string>;
   registered_at: string;
@@ -1727,6 +1845,9 @@ export interface ExtensionPackage {
   secret_fields: ExtensionSecretField[];
   actions: ExtensionActionSpec[];
   required_domains: string[];
+  compatibility?: CompatibilityRequirements;
+  compatibility_report?: CompatibilityReport | null;
+  auto_disabled_reason?: string | null;
   health: HealthState;
   health_detail?: string | null;
   tags: string[];
@@ -1746,6 +1867,7 @@ export interface ExtensionCatalogItem {
   actions: ExtensionActionSpec[];
   config_schema: ExtensionConfigField[];
   secret_fields: ExtensionSecretField[];
+  compatibility?: CompatibilityRequirements;
   tags: string[];
   installed: boolean;
   installed_version?: string | null;
@@ -1774,6 +1896,7 @@ export interface InstallExtensionRequest {
   secrets?: Record<string, string>;
   actions?: ExtensionActionSpec[];
   required_domains?: string[];
+  compatibility?: CompatibilityRequirements | null;
   tags?: string[];
 }
 
@@ -1790,6 +1913,7 @@ export interface UpdateExtensionRequest {
   args?: string[];
   config_values?: Record<string, JsonValue>;
   actions?: ExtensionActionSpec[];
+  compatibility?: CompatibilityRequirements;
   secrets?: Record<string, string>;
 }
 
@@ -2144,6 +2268,7 @@ export interface BuildVersionInfo {
   target_triple: string;
   build_profile: string;
   protocol_version: number;
+  supported_apis?: string[];
   started_at: string;
   uptime_secs: number;
   executable_path?: string | null;
@@ -2207,6 +2332,7 @@ export interface UpdateJobState {
   error?: string | null;
   logs: string[];
   restart_required: boolean;
+  compatibility_summary?: CompatibilitySummary | null;
 }
 
 export interface RollbackBackupInfo {

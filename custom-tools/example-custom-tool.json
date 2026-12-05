@@ -18,6 +18,14 @@
         "required_secrets": [],
         "requires_operator_opt_in": true
       },
+      "compatibility": {
+        "min_daemon_version": "0.2.0",
+        "protocol_version": 1,
+        "uses_apis": [
+          "daemon.protocol.v1",
+          "tools.exec.json.v1"
+        ]
+      },
       "enabled": true,
       "metadata": {
         "owner": "homelab-operator",
@@ -45,6 +53,16 @@
         "follow_up_tool": "crm.send_email",
         "review_title": "Review & Send Follow-Up Email",
         "notify_priority": "high"
+      },
+      "compatibility": {
+        "min_daemon_version": "0.2.0",
+        "protocol_version": 1,
+        "uses_apis": [
+          "daemon.protocol.v1",
+          "tools.http.invoke.v1",
+          "api.approvals.two_phase.v1",
+          "tools.lockai_spi.v1"
+        ]
       },
       "enabled": true,
       "metadata": {

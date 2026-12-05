@@ -1,6 +1,6 @@
 use mdt_sdk::{
-    DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect, ToolManifest, ToolTransport,
-    health_router, verify_bearer_token,
+    CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
+    ToolManifest, ToolTransport, health_router, verify_bearer_token,
 };
 use axum::{
     Json, Router,
@@ -59,6 +59,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
     vec![ToolManifest {
         name: "stt.transcribe".into(),
         provider_id: PROVIDER_ID.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
         category: "audio".into(),
         description: "Transcribe base64-encoded audio or a host audio file path to text via mock, local whisper-cli, or OpenAI-compatible STT backend.".into(),
         args_hint: "{ audio_base64?: string, file_path?: string, filename?: string, language?: string, prompt_hint?: string }".into(),
@@ -76,6 +77,17 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
             requires_operator_opt_in: true,
         },
         review_workflow: None,
+        compatibility: CompatibilityRequirements {
+            min_daemon_version: Some("0.2.0".into()),
+            max_daemon_version: None,
+            protocol_version: Some(1),
+            uses_apis: vec![
+                "daemon.protocol.v1".into(),
+                "tools.http.invoke.v1".into(),
+                "api.stt.transcribe.v1".into(),
+            ],
+            min_sdk_version: Some(env!("CARGO_PKG_VERSION").into()),
+        },
         enabled: true,
         metadata: BTreeMap::from([("capability_class".into(), "audio_transcription".into())]),
         registered_at: Utc::now(),

@@ -6,6 +6,7 @@
 pub mod account_sync;
 pub mod auth;
 pub mod code_review;
+pub mod compat;
 pub mod engine;
 pub mod extensions;
 pub mod git;
