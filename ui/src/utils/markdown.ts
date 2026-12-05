@@ -14,18 +14,34 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function restorePlaceholdersOutsideTags(
+  html: string,
+  pattern: RegExp,
+  lookup: (idx: number) => string
+): string {
+  return html
+    .split(/(<[^>]*>)/g)
+    .map((part, i) =>
+      i % 2 === 1 ? part : part.replace(pattern, (_m, idx: string) => lookup(Number(idx)))
+    )
+    .join('');
+}
+
 function renderInline(raw: string): string {
+  // Strip NUL bytes first so user input can never spoof internal placeholder sentinels.
+  const sanitized = raw.replace(/\u0000/g, '');
   // Extract inline code spans first so markdown syntax inside backticks isn't parsed
   const codeSpans: string[] = [];
-  let text = escapeHtml(raw).replace(/`([^`]+)`/g, (_m, code: string) => {
+  let text = escapeHtml(sanitized).replace(/`([^`]+)`/g, (_m, code: string) => {
     const idx = codeSpans.length;
     codeSpans.push(`<code class="md-inline-code">${code}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Links [label](https://...)
+  // Links [label](https://...) — exclude NUL sentinels from URLs so inline-code placeholders
+  // can never be captured inside href="..." attributes.
   text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    /\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g,
     '<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
   );
 
@@ -39,8 +55,12 @@ function renderInline(raw: string): string {
   // Italic
   text = text.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
 
-  // Restore code spans
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeSpans[Number(idx)] ?? '');
+  // Restore code spans strictly outside HTML tags so attributes can never be broken out of.
+  text = restorePlaceholdersOutsideTags(
+    text,
+    /\u0000CODE(\d+)\u0000/g,
+    (idx) => codeSpans[idx] ?? ''
+  );
   return text;
 }
 

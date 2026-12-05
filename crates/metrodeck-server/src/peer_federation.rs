@@ -29,6 +29,21 @@ pub struct PeerDaemon {
     pub base_url: String,
     pub hosts: Vec<String>,
     pub auth_mode: InfraAuthMode,
+    pub configured_auth_mode: InfraAuthMode,
+}
+
+fn is_secure_oidc_peer_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(
+            parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        ),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -210,11 +225,22 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
                 // Self-loop guard: never federate with our own process.
                 return None;
             }
-            let auth_mode = body
+            let reported_auth = body
                 .get("auth_mode")
                 .and_then(Value::as_str)
-                .and_then(parse_auth_mode_str)
-                .unwrap_or(fallback_auth);
+                .and_then(parse_auth_mode_str);
+            // Never allow an unauthenticated `/health` response to upgrade a peer to OIDC auth
+            // (which would leak Google/OIDC ID tokens to an untrusted or plaintext endpoint).
+            let auth_mode = match reported_auth {
+                Some(InfraAuthMode::Oidc)
+                    if fallback_auth == InfraAuthMode::Oidc && is_secure_oidc_peer_url(&url) =>
+                {
+                    InfraAuthMode::Oidc
+                }
+                Some(InfraAuthMode::Oidc) => fallback_auth,
+                Some(other) => other,
+                None => fallback_auth,
+            };
             Some((idx, url, auth_mode))
         }
     });
@@ -232,6 +258,7 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
         base_url,
         hosts,
         auth_mode,
+        configured_auth_mode: fallback_auth,
     })
 }
 
@@ -248,6 +275,16 @@ pub async fn resolve_peer_auth_token(
             crate::infra_registry::load_infra_token(state, &peer.infra_id)
         }
         InfraAuthMode::Oidc => {
+            if peer.configured_auth_mode != InfraAuthMode::Oidc
+                || !is_secure_oidc_peer_url(&peer.base_url)
+            {
+                tracing::warn!(
+                    infra_id = %peer.infra_id,
+                    base_url = %peer.base_url,
+                    "Refusing to send OIDC ID token to peer without explicit OIDC config over HTTPS/loopback"
+                );
+                return None;
+            }
             if force_refresh {
                 let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
             }
@@ -731,4 +768,52 @@ pub async fn proxy_peer_delete(
         return Err(msg);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use metrodeck_store::Store;
+
+    #[tokio::test]
+    async fn peer_oidc_tokens_refused_over_plaintext_http_or_unconfigured_peer() {
+        assert!(is_secure_oidc_peer_url("https://homelab.tail.ts.net:8420"));
+        assert!(is_secure_oidc_peer_url("http://127.0.0.1:8420"));
+        assert!(is_secure_oidc_peer_url("http://localhost:8420"));
+        assert!(is_secure_oidc_peer_url("http://[::1]:8420"));
+        assert!(!is_secure_oidc_peer_url("http://192.168.1.50:8420"));
+        assert!(!is_secure_oidc_peer_url("http://localhost.evil.com:8420"));
+
+        let tmp = std::env::temp_dir().join(format!("ae-peer-sec-{}", uuid::Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        let plaintext_peer = PeerDaemon {
+            infra_id: "homelab".into(),
+            infra_name: "Homelab".into(),
+            base_url: "http://192.168.1.50:8420".into(),
+            hosts: vec!["192.168.1.50".into()],
+            auth_mode: InfraAuthMode::Oidc,
+            configured_auth_mode: InfraAuthMode::Oidc,
+        };
+        assert!(resolve_peer_auth_token(&state, &plaintext_peer, false).await.is_none());
+
+        let unconfigured_peer = PeerDaemon {
+            infra_id: "homelab2".into(),
+            infra_name: "Homelab2".into(),
+            base_url: "https://homelab.example.com".into(),
+            hosts: vec!["homelab.example.com".into()],
+            auth_mode: InfraAuthMode::Oidc,
+            configured_auth_mode: InfraAuthMode::Disabled,
+        };
+        assert!(resolve_peer_auth_token(&state, &unconfigured_peer, false).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

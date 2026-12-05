@@ -458,10 +458,11 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "git_repo_url is required for private_git storage".to_string())?;
+    let repo_url = crate::git::validate_git_remote_url(repo_url)?;
     let branch = if cfg.git_branch.trim().is_empty() {
         "main"
     } else {
-        cfg.git_branch.trim()
+        crate::git::validate_git_ref_or_remote(cfg.git_branch.trim(), "branch")?
     };
 
     let sync_dir = default_portable_dir(state).join("_git_sync");
@@ -470,6 +471,23 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         .resolve_git_credentials(cfg.git_integration_id.as_deref(), false)
         .ok()
         .flatten();
+
+    let new_hardened_git = || -> Command {
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.current_dir(&sync_dir);
+        cmd
+    };
 
     let apply_git_env = |cmd: &mut Command| {
         if let Some(ref gb) = git_bundle {
@@ -481,24 +499,19 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
 
     if !sync_dir.join(".git").is_dir() {
         let _ = std::fs::create_dir_all(&sync_dir);
-        let mut init = Command::new("git");
-        init.args(["init", "-b", branch]).current_dir(&sync_dir);
+        let mut init = new_hardened_git();
+        init.args(["init", "-b", branch]);
         let _ = init.output().await;
-        let mut add_remote = Command::new("git");
-        add_remote
-            .args(["remote", "add", "origin", repo_url])
-            .current_dir(&sync_dir);
+        let mut add_remote = new_hardened_git();
+        add_remote.args(["remote", "add", "--", "origin", repo_url]);
         let _ = add_remote.output().await;
-        let mut pull = Command::new("git");
+        let mut pull = new_hardened_git();
         apply_git_env(&mut pull);
-        pull.args(["pull", "--rebase", "origin", branch])
-            .current_dir(&sync_dir);
+        pull.args(["pull", "--rebase", "--", "origin", branch]);
         let _ = pull.output().await;
     } else {
-        let mut set_url = Command::new("git");
-        set_url
-            .args(["remote", "set-url", "origin", repo_url])
-            .current_dir(&sync_dir);
+        let mut set_url = new_hardened_git();
+        set_url.args(["remote", "set-url", "--", "origin", repo_url]);
         let _ = set_url.output().await;
     }
 
@@ -514,29 +527,27 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         String::new()
     };
 
-    let mut add = Command::new("git");
-    add.args(["add", "-A"]).current_dir(&sync_dir);
+    let mut add = new_hardened_git();
+    add.args(["add", "-A"]);
     let _ = add.output().await;
 
-    let mut status = Command::new("git");
-    status.args(["status", "--porcelain"]).current_dir(&sync_dir);
+    let mut status = new_hardened_git();
+    status.args(["status", "--porcelain"]);
     let st_out = status.output().await.map_err(|e| e.to_string())?;
     let has_changes = !String::from_utf8_lossy(&st_out.stdout).trim().is_empty();
 
     if has_changes {
-        let mut commit = Command::new("git");
+        let mut commit = new_hardened_git();
         apply_git_env(&mut commit);
-        commit
-            .args([
-                "-c",
-                "user.name=MetroDeck Sync",
-                "-c",
-                "user.email=sync@metrodeck.local",
-                "commit",
-                "-m",
-                &format!("metrodeck portable sync ({files} files, secret-free)"),
-            ])
-            .current_dir(&sync_dir);
+        commit.args([
+            "-c",
+            "user.name=MetroDeck Sync",
+            "-c",
+            "user.email=sync@metrodeck.local",
+            "commit",
+            "-m",
+            &format!("metrodeck portable sync ({files} files, secret-free)"),
+        ]);
         let c_out = commit.output().await.map_err(|e| e.to_string())?;
         if !c_out.status.success() {
             return Err(format!(
@@ -546,10 +557,9 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         }
     }
 
-    let mut push = Command::new("git");
+    let mut push = new_hardened_git();
     apply_git_env(&mut push);
-    push.args(["push", "-u", "origin", branch])
-        .current_dir(&sync_dir);
+    push.args(["push", "-u", "--", "origin", branch]);
     let p_out = push.output().await.map_err(|e| e.to_string())?;
     if p_out.status.success() {
         Ok((

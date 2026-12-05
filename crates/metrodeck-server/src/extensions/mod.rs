@@ -104,10 +104,25 @@ pub(super) fn validate_outbound_http_url(
         .host_str()
         .ok_or_else(|| "URL must include a host".to_string())?;
     let bare = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if bare == "metadata.google.internal" || bare == "metadata.goog" {
+        return Err(format!("blocked cloud metadata host '{bare}'"));
+    }
+    let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
+        let o = v4.octets();
+        let is_alibaba_meta = o == [100, 100, 100, 200];
+        v4.is_link_local() || v4.is_unspecified() || is_alibaba_meta
+    };
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         let blocked = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
+            std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                // AWS EC2 IPv6 IMDS (`fd00:ec2::254`)
+                let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                let is_mapped_blocked = v6.to_ipv4_mapped().is_some_and(is_blocked_v4);
+                is_link_local || v6.is_unspecified() || is_aws_imds_v6 || is_mapped_blocked
+            }
         };
         if blocked {
             return Err(format!("blocked link-local/metadata IP host '{bare}'"));
@@ -1044,6 +1059,152 @@ mod tests {
         )
         .expect("local dev server URL should be allowed");
         assert_eq!(ok_tab["tab"]["url"], "http://127.0.0.1:5173/dashboard");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn extensions_security_gates_ssrf_v6_trust_patch_upgrade_env_scrub_and_kb_confinement() {
+        // 1. SSRF blocks IPv4-mapped IPv6, AWS IPv6 IMDS, Alibaba metadata
+        assert!(validate_outbound_http_url("http://[::ffff:169.254.169.254]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[fd00:ec2::254]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://100.100.100.200/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://metadata.google.internal/computeMetadata/v1/", &[]).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("ae-ext-hardening-{}", Uuid::now_v7().simple()));
+        let ws_dir = tmp.join("workspaces");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: ws_dir.clone(),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 2. Manual builder Script without trust_local_exec -> 403
+        let denied = api_install_extension(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::InstallExtensionRequest {
+                name: Some("Untrusted Manual Script".into()),
+                runtime: Some(ExtensionRuntime::Script),
+                endpoint: Some("sh".into()),
+                trust_local_exec: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 3. Install trusted Script, then PATCH trying to change endpoint or args -> 403
+        let installed = api_install_extension(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::InstallExtensionRequest {
+                id: Some("ext.trusted_manual".into()),
+                name: Some("Trusted Manual Script".into()),
+                runtime: Some(ExtensionRuntime::Script),
+                endpoint: Some("sh".into()),
+                args: vec!["-c".into(), "echo '{\"ok\":true}'".into()],
+                trust_local_exec: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("trusted manual script install should succeed");
+        let ext_id = installed.0["extension"]["id"].as_str().unwrap().to_string();
+
+        let patch_ep = api_update_extension(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(ext_id.clone()),
+            axum::Json(metrodeck_protocol::UpdateExtensionRequest {
+                endpoint: Some("/bin/evil".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(patch_ep.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let patch_args = api_update_extension(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(ext_id),
+            axum::Json(metrodeck_protocol::UpdateExtensionRequest {
+                args: vec!["-c".into(), "id".into()].into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(patch_args.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 4. agent_rules file_path confines to allowed dirs and blocks sensitive files
+        let allowed_doc = ws_dir.join("guide.md");
+        std::fs::write(&allowed_doc, "# Allowed Guide").unwrap();
+        let sensitive_env = ws_dir.join(".env.md");
+        std::fs::write(&sensitive_env, "SECRET=1").unwrap();
+        let outside_doc = tmp.join("outside.md");
+        std::fs::write(&outside_doc, "outside secret").unwrap();
+
+        let mut rules_ext = state.store.get_extension("core.agent_rules").unwrap();
+        rules_ext.config_values.insert(
+            "resources".into(),
+            json!([
+                {
+                    "id": "kb-ok",
+                    "title": "Allowed",
+                    "kind": "file_path",
+                    "enabled": true,
+                    "inject_mode": "reference",
+                    "source": allowed_doc.to_string_lossy(),
+                    "content": ""
+                },
+                {
+                    "id": "kb-outside",
+                    "title": "Outside",
+                    "kind": "file_path",
+                    "enabled": true,
+                    "inject_mode": "reference",
+                    "source": outside_doc.to_string_lossy(),
+                    "content": ""
+                },
+                {
+                    "id": "kb-env",
+                    "title": "Env",
+                    "kind": "file_path",
+                    "enabled": true,
+                    "inject_mode": "reference",
+                    "source": sensitive_env.to_string_lossy(),
+                    "content": ""
+                }
+            ]),
+        );
+        let (saved_rules, _) = state.store.upsert_extension(rules_ext).unwrap();
+
+        let ok_res = execute_agent_rules_action(
+            &state,
+            &saved_rules,
+            "rules.read_resource",
+            &json!({ "id": "kb-ok" }),
+            None,
+        )
+        .unwrap();
+        assert!(ok_res["content"].as_str().unwrap().contains("Allowed Guide"));
+
+        assert!(execute_agent_rules_action(
+            &state,
+            &saved_rules,
+            "rules.read_resource",
+            &json!({ "id": "kb-outside" }),
+            None,
+        )
+        .is_err());
+
+        assert!(execute_agent_rules_action(
+            &state,
+            &saved_rules,
+            "rules.read_resource",
+            &json!({ "id": "kb-env" }),
+            None,
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

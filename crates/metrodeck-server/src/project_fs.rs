@@ -36,6 +36,7 @@ const MAX_ENTRIES: usize = 400;
 const MAX_CODE_FILES: usize = 6000;
 const MAX_CODE_SCAN_DEPTH: usize = 12;
 const MAX_README_BYTES: usize = 24 * 1024;
+const MAX_README_READ_CAP_BYTES: usize = 512 * 1024;
 const MAX_FILE_PREVIEW_BYTES: usize = 128 * 1024;
 const MAX_CODE_DIFF_BYTES: usize = 256 * 1024;
 
@@ -449,14 +450,25 @@ fn read_file_preview_inner(
     rel_path: String,
     max_bytes: usize,
 ) -> Result<FilePreviewResponse, String> {
+    use std::io::Read as _;
+
     let meta = fs::metadata(path).map_err(|e| format!("stat file: {e}"))?;
     if !meta.is_file() {
         return Err("target path is not a regular file".into());
     }
     let size_bytes = meta.len();
-    let raw = fs::read(path).map_err(|e| format!("read file: {e}"))?;
-    let truncated = raw.len() > max_bytes;
-    let slice = if truncated { &raw[..max_bytes] } else { &raw[..] };
+    let capped_max = max_bytes.min(MAX_README_READ_CAP_BYTES);
+    let file = fs::File::open(path).map_err(|e| format!("open file: {e}"))?;
+    let mut raw = Vec::with_capacity(capped_max.min(64 * 1024));
+    file.take((capped_max as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read file: {e}"))?;
+    let truncated = raw.len() > capped_max || size_bytes > capped_max as u64;
+    let slice = if raw.len() > capped_max {
+        &raw[..capped_max]
+    } else {
+        &raw[..]
+    };
     let is_binary = slice.iter().take(4096).any(|&b| b == 0);
     let content = if is_binary {
         String::new()
@@ -626,8 +638,9 @@ pub fn inspect_project_workspace(
     });
     entries.truncate(MAX_ENTRIES);
 
-    let readme = readme_candidate.and_then(|(rel, path)| {
-        read_file_preview_inner(&path, rel, MAX_README_BYTES).ok()
+    let readme = readme_candidate.and_then(|(rel, _path)| {
+        let (norm_rel, safe_path) = resolve_sandboxed_subpath(&canonical_root, &rel).ok()?;
+        read_file_preview_inner(&safe_path, norm_rel, MAX_README_BYTES).ok()
     });
 
     Ok(ProjectWorkspaceInfo {
@@ -1349,6 +1362,62 @@ mod tests {
     use super::*;
     use crate::state::AppConfig;
     use metrodeck_store::Store;
+
+    #[test]
+    fn readme_symlink_escape_is_blocked_and_read_is_bounded() {
+        let tmp = std::env::temp_dir().join(format!("ae-pfs-sec-{}", uuid::Uuid::now_v7().simple()));
+        let proj_dir = tmp.join("project");
+        let outside_file = tmp.join("secret.txt");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, proj_dir.join("README.md")).unwrap();
+        }
+
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let prj = Project {
+            id: "prj-sec".into(),
+            name: "SecProj".into(),
+            description: String::new(),
+            category: String::new(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: Some(proj_dir.to_string_lossy().into_owned()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: Default::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.create_project(prj).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let info = inspect_project_workspace(&state, "prj-sec", None).unwrap();
+        #[cfg(unix)]
+        assert!(
+            info.readme.is_none(),
+            "README.md symlink escaping project root must not be read"
+        );
+
+        // Large file preview is strictly bounded
+        let big = proj_dir.join("big.txt");
+        std::fs::write(&big, vec![b'A'; 600 * 1024]).unwrap();
+        let preview = read_file_preview_inner(&big, "big.txt".into(), 1024 * 1024).unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.content.len(), MAX_README_READ_CAP_BYTES);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn inspect_project_code_lists_nested_repo_files_touched_changes_and_multi_repo_roots() {

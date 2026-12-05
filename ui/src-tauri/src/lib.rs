@@ -49,6 +49,23 @@ fn get_platform_info() -> PlatformInfo {
     }
 }
 
+#[cfg(not(mobile))]
+fn normalize_loopback_host(host: Option<String>) -> Result<String, String> {
+    let raw = host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        Ok("localhost".to_string())
+    } else if trimmed == "127.0.0.1" {
+        Ok("127.0.0.1".to_string())
+    } else if trimmed == "::1" || trimmed == "[::1]" {
+        Ok("[::1]".to_string())
+    } else {
+        Err(format!(
+            "Refusing to probe non-loopback host '{trimmed}' (only 127.0.0.1, localhost, or ::1 are permitted)"
+        ))
+    }
+}
+
 #[tauri::command]
 async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonProbeResult {
     #[cfg(mobile)]
@@ -64,8 +81,18 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
 
     #[cfg(not(mobile))]
     {
-        let host_str = host.unwrap_or_else(|| "127.0.0.1".to_string());
         let port_num = port.unwrap_or(8420);
+        let host_str = match normalize_loopback_host(host) {
+            Ok(h) => h,
+            Err(detail) => {
+                return DaemonProbeResult {
+                    reachable: false,
+                    address: String::new(),
+                    latency_ms: 0,
+                    detail,
+                };
+            }
+        };
         let target = format!("{host_str}:{port_num}");
         let start = Instant::now();
 
@@ -74,9 +101,9 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
             let resolved: Option<SocketAddr> = target_clone
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut iter| iter.next());
+                .and_then(|mut iter| iter.find(|a| a.ip().is_loopback()));
             let Some(addr) = resolved else {
-                return Err("Could not resolve daemon host address".to_string());
+                return Err("Could not resolve loopback daemon host address".to_string());
             };
             TcpStream::connect_timeout(&addr, Duration::from_millis(900))
                 .map(|_| ())
@@ -193,5 +220,21 @@ mod tests {
                 "additionalBrowserArgs missing required flag `{required}`: {args}"
             );
         }
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn check_local_daemon_restricts_host_to_loopback() {
+        use super::normalize_loopback_host;
+        assert_eq!(normalize_loopback_host(None).unwrap(), "127.0.0.1");
+        assert_eq!(normalize_loopback_host(Some("127.0.0.1".into())).unwrap(), "127.0.0.1");
+        assert_eq!(normalize_loopback_host(Some("localhost".into())).unwrap(), "localhost");
+        assert_eq!(normalize_loopback_host(Some("LOCALHOST".into())).unwrap(), "localhost");
+        assert_eq!(normalize_loopback_host(Some("::1".into())).unwrap(), "[::1]");
+        assert_eq!(normalize_loopback_host(Some("[::1]".into())).unwrap(), "[::1]");
+        assert!(normalize_loopback_host(Some("192.168.1.1".into())).is_err());
+        assert!(normalize_loopback_host(Some("169.254.169.254".into())).is_err());
+        assert!(normalize_loopback_host(Some("example.com".into())).is_err());
+        assert!(normalize_loopback_host(Some("0.0.0.0".into())).is_err());
     }
 }

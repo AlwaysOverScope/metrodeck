@@ -314,6 +314,76 @@ fn parse_github_owner_repo(repo_url: &str) -> Option<(String, String)> {
     Some((owner, repo))
 }
 
+async fn read_bounded_manifest_json(mut resp: reqwest::Response) -> Result<ExtensionPackage, String> {
+    if let Some(len) = resp.content_length() {
+        if len > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "manifest response exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes)"
+            ));
+        }
+    }
+    let max_bytes = MAX_MANIFEST_BYTES as usize;
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading manifest body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "manifest response exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<ExtensionPackage>(&buf)
+        .map_err(|e| format!("invalid extension manifest JSON: {e}"))
+}
+
+fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
+    let canon_src = std::fs::canonicalize(src)
+        .map_err(|e| format!("canonicalize clone dir {}: {e}", src.display()))?;
+    copy_dir_recursive_inner(&canon_src, &canon_src, dst)
+}
+
+fn copy_dir_recursive_inner(root_canon: &Path, src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("create destination dir {}: {e}", dst.display()))?;
+    let rd = std::fs::read_dir(src)
+        .map_err(|e| format!("read source dir {}: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let meta = std::fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+        if meta.file_type().is_symlink() {
+            // Never follow or copy symlinks that escape the cloned repository root.
+            if let Ok(resolved) = std::fs::canonicalize(&src_path) {
+                if !resolved.starts_with(root_canon) {
+                    return Err(format!(
+                        "cloned extension contains symlink escaping repository root: {}",
+                        src_path.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive_inner(root_canon, &src_path, &dst_path)?;
+        } else if meta.is_file() {
+            std::fs::copy(&src_path, &dst_path)
+                .map_err(|e| format!("copy {} to {}: {e}", src_path.display(), dst_path.display()))?;
+            #[cfg(unix)]
+            {
+                let _ = std::fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn try_fetch_github_raw_manifest(
     repo_url: &str,
     git_ref: Option<&str>,
@@ -338,7 +408,7 @@ async fn try_fetch_github_raw_manifest(
         if !resp.status().is_success() {
             continue;
         }
-        if let Ok(mut pkg) = resp.json::<ExtensionPackage>().await {
+        if let Ok(mut pkg) = read_bounded_manifest_json(resp).await {
             if validate_extension_id(&pkg.id).is_ok() {
                 pkg.kind = ExtensionKind::Custom;
                 return Some(pkg);
@@ -362,6 +432,16 @@ async fn shallow_clone_git_repo(
     }
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         .arg("clone")
         .arg("--depth")
         .arg("1");
@@ -548,10 +628,9 @@ pub async fn api_preview_extension_source(
                 format!("manifest URL returned HTTP {}", resp.status()),
             ));
         }
-        let mut manifest: ExtensionPackage = resp
-            .json()
+        let mut manifest: ExtensionPackage = read_bounded_manifest_json(resp)
             .await
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest JSON: {e}")))?;
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         validate_extension_id(&manifest.id)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         manifest.kind = ExtensionKind::Custom;
@@ -659,12 +738,12 @@ pub async fn api_install_extension(
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // Move cloned repo into data/extensions/<id> (fallback to fresh clone if cross-filesystem).
+        // Move validated cloned repo into data/extensions/<id> (fallback to safe recursive copy
+        // across filesystems — NEVER re-clone from remote to prevent TOCTOU swap attacks).
         if std::fs::rename(&tmp, &dest).is_err() {
+            let copy_res = copy_dir_recursive_safe(&tmp, &dest);
             let _ = std::fs::remove_dir_all(&tmp);
-            shallow_clone_git_repo(&repo_url, git_ref.as_deref(), &dest)
-                .await
-                .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+            copy_res.map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         }
 
         if let Err(e) = resolve_relative_extension_paths(&mut fetched, &dest) {
@@ -735,10 +814,9 @@ pub async fn api_install_extension(
                 format!("manifest URL returned HTTP {}", resp.status()),
             ));
         }
-        let mut fetched = resp
-            .json::<ExtensionPackage>()
+        let mut fetched = read_bounded_manifest_json(resp)
             .await
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid extension manifest JSON: {e}")))?;
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         validate_extension_id(&fetched.id)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         // Never allow remote untrusted manifests to register local host commands without explicit trust.
@@ -774,6 +852,14 @@ pub async fn api_install_extension(
             .unwrap_or_else(|| metrodeck_protocol::unique_id(&name, "ext"));
         validate_extension_id(&id).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         let runtime = req.runtime.unwrap_or(ExtensionRuntime::Script);
+        if matches!(runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+            && !req.trust_local_exec
+        {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Creating a Script or MCP Stdio extension requires explicit trust confirmation (`trust_local_exec: true`).",
+            ));
+        }
         let now = Utc::now();
         ExtensionPackage {
             id,
@@ -863,8 +949,11 @@ pub async fn api_install_extension(
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
 
-    // For MCP servers, automatically attempt live `tools/list` discovery on install!
-    if matches!(pkg.runtime, ExtensionRuntime::McpStdio | ExtensionRuntime::McpHttp)
+    // For MCP servers, automatically attempt live `tools/list` discovery on install
+    // (skip when auto-disabled due to incompatibility so incompatible commands never execute!).
+    if pkg.enabled
+        && pkg.auto_disabled_reason.is_none()
+        && matches!(pkg.runtime, ExtensionRuntime::McpStdio | ExtensionRuntime::McpHttp)
         && pkg.actions.is_empty()
     {
         let secrets = load_extension_secrets(&state, &pkg.id);
@@ -959,9 +1048,25 @@ pub async fn api_update_extension(
         ext.extends_core = core_deps;
     }
     if let Some(ep) = req.endpoint {
+        if matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+            && ep != ext.endpoint
+        {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Modifying `endpoint` on a local-exec (Script/McpStdio) extension via PATCH is not permitted; reinstall with explicit trust_local_exec confirmation.",
+            ));
+        }
         ext.endpoint = ep;
     }
     if let Some(args) = req.args {
+        if matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+            && args != ext.args
+        {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Modifying `args` on a local-exec (Script/McpStdio) extension via PATCH is not permitted; reinstall with explicit trust_local_exec confirmation.",
+            ));
+        }
         ext.args = args;
     }
     if let Some(cfg) = req.config_values {
@@ -1308,6 +1413,16 @@ async fn upgrade_extension_inner(
                     Duration::from_secs(60),
                     Command::new("git")
                         .env("GIT_TERMINAL_PROMPT", "0")
+                        .args([
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                        ])
                         .arg("-C")
                         .arg(&dest)
                         .args(["pull", "--ff-only"])
@@ -1331,8 +1446,15 @@ async fn upgrade_extension_inner(
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             resolve_relative_extension_paths(&mut m, &dest)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-            ext.endpoint = m.endpoint.clone();
-            ext.args = m.args.clone();
+            if (matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+                || matches!(m.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio))
+                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime)
+            {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Upgraded extension changed its local execution command/args or runtime; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
+                ));
+            }
             m
         } else if let Some(file_path_str) = url.trim().strip_prefix("file://") {
             let manifest_file = PathBuf::from(file_path_str);
@@ -1342,8 +1464,15 @@ async fn upgrade_extension_inner(
                 resolve_relative_extension_paths(&mut m, base_dir)
                     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             }
-            ext.endpoint = m.endpoint.clone();
-            ext.args = m.args.clone();
+            if (matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+                || matches!(m.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio))
+                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime)
+            {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Upgraded extension changed its local execution command/args or runtime; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
+                ));
+            }
             m
         } else {
             let parsed_source_url = validate_outbound_http_url(&url, &[])
@@ -1364,9 +1493,19 @@ async fn upgrade_extension_inner(
                     format!("manifest returned HTTP {}", resp.status()),
                 ));
             }
-            resp.json()
+            let m = read_bounded_manifest_json(resp)
                 .await
-                .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest JSON: {e}")))?
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+            if (matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+                || matches!(m.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio))
+                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime)
+            {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Upgraded extension changed its local execution command/args or runtime; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
+                ));
+            }
+            m
         };
         let newer = semver_is_newer(&remote.version, &ext.version);
         ext.name = remote.name;

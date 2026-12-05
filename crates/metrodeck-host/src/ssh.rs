@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tokio::process::Command;
 
+use crate::validate::{validate_ssh_target, validate_systemd_unit};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 /// Remote Linux host provider over SSH / WireGuard / Tailscale.
@@ -35,21 +36,28 @@ impl HostProvider for SshProvider {
     }
 
     async fn spin_up(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        let target = spec
-            .config
-            .get("ssh_target")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| HostError::Config("ssh provider requires config.ssh_target".into()))?;
-        let unit = spec
-            .config
-            .get("systemd_unit")
-            .and_then(|v| v.as_str())
-            .unwrap_or("lockai.service");
+        let target = validate_ssh_target(
+            spec.config
+                .get("ssh_target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    HostError::Config("ssh provider requires config.ssh_target".into())
+                })?,
+        )?;
+        let unit = validate_systemd_unit(
+            spec.config
+                .get("systemd_unit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("lockai.service"),
+        )?;
 
         let out = Command::new("ssh")
             .args([
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "--",
                 target,
                 &format!("sudo systemctl start {unit}"),
             ])
@@ -65,21 +73,28 @@ impl HostProvider for SshProvider {
     }
 
     async fn spin_down(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        let target = spec
-            .config
-            .get("ssh_target")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| HostError::Config("ssh provider requires config.ssh_target".into()))?;
-        let unit = spec
-            .config
-            .get("systemd_unit")
-            .and_then(|v| v.as_str())
-            .unwrap_or("lockai.service");
+        let target = validate_ssh_target(
+            spec.config
+                .get("ssh_target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    HostError::Config("ssh provider requires config.ssh_target".into())
+                })?,
+        )?;
+        let unit = validate_systemd_unit(
+            spec.config
+                .get("systemd_unit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("lockai.service"),
+        )?;
 
         let out = Command::new("ssh")
             .args([
                 "-o",
                 "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "--",
                 target,
                 &format!("sudo systemctl stop {unit}"),
             ])

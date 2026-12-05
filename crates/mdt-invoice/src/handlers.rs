@@ -19,7 +19,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::render::{render_preview_text, render_receipt_markdown};
-use crate::store::{InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_currency};
+use crate::store::{
+    ClaimSendError, InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_currency,
+};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7830";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7830";
@@ -508,10 +510,11 @@ async fn handle_send(
         );
     }
 
-    // Look up first so we don't dispatch a webhook for a missing or already-sent draft.
-    let existing = match state.ledger.get(draft_id) {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
+    // Atomically transition draft -> sending BEFORE dispatching any external webhook
+    // so concurrent requests cannot race and double-bill the client.
+    let existing = match state.ledger.claim_for_sending(draft_id) {
+        Ok(rec) => rec,
+        Err(ClaimSendError::NotFound) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(InvokeResponse::err(format!(
@@ -519,22 +522,21 @@ async fn handle_send(
                 ))),
             );
         }
-        Err(e) => {
+        Err(ClaimSendError::AlreadySentOrSending) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(InvokeResponse::err(format!(
+                    "invoice '{draft_id}' has already been sent or is currently being sent"
+                ))),
+            );
+        }
+        Err(ClaimSendError::Other(e)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(InvokeResponse::err(format!("ledger lookup error: {e}"))),
+                Json(InvokeResponse::err(format!("ledger claim error: {e}"))),
             );
         }
     };
-
-    if existing.status == InvoiceStatus::Sent {
-        return (
-            StatusCode::CONFLICT,
-            Json(InvokeResponse::err(format!(
-                "invoice '{draft_id}' has already been sent"
-            ))),
-        );
-    }
 
     let approved_by = req
         .metadata
@@ -582,6 +584,7 @@ async fn handle_send(
                 webhook_status = Some(code.as_u16());
                 let body_text = resp.text().await.unwrap_or_default();
                 if !code.is_success() {
+                    let _ = state.ledger.revert_sending_to_draft(draft_id);
                     warn!(
                         draft_id = %draft_id,
                         status = %code,
@@ -601,6 +604,7 @@ async fn handle_send(
                 );
             }
             Err(e) => {
+                let _ = state.ledger.revert_sending_to_draft(draft_id);
                 warn!(draft_id = %draft_id, error = %e, "external invoice webhook dispatch error");
                 return (
                     StatusCode::BAD_GATEWAY,
@@ -612,7 +616,7 @@ async fn handle_send(
         }
     }
 
-    let updated = match state.ledger.mark_sent(
+    let updated = match state.ledger.finalize_sent(
         draft_id,
         approved_by.as_deref(),
         args.recipient_email.as_deref(),
@@ -1014,5 +1018,71 @@ mod tests {
         assert_eq!(send.default_effect, PolicyEffect::Deny);
         assert!(!send.expose_to_lockai);
         assert!(send.review_workflow.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_send_prevents_double_webhook_dispatch_and_escapes_markdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let slow_webhook = Router::new().route(
+            "/dispatch",
+            post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, slow_webhook).await.unwrap();
+        });
+
+        let ledger = InvoiceLedger::open_in_memory().unwrap();
+        let cfg = InvoiceServiceConfig {
+            auth_token: None,
+            webhook_url: Some(format!("http://{addr}/dispatch")),
+            webhook_api_key: None,
+        };
+        let app = build_router(InvoiceAppState::new(ledger, cfg));
+
+        let (_, draft_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": {
+                    "client": "Evil [Click](https://phish.test)\n# Fake Heading <script>",
+                    "amount": 100.0,
+                    "memo": "**bold** | pipe"
+                },
+                "metadata": {}
+            }),
+        )
+        .await;
+        let result = draft_resp.result.unwrap();
+        let md = result["preview_markdown"].as_str().unwrap();
+        assert!(!md.contains("[Click](https://phish.test)"));
+        assert!(!md.contains("<script>"));
+        assert!(!md.contains("\n# Fake Heading"));
+        let draft_id = result["draft_id"].as_str().unwrap().to_string();
+
+        let payload = json!({
+            "tool": "invoice.send",
+            "args": { "draft_id": draft_id },
+            "metadata": { "approved_by": "operator" }
+        });
+        let (r1, r2) = tokio::join!(invoke(&app, payload.clone()), invoke(&app, payload));
+        let statuses = [r1.0, r2.0];
+        assert!(statuses.contains(&StatusCode::OK));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "webhook must fire exactly once");
+
+        server_task.abort();
     }
 }

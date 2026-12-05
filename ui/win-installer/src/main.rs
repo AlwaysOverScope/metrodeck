@@ -81,12 +81,110 @@ fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\MetroDeck")
 }
 
+fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String> {
+    let raw = install_dir
+        .to_str()
+        .ok_or_else(|| "Install directory path is not valid UTF-8".to_string())?
+        .trim();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw);
+    if stripped.is_empty() || stripped.len() > 240 {
+        return Err("Install directory path is empty or too long".to_string());
+    }
+    if stripped.starts_with(r"\\") || stripped.starts_with("//") {
+        return Err("UNC network paths are not permitted for install directory".to_string());
+    }
+    if !stripped.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, ' ' | '\\' | '/' | ':' | '.' | '-' | '_')
+    }) {
+        return Err(
+            "Install directory contains disallowed characters or shell metacharacters".to_string(),
+        );
+    }
+    // Only allow a single drive-letter colon at index 1 (e.g. C:\...)
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Err("Install directory must be an absolute Windows drive path".to_string());
+    }
+    if stripped[2..].contains(':') {
+        return Err("Install directory contains unexpected ':' character".to_string());
+    }
+    let after_drive = &stripped[2..];
+    if !after_drive.starts_with('\\') && !after_drive.starts_with('/') {
+        return Err("Install directory must have a path separator after drive prefix".to_string());
+    }
+    let segments: Vec<&str> = after_drive
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Err("Refusing to clean up a drive root directory".to_string());
+    }
+    if segments.iter().any(|s| *s == "." || *s == "..") {
+        return Err("Path traversal segments are not permitted in install directory".to_string());
+    }
+    let top = segments[0].to_ascii_lowercase();
+    if matches!(
+        top.as_str(),
+        "windows" | "system32" | "boot" | "recovery" | "$recycle.bin" | "perflogs"
+    ) {
+        return Err(format!(
+            "Refusing to clean up protected system directory '{stripped}'"
+        ));
+    }
+    if segments.len() == 1 && top != "metrodeck" {
+        return Err(format!(
+            "Refusing to clean up top-level directory '{stripped}'"
+        ));
+    }
+    if segments.len() == 2 && top == "users" {
+        return Err(format!(
+            "Refusing to clean up user profile root '{stripped}'"
+        ));
+    }
+    let normalized = format!("{}:\\{}", (bytes[0] as char).to_ascii_uppercase(), segments.join("\\"));
+    Ok(normalized)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 fn parse_custom_dir(args: &[String]) -> Option<PathBuf> {
     for arg in args {
         if let Some(rest) = arg.strip_prefix("/D=").or_else(|| arg.strip_prefix("/d=")) {
             let trimmed = rest.trim().trim_matches('"');
             if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
+                if let Ok(validated) = validate_install_dir_for_cleanup(Path::new(trimmed)) {
+                    return Some(PathBuf::from(validated));
+                }
             }
         }
     }
@@ -710,10 +808,25 @@ mod win_impl {
     }
 
     pub fn schedule_self_cleanup(install_dir: &Path) {
-        let dir_str = install_dir.to_string_lossy();
-        let raw = format!("/C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{dir_str}\"");
-        let _ = Command::new("cmd.exe")
-            .raw_arg(&raw)
+        let candidate = fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+        let Ok(safe_dir) = validate_install_dir_for_cleanup(&candidate) else {
+            return;
+        };
+        // Avoid cmd.exe string interpolation completely: pass a UTF-16LE base64 -EncodedCommand
+        // to PowerShell after strict path allowlist + non-root/non-system validation.
+        let ps_script = format!(
+            "Start-Sleep -Seconds 3; Remove-Item -LiteralPath '{safe_dir}' -Recurse -Force -ErrorAction SilentlyContinue"
+        );
+        let encoded = encode_powershell_utf16le_base64(&ps_script);
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
@@ -763,5 +876,54 @@ mod tests {
         assert!(install_payloads(&dir, b"", &daemon_v2, |_, _| {}).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_dir_validation_blocks_shell_injection_roots_and_system_dirs() {
+        // Legitimate install paths succeed
+        assert_eq!(
+            validate_install_dir_for_cleanup(Path::new(r"C:\Users\alice\AppData\Local\MetroDeck")).unwrap(),
+            r"C:\Users\alice\AppData\Local\MetroDeck"
+        );
+        assert_eq!(
+            validate_install_dir_for_cleanup(Path::new(r"D:\a\_temp\md-install")).unwrap(),
+            r"D:\a\_temp\md-install"
+        );
+        assert_eq!(
+            validate_install_dir_for_cleanup(Path::new(r"C:\MetroDeck")).unwrap(),
+            r"C:\MetroDeck"
+        );
+        assert_eq!(
+            validate_install_dir_for_cleanup(Path::new(r"\\?\C:\Users\alice\AppData\Local\MetroDeck")).unwrap(),
+            r"C:\Users\alice\AppData\Local\MetroDeck"
+        );
+
+        // Shell injection payloads rejected
+        for bad in [
+            r#"C:\MetroDeck" & calc.exe"#,
+            r"C:\MetroDeck & whoami",
+            r"C:\MetroDeck | evil",
+            r"C:\MetroDeck; evil",
+            r"C:\MetroDeck%TEMP%",
+            r"C:\MetroDeck`n",
+            r"C:\MetroDeck' ; calc",
+            r"C:\Users\alice\..\Windows",
+            r"C:\",
+            r"C:",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files",
+            r"C:\Users",
+            r"C:\Users\alice",
+            r"\\server\share\MetroDeck",
+        ] {
+            assert!(
+                validate_install_dir_for_cleanup(Path::new(bad)).is_err(),
+                "expected rejection for dangerous path: {bad}"
+            );
+        }
+
+        // PowerShell UTF-16LE base64 helper produces valid encoding
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
     }
 }

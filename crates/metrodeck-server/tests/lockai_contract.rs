@@ -406,14 +406,26 @@ async fn lockai_plugin_manifest_and_hot_registration_contract() {
     let (endpoint, log) = spawn_mock_lockai("lockai-reg-token").await;
     let (app, _state) = build_test_app("spi-shared-secret");
 
-    // 1. Validate /spi/lockai/manifest conforms to lock-ai ExternalPluginSpec
-    let (st_man, man_val) = json_req(&app, "GET", "/spi/lockai/manifest", None, None).await;
+    // 1. Validate /spi/lockai/manifest requires SPI auth, never leaks auth_token, and conforms to lock-ai ExternalPluginSpec
+    let (st_unauth, _) = json_req(&app, "GET", "/spi/lockai/manifest", None, None).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+    let (st_man, man_val) = json_req(
+        &app,
+        "GET",
+        "/spi/lockai/manifest",
+        Some("spi-shared-secret"),
+        None,
+    )
+    .await;
     assert_eq!(st_man, StatusCode::OK);
     let manifest: LockAiPluginManifest = serde_json::from_value(man_val).unwrap();
     assert!(!manifest.id.is_empty());
     assert_eq!(manifest.kind, LockAiPluginKind::Http);
     assert_eq!(manifest.endpoint, "http://127.0.0.1:8420/spi/lockai");
-    assert_eq!(manifest.auth_token, "spi-shared-secret");
+    assert!(
+        manifest.auth_token.is_empty(),
+        "manifest endpoint must never leak raw spi_auth_token"
+    );
     assert!(manifest.timeout_ms > 0);
     assert!(
         !manifest.tools.is_empty(),

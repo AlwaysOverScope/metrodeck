@@ -17,7 +17,10 @@ pub use client::{
     register_tools,
 };
 pub use infra::{ComputeTelemetry, HealthState, InfraKind, InfraTelemetryIngest, UpsTelemetry};
-pub use server::{HealthPayload, health_handler, health_router, verify_bearer_token};
+pub use server::{
+    HealthPayload, constant_time_eq, health_handler, health_router, require_auth_for_bind,
+    verify_bearer_token, verify_bearer_token_strict,
+};
 pub use wire::{
     CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
     ReviewWorkflow, ToolManifest, ToolTransport,
