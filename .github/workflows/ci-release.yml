@@ -245,7 +245,7 @@ jobs:
         run: cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
 
   test-ui:
-    name: Typecheck & Build UI (ui/)
+    name: Typecheck, Unit Test & Build UI (ui/)
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
@@ -259,9 +259,49 @@ jobs:
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
+      - name: Run frontend unit tests
+        working-directory: ui
+        run: npm test
       - name: Typecheck & build web bundle
         working-directory: ui
         run: npm run build
+
+  test-ui-e2e:
+    name: UI E2E Flows (Playwright + Live Daemon)
+    needs: changes
+    if: needs.changes.outputs.ui == 'true' || needs.changes.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Install Playwright Chromium
+        run: |
+          python3 -m pip install --upgrade playwright
+          python3 -m playwright install --with-deps chromium
+      - name: Build daemon & run Playwright UI E2E flows
+        run: |
+          cargo build -p metrodeck-server --bin metrodeck-daemon
+          METRODECK_DAEMON_BIN="${PWD}/target/debug/metrodeck-daemon" bash scripts/run-ui-e2e.sh
+      - name: Upload E2E failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-e2e-failures
+          path: /tmp/mdt-ui-e2e-*
+          if-no-files-found: ignore
 
   test-site:
     name: Build Site (site/)
@@ -777,6 +817,7 @@ jobs:
       - test-core
       - test-tools
       - test-ui
+      - test-ui-e2e
       - test-site
       - build-core
       - build-tools
@@ -791,6 +832,7 @@ jobs:
       needs.test-core.result != 'failure' &&
       needs.test-tools.result != 'failure' &&
       needs.test-ui.result != 'failure' &&
+      needs.test-ui-e2e.result != 'failure' &&
       needs.test-site.result != 'failure' &&
       needs.build-core.result != 'failure' &&
       needs.build-tools.result != 'failure' &&

@@ -12,6 +12,7 @@ const MAX_TRANSCRIPT_SESSIONS = 40;
 export interface SyncMeta {
   lastSeenSeq: number;
   lastSyncedAt: string | null;
+  seqByServer?: Record<string, number>;
 }
 
 export interface LocalDraft {
@@ -141,6 +142,8 @@ class DurableStorage {
     const next: SyncMeta = {
       lastSeenSeq: patch.lastSeenSeq ?? current.lastSeenSeq,
       lastSyncedAt: patch.lastSyncedAt !== undefined ? patch.lastSyncedAt : current.lastSyncedAt,
+      seqByServer:
+        patch.seqByServer !== undefined ? patch.seqByServer : current.seqByServer,
     };
     const db = await this.openDb();
     if (!db) {
