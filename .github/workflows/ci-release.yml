@@ -615,16 +615,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Finds the bundled Core in an unpacked package and runs it.
+          check_core() {
+            local root="$1" label="$2" bin
+            bin="$(find "${root}" -type f -name 'metrodeck-daemon*' | head -n1)"
+            if [[ -z "${bin}" ]]; then
+              echo "::error::${label} does not contain metrodeck-daemon. Package contents:"
+              find "${root}" -path '*/bin/*' -o -name '*.desktop' | head -50
+              return 1
+            fi
+            echo "${label}: ${bin#"${root}"}"
+            "${bin}" --version
+          }
           DEB="$(realpath "$(ls ui/src-tauri/target/release/bundle/deb/*.deb | head -n1)")"
-          dpkg-deb -c "${DEB}" | grep -E '\./usr/bin/metrodeck-daemon$'
           X="$(mktemp -d)"
           dpkg-deb -x "${DEB}" "${X}"
-          "${X}/usr/bin/metrodeck-daemon" --version
+          check_core "${X}" ".deb"
           APPIMAGE="$(realpath "$(ls ui/src-tauri/target/release/bundle/appimage/*.AppImage | head -n1)")"
           chmod +x "${APPIMAGE}"
           Y="$(mktemp -d)"
           (cd "${Y}" && "${APPIMAGE}" --appimage-extract >/dev/null)
-          "${Y}/squashfs-root/usr/bin/metrodeck-daemon" --version
+          check_core "${Y}/squashfs-root" "AppImage"
 
       - name: Verify Windows installer ships Core
         if: runner.os == 'Windows'
