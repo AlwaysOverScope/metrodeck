@@ -858,6 +858,151 @@ jobs:
           path: dist-ui-desktop/*
           if-no-files-found: warn
 
+  build-ui-android:
+    name: Build UI Android (arm64-v8a APK)
+    needs: [changes, test-ui]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri -> target
+
+      - name: Configure Android SDK & NDK environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK}" || ! -d "${NDK}" ]]; then
+            NDK="$(ls -d "${SDK}/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [[ -z "${NDK}" || ! -d "${NDK}" ]]; then
+            echo "::error::Android NDK not found under ${SDK}/ndk"
+            exit 1
+          fi
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK}" >> "$GITHUB_ENV"
+          if [[ -x "${SDK}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          echo "Using ANDROID_HOME=${SDK} and NDK_HOME=${NDK}"
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Initialize Tauri v2 Android project & build release APK
+        working-directory: ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf src-tauri/gen/android
+          npx tauri android init --ci
+          # Allow cleartext HTTP for LAN / Tailscale homelab daemons (e.g. http://100.x.x.x:8420)
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          t = p.read_text(encoding="utf-8")
+          t = t.replace(
+              'manifestPlaceholders["usesCleartextTraffic"] = "false"',
+              'manifestPlaceholders["usesCleartextTraffic"] = "true"',
+              1,
+          )
+          p.write_text(t, encoding="utf-8")
+          PY
+          npx tauri android build --apk --target aarch64
+
+      - name: Align, sign & verify Android APK
+        shell: bash
+        env:
+          MD_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MD_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MD_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MD_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          UNSIGNED="$(find ui/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n1)"
+          if [[ -z "${UNSIGNED}" || ! -f "${UNSIGNED}" ]]; then
+            echo "::error::Could not locate built release-unsigned APK"
+            find ui/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)"
+          mkdir -p dist-android
+          ALIGNED="/tmp/metrodeck-aligned.apk"
+          SIGNED="dist-android/MetroDeck_${VER}_arm64.apk"
+          KS_PATH="/tmp/metrodeck-release.jks"
+          trap 'rm -f "${ALIGNED}" "${KS_PATH}"' EXIT
+
+          "${BUILD_TOOLS}/zipalign" -p -f 4 "${UNSIGNED}" "${ALIGNED}"
+
+          if [[ -n "${MD_ANDROID_KEYSTORE_B64}" && -n "${MD_ANDROID_KEYSTORE_PASS}" && -n "${MD_ANDROID_KEY_ALIAS}" ]]; then
+            echo "Signing APK with configured release keystore"
+            printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+            KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "${KS_PATH}" \
+              --ks-pass "pass:${MD_ANDROID_KEYSTORE_PASS}" \
+              --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
+              --key-pass "pass:${KEY_PASS}" \
+              --out "${SIGNED}" \
+              "${ALIGNED}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set; signing alpha APK with ephemeral keystore (configure ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS for in-place upgrades)"
+            keytool -genkeypair \
+              -keystore "${KS_PATH}" \
+              -storepass android \
+              -alias metrodeck \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=MetroDeck Alpha, OU=Release, O=AlwaysOverScope, C=US" >/dev/null 2>&1
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "${KS_PATH}" \
+              --ks-pass pass:android \
+              --ks-key-alias metrodeck \
+              --key-pass pass:android \
+              --out "${SIGNED}" \
+              "${ALIGNED}"
+          fi
+
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+          ls -lh "${SIGNED}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-android
+          path: dist-android/*
+
   build-site:
     name: Build & Deploy Site
     needs: [changes, test-site]
@@ -914,6 +1059,7 @@ jobs:
       - build-tools
       - build-ui-web
       - build-ui-desktop
+      - build-ui-android
       - build-site
     if: |
       always() &&
@@ -929,12 +1075,14 @@ jobs:
       needs.build-tools.result != 'failure' &&
       needs.build-ui-web.result != 'failure' &&
       needs.build-ui-desktop.result != 'failure' &&
+      needs.build-ui-android.result != 'failure' &&
       needs.build-site.result != 'failure' &&
       (
         needs.build-core.result == 'success' ||
         needs.build-tools.result == 'success' ||
         needs.build-ui-web.result == 'success' ||
         needs.build-ui-desktop.result == 'success' ||
+        needs.build-ui-android.result == 'success' ||
         needs.build-site.result == 'success'
       )
     runs-on: ubuntu-latest
@@ -1012,7 +1160,7 @@ jobs:
 
           shopt -s nullglob
           for d in artifacts-raw/core-*; do cp -a "$d"/* out/core/ 2>/dev/null || true; done
-          for d in artifacts-raw/ui-desktop-* artifacts-raw/ui-web; do cp -a "$d"/* out/app/ 2>/dev/null || true; done
+          for d in artifacts-raw/ui-desktop-* artifacts-raw/ui-android artifacts-raw/ui-web; do cp -a "$d"/* out/app/ 2>/dev/null || true; done
           for d in artifacts-raw/tools-*; do cp -a "$d"/* out/tools/ 2>/dev/null || true; done
           for d in artifacts-raw/site-web; do cp -a "$d"/* out/site/ 2>/dev/null || true; done
 
@@ -1112,7 +1260,7 @@ jobs:
               rows_md = "\n".join(rows)
               notes = textwrap.dedent(f"""\
                 ### Looking for another MetroDeck download?
-                - **Desktop & Web App (Windows / macOS / Linux / Web):** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})
+                - **Desktop, Android & Web App (Windows / macOS / Linux / Android APK / Web):** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})
                 - **Tools Bundle (`mdt`, invoice, STT, UPS collector):** [`{tools_tag}`](https://github.com/{repo}/releases/tag/{tools_tag})
                 - **Homelab / Remote Infra Node (`metrodeck-infra`):** [`{org}/metrodeck-infra`](https://github.com/{org}/metrodeck-infra/releases/latest)
 
@@ -1142,6 +1290,8 @@ jobs:
                       plat = "Linux (Ubuntu/Debian — .deb)"
                   elif low.endswith(".appimage"):
                       plat = "Linux (Universal — AppImage)"
+                  elif low.endswith(".apk"):
+                      plat = "Android (ARM64 — APK)"
                   elif fname == "metrodeck-ui-web.tar.gz":
                       plat = "Self-Hosted Web UI (Static Bundle)"
                   else:
@@ -1149,7 +1299,7 @@ jobs:
                   rows.append(f"| {plat} | {link(app_tag, fname)} |")
               rows_md = "\n".join(rows)
               notes = textwrap.dedent(f"""\
-                ### MetroDeck Desktop & Web App (`{tag}`)
+                ### MetroDeck Desktop, Android & Web App (`{tag}`)
 
                 | Platform | Download |
                 |---|---|
