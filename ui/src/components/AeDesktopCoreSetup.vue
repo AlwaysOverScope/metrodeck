@@ -90,8 +90,10 @@ async function run() {
     try {
       let st = await ensureLocalDaemon();
       logPath.value = st?.log_path ?? null;
-      for (let i = 0; i < 40 && !st?.running; i += 1) {
-        await sleep(750);
+      // ensureLocalDaemon() already waits up to 8s and throws immediately on early crash;
+      // only poll briefly if the daemon is still warming up on a cold boot.
+      for (let i = 0; i < 16 && st && !st.running; i += 1) {
+        await sleep(500);
         st = await getDaemonSupervisorStatus();
       }
       if (!st?.running) {
