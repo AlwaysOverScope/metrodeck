@@ -1257,7 +1257,7 @@ pub async fn api_set_project_pipeline_mode(
             let tmux_name =
                 crate::tmux::tmux_session_name(&sess.entity_id, sess.clawtree_session.as_deref());
             let target = format!("={tmux_name}");
-            let ok = Command::new("tmux")
+            let ok = crate::tmux::tmux_command()
                 .args(["set-environment", "-t", &target, "AE_GIT_PIPELINE_MODE", normalized])
                 .output()
                 .await

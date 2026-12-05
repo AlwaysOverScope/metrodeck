@@ -603,6 +603,42 @@ export const useAppStore = defineStore('app', () => {
           continue;
         }
         if (
+          ev.event_type === 'agent.auto_recovered' &&
+          ev.entity_id &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+          if (ag && (ag.status === 'degraded' || ag.status === 'error')) {
+            ag.status = 'idle';
+          }
+          const payload = ev.payload as { reason?: string; attempt?: number };
+          const label = ag?.name || ev.entity_id;
+          const detail = payload.reason
+            ? `Resumed automatically after ${payload.reason.replace(/_/g, ' ')}`
+            : 'Session resumed automatically';
+          addToast('info', `Recovered ${label}`, detail);
+          needsFullRefresh = true;
+          continue;
+        }
+        if (
+          ev.event_type === 'agent.crash_loop' &&
+          ev.entity_id &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+          if (ag) ag.status = 'degraded';
+          const label = ag?.name || ev.entity_id;
+          addToast(
+            'danger',
+            `${label} paused after repeated crashes`,
+            'Open the session and click Recover Session to reset and retry.'
+          );
+          needsFullRefresh = true;
+          continue;
+        }
+        if (
           ev.event_type === 'agent.updated' &&
           ev.entity_id &&
           ev.payload &&
