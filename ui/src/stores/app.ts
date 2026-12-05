@@ -98,7 +98,7 @@ import type {
   SetupTailscaleRequest,
   SetupTailscaleResponse,
 } from '@/types/protocol';
-import { AeApiClient } from '@/services/api';
+import { AeApiClient, ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
 import { DurableSyncEngine } from '@/services/syncEngine';
 import {
@@ -1665,7 +1665,7 @@ export const useAppStore = defineStore('app', () => {
       { type: 'create_project', ...req },
       `Create project "${req.name}"`
     );
-    if (settings.simulatedOffline || syncState.value === 'offline') {
+    if (settings.simulatedOffline || syncState.value !== 'live_sse') {
       const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
       projects.value.unshift({
         id: localId,
@@ -1786,7 +1786,7 @@ export const useAppStore = defineStore('app', () => {
       { type: 'create_task', ...req },
       `Create task "${req.title}"`
     );
-    if (settings.simulatedOffline || syncState.value === 'offline') {
+    if (settings.simulatedOffline || syncState.value !== 'live_sse') {
       tasks.value.unshift({
         id: `offline_${entry.command.command_id.slice(0, 8)}`,
         project_id: req.project_id,
@@ -2027,8 +2027,11 @@ export const useAppStore = defineStore('app', () => {
       approvals.value = next;
     }
 
-    // When online, submit directly to /api/v1/approvals/:id/decide (bypassing outbox flush delay).
-    if (!settings.simulatedOffline && syncState.value !== 'offline') {
+    // When live online, submit directly to /api/v1/approvals/:id/decide for 0ms turnaround.
+    // If a tunnel blackhole hits mid-flight (network/timeout error, NOT a 4xx business rejection),
+    // keep the optimistic state and fall through into the durable UUIDv7 outbox instead of
+    // losing the user's approval!
+    if (!settings.simulatedOffline && syncState.value === 'live_sse') {
       try {
         const res = await api.decideApprovalDirect(approvalId, payload);
         const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
@@ -2039,15 +2042,21 @@ export const useAppStore = defineStore('app', () => {
         }
         return res;
       } catch (err) {
-        if (prevItem) {
-          const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
-          if (curIdx >= 0) {
-            const next = [...approvals.value];
-            next[curIdx] = prevItem;
-            approvals.value = next;
+        const isClientRejection =
+          err instanceof ApiHttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
+        if (isClientRejection) {
+          if (prevItem) {
+            const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
+            if (curIdx >= 0) {
+              const next = [...approvals.value];
+              next[curIdx] = prevItem;
+              approvals.value = next;
+            }
           }
+          throw err;
         }
-        throw err;
+        // Network/tunnel drop or 5xx: fall through to durable IndexedDB outbox so the approval
+        // survives underground reloads and replays idempotently once signal returns.
       }
     }
 
