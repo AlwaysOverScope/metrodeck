@@ -117,10 +117,33 @@ const questionText = computed(() =>
 const questionContext = computed(() =>
   pickString(previewObj.value.context, previewObj.value.details, previewObj.value.background)
 );
+const allowFreeText = computed(() => previewObj.value.allow_free_text !== false);
+
+function questionOptionSortKey(opt: string): [number, number] | null {
+  const trimmed = opt.trim().replace(/^option\s+/i, '');
+  const letterMatch = /^([A-Z])\s*[—–\-:.)]\s*/i.exec(trimmed);
+  if (letterMatch) {
+    return [0, letterMatch[1].toUpperCase().charCodeAt(0) - 65];
+  }
+  const numMatch = /^(\d{1,3})\s*[—–\-:.)]\s*/.exec(trimmed);
+  if (numMatch) {
+    return [1, parseInt(numMatch[1], 10)];
+  }
+  return null;
+}
+
+function isRecommendedOption(opt: string): boolean {
+  return /\(recommended\)/i.test(opt);
+}
+
+function displayOptionLabel(opt: string): string {
+  return opt.trim().replace(/^\d{1,2}\s*[—–\-:.)]\s+/, '');
+}
+
 const questionOptions = computed<QuestionOption[]>(() => {
   const raw = previewObj.value.options ?? previewObj.value.choices;
   if (!Array.isArray(raw)) return [];
-  return raw
+  const parsed = raw
     .map((entry): QuestionOption | null => {
       if (typeof entry === 'string' && entry.trim()) {
         return { label: entry.trim(), value: entry.trim() };
@@ -135,6 +158,23 @@ const questionOptions = computed<QuestionOption[]>(() => {
       return null;
     })
     .filter((o): o is QuestionOption => Boolean(o));
+
+  const indexed = parsed.map((opt, idx) => ({
+    opt,
+    idx,
+    key: questionOptionSortKey(opt.label),
+  }));
+  const keyed = indexed.filter((x) => x.key !== null);
+  if (keyed.length < 2) return parsed;
+  const unkeyed = indexed.filter((x) => x.key === null);
+  keyed.sort((a, b) => {
+    const ka = a.key!;
+    const kb = b.key!;
+    if (ka[0] !== kb[0]) return ka[0] - kb[0];
+    if (ka[1] !== kb[1]) return ka[1] - kb[1];
+    return a.idx - b.idx;
+  });
+  return [...keyed, ...unkeyed].map((x) => x.opt);
 });
 const questionAnswer = ref('');
 
@@ -428,7 +468,7 @@ function formatDate(iso: string) {
     <div class="approval-summary-row">
       <div class="approval-summary-text">
         <h3 class="approval-title">{{ item.title }}</h3>
-        <p class="approval-summary">{{ item.summary }}</p>
+        <p v-if="!isUserQuestion" class="approval-summary">{{ item.summary }}</p>
       </div>
       <div v-if="isInvoice" class="invoice-hero-amt mono">{{ invoiceAmount }}</div>
       <div v-else-if="isCodeReview && codeReviewPreview" class="code-hero-stats mono">
@@ -453,20 +493,26 @@ function formatDate(iso: string) {
 
       <div v-if="questionOptions.length > 0 && isPending" class="qa-options">
         <button
-          v-for="opt in questionOptions"
+          v-for="(opt, optIdx) in questionOptions"
           :key="opt.value"
           type="button"
           class="qa-opt-pill"
-          :class="{ 'qa-opt-pill--selected': questionAnswer === opt.value }"
+          :class="{
+            'qa-opt-pill--selected': questionAnswer === opt.value,
+            'qa-opt-pill--recommended': isRecommendedOption(opt.label),
+          }"
           :title="opt.description"
           @click="selectQuestionOption(opt)"
         >
-          <span>{{ opt.label }}</span>
+          <span class="qa-opt-row">
+            <span class="qa-opt-num mono">{{ optIdx + 1 }}</span>
+            <span>{{ displayOptionLabel(opt.label) }}</span>
+          </span>
           <span v-if="opt.description" class="qa-opt-desc">{{ opt.description }}</span>
         </button>
       </div>
 
-      <div v-if="isPending" class="ae-field" style="margin-top: 8px">
+      <div v-if="isPending && (allowFreeText || questionOptions.length === 0)" class="ae-field" style="margin-top: 8px">
         <label class="ae-label">Your Answer</label>
         <textarea
           v-model="questionAnswer"
@@ -1262,6 +1308,32 @@ function formatDate(iso: string) {
 .qa-opt-pill:hover {
   border-color: var(--ae-accent-border);
   background: var(--ae-bg-surface-hover);
+}
+
+.qa-opt-pill--recommended {
+  border-color: var(--ae-accent-border);
+}
+
+.qa-opt-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.qa-opt-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .qa-opt-pill--selected {
