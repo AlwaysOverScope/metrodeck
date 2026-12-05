@@ -660,13 +660,13 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 0.86em;
-  line-height: 1.35;
-  padding: 0.12em 0.42em;
+  font-size: 0.87em;
+  line-height: 1.38;
+  padding: 0.12em 0.44em;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--ae-text-primary) 7.5%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ae-text-primary) 6%, transparent);
-  color: color-mix(in srgb, var(--ae-text-primary) 92%, var(--ae-text-secondary));
+  background: var(--ae-md-code-bg);
+  border: 1px solid var(--ae-md-code-border);
+  color: var(--ae-md-code-fg);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -675,16 +675,16 @@ watch(renderedHtml, () => {
   display: inline-flex;
   align-items: baseline;
   gap: 1px;
-  padding: 0.1em 0.46em;
+  padding: 0.1em 0.48em;
   margin: 0 1px;
   border-radius: 5px;
-  border: 1px solid color-mix(in srgb, var(--ae-text-primary) 11%, transparent);
-  background: color-mix(in srgb, var(--ae-text-primary) 5.5%, transparent);
-  color: var(--ae-text-secondary);
+  border: 1px solid var(--ae-md-file-border);
+  background: var(--ae-md-file-bg);
+  color: var(--ae-md-file-fg);
   font-family: var(--ae-font-mono);
-  font-size: 0.84em;
+  font-size: 0.85em;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.38;
   vertical-align: baseline;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -692,8 +692,8 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-file-chip:hover) {
   color: var(--ae-text-primary);
-  border-color: color-mix(in srgb, var(--ae-text-primary) 22%, transparent);
-  background: color-mix(in srgb, var(--ae-text-primary) 10%, transparent);
+  border-color: var(--ae-border-strong);
+  background: color-mix(in srgb, var(--ae-md-file-bg) 82%, var(--ae-text-primary) 18%);
 }
 
 .ae-md :deep(.md-file-chip--copied) {
@@ -703,7 +703,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-file-chip__lines) {
-  color: var(--ae-text-muted);
+  color: var(--ae-md-file-lines);
   font-weight: 400;
 }
 
@@ -712,8 +712,8 @@ watch(renderedHtml, () => {
   max-width: 100%;
   min-width: 0;
   border-radius: 8px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-md-block-bg);
   overflow: hidden;
 }
 
@@ -722,9 +722,9 @@ watch(renderedHtml, () => {
   font-family: var(--ae-font-mono);
   font-size: 11.5px;
   font-weight: 550;
-  color: var(--ae-text-muted);
+  color: var(--ae-text-secondary);
   border-bottom: 1px solid var(--ae-border-subtle);
-  background: color-mix(in srgb, var(--ae-text-primary) 3%, var(--ae-bg-surface));
+  background: var(--ae-md-block-header);
 }
 
 .ae-md :deep(.md-pre) {
@@ -740,7 +740,7 @@ watch(renderedHtml, () => {
   font-family: var(--ae-font-mono);
   font-size: 13.5px;
   line-height: 1.55;
-  color: var(--ae-text-primary);
+  color: var(--ae-md-block-fg);
 }
 
 .ae-md :deep(.md-pre--ascii) {
@@ -750,11 +750,11 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-quote) {
   margin: 8px 0;
-  padding: 8px 13px;
+  padding: 9px 14px;
   border-radius: 0 7px 7px 0;
-  border-left: 2.5px solid var(--ae-border-strong);
-  background: color-mix(in srgb, var(--ae-text-primary) 3.5%, transparent);
-  color: var(--ae-text-secondary);
+  border-left: 3px solid var(--ae-md-quote-border);
+  background: var(--ae-md-quote-bg);
+  color: var(--ae-md-quote-fg);
 }
 
 .ae-md :deep(.md-link) {
