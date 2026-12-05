@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.2.2] - 2026-12-05
+
+### Added
+- **Tool & Extension Compatibility Contracts**: Extensions, built-in tools, `mdt-*` providers, and custom manifests now declare `min_daemon_version`, `max_daemon_version`, `protocol_version`, and explicit `uses_apis` capabilities.
+- **Auto-Upgrade or Auto-Disable on Breaking Updates**: Pressing Update (and daemon startup) automatically upgrades incompatible extensions when a compatible catalog or remote manifest release exists, and automatically disables any broken tool or extension (plus its synced policy/bridge tools) when none exists.
+- **Compatibility & Breaking-Change Test Lab**: Added `/api/v1/system/update/compatibility`, `/simulate`, `/self-test` (5-scenario isolated sandbox with ephemeral mock manifest server), and `/api/v1/extensions/reconcile`, plus an interactive Dry-Run Breaking Update Simulator and Isolated Self-Test runner in **Versioning & Updates** and **Extensions & Tools**.
+
+### Fixed & Improved
+- **Markdown Release Notes & Remote Restart**: Release notes and changelog in **Versioning & Updates** now render as formatted Markdown; **Restart to Activate** routes remote daemons through `restartSystemDaemon()` instead of WSL2 local restart and cleanly restarts Desktop/Web UI after daemon recovery.
+- **Editorial Session & Markdown Polish**: Refined agent reply canvas hierarchy, worklogs, code blocks, and neutral inline code / file chip contrast.
+
 ## [v0.2.1] - 2026-12-04
 
 - Release v0.2.1
