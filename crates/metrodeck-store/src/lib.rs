@@ -524,6 +524,14 @@ impl Store {
         Ok(entity)
     }
 
+    pub fn update_entity_name(&self, id: &str, name: &str) -> StoreResult<Entity> {
+        let mut entity = self.get_entity(id)?;
+        entity.name = name.to_string();
+        entity.updated_at = Utc::now();
+        self.save_entity_row(&entity)?;
+        Ok(entity)
+    }
+
     // -------------------------------------------------------------------------
     // Projects & Tasks (Todos)
     // -------------------------------------------------------------------------
