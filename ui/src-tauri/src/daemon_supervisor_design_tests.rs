@@ -186,6 +186,8 @@ fn releases_publish_only_from_new_version_tags() {
         "elif [[ \"$GITHUB_REF\" == refs/tags/v* ]]; then",
         "elif [[ \"$EVENT_NAME\" == \"push\" && \"$GITHUB_REF\" == \"refs/heads/main\" ]]; then",
         "bash scripts/check-version-consistency.sh",
+        "- name: Block version changes in pull requests",
+        "Pull requests cannot bump or modify package versions",
         "- name: Release guard",
         "Versions are immutable",
         "needs.changes.outputs.deploy == 'true' &&",

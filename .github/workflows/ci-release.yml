@@ -62,6 +62,27 @@ jobs:
         shell: bash
         run: bash scripts/check-version-consistency.sh
 
+      # Pull requests must NEVER bump or alter package versions — releases are cut
+      # exclusively via the manual `Cut Release` workflow (which merges directly to main).
+      - name: Block version changes in pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin "${BASE_REF}"
+          BASE_VER="$(git show "origin/${BASE_REF}:Cargo.toml" | awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}')"
+          if [[ -z "${BASE_VER}" ]]; then
+            echo "::error::Could not determine base version from origin/${BASE_REF}:Cargo.toml"
+            exit 1
+          fi
+          if ! bash scripts/check-version-consistency.sh "${BASE_VER}"; then
+            echo "::error::Pull requests cannot bump or modify package versions (base ${BASE_REF} is v${BASE_VER}). Use the manual 'Cut Release' workflow to release a new version."
+            exit 1
+          fi
+          echo "PR version check OK: all manifests remain at base v${BASE_VER}"
+
       - name: Check modified paths
         id: filter
         if: |
