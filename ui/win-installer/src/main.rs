@@ -107,7 +107,7 @@ fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\MetroDeck")
 }
 
-fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String> {
+fn validate_install_dir_path(install_dir: &Path) -> Result<String, String> {
     let raw = install_dir
         .to_str()
         .ok_or_else(|| "Install directory path is not valid UTF-8".to_string())?
@@ -146,7 +146,7 @@ fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String
         .filter(|s| !s.is_empty())
         .collect();
     if segments.is_empty() {
-        return Err("Refusing to clean up a drive root directory".to_string());
+        return Err("Refusing to use a drive root directory".to_string());
     }
     if segments.iter().any(|s| *s == "." || *s == "..") {
         return Err("Path traversal segments are not permitted in install directory".to_string());
@@ -157,35 +157,41 @@ fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String
         "windows" | "system32" | "boot" | "recovery" | "$recycle.bin" | "perflogs"
     ) {
         return Err(format!(
-            "Refusing to clean up protected system directory '{stripped}'"
+            "Refusing to use protected system directory '{stripped}'"
         ));
     }
     if segments.len() == 1 && top != "metrodeck" {
         return Err(format!(
-            "Refusing to clean up top-level directory '{stripped}'"
+            "Refusing to use top-level directory '{stripped}'"
         ));
     }
     if segments.len() == 2 && top == "users" {
         return Err(format!(
-            "Refusing to clean up user profile root '{stripped}'"
+            "Refusing to use user profile root '{stripped}'"
         ));
     }
     if is_reparse_or_symlink(install_dir) {
         return Err(format!(
-            "Refusing to clean up reparse point / junction / symlink '{stripped}'"
+            "Refusing to use reparse point / junction / symlink '{stripped}'"
         ));
     }
-    let final_is_metrodeck = segments
-        .last()
+    let normalized = format!("{}:\\{}", (bytes[0] as char).to_ascii_uppercase(), segments.join("\\"));
+    Ok(normalized)
+}
+
+fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String> {
+    let normalized = validate_install_dir_path(install_dir)?;
+    let final_is_metrodeck = normalized
+        .rsplit('\\')
+        .next()
         .is_some_and(|seg| seg.eq_ignore_ascii_case("metrodeck"));
     let has_install_marker = install_dir.join(INSTALL_MANIFEST_NAME).is_file()
         || install_dir.join(MAIN_EXE_NAME).is_file();
     if !final_is_metrodeck && !has_install_marker {
         return Err(format!(
-            "Refusing to clean up '{stripped}': directory must be named MetroDeck or contain a MetroDeck install marker"
+            "Refusing to clean up '{normalized}': directory must be named MetroDeck or contain a MetroDeck install marker"
         ));
     }
-    let normalized = format!("{}:\\{}", (bytes[0] as char).to_ascii_uppercase(), segments.join("\\"));
     Ok(normalized)
 }
 
@@ -218,12 +224,17 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-fn parse_custom_dir(args: &[String]) -> Option<PathBuf> {
+fn parse_custom_dir(args: &[String], uninstall_mode: bool) -> Option<PathBuf> {
     for arg in args {
         if let Some(rest) = arg.strip_prefix("/D=").or_else(|| arg.strip_prefix("/d=")) {
             let trimmed = rest.trim().trim_matches('"');
             if !trimmed.is_empty() {
-                if let Ok(validated) = validate_install_dir_for_cleanup(Path::new(trimmed)) {
+                let res = if uninstall_mode {
+                    validate_install_dir_for_cleanup(Path::new(trimmed))
+                } else {
+                    validate_install_dir_path(Path::new(trimmed))
+                };
+                if let Ok(validated) = res {
                     return Some(PathBuf::from(validated));
                 }
             }
@@ -405,6 +416,7 @@ fn perform_uninstall(
     if is_reparse_or_symlink(install_dir) {
         return Err("Refusing to uninstall from a symlink or NTFS junction directory".into());
     }
+    validate_install_dir_for_cleanup(install_dir)?;
 
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
@@ -441,7 +453,7 @@ fn main() {
     let uninstall_mode = args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("--uninstall") || a.eq_ignore_ascii_case("/U"));
-    let install_dir = parse_custom_dir(&args).unwrap_or_else(default_install_dir);
+    let install_dir = parse_custom_dir(&args, uninstall_mode).unwrap_or_else(default_install_dir);
 
     if silent {
         let res = if uninstall_mode {
@@ -985,6 +997,17 @@ mod tests {
                 "expected rejection for dangerous path: {bad}"
             );
         }
+
+        // Fresh custom install paths (e.g. CI /D=D:\a\_temp\md-install) are accepted by
+        // validate_install_dir_path even before the install manifest is written, while
+        // destructive cleanup still requires a MetroDeck folder name or install marker.
+        assert_eq!(
+            validate_install_dir_path(Path::new(r"D:\a\_temp\md-install")).unwrap(),
+            r"D:\a\_temp\md-install"
+        );
+        assert!(validate_install_dir_path(Path::new(r"C:\Windows\System32")).is_err());
+        assert!(validate_install_dir_path(Path::new(r"C:\Users\alice")).is_err());
+        assert!(validate_install_dir_path(Path::new(r"\\server\share\md-install")).is_err());
 
         // PowerShell UTF-16LE base64 helper produces valid encoding
         assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
