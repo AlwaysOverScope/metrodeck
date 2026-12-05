@@ -1259,6 +1259,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrodeck-cloudkit"
+version = "0.2.2"
+dependencies = [
+ "axum",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "metrodeck-host"
 version = "0.2.2"
 dependencies = [
