@@ -123,8 +123,16 @@ impl PartialOrd for SemVer {
 // Persisted Update Configuration & Runtime State
 // -----------------------------------------------------------------------------
 
+pub const UPDATER_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_updater_config_schema() -> u32 {
+    UPDATER_CONFIG_SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateConfig {
+    #[serde(default = "default_updater_config_schema")]
+    pub schema_version: u32,
     /// `"stable"` | `"beta"` | `"nightly"` | `"git"`
     #[serde(default = "default_channel")]
     pub channel: String,
@@ -167,6 +175,7 @@ fn default_dashboard_repo() -> String {
 impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
+            schema_version: UPDATER_CONFIG_SCHEMA_VERSION,
             channel: default_channel(),
             auto_check: true,
             auto_apply: false,
@@ -194,6 +203,16 @@ pub struct RepoVersionSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataSchemaVersions {
+    pub sqlite_schema_version: u32,
+    pub sqlite_latest_version: u32,
+    pub sqlite_applied_migrations: Vec<String>,
+    pub portable_tree_schema_version: u32,
+    pub sync_bundle_schema_version: u32,
+    pub vault_archive_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildVersionInfo {
     pub service: String,
     pub version: String,
@@ -207,6 +226,8 @@ pub struct BuildVersionInfo {
     pub protocol_version: u32,
     #[serde(default)]
     pub supported_apis: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_versions: Option<DataSchemaVersions>,
     pub started_at: DateTime<Utc>,
     pub uptime_secs: u64,
     pub executable_path: Option<String>,
@@ -590,6 +611,19 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
             }
         });
 
+    let schema_versions = state.store.schema_info().ok().map(|info| DataSchemaVersions {
+        sqlite_schema_version: info.schema_version,
+        sqlite_latest_version: info.latest_version,
+        sqlite_applied_migrations: info
+            .applied_migrations
+            .into_iter()
+            .map(|m| format!("v{}:{}", m.version, m.name))
+            .collect(),
+        portable_tree_schema_version: crate::storage_sync::PORTABLE_TREE_SCHEMA_VERSION,
+        sync_bundle_schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+        vault_archive_version: 2,
+    });
+
     BuildVersionInfo {
         service: "metrodeck".to_string(),
         version: DAEMON_VERSION.to_string(),
@@ -602,6 +636,7 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         build_profile: DAEMON_BUILD_PROFILE.to_string(),
         protocol_version: PROTOCOL_VERSION,
         supported_apis: crate::compat::daemon_supported_apis(),
+        schema_versions,
         started_at: *started_at,
         uptime_secs: started_inst.elapsed().as_secs(),
         executable_path: std::env::current_exe()
@@ -1324,6 +1359,9 @@ async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String
         .unwrap_or("metrodeck-daemon");
 
     set_job_phase("downloading", format!("Downloading {url}…"));
+    if !url.trim().starts_with("https://") {
+        return Err("Refusing to download daemon update over non-HTTPS URL".into());
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -1346,29 +1384,33 @@ async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String
     }
     push_job_log(format!("Downloaded {} bytes.", bytes.len()));
 
+    // Pure-Rust in-process SHA-256 verification (never depends on external `sha256sum`, fails closed).
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    let actual_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expected_clean = expected
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if expected_clean.len() != 64 || !expected_clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("Invalid expected SHA-256 format '{expected}'"));
+        }
+        if actual_sha256 != expected_clean {
+            return Err(format!(
+                "SHA-256 checksum mismatch: expected {expected_clean}, got {actual_sha256}"
+            ));
+        }
+        push_job_log(format!("Verified SHA-256 checksum ({actual_sha256})."));
+    } else {
+        push_job_log(format!(
+            "Warning: release metadata did not supply a SHA-256 checksum (computed {actual_sha256})."
+        ));
+    }
+
     let staged_path = dir.join(format!("{exe_name}.new"));
     std::fs::write(&staged_path, &bytes)
         .map_err(|e| format!("failed writing staged binary: {e}"))?;
-
-    // Optional SHA-256 verification when manifest provides a hash
-    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(out) = Command::new("sha256sum").arg(&staged_path).output().await {
-            if out.status.success() {
-                let actual = String::from_utf8_lossy(&out.stdout)
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if actual != expected.to_ascii_lowercase() {
-                    let _ = std::fs::remove_file(&staged_path);
-                    return Err(format!(
-                        "SHA-256 checksum mismatch: expected {expected}, got {actual}"
-                    ));
-                }
-                push_job_log("Verified SHA-256 checksum.");
-            }
-        }
-    }
 
     #[cfg(unix)]
     {

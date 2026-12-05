@@ -95,34 +95,65 @@ impl InvoiceLedger {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        const INVOICE_SCHEMA_VERSION: u32 = 1;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS invoices (
-                draft_id        TEXT PRIMARY KEY,
-                client          TEXT NOT NULL,
-                recipient_email TEXT NOT NULL,
-                line_items_json TEXT NOT NULL,
-                subtotal        REAL NOT NULL,
-                tax             REAL NOT NULL,
-                total           REAL NOT NULL,
-                currency        TEXT NOT NULL,
-                memo            TEXT NOT NULL,
-                status          TEXT NOT NULL,
-                approved_by     TEXT,
-                created_at      TEXT NOT NULL,
-                sent_at         TEXT
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_invoices_status_created
-                ON invoices (status, created_at DESC);
             ",
         )
-        .context("initialize invoice ledger schema")?;
+        .context("configure invoice ledger pragmas")?;
+
+        let cur_ver: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u32;
+        if cur_ver > INVOICE_SCHEMA_VERSION {
+            anyhow::bail!(
+                "unsupported mdt-invoice schema version v{cur_ver} (max supported: v{INVOICE_SCHEMA_VERSION})"
+            );
+        }
+        if cur_ver < 1 {
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version     INTEGER PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    applied_at  TEXT NOT NULL,
+                    app_version TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS invoices (
+                    draft_id        TEXT PRIMARY KEY,
+                    client          TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    line_items_json TEXT NOT NULL,
+                    subtotal        REAL NOT NULL,
+                    tax             REAL NOT NULL,
+                    total           REAL NOT NULL,
+                    currency        TEXT NOT NULL,
+                    memo            TEXT NOT NULL,
+                    status          TEXT NOT NULL,
+                    approved_by     TEXT,
+                    created_at      TEXT NOT NULL,
+                    sent_at         TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_invoices_status_created
+                    ON invoices (status, created_at DESC);
+
+                PRAGMA user_version = 1;
+                ",
+            )
+            .context("initialize invoice ledger schema")?;
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, app_version)
+                 VALUES (1, 'baseline_invoices', ?1, ?2)",
+                params![Utc::now().to_rfc3339(), env!("CARGO_PKG_VERSION")],
+            );
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

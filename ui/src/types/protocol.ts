@@ -2095,6 +2095,8 @@ export interface SaveOAuthClientConfigRequest {
 }
 
 export interface SetupSyncBundle {
+  schema_version?: number;
+  app_version?: string | null;
   profile: SetupSyncProfile;
   projects: Project[];
   managed_infras: ManagedInfraSpec[];
@@ -2257,6 +2259,15 @@ export interface RepoVersionSnapshot {
   package_version?: string | null;
 }
 
+export interface DataSchemaVersions {
+  sqlite_schema_version: number;
+  sqlite_latest_version: number;
+  sqlite_applied_migrations: string[];
+  portable_tree_schema_version: number;
+  sync_bundle_schema_version: number;
+  vault_archive_version: number;
+}
+
 export interface BuildVersionInfo {
   service: string;
   version: string;
@@ -2269,6 +2280,7 @@ export interface BuildVersionInfo {
   build_profile: string;
   protocol_version: number;
   supported_apis?: string[];
+  schema_versions?: DataSchemaVersions | null;
   started_at: string;
   uptime_secs: number;
   executable_path?: string | null;

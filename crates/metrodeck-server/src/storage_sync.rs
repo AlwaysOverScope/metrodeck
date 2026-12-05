@@ -24,6 +24,9 @@ use crate::state::AppState;
 
 const STORAGE_SETTING_KEY: &str = "storage_backend_config";
 
+/// Current on-disk `portable/` directory tree schema version (recorded in `portable/manifest.json`).
+pub const PORTABLE_TREE_SCHEMA_VERSION: u32 = 2;
+
 /// Hard-coded secret-leak guard that inspects every exported text payload before writing or
 /// pushing to Git / replicated disks.
 pub fn scan_for_secrets(content: &str) -> Result<(), String> {
@@ -229,7 +232,10 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
     count += 1;
 
     let manifest = json!({
-        "schema_version": 1,
+        "schema_version": PORTABLE_TREE_SCHEMA_VERSION,
+        "min_reader_version": 1,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "vault_archive_format": 2,
         "exported_at": Utc::now().to_rfc3339(),
         "secrets_excluded": true,
         "project_count": projects.len(),
@@ -270,7 +276,31 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
 }
 
 /// Restore projects, tasks, and secret-free Managed Infra specs from a `portable/` tree.
+/// Inspects `manifest.json` for schema compatibility and migrates v0/v1 portable exports cleanly.
 pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize, usize, usize), String> {
+    // 1. Validate portable tree manifest version before mutating local state.
+    let mut source_schema_version: u32 = 1;
+    let manifest_path = src_dir.join("manifest.json");
+    if let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) {
+        if let Ok(mv) = serde_json::from_str::<Value>(&raw_manifest) {
+            source_schema_version = mv
+                .get("schema_version")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(1);
+            let min_reader = mv
+                .get("min_reader_version")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(source_schema_version);
+            if min_reader > PORTABLE_TREE_SCHEMA_VERSION {
+                return Err(format!(
+                    "portable backup requires schema reader >= v{min_reader} (manifest v{source_schema_version}), but this build supports up to v{PORTABLE_TREE_SCHEMA_VERSION}; please upgrade MetroDeck"
+                ));
+            }
+        }
+    }
+
     let mut restored_projects = 0usize;
     let mut restored_tasks = 0usize;
     let mut restored_infras = 0usize;
@@ -352,7 +382,18 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                 continue;
             }
             if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(ext) = serde_json::from_str::<metrodeck_protocol::ExtensionPackage>(&raw) {
+                if let Ok(mut ext) = serde_json::from_str::<metrodeck_protocol::ExtensionPackage>(&raw) {
+                    if source_schema_version < 2
+                        && ext.id == "core.stt"
+                        && ext
+                            .config_values
+                            .get("backend")
+                            .and_then(|v| v.as_str())
+                            == Some("mock")
+                    {
+                        ext.config_values
+                            .insert("backend".into(), json!("whisper_cli"));
+                    }
                     if let Ok((saved, _)) = state.store.upsert_extension(ext) {
                         let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
                     }
@@ -560,8 +601,8 @@ async fn run_homelab_peer_sync(
         if resp.status().is_success() {
             if let Ok(raw) = resp.json::<Value>().await {
                 if let Some(bundle_val) = raw.get("bundle").cloned() {
-                    if let Ok(bundle) =
-                        serde_json::from_value::<metrodeck_protocol::SetupSyncBundle>(bundle_val)
+                    if let Ok((bundle, _from_ver)) =
+                        crate::account_sync::migrate_setup_sync_bundle(bundle_val)
                     {
                         let (rp, rt, ri, rn) = merge_remote_sync_bundle(state, bundle);
                         pulled_items = rp + rt + ri + rn;
@@ -1021,16 +1062,24 @@ async fn run_google_drive_sync(
                 cfg.google_drive_file_id = None;
                 file_id = None;
             } else if dl_resp.status().is_success() {
-                if let Ok(remote_bundle) = dl_resp.json::<metrodeck_protocol::SetupSyncBundle>().await {
-                    let (mp, mt, mi, mn) = merge_remote_sync_bundle(state, remote_bundle);
-                    if mp > 0 || mt > 0 || mi > 0 || mn > 0 {
-                        tracing::info!(
-                            merged_projects = mp,
-                            merged_tasks = mt,
-                            merged_infras = mi,
-                            merged_notes = mn,
-                            "merged remote changes from Google Drive appDataFolder"
-                        );
+                if let Ok(raw_bundle) = dl_resp.json::<Value>().await {
+                    match crate::account_sync::migrate_setup_sync_bundle(raw_bundle) {
+                        Ok((remote_bundle, from_ver)) => {
+                            let (mp, mt, mi, mn) = merge_remote_sync_bundle(state, remote_bundle);
+                            if mp > 0 || mt > 0 || mi > 0 || mn > 0 || from_ver < metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION {
+                                tracing::info!(
+                                    from_schema_version = from_ver,
+                                    merged_projects = mp,
+                                    merged_tasks = mt,
+                                    merged_infras = mi,
+                                    merged_notes = mn,
+                                    "merged remote changes from Google Drive appDataFolder"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            return Err(format!("Google Drive bundle schema migration failed: {e}"));
+                        }
                     }
                 }
             }
@@ -1225,10 +1274,11 @@ async fn restore_from_google_drive(
     if !resp.status().is_success() {
         return Err(format!("Google Drive download returned HTTP {}", resp.status()));
     }
-    let bundle: metrodeck_protocol::SetupSyncBundle = resp
+    let raw_bundle: Value = resp
         .json()
         .await
         .map_err(|e| format!("invalid Google Drive sync bundle JSON: {e}"))?;
+    let (bundle, _from_ver) = crate::account_sync::migrate_setup_sync_bundle(raw_bundle)?;
 
     let (restored_projects, restored_tasks, restored_infras, _restored_notes) =
         merge_remote_sync_bundle(state, bundle);
@@ -1929,6 +1979,8 @@ mod tests {
         notes.insert("proj_shared".into(), proj_notes);
 
         let remote_bundle = SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
             profile: crate::account_sync::get_or_init_profile(&state),
             projects: vec![remote_proj, android_proj],
             managed_infras: vec![],
@@ -1954,6 +2006,96 @@ mod tests {
         assert_eq!(state.store.get_task("task_from_android").unwrap().title, "Ship serverless Google Drive sync");
         assert!(ws.join(".metrodeck/notes/mobile-note.md").is_file());
         assert!(!ws.join(".metrodeck/escape.md").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setup_bundle_and_portable_tree_migrate_v1_to_v2_and_guard_future_versions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-bundle-mig-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // 1. Legacy v1 SetupSyncBundle (no schema_version, legacy `project_secrets`, legacy mock STT)
+        let now = Utc::now().to_rfc3339();
+        let legacy_bundle = json!({
+            "profile": {
+                "profile_id": "prof_legacy",
+                "onboarding_completed": true,
+                "storage_mode": "google_drive",
+                "display_name": "Legacy",
+                "updated_at": now
+            },
+            "projects": [],
+            "managed_infras": [],
+            "extensions": [
+                {
+                    "id": "core.stt",
+                    "name": "Voice",
+                    "version": "1.0.0",
+                    "config_values": { "backend": "mock" }
+                }
+            ],
+            "project_secrets": [
+                {
+                    "id": "sec_1",
+                    "name": "DEPLOY_KEY",
+                    "description": "",
+                    "kind": "api_token",
+                    "source": "bitwarden",
+                    "injection_mode": "host_broker_only",
+                    "shared_with_projects": [],
+                    "require_approval": false,
+                    "is_set": false,
+                    "created_at": now,
+                    "updated_at": now
+                }
+            ],
+            "exported_at": now
+        });
+
+        let (migrated, orig_ver) =
+            crate::account_sync::migrate_setup_sync_bundle(legacy_bundle).unwrap();
+        assert_eq!(orig_ver, 1);
+        assert_eq!(
+            migrated.schema_version,
+            metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION
+        );
+        assert_eq!(migrated.secrets.len(), 1);
+        assert_eq!(migrated.secrets[0].name, "DEPLOY_KEY");
+        assert_eq!(
+            migrated.extensions[0]
+                .config_values
+                .get("backend")
+                .and_then(|v| v.as_str()),
+            Some("whisper_cli")
+        );
+
+        // 2. Future incompatible SetupSyncBundle (schema_version=99) is rejected safely
+        let future_bundle = json!({ "schema_version": 99 });
+        let err = crate::account_sync::migrate_setup_sync_bundle(future_bundle).unwrap_err();
+        assert!(err.contains("v99"));
+
+        // 3. Future incompatible portable tree manifest (`min_reader_version=99`) is rejected safely
+        let bad_portable = tmp.join("portable_future");
+        std::fs::create_dir_all(&bad_portable).unwrap();
+        std::fs::write(
+            bad_portable.join("manifest.json"),
+            r#"{"schema_version":99,"min_reader_version":99}"#,
+        )
+        .unwrap();
+        let restore_err = restore_portable_tree(&state, &bad_portable).unwrap_err();
+        assert!(restore_err.contains("v99"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

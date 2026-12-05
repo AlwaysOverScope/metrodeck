@@ -351,16 +351,46 @@ export async function probeRemoteInfra(
   }
 }
 
+const SAVED_INFRAS_SCHEMA_VERSION = 2;
+
+interface SavedInfrasEnvelope {
+  schemaVersion: number;
+  profiles: SavedInfraProfile[];
+}
+
+function writeSavedInfrasEnvelope(profiles: SavedInfraProfile[]): void {
+  try {
+    const envelope: SavedInfrasEnvelope = {
+      schemaVersion: SAVED_INFRAS_SCHEMA_VERSION,
+      profiles,
+    };
+    localStorage.setItem(SAVED_INFRAS_KEY, JSON.stringify(envelope));
+  } catch {
+    // ignore
+  }
+}
+
 export function loadSavedInfras(): SavedInfraProfile[] {
   try {
     const raw = localStorage.getItem(SAVED_INFRAS_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    const parsed = JSON.parse(raw) as unknown;
+    // Support both versioned v2 envelope and legacy v1 raw array (auto-migrates on read)
+    const items = Array.isArray(parsed)
+      ? parsed
+      : parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray((parsed as Partial<SavedInfrasEnvelope>).profiles)
+        ? (parsed as SavedInfrasEnvelope).profiles
+        : [];
+    const valid = items.filter(
       (item): item is SavedInfraProfile =>
-        item && typeof item.url === 'string' && typeof item.name === 'string'
+        Boolean(item) && typeof item.url === 'string' && typeof item.name === 'string'
     );
+    if (Array.isArray(parsed)) {
+      writeSavedInfrasEnvelope(valid);
+    }
+    return valid;
   } catch {
     return [];
   }
@@ -377,20 +407,12 @@ export function saveInfraProfile(profile: Omit<SavedInfraProfile, 'id'>): SavedI
   };
   const filtered = list.filter((p) => p.id !== id);
   const updated = [next, ...filtered].slice(0, 12);
-  try {
-    localStorage.setItem(SAVED_INFRAS_KEY, JSON.stringify(updated));
-  } catch {
-    // ignore
-  }
+  writeSavedInfrasEnvelope(updated);
   return updated;
 }
 
 export function removeSavedInfraProfile(id: string): SavedInfraProfile[] {
   const updated = loadSavedInfras().filter((p) => p.id !== id);
-  try {
-    localStorage.setItem(SAVED_INFRAS_KEY, JSON.stringify(updated));
-  } catch {
-    // ignore
-  }
+  writeSavedInfrasEnvelope(updated);
   return updated;
 }

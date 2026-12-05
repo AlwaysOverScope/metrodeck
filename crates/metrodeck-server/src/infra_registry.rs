@@ -1480,8 +1480,38 @@ pub async fn api_list_infra_environments(
     }
 
     let base = infra.endpoint.trim_end_matches('/');
+    // Guard against metadata SSRF and cross-origin redirect theft of forwarded Bearer tokens.
+    let parsed_base = reqwest::Url::parse(base).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("invalid infra endpoint URL: {e}") })),
+        )
+    })?;
+    if !matches!(parsed_base.scheme(), "http" | "https") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "infra endpoint must use http:// or https://" })),
+        ));
+    }
+    if let Some(host) = parsed_base.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            let is_link_local = match ip {
+                std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
+            };
+            if is_link_local {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "infra endpoint points to a blocked link-local/metadata IP" })),
+                ));
+            }
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| {
             (
@@ -4117,19 +4147,51 @@ pub async fn api_trigger_infra_update(
 
 const TAILSCALE_ADMIN_MACHINES_URL: &str = "https://login.tailscale.com/admin/machines";
 
+fn validate_tailscale_custom_routes(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut normalized = Vec::new();
+    for part in trimmed.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((ip_str, prefix_str)) = entry.split_once('/') else {
+            return Err(format!(
+                "invalid Tailscale route '{entry}': expected CIDR notation (e.g. 192.168.1.0/24)"
+            ));
+        };
+        let ip: std::net::IpAddr = ip_str.parse().map_err(|_| {
+            format!("invalid IP address '{ip_str}' in Tailscale route '{entry}'")
+        })?;
+        let prefix: u8 = prefix_str.parse().map_err(|_| {
+            format!("invalid CIDR prefix '{prefix_str}' in Tailscale route '{entry}'")
+        })?;
+        let max_prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(format!(
+                "CIDR prefix '/{prefix}' exceeds /{max_prefix} in Tailscale route '{entry}'"
+            ));
+        }
+        normalized.push(format!("{ip}/{prefix}"));
+    }
+    Ok(normalized.join(","))
+}
+
 fn build_linux_tailscale_setup_script(
     advertise_lan_subnet: bool,
     custom_routes: Option<&str>,
     enable_ssh: bool,
-) -> String {
+) -> Result<String, String> {
     let adv_flag = if advertise_lan_subnet { "1" } else { "0" };
     let ssh_flag = if enable_ssh { "1" } else { "0" };
-    let custom_r = custom_routes
-        .unwrap_or("")
-        .trim()
-        .replace('\'', "")
-        .replace('\n', "");
-    format!(
+    let custom_r = validate_tailscale_custom_routes(custom_routes)?;
+    Ok(format!(
         r#"set -u
 IFS= read -r _AE_SUDO_PW || _AE_SUDO_PW=""
 IFS= read -r _AE_TS_AUTH_KEY || _AE_TS_AUTH_KEY=""
@@ -4175,7 +4237,7 @@ fi
 
 run_sudo systemctl enable --now tailscaled >/dev/null 2>&1 || run_sudo service tailscaled start >/dev/null 2>&1 || true
 
-_AE_ROUTE="{custom_r}"
+_AE_ROUTE='{custom_r}'
 if [ "{adv_flag}" = "1" ]; then
   _AE_NIC="$(ip -4 route show default 2>/dev/null | awk '{{print $5; exit}}')"
   if [ -z "$_AE_ROUTE" ] && [ -n "$_AE_NIC" ]; then
@@ -4231,7 +4293,7 @@ fi
 [ -n "$_AUTH_URL" ] && echo "AE_TS_AUTH_URL=$_AUTH_URL"
 unset _AE_SUDO_PW _AE_TS_AUTH_KEY
 "#
-    )
+    ))
 }
 
 fn extract_tailscale_login_url(text: &str) -> Option<String> {
@@ -4363,11 +4425,28 @@ async fn run_remote_tailscale_setup(
     ssh_port: u16,
     req: &SetupTailscaleRequest,
 ) -> SetupTailscaleResponse {
-    let script = build_linux_tailscale_setup_script(
+    let script = match build_linux_tailscale_setup_script(
         req.advertise_lan_subnet,
         req.custom_routes.as_deref(),
         req.enable_ssh,
-    );
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return SetupTailscaleResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                dns_name: None,
+                auth_url: None,
+                advertised_subnet: None,
+                needs_sudo_password: false,
+                admin_console_url: TAILSCALE_ADMIN_MACHINES_URL.into(),
+                output: e,
+                infra: None,
+            };
+        }
+    };
     let mut cmd = Command::new("ssh");
     ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
     cmd.stdin(Stdio::piped())
@@ -4509,7 +4588,8 @@ pub async fn api_setup_local_tailscale(
         req.advertise_lan_subnet,
         req.custom_routes.as_deref(),
         req.enable_ssh,
-    );
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
     let mut cmd = Command::new("bash");
     cmd.args(["-c", &script])
         .stdin(Stdio::piped())
@@ -4737,13 +4817,30 @@ pub async fn api_setup_infra_tailscale(
 
 const NETBIRD_ADMIN_CONSOLE_URL: &str = "https://app.netbird.io/peers";
 
-fn build_linux_netbird_setup_script(management_url: Option<&str>) -> String {
-    let mgmt_clean = management_url
-        .unwrap_or("")
-        .trim()
-        .replace('\'', "")
-        .replace('\n', "");
-    format!(
+fn validate_netbird_management_url(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&')
+    }) {
+        return Err("invalid NetBird management_url: contains forbidden shell characters".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("invalid NetBird management_url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("NetBird management_url must start with https:// or http://".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("NetBird management_url must include a host".into());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn build_linux_netbird_setup_script(management_url: Option<&str>) -> Result<String, String> {
+    let mgmt_clean = validate_netbird_management_url(management_url)?;
+    Ok(format!(
         r#"set -u
 IFS= read -r _AE_SUDO_PW || _AE_SUDO_PW=""
 IFS= read -r _AE_NB_SETUP_KEY || _AE_NB_SETUP_KEY=""
@@ -4790,7 +4887,7 @@ fi
 run_sudo netbird service install >/dev/null 2>&1 || true
 run_sudo netbird service start >/dev/null 2>&1 || run_sudo systemctl enable --now netbird >/dev/null 2>&1 || true
 
-_AE_NB_MGMT="{mgmt_clean}"
+_AE_NB_MGMT='{mgmt_clean}'
 set -- netbird up
 if [ -n "$_AE_NB_MGMT" ]; then
   set -- "$@" "--management-url" "$_AE_NB_MGMT"
@@ -4840,7 +4937,7 @@ fi
 [ -n "$_AUTH_URL" ] && echo "AE_NB_AUTH_URL=$_AUTH_URL"
 unset _AE_SUDO_PW _AE_NB_SETUP_KEY
 "#
-    )
+    ))
 }
 
 fn extract_netbird_login_url(text: &str) -> Option<String> {
@@ -5009,15 +5106,6 @@ async fn run_remote_netbird_setup(
     ssh_port: u16,
     req: &SetupNetbirdRequest,
 ) -> SetupNetbirdResponse {
-    let script = build_linux_netbird_setup_script(req.management_url.as_deref());
-    let mut cmd = Command::new("ssh");
-    ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .arg(target)
-        .arg(format!("bash -s <<'__AE_NB_EOF__'\n{script}\n__AE_NB_EOF__"));
-
     let admin_url = req
         .management_url
         .as_deref()
@@ -5025,6 +5113,32 @@ async fn run_remote_netbird_setup(
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_string())
         .unwrap_or_else(|| NETBIRD_ADMIN_CONSOLE_URL.into());
+
+    let script = match build_linux_netbird_setup_script(req.management_url.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            return SetupNetbirdResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                fqdn: None,
+                management_url: req.management_url.clone(),
+                auth_url: None,
+                needs_sudo_password: false,
+                admin_console_url: admin_url,
+                output: e,
+                infra: None,
+            };
+        }
+    };
+    let mut cmd = Command::new("ssh");
+    ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .arg(target)
+        .arg(format!("bash -s <<'__AE_NB_EOF__'\n{script}\n__AE_NB_EOF__"));
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -5163,7 +5277,8 @@ pub async fn api_setup_local_netbird(
     }
 
     // Option 2: Native Linux / WSL NetBird install + join via stdin secrets
-    let script = build_linux_netbird_setup_script(req.management_url.as_deref());
+    let script = build_linux_netbird_setup_script(req.management_url.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
     let mut cmd = Command::new("bash");
     cmd.args(["-c", &script])
         .stdin(Stdio::piped())
@@ -5517,6 +5632,8 @@ mod tests {
 
         // 2. Remote Google Drive / Git sync bundle containing the old infra MUST NOT resurrect it.
         let remote_bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
             profile: crate::account_sync::get_or_init_profile(&state),
             projects: vec![],
             managed_infras: vec![saved],
@@ -5622,5 +5739,24 @@ mod tests {
         let parsed3 = parse_netbird_setup_output(sudo_out, "", None);
         assert!(!parsed3.ok);
         assert!(parsed3.needs_sudo_password);
+    }
+
+    #[test]
+    fn tailscale_and_netbird_validators_block_shell_injection() {
+        assert_eq!(
+            validate_tailscale_custom_routes(Some("192.168.1.0/24, 10.0.0.0/8")).unwrap(),
+            "192.168.1.0/24,10.0.0.0/8"
+        );
+        assert!(validate_tailscale_custom_routes(Some("192.168.1.0/24$(id)")).is_err());
+        assert!(validate_tailscale_custom_routes(Some("192.168.1.0/24; rm -rf /")).is_err());
+        assert!(validate_tailscale_custom_routes(Some("192.168.1.0/99")).is_err());
+
+        assert_eq!(
+            validate_netbird_management_url(Some("https://api.netbird.io:443/")).unwrap(),
+            "https://api.netbird.io"
+        );
+        assert!(validate_netbird_management_url(Some("https://api.netbird.io$(whoami)")).is_err());
+        assert!(validate_netbird_management_url(Some("https://api.netbird.io\"; id; \"")).is_err());
+        assert!(validate_netbird_management_url(Some("javascript:alert(1)")).is_err());
     }
 }

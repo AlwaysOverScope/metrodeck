@@ -226,7 +226,10 @@ export const THEME_PRESET_OPTIONS: ThemePresetMeta[] = [
 
 const VALID_PRESETS = new Set<ThemePresetId>(THEME_PRESET_OPTIONS.map((p) => p.id));
 
+export const SETTINGS_SCHEMA_VERSION = 2;
+
 interface PersistedSettings {
+  schemaVersion?: number;
   serverUrl: string;
   authToken: string;
   theme: ThemeMode;
@@ -278,6 +281,7 @@ function detectDefaultTheme(): ThemeMode {
 function loadInitialSettings(): PersistedSettings {
   const defaultClient = `ae-dash-${generateUuidV7().slice(0, 8)}`;
   const defaults: PersistedSettings = {
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
     serverUrl: 'http://127.0.0.1:8420',
     authToken: '',
     theme: detectDefaultTheme(),
@@ -310,6 +314,15 @@ function loadInitialSettings(): PersistedSettings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
+    const rawVer = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
+    // Preserve a safety backup copy of legacy unversioned settings before upgrading in place.
+    if (rawVer < SETTINGS_SCHEMA_VERSION) {
+      try {
+        localStorage.setItem(`${STORAGE_KEY}_backup_v${rawVer}`, raw);
+      } catch {
+        // ignore backup write errors
+      }
+    }
     const pref: ThemePreference =
       parsed.themePreference === 'dark' ||
       parsed.themePreference === 'light' ||
@@ -333,6 +346,7 @@ function loadInitialSettings(): PersistedSettings {
     return {
       ...defaults,
       ...parsed,
+      schemaVersion: SETTINGS_SCHEMA_VERSION,
       serverUrl: parsed.serverUrl?.trim() || defaults.serverUrl,
       clientId: parsed.clientId?.trim() || defaults.clientId,
       theme: resolvedTheme,
@@ -496,6 +510,7 @@ export const useSettingsStore = defineStore('settings', () => {
   function persist() {
     try {
       const data: PersistedSettings = {
+        schemaVersion: SETTINGS_SCHEMA_VERSION,
         serverUrl: serverUrl.value,
         authToken: authToken.value,
         theme: theme.value,

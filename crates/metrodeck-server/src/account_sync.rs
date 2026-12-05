@@ -967,6 +967,8 @@ pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> 
         .flatten()
         .unwrap_or_default();
     SetupSyncBundle {
+        schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         profile,
         projects,
         managed_infras,
@@ -978,6 +980,74 @@ pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> 
         tombstones,
         exported_at: Utc::now(),
     }
+}
+
+/// Parse and forward-migrate a raw JSON `SetupSyncBundle` (from Google Drive `appDataFolder`,
+/// a Homelab Peer, or an older Desktop/Android export) up to `SETUP_BUNDLE_SCHEMA_VERSION`.
+///
+/// - Legacy unversioned bundles default to `schema_version = 1` and are migrated in place to `v2`.
+/// - Bundles created by a newer incompatible schema (`schema_version > SETUP_BUNDLE_SCHEMA_VERSION`)
+///   are rejected cleanly so an older binary never silently drops newer fields.
+pub fn migrate_setup_sync_bundle(mut raw: Value) -> Result<(SetupSyncBundle, u32), String> {
+    let original_version = raw
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or(1);
+
+    if original_version > metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported sync bundle schema v{original_version} (this build supports up to v{}; please update MetroDeck before syncing)",
+            metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION
+        ));
+    }
+
+    if original_version < 2 {
+        if let Some(obj) = raw.as_object_mut() {
+            // v1 -> v2: promote legacy `project_secrets` alias to canonical `secrets`
+            if !obj.contains_key("secrets") {
+                if let Some(legacy_sec) = obj.remove("project_secrets") {
+                    obj.insert("secrets".into(), legacy_sec);
+                }
+            }
+            // v1 -> v2: normalize legacy extension fields (`core.stt` mock backend, missing compatibility)
+            if let Some(exts) = obj.get_mut("extensions").and_then(|v| v.as_array_mut()) {
+                for ext in exts {
+                    let is_stt = ext.get("id").and_then(|v| v.as_str()) == Some("core.stt");
+                    if is_stt
+                        && ext
+                            .pointer("/config_values/backend")
+                            .and_then(|v| v.as_str())
+                            == Some("mock")
+                    {
+                        if let Some(cfg) = ext
+                            .get_mut("config_values")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            cfg.insert("backend".into(), json!("whisper_cli"));
+                        }
+                    }
+                    if ext.get("compatibility").is_none() {
+                        if let Some(ext_obj) = ext.as_object_mut() {
+                            ext_obj.insert(
+                                "compatibility".into(),
+                                json!({ "protocol_version": 1, "uses_apis": [] }),
+                            );
+                        }
+                    }
+                }
+            }
+            obj.insert(
+                "schema_version".into(),
+                json!(metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION),
+            );
+        }
+    }
+
+    let mut bundle: SetupSyncBundle = serde_json::from_value(raw)
+        .map_err(|e| format!("invalid SetupSyncBundle (schema v{original_version}): {e}"))?;
+    bundle.schema_version = metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION;
+    Ok((bundle, original_version))
 }
 
 // ============================================================================
