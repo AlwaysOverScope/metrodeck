@@ -732,7 +732,7 @@ fn initialize_result() -> Value {
             "name": "metrodeck",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Git resource, Desktop Browser Preview, and Code Review MCP server. Use agent_rules_get/agent_rules_list_resources/agent_rules_read_resource/agent_rules_search_kb to inspect global fleet rules and attached .md knowledge base docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_open/browser_reload/browser_close/browser_list whenever you build or run a web app or dev server, git_* tools for Git repositories, and submit_code_review/get_review_status to submit branches for operator review & approval."
+        "instructions": "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Git resource, Desktop Browser Preview, and Code Review MCP server. Git delivery policy: projects default to PR (Approval) mode (AE_GIT_PIPELINE_MODE=branch_approval) unless explicitly switched to 'direct'. In PR (Approval) mode, NEVER run `git push` directly to main and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on a feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View. Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     })
 }
 

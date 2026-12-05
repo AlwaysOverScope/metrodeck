@@ -806,21 +806,21 @@ function fileStatusClass(st: string): string {
           <div class="pipeline-seg">
             <button
               type="button"
+              class="pipe-btn pipe-btn--protected"
+              :class="{ 'pipe-btn--active': currentPipelineMode === 'branch_approval' }"
+              :disabled="pipelineSaving"
+              @click="setPipelineMode('branch_approval')"
+            >
+              PR (Approval)
+            </button>
+            <button
+              type="button"
               class="pipe-btn"
               :class="{ 'pipe-btn--active': currentPipelineMode === 'direct' }"
               :disabled="pipelineSaving"
               @click="setPipelineMode('direct')"
             >
               Direct
-            </button>
-            <button
-              type="button"
-              class="pipe-btn pipe-btn--protected"
-              :class="{ 'pipe-btn--active': currentPipelineMode === 'branch_approval' }"
-              :disabled="pipelineSaving"
-              @click="setPipelineMode('branch_approval')"
-            >
-              Branch → Approval
             </button>
           </div>
         </div>
@@ -992,6 +992,9 @@ function fileStatusClass(st: string): string {
               </span>
               <span v-if="execResult?.error" class="outcome-err mono">
                 Error: {{ execResult.error }}
+              </span>
+              <span v-else-if="execResult?.pr_error" class="outcome-note mono">
+                ({{ execResult.pr_error }})
               </span>
             </div>
             <div class="outcome-links">

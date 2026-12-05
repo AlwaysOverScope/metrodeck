@@ -1038,6 +1038,125 @@ def test_15_nyc_subway_tunnel_and_bedside_mobile_ux(page: Page, h: FlowHarness) 
         page.set_viewport_size({"width": 1360, "height": 880})
 
 
+def test_16_git_push_mode_defaults_to_pr_and_toggles(page: Page, h: FlowHarness) -> None:
+    """Verify Git Push Mode defaults to PR (branch_approval) — never direct push — and
+    supports toggling to Direct and back to PR with full backend persistence.
+    """
+    h.goto_hash(page, "/code")
+    pr_btn = page.get_by_role("button", name="PR (Approval)").first
+    direct_btn = page.get_by_role("button", name="Direct", exact=True).first
+    expect(pr_btn).to_be_visible(timeout=10_000)
+    expect(direct_btn).to_be_visible(timeout=5_000)
+
+    # Fresh project MUST default to PR (Approval) active, NOT Direct!
+    pr_cls = pr_btn.get_attribute("class") or ""
+    direct_cls = direct_btn.get_attribute("class") or ""
+    assert "pipe-btn--active" in pr_cls, f"Expected PR (Approval) active by default, got class={pr_cls!r}"
+    assert "pipe-btn--active" not in direct_cls, f"Expected Direct inactive by default, got class={direct_cls!r}"
+
+    # Toggle to Direct and confirm persistence on backend
+    direct_btn.click()
+    page.wait_for_timeout(500)
+    assert "pipe-btn--active" in (direct_btn.get_attribute("class") or "")
+    projects_after_direct = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    assert any(
+        (p.get("metadata") or {}).get("git_pipeline_mode") == "direct"
+        for p in projects_after_direct
+    ), f"Expected git_pipeline_mode='direct' persisted, got: {projects_after_direct}"
+
+    # Toggle back to PR (Approval) and confirm persistence across reload
+    pr_btn.click()
+    page.wait_for_timeout(500)
+    assert "pipe-btn--active" in (pr_btn.get_attribute("class") or "")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(600)
+    expect(pr_btn).to_be_visible(timeout=10_000)
+    assert "pipe-btn--active" in (pr_btn.get_attribute("class") or ""), (
+        "Expected PR (Approval) mode to remain active after reload"
+    )
+
+    # Also verify WorkView stage menu shows Git Push Mode = PR + Submit PR for Review
+    h.goto_hash(page, "/")
+    more_btn = page.locator("button[title='More session actions'], button[aria-label='More actions'], button.stage-more-btn").first
+    if more_btn.is_visible():
+        more_btn.click()
+        page.wait_for_timeout(250)
+        expect(page.locator("body")).to_contain_text("Git Push Mode", timeout=5_000)
+        expect(page.locator("body")).to_contain_text("Submit PR for Review", timeout=5_000)
+    h.assert_no_runtime_errors("git_push_mode_defaults_to_pr")
+
+
+def test_17_tmux_theme_no_black_bar_and_desktop_cleanliness(page: Page, h: FlowHarness) -> None:
+    """Verify tmux terminal inherits active Dark & Light themes dynamically, has ZERO
+    hardcoded #111318 / #000 bottom bar mismatch, and does not show a stray touch keybar
+    on non-touch desktop viewports.
+    """
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".tmux-wrap", state="attached", timeout=10_000)
+
+    def read_tmux_palette() -> dict[str, Any]:
+        return page.evaluate(
+            """() => {
+                const wrap = document.querySelector('.tmux-wrap');
+                const strip = document.querySelector('.tmux-strip');
+                const frame = document.querySelector('.tmux-canvas-frame');
+                const pool = document.querySelector('.tmux-pool');
+                const viewport = document.querySelector('.tmux-pool .xterm-viewport');
+                const keybar = document.querySelector('.tmux-keybar');
+                return {
+                    dataTheme: document.documentElement.getAttribute('data-theme'),
+                    dataPreset: document.documentElement.getAttribute('data-theme-preset'),
+                    wrapBg: wrap ? getComputedStyle(wrap).backgroundColor : null,
+                    stripBg: strip ? getComputedStyle(strip).backgroundColor : null,
+                    frameBg: frame ? getComputedStyle(frame).backgroundColor : null,
+                    poolBg: pool ? getComputedStyle(pool).backgroundColor : null,
+                    viewportBg: viewport ? getComputedStyle(viewport).backgroundColor : null,
+                    hasKeybar: Boolean(keybar),
+                };
+            }"""
+        )
+
+    # 1. Default OLED Ink Dark: true pitch black (#000000), zero legacy #111318, no stray keybar
+    dark_oled = read_tmux_palette()
+    assert dark_oled["wrapBg"] == "rgb(0, 0, 0)", f"Expected OLED Ink tmux bg rgb(0, 0, 0), got {dark_oled}"
+    assert dark_oled["frameBg"] == dark_oled["wrapBg"], f"Canvas frame mismatch: {dark_oled}"
+    assert dark_oled["poolBg"] == dark_oled["wrapBg"], f"Pool bg mismatch: {dark_oled}"
+    assert not dark_oled["hasKeybar"], f"Desktop 1360px viewport should not render touch keybar: {dark_oled}"
+
+    # 2. Switch to Warm Carbon Dark via Appearance and verify live tmux theme update
+    h.goto_hash(page, "/appearance")
+    page.locator("[role='radio']").filter(has_text="Warm Carbon").first.click()
+    page.wait_for_timeout(200)
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".tmux-wrap", state="attached", timeout=10_000)
+    warm_dark = read_tmux_palette()
+    assert warm_dark["wrapBg"] == "rgb(16, 15, 13)", f"Expected Warm Carbon Dark tmux bg rgb(16, 15, 13), got {warm_dark}"
+    assert warm_dark["frameBg"] == warm_dark["wrapBg"], f"Warm Carbon frame mismatch: {warm_dark}"
+
+    # 3. Switch to Light Mode (Warm Carbon Light) and verify tmux adopts light archival paper palette
+    h.goto_hash(page, "/appearance")
+    page.get_by_role("button", name="Light", exact=True).first.click()
+    page.wait_for_timeout(250)
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".tmux-wrap", state="attached", timeout=10_000)
+    warm_light = read_tmux_palette()
+    assert warm_light["dataTheme"] == "light", f"Expected light mode, got {warm_light}"
+    assert warm_light["wrapBg"] == "rgb(249, 246, 240)", f"Expected Warm Carbon Light tmux bg rgb(249, 246, 240), got {warm_light}"
+    assert warm_light["stripBg"] == "rgb(242, 238, 230)", f"Expected themed light strip bg, got {warm_light}"
+    assert warm_light["frameBg"] == warm_light["wrapBg"], f"Light canvas frame mismatch: {warm_light}"
+    if warm_light["viewportBg"] is not None:
+        assert warm_light["viewportBg"] == "rgba(0, 0, 0, 0)", (
+            f"xterm-viewport must stay transparent to avoid bottom black bar, got {warm_light}"
+        )
+
+    # Restore OLED Ink Dark cleanly
+    h.goto_hash(page, "/appearance")
+    page.locator("[role='radio']").filter(has_text="OLED Ink").first.click()
+    page.get_by_role("button", name="Dark", exact=True).first.click()
+    page.wait_for_timeout(200)
+    h.assert_no_runtime_errors("tmux_theme_no_black_bar")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1054,6 +1173,8 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("13_tauri_lna_and_cors_preflight", test_13_tauri_lna_and_cors_preflight),
     ("14_cursor_rewind_on_lower_daemon_seq", test_14_cursor_rewind_on_lower_daemon_seq),
     ("15_nyc_subway_tunnel_and_bedside_mobile_ux", test_15_nyc_subway_tunnel_and_bedside_mobile_ux),
+    ("16_git_push_mode_defaults_to_pr_and_toggles", test_16_git_push_mode_defaults_to_pr_and_toggles),
+    ("17_tmux_theme_no_black_bar_and_desktop_cleanliness", test_17_tmux_theme_no_black_bar_and_desktop_cleanliness),
 ]
 
 
