@@ -382,7 +382,9 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ui/src-tauri -> target
+          workspaces: |
+            ui/src-tauri -> target
+            . -> target
       - uses: Swatinem/rust-cache@v2
         if: runner.os == 'Windows'
         with:
@@ -404,6 +406,13 @@ jobs:
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
+
+      # The macOS app ships its own Core daemon (tauri.macos.conf.json externalBin), which
+      # the app installs to ~/.local/share/metrodeck/bin and starts on first launch.
+      - name: Build bundled Core daemon (macOS sidecar)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash ui/scripts/prepare-daemon-sidecar.sh aarch64-apple-darwin
 
       - name: Build Tauri v2 desktop bundle
         working-directory: ui
@@ -459,6 +468,10 @@ jobs:
           APP="$(ls -d "${MNT}"/*.app | head -n1)"
           echo "Verifying ${APP} from $(basename "${DMG}")"
           codesign --verify --deep --strict --verbose=2 "${APP}"
+          # The bundled Core daemon must ship inside the app, signed, and runnable.
+          test -x "${APP}/Contents/MacOS/metrodeck-daemon"
+          codesign --verify --strict --verbose=2 "${APP}/Contents/MacOS/metrodeck-daemon"
+          "${APP}/Contents/MacOS/metrodeck-daemon" --version
           codesign -dv --verbose=2 "${APP}" 2>&1 | grep -E "Authority|TeamIdentifier|Signature|flags" || true
           if xcrun stapler validate "${APP}"; then
             spctl -a -vvv -t exec "${APP}"

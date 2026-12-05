@@ -72,6 +72,8 @@ export interface DaemonSupervisorConfig {
   auto_update: boolean;
   custom_binary_path?: string | null;
   db_path?: string | null;
+  /** Keep Core running after the app quits and start it at login. */
+  host_mode?: boolean;
 }
 
 export interface DaemonSupervisorStatus {
@@ -86,7 +88,22 @@ export interface DaemonSupervisorStatus {
   available_version?: string | null;
   last_action?: string | null;
   detail: string;
+  host_mode_supported?: boolean;
+  installed_binary_path?: string | null;
+  bundled_binary_path?: string | null;
+  log_path?: string | null;
 }
+
+export interface DaemonInstallResult {
+  /** `installed` | `upgraded` | `up_to_date` | `custom` | `no_bundle` */
+  action: string;
+  binary_path?: string | null;
+  version?: string | null;
+  detail: string;
+}
+
+/** Fired by the menu bar / tray after it starts, stops or reconfigures Core. */
+export const CORE_STATUS_EVENT = 'metrodeck://core-status-changed';
 
 export interface SetDaemonBackendArgs {
   backend?: string;
@@ -122,6 +139,31 @@ export async function ensureLocalDaemon(): Promise<DaemonSupervisorStatus | null
 export async function restartLocalDaemon(): Promise<DaemonSupervisorStatus | null> {
   if (!isTauriRuntime()) return null;
   return await invoke<DaemonSupervisorStatus>('restart_local_daemon');
+}
+
+export async function installLocalDaemon(): Promise<DaemonInstallResult | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonInstallResult>('install_local_daemon');
+}
+
+export async function setDaemonHostMode(enabled: boolean): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonSupervisorStatus>('set_daemon_host_mode', { enabled });
+}
+
+export async function stopLocalDaemon(): Promise<DaemonSupervisorStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DaemonSupervisorStatus>('stop_local_daemon');
+}
+
+export async function openDaemonLogs(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('open_daemon_logs');
+}
+
+export async function onCoreStatusChanged(cb: (error: string | null) => void): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return await listen<string | null>(CORE_STATUS_EVENT, (e) => cb(e.payload ?? null));
 }
 
 export async function checkDaemonUpdate(

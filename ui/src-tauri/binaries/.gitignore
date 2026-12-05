@@ -1,0 +1,3 @@
+# Built by ui/scripts/prepare-daemon-sidecar.sh; never commit binaries.
+*
+!.gitignore
