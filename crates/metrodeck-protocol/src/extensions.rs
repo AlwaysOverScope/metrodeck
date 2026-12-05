@@ -7,7 +7,7 @@ use crate::{
     CompatibilityReport, CompatibilityRequirements, HealthState, PolicyEffect, ReviewWorkflowSpec,
 };
 
-/// Whether an Extension is a first-party Core extension (GitHub, GitLab, Local Git, Invoicing, STT, WoL)
+/// Whether an Extension is a built-in MetroDeck Core extension (GitHub, GitLab, Local Git, Invoicing, STT, WoL)
 /// or a user-installed / custom extension built against Core extensions, MCP, scripts, or HTTP webhooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,7 +26,7 @@ impl Default for ExtensionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionRuntime {
-    /// First-party handler built directly into `ae-daemon` (e.g. GitHub, GitLab, Local Git, Invoicing, STT, WoL).
+    /// MetroDeck handler built directly into `metrodeck-daemon` (e.g. GitHub, GitLab, Local Git, Invoicing, STT, WoL).
     Builtin,
     /// Local executable / script (bash, python, node, binary) speaking JSON stdin/stdout with Vault env secrets.
     Script,
@@ -245,14 +245,30 @@ pub struct ExtensionCatalogItem {
 
 /// Request to install a Core catalog extension, import a remote manifest URL, connect an MCP server,
 /// or create a custom extension via the guided builder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstallExtensionRequest {
     /// Set to install a built-in catalog item in 1 click (e.g. `"core.github"`, `"core.invoicing"`).
     #[serde(default)]
     pub catalog_id: Option<String>,
-    /// Set to fetch an `metrodeck-extension.json` manifest from an HTTP/GitHub raw URL.
+    /// Remote JSON manifest URL (`http://` or `https://`).
     #[serde(default)]
     pub manifest_url: Option<String>,
+    /// Git repository URL (`https://github.com/org/repo`, `ssh://...`, etc.) containing `metrodeck-extension.json`.
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    /// Optional Git branch or tag to check out when installing from `git_repo_url`.
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    /// Optional relative path to the manifest inside a Git repo (defaults to `metrodeck-extension.json`).
+    #[serde(default)]
+    pub manifest_subpath: Option<String>,
+    /// Optional local file or folder path on the daemon host containing `metrodeck-extension.json`.
+    #[serde(default)]
+    pub local_manifest_path: Option<String>,
+    /// Explicit operator trust confirmation required when installing a `script` or `mcp_stdio`
+    /// extension from an external Git repo, remote URL, or local manifest file.
+    #[serde(default)]
+    pub trust_local_exec: bool,
     /// Custom or overridden extension fields (used by Guided Builder or manifest import).
     #[serde(default)]
     pub id: Option<String>,
@@ -332,6 +348,21 @@ pub struct UpdateExtensionRequest {
     /// Secret updates stored strictly in local `vault/extensions/<id>/secrets.json`. Empty string clears a key.
     #[serde(default)]
     pub secrets: Option<BTreeMap<String, String>>,
+}
+
+/// Preview an external extension manifest (Git repo, local path, or URL) before trusting & installing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PreviewExtensionSourceRequest {
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    #[serde(default)]
+    pub manifest_subpath: Option<String>,
+    #[serde(default)]
+    pub local_manifest_path: Option<String>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
 }
 
 /// Request to live-test an Extension action from the UI drawer.

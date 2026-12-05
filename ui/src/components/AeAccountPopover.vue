@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import AePairPhoneModal from '@/components/AePairPhoneModal.vue';
 
 const props = defineProps<{
   open: boolean;
@@ -18,6 +19,7 @@ const settings = useSettingsStore();
 const router = useRouter();
 
 const syncing = ref(false);
+const pairQrOpen = ref(false);
 const confirmSignOut = ref(false);
 let confirmTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -143,6 +145,11 @@ function handleOpenLogin() {
   emit('open-login');
 }
 
+function handleOpenPairQr() {
+  emit('close');
+  pairQrOpen.value = true;
+}
+
 async function handleSignOut() {
   if (!confirmSignOut.value) {
     confirmSignOut.value = true;
@@ -247,6 +254,10 @@ onUnmounted(() => {
           <button type="button" class="acct-item" @click="handleOpenLogin">
             <span>{{ primaryAccount ? 'Link account' : 'Sign in' }}</span>
           </button>
+          <button type="button" class="acct-item" @click="handleOpenPairQr">
+            <span>Pair phone (QR)</span>
+            <span class="acct-chevron">→</span>
+          </button>
           <button type="button" class="acct-item" @click="handleOpenStorageSettings">
             <span>Storage settings</span>
             <span class="acct-chevron">→</span>
@@ -263,6 +274,7 @@ onUnmounted(() => {
       </section>
     </div>
   </Teleport>
+  <AePairPhoneModal :open="pairQrOpen" @close="pairQrOpen = false" />
 </template>
 
 <style scoped>

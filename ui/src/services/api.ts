@@ -1677,6 +1677,15 @@ export class AeApiClient {
     });
   }
 
+  async previewExtensionSource(
+    req: import('@/types/protocol').PreviewExtensionSourceRequest
+  ): Promise<import('@/types/protocol').PreviewExtensionSourceResponse> {
+    return this.request('/api/v1/extensions/preview', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
   async installExtension(
     req: InstallExtensionRequest
   ): Promise<{ ok: boolean; extension: ExtensionPackage; seq: number }> {

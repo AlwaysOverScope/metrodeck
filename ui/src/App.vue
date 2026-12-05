@@ -10,12 +10,14 @@ import AeMobileTopBar from '@/components/AeMobileTopBar.vue';
 import AeMobileBottomNav from '@/components/AeMobileBottomNav.vue';
 import AeMobileQuickFab from '@/components/AeMobileQuickFab.vue';
 import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
+import AeAuthProgressOverlay from '@/components/AeAuthProgressOverlay.vue';
 import AeBootScreen from '@/components/AeBootScreen.vue';
 import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
 import { isTauriRuntime as isTauriShell, onCoreStatusChanged } from '@/services/tauriBridge';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
   isAndroidNativeApp,
+  openAuthBrowser,
   registerAndroidBackHandler,
   sendMobileNotification,
   subscribeDeepLinks,
@@ -352,6 +354,12 @@ onMounted(async () => {
       if (clearEv.defaultPrevented) {
         return true;
       }
+      if (app.oauthFlow.phase !== 'idle') {
+        if (app.oauthFlow.phase === 'waiting_browser' || app.oauthFlow.phase === 'error') {
+          cancelOAuthFlow();
+        }
+        return true;
+      }
       if (app.outboxDrawerOpen) {
         app.outboxDrawerOpen = false;
         return true;
@@ -389,6 +397,12 @@ onMounted(async () => {
   }
 
   unsubDeepLinks = subscribeDeepLinks((link) => {
+    // Return-to-app deep link from local Android CLI OAuth loopback relay (Claude Code / Codex / AGY)
+    if (/^metrodeck:\/\/oauth-cli-callback/i.test(link)) {
+      triggerHaptic('tick');
+      return;
+    }
+
     // Handle standard browser OAuth callback:
     // 1) Direct stateless broker PKCE callback: metrodeck://auth/callback?code=...&state=...
     // 2) Daemon-mediated callback: metrodeck://auth/callback?status=ok&provider=...&url=...
@@ -399,13 +413,19 @@ onMounted(async () => {
         const status = u.searchParams.get('status');
         if (err || (status && status !== 'ok')) {
           triggerHaptic('deny');
-          app.addToast('danger', 'Sign-In Failed', err || 'OAuth authentication was cancelled.');
+          const msg = err || 'OAuth authentication was cancelled.';
+          app.failOAuthFlow(msg);
+          app.addToast('danger', 'Sign-In Failed', msg);
           return;
         }
 
         // Case 1: Direct stateless PKCE broker callback (`?code=...&state=...`)
         if (u.searchParams.get('code')) {
-          app.addToast('info', 'Completing sign-in…', 'Exchanging token & finding fastest Machine route.');
+          app.advanceOAuthFlow(
+            'exchanging',
+            'Completing sign-in…',
+            'Verifying your credentials with MetroDeck Auth.'
+          );
           void (async () => {
             try {
               const tokens = await exchangeBrokerOAuthCode(link);
@@ -413,6 +433,12 @@ onMounted(async () => {
 
               // If a specific host was targeted (e.g., scanned QR requiring login), connect directly
               if (tokens.targetServerUrl) {
+                app.advanceOAuthFlow(
+                  'connecting',
+                  'Connecting to your Machine…',
+                  `Attaching to ${new URL(tokens.targetServerUrl).host}.`,
+                  tokens.provider
+                );
                 settings.setServerUrl(tokens.targetServerUrl);
                 settings.authToken = authBearer;
                 settings.setupComplete = true;
@@ -429,12 +455,19 @@ onMounted(async () => {
                 await app.refreshAll();
                 await app.refreshAccountProfile();
                 await app.syncSetupBundleNow(true).catch(() => {});
-                void router.replace('/');
+                await router.replace('/');
+                app.clearOAuthFlow();
                 return;
               }
 
               // Serverless-first Google Drive appDataFolder sync + optional LAN -> Tailscale -> Public Infra attach
               if (tokens.provider === 'google') {
+                app.advanceOAuthFlow(
+                  'syncing',
+                  'Syncing your workspace…',
+                  'Loading your account and synced Machines from Google Drive.',
+                  'google'
+                );
                 const userInfo = await fetchGoogleUserInfo(tokens.accessToken);
                 app.setCloudSession({
                   provider: 'google',
@@ -478,6 +511,14 @@ onMounted(async () => {
                 let attachedKind: string | null = null;
                 let attachedMs: number | null = null;
                 const infras = bundle.managed_infras ?? [];
+                if (infras.length > 0) {
+                  app.advanceOAuthFlow(
+                    'connecting',
+                    'Connecting to your Machine…',
+                    'Finding the fastest route over Tailscale, NetBird, or LAN.',
+                    'google'
+                  );
+                }
                 const preferTailscale = isAndroidNativeApp();
                 for (const infra of infras) {
                   const candidates = collectInfraCandidates(infra).filter(
@@ -548,10 +589,12 @@ onMounted(async () => {
                   );
                 }
 
-                void router.replace('/');
+                await router.replace('/');
+                app.clearOAuthFlow();
                 return;
               }
 
+              app.clearOAuthFlow();
               app.addToast(
                 'info',
                 `Signed in with ${tokens.provider}`,
@@ -560,19 +603,20 @@ onMounted(async () => {
             } catch (brokerErr) {
               if (brokerErr instanceof DesktopNotSetUpError) {
                 triggerHaptic('success');
+                settings.setupComplete = true;
                 app.addToast(
                   'info',
                   'Signed in with Google Drive',
                   'Workspace ready · Pair a desktop or homelab anytime'
                 );
+                await router.replace('/');
+                app.clearOAuthFlow();
                 return;
               }
               triggerHaptic('deny');
-              app.addToast(
-                'danger',
-                'Sign-In Failed',
-                brokerErr instanceof Error ? brokerErr.message : String(brokerErr)
-              );
+              const errMsg = brokerErr instanceof Error ? brokerErr.message : String(brokerErr);
+              app.failOAuthFlow(errMsg);
+              app.addToast('danger', 'Sign-In Failed', errMsg);
             }
           })();
           return;
@@ -592,6 +636,12 @@ onMounted(async () => {
 
         // Zero-config Google Drive appDataFolder bootstrap + Multi-Endpoint Race (LAN -> Tailscale -> Public)
         if (!hostUrl && googleAccessToken && provider.toLowerCase() === 'google') {
+          app.advanceOAuthFlow(
+            'syncing',
+            'Syncing your workspace…',
+            'Loading synced Machines from Google Drive.',
+            provider
+          );
           void (async () => {
             try {
               const boot = await bootstrapFromGoogleDrive(googleAccessToken, oidcIdToken);
@@ -599,6 +649,7 @@ onMounted(async () => {
                 ? boot.race.url
                 : boot.winningInfra?.endpoint;
               if (!winnerUrl) {
+                app.clearOAuthFlow();
                 app.addToast(
                   'warning',
                   'Signed in, no reachable Machine yet',
@@ -606,6 +657,12 @@ onMounted(async () => {
                 );
                 return;
               }
+              app.advanceOAuthFlow(
+                'connecting',
+                'Connecting to your Machine…',
+                boot.winningInfra?.name || winnerUrl,
+                provider
+              );
               settings.setServerUrl(winnerUrl);
               settings.authToken = oidcIdToken || token || '';
               settings.setupComplete = true;
@@ -630,28 +687,36 @@ onMounted(async () => {
               await app.refreshAll();
               await app.refreshAccountProfile();
               await app.syncSetupBundleNow(true).catch(() => {});
-              void router.replace('/');
+              await router.replace('/');
+              app.clearOAuthFlow();
             } catch (bootErr) {
               if (bootErr instanceof DesktopNotSetUpError) {
                 triggerHaptic('success');
+                settings.setupComplete = true;
                 app.addToast(
                   'info',
                   'Signed in with Google Drive',
                   'Workspace ready · Pair a desktop or homelab anytime'
                 );
+                await router.replace('/');
+                app.clearOAuthFlow();
                 return;
               }
               triggerHaptic('deny');
-              app.addToast(
-                'danger',
-                'Google Drive Bootstrap Failed',
-                bootErr instanceof Error ? bootErr.message : String(bootErr)
-              );
+              const errMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
+              app.failOAuthFlow(errMsg, provider);
+              app.addToast('danger', 'Google Drive Bootstrap Failed', errMsg);
             }
           })();
           return;
         }
 
+        app.advanceOAuthFlow(
+          'connecting',
+          'Connecting to your Machine…',
+          email || hostUrl || 'Finalizing workspace session.',
+          provider
+        );
         if (hostUrl) settings.setServerUrl(hostUrl);
         if (oidcIdToken || token) settings.authToken = oidcIdToken || token || '';
         settings.setupComplete = true;
@@ -668,13 +733,17 @@ onMounted(async () => {
         triggerHaptic('success');
         app.addToast('success', `Signed in with ${provider}`, email || settings.serverUrl);
         void (async () => {
-          await app.refreshAll();
-          await app.refreshAccountProfile();
-          await app.syncSetupBundleNow(true).catch(() => {});
+          try {
+            await app.refreshAll();
+            await app.refreshAccountProfile();
+            await app.syncSetupBundleNow(true).catch(() => {});
+          } finally {
+            await router.replace('/');
+            app.clearOAuthFlow();
+          }
         })();
-        void router.replace('/');
       } catch {
-        // ignore malformed callback URI
+        app.clearOAuthFlow();
       }
       return;
     }
@@ -1076,6 +1145,18 @@ const configHasAlert = computed(
 const hasLowBatteryEmergency = computed(() =>
   app.criticalUpsNodes.some((n) => (n.ups?.status ?? '').toUpperCase().includes('LB'))
 );
+function reopenOAuthBrowser() {
+  const url = app.oauthFlow.authUrl;
+  if (url) {
+    triggerHaptic('click');
+    openAuthBrowser(url);
+  }
+}
+
+function cancelOAuthFlow() {
+  triggerHaptic('tick');
+  app.clearOAuthFlow(true);
+}
 </script>
 
 <template>
@@ -1472,6 +1553,18 @@ const hasLowBatteryEmergency = computed(() =>
       </div>
     </Transition>
   </div>
+
+  <!-- Global Styled Sign-In Progress Overlay (spans Mobile login gate + Desktop flows with zero flash) -->
+  <Teleport to="body">
+    <Transition name="boot-fade">
+      <AeAuthProgressOverlay
+        v-if="app.oauthFlow.phase !== 'idle'"
+        :flow="app.oauthFlow"
+        @reopen="reopenOAuthBrowser"
+        @cancel="cancelOAuthFlow"
+      />
+    </Transition>
+  </Teleport>
 </template>
 
 <style scoped>

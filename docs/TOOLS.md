@@ -1,8 +1,10 @@
-# MetroDeck Tools (`crates/aet-*` & `custom-tools/`)
+# MetroDeck Host-Side Tool Providers (`crates/mdt-*` & `custom-tools/`)
+
+> **Building a custom script, webhook, or MCP extension?** Start with [**`docs/EXTENSIONS.md`**](./EXTENSIONS.md) for the modern **Extensions v2** manifest, Vault secrets, versioning, and UI builder guide. Use this document when writing standalone Rust tool daemons with `mdt-sdk` or registering raw tool manifests via `mdt`.
 
 External tool providers, telemetry collectors, and custom tool manifest utilities for [**MetroDeck**](https://github.com/AlwaysOverScope/metrodeck).
 
-All providers in this repository run on the **trusted host side** and register with `metrodeck` (`http://127.0.0.1:8420` by default) using strict **least-privilege defaults** (`default_effect: "deny"`, `requires_operator_opt_in: true`). Secrets such as invoicing webhooks or STT API keys stay exclusively in host environment variables and are **never** injected into `lock-ai` agent sandboxes.
+All providers in this repository run on the **trusted host side** and register with `metrodeck-daemon` (`http://127.0.0.1:8420` by default) using strict **least-privilege defaults** (`default_effect: "deny"`, `requires_operator_opt_in: true`). Secrets such as invoicing webhooks or STT API keys stay exclusively in host environment variables or the local Vault and are **never** injected into `lock-ai` agent sandboxes.
 
 ---
 
@@ -10,7 +12,7 @@ All providers in this repository run on the **trusted host side** and register w
 
 ```text
 ┌────────────────────────┐      SPI / HTTP       ┌──────────────────────────┐
-│  lock-ai Sandbox Agent │ ────────────────────► │   metrodeck daemon     │
+│  lock-ai Sandbox Agent │ ────────────────────► │   metrodeck-daemon       │
 │  (untrusted, isolated) │                       │   127.0.0.1:8420         │
 └────────────────────────┘                       │  - Policy Prover (deny)  │
                                                  │  - 2-Phase Phone Review  │
@@ -21,8 +23,8 @@ All providers in this repository run on the **trusted host side** and register w
        ▼                           ▼                                │
 ┌────────────────────┐   ┌────────────────────┐      ┌──────────────────────────┐
 │ mdt-invoice :7830  │   │   mdt-stt :7840    │      │    mdt-ups-collector     │
-│ SQLite WAL ledger  │   │ mock | whisper_cli │      │ /proc + /sys/thermal +   │
-│ host-only webhook  │   │ | openai_compat    │      │ NUT `upsc <ups_name>`    │
+│ SQLite WAL ledger  │   │ whisper_cli |      │      │ /proc + /sys/thermal +   │
+│ host-only webhook  │   │ openai_compat      │      │ NUT `upsc <ups_name>`    │
 └────────────────────┘   └────────────────────┘      └──────────────────────────┘
 ```
 
@@ -30,11 +32,11 @@ All providers in this repository run on the **trusted host side** and register w
 
 | Crate | Binary | Default Bind | Purpose |
 | --- | --- | --- | --- |
-| [`crates/mdt-sdk`](crates/mdt-sdk) | *(library)* | — | Wire-compatible types matching `metrodeck-protocol` (`ToolManifest`, `InvokeRequest`, `InvokeResponse`, `DeclaredPermissions`, `ReviewWorkflow`, `InfraTelemetryIngest`), `register_tools`, and shared Axum `/health` handler. |
-| [`crates/mdt-invoice`](crates/mdt-invoice) | `mdt-invoice` | `127.0.0.1:7830` | SQLite WAL invoice ledger implementing `invoice.create_draft`, `invoice.send`, `invoice.list`, and `invoice.get` with `metrodeck` 2-phase human review. |
-| [`crates/mdt-stt`](crates/mdt-stt) | `mdt-stt` | `127.0.0.1:7840` | Speech-to-Text provider (`stt.transcribe`) supporting `mock`, `whisper_cli`, and `openai_compat` (`faster-whisper-server` / `speaches` / OpenAI). |
-| [`crates/mdt-ups-collector`](crates/mdt-ups-collector) | `mdt-ups-collector` | — | Linux homelab (`/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, `/sys/class/thermal`) and NUT `upsc` telemetry collector. |
-| [`crates/mdt-cli`](crates/mdt-cli) | `mdt` | — | Unified CLI to register built-in manifests, load custom manifest directories (`custom-tools/`), and check service health. |
+| [`crates/mdt-sdk`](../crates/mdt-sdk) | *(library)* | — | Wire-compatible types matching `metrodeck-protocol` (`ToolManifest`, `InvokeRequest`, `InvokeResponse`, `DeclaredPermissions`, `ReviewWorkflow`, `InfraTelemetryIngest`), `register_tools`, and shared Axum `/health` + bearer-token auth helpers. |
+| [`crates/mdt-invoice`](../crates/mdt-invoice) | `mdt-invoice` | `127.0.0.1:7830` | SQLite WAL invoice ledger implementing `invoice.create_draft`, `invoice.send`, `invoice.list`, and `invoice.get` with `metrodeck` 2-phase human review. |
+| [`crates/mdt-stt`](../crates/mdt-stt) | `mdt-stt` | `127.0.0.1:7840` | Standalone Speech-to-Text HTTP provider (`stt.transcribe`) supporting `whisper_cli` and `openai_compat` (`faster-whisper-server` / `speaches` / OpenAI). |
+| [`crates/mdt-ups-collector`](../crates/mdt-ups-collector) | `mdt-ups-collector` | — | Linux homelab (`/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, `/sys/class/thermal`) and NUT `upsc` telemetry collector. |
+| [`crates/mdt-cli`](../crates/mdt-cli) | `mdt` | — | Unified CLI to register built-in manifests, load custom manifest directories (`custom-tools/`), and check service health. |
 
 ---
 
@@ -79,10 +81,7 @@ CLI flags:
 ### 2. Speech-to-Text Provider (`mdt-stt`)
 
 ```bash
-# Dev/testing mock backend (default):
-cargo run -p mdt-stt -- --backend mock --register
-
-# Local whisper.cpp CLI backend:
+# Local whisper.cpp CLI backend (100% offline):
 cargo run -p mdt-stt -- \
   --backend whisper_cli \
   --whisper-bin whisper-cli \

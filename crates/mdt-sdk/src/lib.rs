@@ -1,7 +1,11 @@
-//! Shared SDK for `metrodeck-tools` external tool providers and telemetry collectors.
+//! Shared Rust SDK (`mdt-sdk`) for MetroDeck host-side tool providers and telemetry collectors.
 //!
-//! Provides wire-compatible types matching `metrodeck`'s `ae-protocol`, registration
-//! and telemetry HTTP clients, and shared Axum server helpers.
+//! Provides wire-compatible types matching `metrodeck-protocol` (`ToolManifest`,
+//! `InvokeRequest`, `InvokeResponse`, `DeclaredPermissions`, `ReviewWorkflow`,
+//! `InfraTelemetryIngest`), HTTP registration and telemetry push clients, and shared Axum
+//! `/health` and bearer-token middleware helpers.
+//!
+//! See `docs/EXTENSIONS.md` and `docs/TOOLS.md` for full authoring guides.
 
 pub mod client;
 pub mod infra;

@@ -1877,6 +1877,11 @@ export interface ExtensionCatalogItem {
 export interface InstallExtensionRequest {
   catalog_id?: string | null;
   manifest_url?: string | null;
+  git_repo_url?: string | null;
+  git_ref?: string | null;
+  manifest_subpath?: string | null;
+  local_manifest_path?: string | null;
+  trust_local_exec?: boolean;
   id?: string | null;
   name?: string | null;
   version?: string | null;
@@ -1898,6 +1903,23 @@ export interface InstallExtensionRequest {
   required_domains?: string[];
   compatibility?: CompatibilityRequirements | null;
   tags?: string[];
+}
+
+export interface PreviewExtensionSourceRequest {
+  git_repo_url?: string | null;
+  git_ref?: string | null;
+  manifest_subpath?: string | null;
+  local_manifest_path?: string | null;
+  manifest_url?: string | null;
+}
+
+export interface PreviewExtensionSourceResponse {
+  ok: boolean;
+  manifest: ExtensionPackage;
+  resolved_source: string;
+  requires_trust_confirmation: boolean;
+  security_warnings: string[];
+  compatibility_report: CompatibilityReport;
 }
 
 export interface UpdateExtensionRequest {

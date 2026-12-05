@@ -1,3 +1,8 @@
+//! `metrodeck-daemon` binary entrypoint.
+//!
+//! Runs the MetroDeck Rust control plane (HTTP, WebSocket, SSE, and `/mcp`), or operates as
+//! a stdio JSON-RPC 2.0 MCP proxy when invoked with `--mcp`.
+
 use std::path::PathBuf;
 
 use metrodeck_server::{build_router, AppConfig, AppState};
@@ -49,7 +54,7 @@ struct Args {
     /// Authentication mode for remote (non-loopback) clients: disabled, pairing_token, oidc.
     #[arg(long, env = "AE_AUTH_MODE")]
     auth_mode: Option<String>,
-    /// OIDC issuer URL (default: https://accounts.google.com when auth_mode=oidc).
+    /// OIDC issuer URL (default: <https://accounts.google.com> when auth_mode=oidc).
     #[arg(long, env = "AE_OIDC_ISSUER")]
     oidc_issuer: Option<String>,
     /// Allowed OIDC user email(s) (repeatable or comma-separated).
