@@ -22,8 +22,8 @@ const emit = defineEmits<{
 const app = useAppStore();
 const settings = useSettingsStore();
 
-// Calm by default: only show an outbox badge when holding queued offline items
-const showStatusPill = computed(() => app.outbox.length > 0);
+// Calm by default when live & synced; surface status pill whenever offline/reconnecting or holding queued items
+const showStatusPill = computed(() => app.outbox.length > 0 || app.syncState !== 'live_sse');
 
 const syncTone = computed(() => {
   if (app.isCloudSyncMode) {
