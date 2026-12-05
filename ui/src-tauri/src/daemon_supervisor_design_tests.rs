@@ -186,10 +186,13 @@ fn releases_publish_only_from_new_version_tags() {
         "needs.changes.outputs.deploy == 'true' &&",
         "--target \"${GIT_SHA}\"",
         // Tag releases set every manifest to the tag's version (no manual bump), refuse
-        // versions older than main or the last tag, then record the version on main.
+        // versions older than main or the last tag, then record the version on main
+        // via a protected-branch-safe release PR branch (or optional bypass token).
         "is older than the version on main",
         "is not newer than the latest version tag",
         "sync-release-version:",
+        "pull-requests: write",
+        "chore/release-v${VER}",
     ] {
         assert!(CI_WORKFLOW.contains(needle), "release gating lost: {needle}");
     }
