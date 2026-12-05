@@ -409,15 +409,55 @@ jobs:
         working-directory: ui
         env:
           NO_STRIP: "true"
+          # macOS Developer ID signing + notarization. Secrets are staged under
+          # MD_* names and only exported to Tauri when set, because Tauri treats
+          # an empty APPLE_CERTIFICATE as "present" and fails the build. Without
+          # them the app falls back to the ad-hoc "-" identity in tauri.conf.json.
+          MD_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          MD_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          MD_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          MD_APPLE_ID: ${{ secrets.APPLE_ID }}
+          MD_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          MD_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             npm run tauri:build -- --bundles deb,appimage
           elif [[ "${RUNNER_OS}" == "Windows" ]]; then
             npm run tauri:build -- --no-bundle
           else
+            if [[ -n "${MD_APPLE_CERTIFICATE}" && -n "${MD_APPLE_SIGNING_IDENTITY}" ]]; then
+              echo "Signing with Developer ID"
+              export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
+              export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD}"
+              export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
+              if [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
+                echo "Notarization enabled"
+                export APPLE_ID="${MD_APPLE_ID}"
+                export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
+                export APPLE_TEAM_ID="${MD_APPLE_TEAM_ID}"
+              else
+                echo "::warning::APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID not set; app will be signed but not notarized"
+              fi
+            else
+              echo "::warning::Apple signing secrets not set; building ad-hoc signed app (users must use Open Anyway)"
+            fi
             npm run tauri:build -- --bundles dmg
           fi
         shell: bash
+
+      - name: Verify macOS app signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="ui/src-tauri/target/release/bundle/macos/MetroDeck.app"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+          codesign -dv --verbose=2 "${APP}" 2>&1 | grep -E "Authority|TeamIdentifier|Signature|flags" || true
+          if xcrun stapler validate "${APP}"; then
+            spctl -a -vvv -t exec "${APP}"
+          else
+            echo "::warning::App is not notarized; Gatekeeper will require Open Anyway"
+          fi
 
       - name: Build custom OLED Ink Windows installer
         if: runner.os == 'Windows'
