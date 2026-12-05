@@ -233,7 +233,10 @@ impl HostProvider for ProxmoxProvider {
             Err(e) => (false, format!("pve_unreachable: {e}")),
         };
 
-        let healthy = self.lockai.health(&spec.lockai_endpoint).await;
+        let healthy = self
+            .lockai
+            .health_with_token(&spec.lockai_endpoint, spec.resolved_api_token())
+            .await;
 
         Ok(HostRuntimeStatus {
             host_id: spec.id.clone(),
