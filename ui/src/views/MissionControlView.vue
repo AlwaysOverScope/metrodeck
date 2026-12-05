@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { formatKind, type ApprovalItem, type DecideApprovalRequest } from '@/types/protocol';
@@ -14,10 +14,20 @@ const router = useRouter();
 const showActivityDrawer = ref(false);
 const inspectingApproval = ref<ApprovalItem | null>(null);
 
+const daemonConnected = computed(() => app.syncState === 'live_sse');
+
 onMounted(() => {
-  void app.refreshTierCapabilities().catch(() => {});
+  if (daemonConnected.value) {
+    void app.refreshTierCapabilities().catch(() => {});
+  }
   if (!app.bitwardenStatus) {
     void app.refreshBitwardenStatus().catch(() => {});
+  }
+});
+
+watch(daemonConnected, (connected) => {
+  if (connected) {
+    void app.refreshTierCapabilities().catch(() => {});
   }
 });
 
@@ -82,7 +92,7 @@ function formatStorageBackend(backend?: string | null): string {
 
 const setupReadinessCards = computed<SetupReadinessCard[]>(() => {
   const cap = app.tierCapabilities;
-  const daemonOnline = app.syncState !== 'offline';
+  const daemonOnline = app.syncState === 'live_sse';
   const hasProvider = connectedIntegrationsCount.value > 0;
 
   // 1. Local — Your Computer
@@ -483,6 +493,7 @@ function formatTime(iso: string) {
         <div class="tier-panel-title-wrap">
           <h2 class="panel-title">Setup Readiness</h2>
           <span
+            v-if="daemonConnected"
             class="ae-pill"
             :class="
               highestReadyStageSummary === 'Teams Active'
@@ -495,6 +506,14 @@ function formatTime(iso: string) {
           >
             {{ highestReadyStageSummary }}
           </span>
+          <span
+            v-else
+            class="ae-pill"
+            :class="app.syncState === 'offline' ? '' : 'ae-pill--amber'"
+            style="font-size: 10.5px"
+          >
+            {{ app.syncState === 'offline' ? 'Daemon Offline' : 'Connecting…' }}
+          </span>
         </div>
         <button
           type="button"
@@ -505,7 +524,38 @@ function formatTime(iso: string) {
         </button>
       </div>
 
-      <div class="tier-readiness-grid">
+      <div v-if="!daemonConnected" class="readiness-waiting">
+        <span
+          class="ae-beacon"
+          :class="{ 'ae-beacon--live': app.syncState !== 'offline' }"
+          :style="{
+            background:
+              app.syncState === 'offline' ? 'var(--ae-text-muted)' : 'var(--ae-amber-fg)',
+          }"
+          aria-hidden="true"
+        />
+        <div class="readiness-waiting__copy">
+          <div class="readiness-waiting__title">
+            {{
+              app.syncState === 'offline'
+                ? 'Waiting for daemon connection'
+                : 'Connecting to daemon…'
+            }}
+          </div>
+          <div class="readiness-waiting__sub">
+            Setup readiness loads automatically as soon as the daemon is connected.
+          </div>
+        </div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="app.forceReconnect()"
+        >
+          Reconnect
+        </button>
+      </div>
+
+      <div v-else class="tier-readiness-grid">
         <div
           v-for="stage in setupReadinessCards"
           :key="stage.id"
@@ -991,6 +1041,35 @@ function formatTime(iso: string) {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.readiness-waiting {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 14px;
+  border-radius: var(--ae-radius-sm, 8px);
+  border: 1px dashed var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+}
+
+.readiness-waiting__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.readiness-waiting__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.readiness-waiting__sub {
+  font-size: 12px;
+  color: var(--ae-text-muted);
 }
 
 .tier-readiness-grid {
