@@ -1,4 +1,5 @@
 import type { InfraEndpointCandidate } from '@/types/protocol';
+import { isSafeBearerEndpoint } from '@/services/endpointRace';
 
 export type DetectedAuthMode = 'disabled' | 'pairing_token' | 'oidc' | 'unknown';
 
@@ -178,7 +179,7 @@ async function fetchJsonWithTimeout(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (token?.trim()) {
+    if (token?.trim() && isSafeBearerEndpoint(url)) {
       headers.Authorization = `Bearer ${token.trim()}`;
     }
     const resp = await fetch(url, { headers, signal: controller.signal });
@@ -415,4 +416,25 @@ export function removeSavedInfraProfile(id: string): SavedInfraProfile[] {
   const updated = loadSavedInfras().filter((p) => p.id !== id);
   writeSavedInfrasEnvelope(updated);
   return updated;
+}
+
+export function clearSavedInfraTokens(): void {
+  try {
+    const existing = loadSavedInfras();
+    if (existing.length === 0) {
+      localStorage.removeItem(SAVED_INFRAS_KEY);
+      return;
+    }
+    const stripped = existing.map((profile) => ({
+      ...profile,
+      token: '',
+    }));
+    writeSavedInfrasEnvelope(stripped);
+  } catch {
+    try {
+      localStorage.removeItem(SAVED_INFRAS_KEY);
+    } catch {
+      // ignore
+    }
+  }
 }

@@ -832,16 +832,29 @@ async fn main() -> Result<()> {
             .await?;
         }
         Cmd::PqcKeygen { out_secret } => {
+            use std::io::Write as _;
+            use zeroize::Zeroize as _;
+
             let kp = metrodeck_vault::HybridSigningKeypair::generate()?;
             let pub_encoded = kp.verifying_key().to_encoded();
-            let sec_encoded = kp.to_encoded()?;
+            let mut sec_encoded = kp.to_encoded()?;
             if let Some(path) = out_secret {
-                std::fs::write(&path, format!("{sec_encoded}\n"))?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create_new(true).write(true);
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
                 }
+                let write_res = (|| -> std::io::Result<()> {
+                    let mut f = opts.open(&path)?;
+                    f.write_all(sec_encoded.as_bytes())?;
+                    f.write_all(b"\n")?;
+                    f.flush()?;
+                    Ok(())
+                })();
+                sec_encoded.zeroize();
+                write_res?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -851,14 +864,13 @@ async fn main() -> Result<()> {
                     }))?
                 );
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "algorithm": "Ed25519 + ML-DSA-65 (NIST FIPS 204)",
-                        "public_key": pub_encoded,
-                        "secret_key": sec_encoded,
-                    }))?
-                );
+                let output = serde_json::to_string_pretty(&serde_json::json!({
+                    "algorithm": "Ed25519 + ML-DSA-65 (NIST FIPS 204)",
+                    "public_key": pub_encoded,
+                    "secret_key": sec_encoded,
+                }))?;
+                sec_encoded.zeroize();
+                println!("{output}");
             }
         }
         Cmd::PqcSign { file, key_file } => {

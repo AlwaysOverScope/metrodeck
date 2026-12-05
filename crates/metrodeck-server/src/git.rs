@@ -138,6 +138,7 @@ pub async fn setup_project_git(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let default_branch = requested_branch.unwrap_or("main").to_string();
+    validate_git_ref_or_remote(&default_branch, "branch")?;
 
     let local_dir = resolve_target_workspace_dir(state, project_name, setup.local_path.as_deref())?;
     let local_path_str = local_dir.to_string_lossy().into_owned();
@@ -340,9 +341,10 @@ pub async fn setup_project_git(
             )
             .await?;
 
+            validate_git_remote_url(&created_repo.clone_url)?;
             let add_remote = run_git_cmd(
                 Some(&local_dir),
-                &["remote", "add", "origin", &created_repo.clone_url],
+                &["remote", "add", "--", "origin", &created_repo.clone_url],
                 bundle.as_ref(),
             )
             .await?;
@@ -358,7 +360,7 @@ pub async fn setup_project_git(
             if setup.push_initial_commit && has_any_commit(&local_dir).await {
                 let push_out = run_git_cmd(
                     Some(&local_dir),
-                    &["push", "-u", "origin", &default_branch],
+                    &["push", "-u", "--", "origin", &default_branch],
                     bundle.as_ref(),
                 )
                 .await?;
@@ -411,12 +413,15 @@ pub async fn setup_project_git(
         }
 
         ProjectGitMode::InitLocal => {
-            let remote_url = setup
+            let remote_url = match setup
                 .remote_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(String::from);
+            {
+                Some(raw_url) => Some(validate_git_remote_url(raw_url)?.to_string()),
+                None => None,
+            };
 
             let preferred_int = resolve_preferred_git_integration(
                 state,
@@ -452,7 +457,7 @@ pub async fn setup_project_git(
                 let _ = run_git_cmd(Some(&local_dir), &["remote", "remove", "origin"], None).await;
                 let add_remote = run_git_cmd(
                     Some(&local_dir),
-                    &["remote", "add", "origin", &url],
+                    &["remote", "add", "--", "origin", &url],
                     bundle.as_ref(),
                 )
                 .await?;
@@ -676,6 +681,21 @@ pub async fn project_link_git_resource(
     let target = req.target.trim().to_string();
     if target.is_empty() {
         return Err("target (or url) is required to link a git resource".into());
+    }
+    crate::routes::api::validate_workspace_seed(state, &target)?;
+    if let Some(ref lp) = req.local_path {
+        let trimmed = lp.trim();
+        if !trimmed.is_empty() {
+            crate::routes::api::validate_workspace_seed(state, trimmed)?;
+        }
+    }
+    for key in ["local_path", "bare_root", "bare_dir"] {
+        if let Some(val) = req.metadata.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            crate::routes::api::validate_workspace_seed(state, val)?;
+        }
+    }
+    if let Some(b) = req.default_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_ref_or_remote(b, "branch")?;
     }
 
     let project = state
@@ -929,6 +949,7 @@ pub async fn project_add_git_repo(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("main")
                 .to_string();
+            validate_git_ref_or_remote(&default_branch, "branch")?;
             let bundle = state
                 .integrations
                 .resolve_git_credentials(Some(&integration.id), false)?;
@@ -970,7 +991,7 @@ pub async fn project_add_git_repo(
                 if req.push_initial_commit && has_any_commit(wt).await {
                     let push = run_git_cmd(
                         Some(wt),
-                        &["push", "-u", "origin", &default_branch],
+                        &["push", "-u", "--", "origin", &default_branch],
                         bundle.as_ref(),
                     )
                     .await?;
@@ -2451,6 +2472,7 @@ fn parse_gitlab_repo_item(v: &Value) -> Option<GitRepoSummary> {
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("build http client: {e}"))
 }
@@ -3160,6 +3182,7 @@ async fn init_local_repo_dir(
     create_readme: bool,
     bundle: Option<&GitCredentialBundle>,
 ) -> Result<(), String> {
+    let default_branch = validate_git_ref_or_remote(default_branch, "branch")?;
     let init_res = run_git_cmd(Some(local_dir), &["init", "-b", default_branch], bundle).await?;
     if !init_res.ok {
         // Fallback for older git versions without `init -b`.

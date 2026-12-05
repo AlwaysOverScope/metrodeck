@@ -25,6 +25,7 @@ import {
   extractLoopbackRedirectTarget,
   shouldRequestRemoteOAuthClient,
 } from '@/utils/oauthHelpers';
+import { safeHttpUrl } from '@/utils/urlSafety';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 
@@ -279,20 +280,22 @@ async function armLocalLoopbackRelayForUrl(integrationId: string, url: string): 
 }
 
 async function launchLocalLoginBrowser(url: string): Promise<void> {
+  const safe = safeHttpUrl(url);
+  if (!safe) return;
   if (isAndroid.value) {
     triggerHaptic('click');
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
     return;
   }
   if (isTauriRuntime()) {
     try {
-      await openExternalUrl(url);
+      await openExternalUrl(safe);
       return;
     } catch {
       // fall through to window.open
     }
   }
-  openAuthBrowser(url);
+  openAuthBrowser(safe);
 }
 
 watch(
@@ -3743,7 +3746,8 @@ const defaultVaultIsConnected = computed(() => {
                   </button>
                 </div>
                 <a
-                  :href="activeLoginSession.auth_url"
+                  v-if="safeHttpUrl(activeLoginSession.auth_url)"
+                  :href="safeHttpUrl(activeLoginSession.auth_url) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="mono oauth-link"
@@ -3989,8 +3993,8 @@ const defaultVaultIsConnected = computed(() => {
                       {{ apiKeyTargetGroup.category === 'git' ? 'Personal Access Token' : 'API Key' }}
                     </label>
                     <a
-                      v-if="providerTokenCreateUrl(apiKeyTargetGroup.key)"
-                      :href="providerTokenCreateUrl(apiKeyTargetGroup.key)?.url"
+                      v-if="safeHttpUrl(providerTokenCreateUrl(apiKeyTargetGroup.key)?.url)"
+                      :href="safeHttpUrl(providerTokenCreateUrl(apiKeyTargetGroup.key)?.url) ?? undefined"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="bw-link-btn"
@@ -4030,8 +4034,8 @@ const defaultVaultIsConnected = computed(() => {
                     {{ apiKeyTargetGroup.category === 'git' ? 'Access Token' : 'API Key' }}
                   </label>
                   <a
-                    v-if="providerTokenCreateUrl(apiKeyTargetGroup.key)"
-                    :href="providerTokenCreateUrl(apiKeyTargetGroup.key)?.url"
+                    v-if="safeHttpUrl(providerTokenCreateUrl(apiKeyTargetGroup.key)?.url)"
+                    :href="safeHttpUrl(providerTokenCreateUrl(apiKeyTargetGroup.key)?.url) ?? undefined"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="bw-link-btn"

@@ -1731,7 +1731,13 @@ pub async fn upload_agent_attachment(
     })))
 }
 
-pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<String, String> {
+/// Validate a local path or Git remote URL against sensitive system, home, and daemon directories.
+/// When `creds_dir` / `vault_dir` are provided, daemon credential and vault directories are also blocked.
+pub(crate) fn validate_local_path_not_sensitive(
+    raw: &str,
+    creds_dir: Option<&std::path::Path>,
+    vault_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -1780,7 +1786,27 @@ pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<Str
         std::fs::canonicalize(&expanded)
             .map_err(|e| format!("invalid workspace_seed path: {e}"))?
     } else {
-        expanded
+        // Canonicalize the deepest existing ancestor so symlinks like `/tmp/link_to_etc/foo`
+        // cannot bypass sensitive-directory prefix checks before creation.
+        let mut missing = Vec::new();
+        let mut cur = expanded.as_path();
+        let mut base_opt = None;
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                missing.push(name.to_os_string());
+            }
+            if parent.exists() {
+                if let Ok(mut base) = std::fs::canonicalize(parent) {
+                    for seg in missing.into_iter().rev() {
+                        base.push(seg);
+                    }
+                    base_opt = Some(base);
+                }
+                break;
+            }
+            cur = parent;
+        }
+        base_opt.unwrap_or(expanded)
     };
 
     let blocked_exact_or_prefix = [
@@ -1830,18 +1856,29 @@ pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<Str
         }
     }
 
-    let creds_dir = std::fs::canonicalize(state.integrations.credentials_dir())
-        .unwrap_or_else(|_| state.integrations.credentials_dir().to_path_buf());
-    if resolved == creds_dir || resolved.starts_with(&creds_dir) {
-        return Err("workspace_seed cannot target the daemon credentials directory".into());
+    if let Some(cd) = creds_dir {
+        let creds_canon = std::fs::canonicalize(cd).unwrap_or_else(|_| cd.to_path_buf());
+        if resolved == creds_canon || resolved.starts_with(&creds_canon) {
+            return Err("workspace_seed cannot target the daemon credentials directory".into());
+        }
     }
-    let vault_dir = crate::infra_registry::vault_root_dir(state);
-    let vault_canon = std::fs::canonicalize(&vault_dir).unwrap_or(vault_dir);
-    if resolved == vault_canon || resolved.starts_with(&vault_canon) {
-        return Err("workspace_seed cannot target the daemon vault directory".into());
+    if let Some(vd) = vault_dir {
+        let vault_canon = std::fs::canonicalize(vd).unwrap_or_else(|_| vd.to_path_buf());
+        if resolved == vault_canon || resolved.starts_with(&vault_canon) {
+            return Err("workspace_seed cannot target the daemon vault directory".into());
+        }
     }
 
     Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<String, String> {
+    let vault_dir = crate::infra_registry::vault_root_dir(state);
+    validate_local_path_not_sensitive(
+        raw,
+        Some(state.integrations.credentials_dir()),
+        Some(&vault_dir),
+    )
 }
 
 fn build_attachment_response(

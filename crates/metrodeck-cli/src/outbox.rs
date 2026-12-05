@@ -18,14 +18,36 @@ pub struct LocalOutbox {
 
 impl LocalOutbox {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent() {
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        if !path_ref.exists() {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path_ref);
+        }
+        let conn = Connection::open(path_ref)?;
         const OUTBOX_SCHEMA_VERSION: u32 = 1;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(path_ref, mode.clone());
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path_ref.display()));
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(sidecar, mode.clone());
+                }
+            }
+        }
         let cur_ver: u32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)

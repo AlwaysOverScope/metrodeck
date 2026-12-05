@@ -22,9 +22,10 @@ import {
   type RemoteInfraProbeResult,
   type SavedInfraProfile,
 } from '@/services/pairing';
-import { raceInfraEndpoints } from '@/services/endpointRace';
+import { isSafeBearerEndpoint, raceInfraEndpoints } from '@/services/endpointRace';
 import {
   createBrokerOAuthStartUrl,
+  createPendingOAuthCallbackState,
   fetchBrokerProviders,
   type BrokerProvider,
 } from '@/services/authBroker';
@@ -181,6 +182,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
     }
 
     settings.setServerUrl(targetUrl);
+    const callbackState = createPendingOAuthCallbackState(targetUrl);
     const resp = await fetch(`${targetUrl}/api/v1/account/oauth/start`, {
       method: 'POST',
       headers: {
@@ -195,7 +197,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
         save_client_config:
           provider === 'oidc' && Boolean(oidcClientId.value.trim() || oidcIssuerUrl.value.trim()),
         redirect_base_url: targetUrl,
-        mobile_redirect_uri: 'metrodeck://auth/callback',
+        mobile_redirect_uri: `metrodeck://auth/callback?state=${encodeURIComponent(callbackState)}`,
       }),
     });
 
@@ -265,7 +267,9 @@ async function checkHostRequiresAccountLogin(url: string, token?: string): Promi
 }> {
   try {
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (token?.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+    if (token?.trim() && isSafeBearerEndpoint(url)) {
+      headers.Authorization = `Bearer ${token.trim()}`;
+    }
     const resp = await fetch(`${url}/api/v1/account/profile`, { headers });
     if (resp.status === 401 || resp.status === 403) {
       return {

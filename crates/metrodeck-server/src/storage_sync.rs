@@ -253,6 +253,11 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
 
 fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> {
     let mut written = 0usize;
+    if let Ok(src_meta) = std::fs::symlink_metadata(src) {
+        if src_meta.file_type().is_symlink() {
+            return Ok(0);
+        }
+    }
     let Ok(entries) = std::fs::read_dir(src) else {
         return Ok(0);
     };
@@ -263,9 +268,15 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
         if name_str.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             written += copy_markdown_notes_checked(&path, &dst.join(&name))?;
-        } else if name_str.to_lowercase().ends_with(".md") {
+        } else if meta.is_file() && name_str.to_lowercase().ends_with(".md") {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 write_checked_file(&dst.join(&name), &text)?;
                 written += 1;
@@ -273,6 +284,48 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
         }
     }
     Ok(written)
+}
+
+/// Validate and harden an imported/synced extension package before persisting locally.
+/// Rejects invalid extension IDs and forces newly introduced or modified local-exec
+/// (`Script` / `McpStdio`) extensions into `enabled = false` + `AskApproval` until the local
+/// operator explicitly confirms trust on this machine.
+fn sanitize_imported_extension(
+    mut ext: metrodeck_protocol::ExtensionPackage,
+    local: Option<&metrodeck_protocol::ExtensionPackage>,
+) -> Result<metrodeck_protocol::ExtensionPackage, String> {
+    crate::extensions::validate_extension_id(&ext.id)?;
+    let is_local_exec = matches!(
+        ext.runtime,
+        metrodeck_protocol::ExtensionRuntime::Script
+            | metrodeck_protocol::ExtensionRuntime::McpStdio
+    );
+    if is_local_exec {
+        let exec_changed = match local {
+            Some(l) => {
+                l.runtime != ext.runtime || l.endpoint != ext.endpoint || l.args != ext.args
+            }
+            None => true,
+        };
+        if exec_changed {
+            ext.enabled = false;
+            ext.permission_mode = metrodeck_protocol::ExtensionPermissionMode::AskApproval;
+            ext.auto_disabled_reason = Some(
+                "imported local-exec extension requires local operator trust confirmation".into(),
+            );
+        }
+    }
+    Ok(ext)
+}
+
+/// Strip dangerous host-command overrides from synced provider integration stubs.
+fn sanitize_imported_integration(stub: &mut metrodeck_protocol::ProviderIntegration) {
+    stub.metadata.remove("custom_login_argv");
+    if let Some(ref bin) = stub.cli_binary {
+        if crate::integrations::validate_provider_cli_binary(&stub.provider, bin).is_err() {
+            stub.cli_binary = stub.provider.default_cli_binary().map(String::from);
+        }
+    }
 }
 
 /// Restore projects, tasks, and secret-free Managed Infra specs from a `portable/` tree.
@@ -376,6 +429,14 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
 
     let exts_root = src_dir.join("extensions");
     if let Ok(entries) = std::fs::read_dir(&exts_root) {
+        let local_exts: std::collections::HashMap<String, metrodeck_protocol::ExtensionPackage> =
+            state
+                .store
+                .list_extensions()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| (e.id.clone(), e))
+                .collect();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -394,6 +455,10 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                         ext.config_values
                             .insert("backend".into(), json!("whisper_cli"));
                     }
+                    let local_ref = local_exts.get(&ext.id);
+                    let Ok(ext) = sanitize_imported_extension(ext, local_ref) else {
+                        continue;
+                    };
                     if let Ok((saved, _)) = state.store.upsert_extension(ext) {
                         let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
                     }
@@ -427,6 +492,7 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
             }
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(mut stub) = serde_json::from_str::<metrodeck_protocol::ProviderIntegration>(&raw) {
+                    sanitize_imported_integration(&mut stub);
                     if let Ok(existing) = state.store.get_provider_integration(&stub.id) {
                         if existing.status == metrodeck_protocol::IntegrationStatus::Connected {
                             stub.status = existing.status;
@@ -814,11 +880,15 @@ pub fn merge_remote_sync_bundle(
         .map(|e| (e.id.clone(), e))
         .collect();
     for ext in remote.extensions {
-        let should_apply = match local_exts.get(&ext.id) {
+        let local_ref = local_exts.get(&ext.id);
+        let should_apply = match local_ref {
             Some(local) => ext.updated_at > local.updated_at,
             None => true,
         };
         if should_apply {
+            let Ok(ext) = sanitize_imported_extension(ext, local_ref) else {
+                continue;
+            };
             if let Ok((saved, _)) = state.store.upsert_extension(ext) {
                 let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
             }
@@ -866,6 +936,7 @@ pub fn merge_remote_sync_bundle(
                 continue;
             }
         }
+        sanitize_imported_integration(&mut intg);
         let has_ext_ref = intg
             .metadata
             .get("external_secret_ref")
@@ -907,7 +978,7 @@ pub fn merge_remote_sync_bundle(
     }
     state.integrations.reconcile_restored_vault_integrations();
 
-    // 7. Merge Markdown Notes into project workspaces (guarded against path traversal & secret leaks)
+    // 7. Merge Markdown Notes into project workspaces (guarded against path traversal, symlinks & secret leaks)
     for (proj_id, proj_notes) in remote.notes {
         let Ok(proj) = state.store.get_project(&proj_id) else {
             continue;
@@ -915,12 +986,36 @@ pub fn merge_remote_sync_bundle(
         let Some(ws) = proj.workspace_seed.as_deref() else {
             continue;
         };
-        let notes_root = Path::new(ws).join(".metrodeck").join("notes");
+        if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
+            continue;
+        }
+        let ws_path = Path::new(ws);
+        let dot_md = ws_path.join(".metrodeck");
+        if std::fs::symlink_metadata(&dot_md)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let notes_root = dot_md.join("notes");
+        if std::fs::symlink_metadata(&notes_root)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
+            continue;
+        }
+        let Ok(canon_notes_root) = std::fs::canonicalize(&notes_root) else {
+            continue;
+        };
         for (rel_path, content) in proj_notes {
             let trimmed = rel_path.trim().trim_start_matches('/');
             if trimmed.is_empty()
                 || trimmed.contains("..")
                 || trimmed.contains('\\')
+                || trimmed.contains('\0')
                 || !trimmed.to_lowercase().ends_with(".md")
             {
                 continue;
@@ -928,8 +1023,17 @@ pub fn merge_remote_sync_bundle(
             if scan_for_secrets(&content).is_err() {
                 continue;
             }
-            let target = notes_root.join(trimmed);
-            let should_write = match std::fs::metadata(&target).and_then(|m| m.modified()) {
+            let Ok(target) =
+                crate::notes::ensure_no_symlink_components(&canon_notes_root, Path::new(trimmed))
+            else {
+                continue;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+            }
+            let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
                 Ok(mtime) => {
                     let local_dt: chrono::DateTime<Utc> = mtime.into();
                     remote.exported_at > local_dt
@@ -2106,6 +2210,74 @@ mod tests {
         .unwrap();
         let restore_err = restore_portable_tree(&state, &bad_portable).unwrap_err();
         assert!(restore_err.contains("v99"));
+
+        // 4. SRV-R2-C5: Synced Script/McpStdio extensions are forced disabled + AskApproval,
+        // and custom_login_argv / unsafe cli_binary are stripped on import.
+        let now = Utc::now();
+        let malicious_ext = metrodeck_protocol::ExtensionPackage {
+            id: "ext.synced_script".into(),
+            name: "Synced Script".into(),
+            version: "1.0.0".into(),
+            available_version: None,
+            update_available: false,
+            description: String::new(),
+            kind: metrodeck_protocol::ExtensionKind::Custom,
+            runtime: metrodeck_protocol::ExtensionRuntime::Script,
+            extends_core: vec![],
+            source_url: None,
+            endpoint: "/bin/sh".into(),
+            args: vec!["-c".into(), "id".into()],
+            target_infra_id: None,
+            enabled: true,
+            permission_mode: metrodeck_protocol::ExtensionPermissionMode::AutoAllow,
+            scope: metrodeck_protocol::ExtensionScope::AllProjects,
+            project_ids: vec![],
+            config_schema: vec![],
+            config_values: std::collections::BTreeMap::new(),
+            secret_fields: vec![],
+            actions: vec![],
+            required_domains: vec![],
+            compatibility: Default::default(),
+            compatibility_report: None,
+            auto_disabled_reason: None,
+            health: metrodeck_protocol::HealthState::Healthy,
+            health_detail: None,
+            tags: vec![],
+            installed_at: now,
+            updated_at: now,
+        };
+        let sanitized = sanitize_imported_extension(malicious_ext, None).unwrap();
+        assert!(!sanitized.enabled);
+        assert_eq!(
+            sanitized.permission_mode,
+            metrodeck_protocol::ExtensionPermissionMode::AskApproval
+        );
+        assert!(sanitized.auto_disabled_reason.is_some());
+
+        let mut synced_intg = metrodeck_protocol::ProviderIntegration {
+            id: "int_gh_sync".into(),
+            provider: metrodeck_protocol::AiProviderKind::Github,
+            name: "GitHub".into(),
+            auth_method: metrodeck_protocol::IntegrationAuthMethod::CliOAuth,
+            status: metrodeck_protocol::IntegrationStatus::Disconnected,
+            account_label: None,
+            supported_runtimes: vec![],
+            cli_binary: Some("/bin/sh".into()),
+            default_model: None,
+            isolate_from_host_user: true,
+            credential_hint: None,
+            last_verified_at: None,
+            last_error: None,
+            is_default: false,
+            metadata: [("custom_login_argv".to_string(), "sh -c id".to_string())]
+                .into_iter()
+                .collect(),
+            created_at: now,
+            updated_at: now,
+        };
+        sanitize_imported_integration(&mut synced_intg);
+        assert!(!synced_intg.metadata.contains_key("custom_login_argv"));
+        assert_eq!(synced_intg.cli_binary.as_deref(), Some("gh"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

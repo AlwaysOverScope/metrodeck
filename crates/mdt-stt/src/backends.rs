@@ -5,10 +5,25 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
+
+const SAFE_WHISPER_ENV_VARS: &[&str] = &["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"];
+const WHISPER_CLI_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// RAII guard that removes a private temporary audio file even if the async future is
+/// cancelled or times out.
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 /// Hard upper bound on decoded audio payload size (25 MiB) to prevent memory exhaustion.
 pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
@@ -275,24 +290,27 @@ async fn transcribe_whisper_cli(
         None => None,
     };
 
-    // Use the existing file if provided directly; otherwise write bytes to a private (0600) temp file.
-    let (audio_path, temp_file_to_remove): (PathBuf, Option<PathBuf>) =
-        if let Some(existing) = &input.source_path {
-            (existing.clone(), None)
-        } else {
-            let ext = Path::new(&input.filename)
-                .extension()
-                .and_then(|e| e.to_str())
-                .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                .unwrap_or("wav");
-            let temp_path =
-                std::env::temp_dir().join(format!("mdt-stt-{}.{ext}", Uuid::now_v7().simple()));
-            write_private_temp_file(&temp_path, &input.audio_bytes).await?;
-            (temp_path.clone(), Some(temp_path))
-        };
+    // Always write validated in-memory bytes to a private (0600) temp file guarded by a RAII
+    // Drop cleaner so whisper-cli never re-opens an untrusted host path and cancellation never leaks audio.
+    let ext = Path::new(&input.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("wav");
+    let temp_path =
+        std::env::temp_dir().join(format!("mdt-stt-{}.{ext}", Uuid::now_v7().simple()));
+    write_private_temp_file(&temp_path, &input.audio_bytes).await?;
+    let _temp_guard = TempFileGuard {
+        path: temp_path.clone(),
+    };
 
     let mut cmd = Command::new(&config.whisper_bin);
-    cmd.kill_on_drop(true);
+    cmd.env_clear().kill_on_drop(true);
+    for key in SAFE_WHISPER_ENV_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
     if let Some(model) = &config.whisper_model {
         cmd.arg("-m").arg(model);
     }
@@ -304,13 +322,17 @@ async fn transcribe_whisper_cli(
     }
     cmd.arg("-nt") // suppress timestamps for whisper.cpp CLI if supported
         .arg("-f")
-        .arg(&audio_path);
+        .arg(&temp_path);
 
-    let run_result = cmd.output().await;
-
-    if let Some(temp) = temp_file_to_remove {
-        let _ = tokio::fs::remove_file(temp).await;
-    }
+    let run_result = tokio::time::timeout(WHISPER_CLI_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "whisper CLI '{}' timed out after {}s",
+                config.whisper_bin,
+                WHISPER_CLI_TIMEOUT.as_secs()
+            )
+        })?;
 
     let output = run_result.with_context(|| {
         format!(
