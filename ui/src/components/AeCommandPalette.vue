@@ -121,8 +121,34 @@ const allCommands = computed<PaletteCommand[]>(() => {
       tone: 'neutral',
       run: () => router.push('/setup'),
     },
+    ...(settings.developerMode
+      ? [
+          {
+            id: 'nav-developer',
+            group: 'Navigate',
+            label: 'Developer Tools',
+            subtitle: 'Compatibility Test Lab, Policy Prover, Sync & Release CLI',
+            tone: 'amber' as const,
+            run: () => router.push('/developer'),
+          },
+        ]
+      : []),
 
     // Quick Actions
+    {
+      id: 'act-toggle-dev-mode',
+      group: 'Actions',
+      label: settings.developerMode ? 'Disable Developer Mode' : 'Enable Developer Mode',
+      subtitle: settings.developerMode
+        ? 'Hide internal Developer Tools panel from navigation'
+        : 'Unlock unified Developer Tools panel (Compatibility Lab, Policy Prover, CLI)',
+      tone: 'amber',
+      run: () => {
+        const next = !settings.developerMode;
+        settings.setDeveloperMode(next);
+        if (next) void router.push('/developer');
+      },
+    },
     {
       id: 'act-sync',
       group: 'Actions',
