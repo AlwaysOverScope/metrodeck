@@ -196,45 +196,17 @@ jobs:
           # pipeline, which builds, notarizes macOS, cuts the v${NEXT_VER} tag, and publishes releases.
           git commit -m "chore(release): v${NEXT_VER}"
 
-          if [[ "${HAS_ORG_TOKEN}" == "true" ]]; then
-            if git push origin HEAD:main; then
-              SHA="$(git rev-parse --short HEAD)"
-              echo "Merged release bump commit ${SHA} (v${NEXT_VER}) to main via ${AUTH_MODE}."
-              {
-                echo "### Release \`v${NEXT_VER}\` started"
-                echo ""
-                echo "- Bumped all manifests & lockfiles to \`${NEXT_VER}\` and pushed commit \`${SHA}\` to \`main\` (via \`${AUTH_MODE}\`)."
-                echo "- The **CI & Selective Release** workflow on \`main\` will now verify version consistency, build all platforms (with Apple macOS notarization), cut tag \`v${NEXT_VER}\`, and publish the split GitHub Releases."
-              } >> "${GITHUB_STEP_SUMMARY}"
-              exit 0
-            fi
-            echo "::warning::Direct push to main with ${AUTH_MODE} was rejected; opening release PR branch instead."
+          if [[ "${HAS_ORG_TOKEN}" != "true" ]]; then
+            echo "::error::Missing org release token. Configure ORG_RELEASE_APP_ID + ORG_RELEASE_APP_PRIVATE_KEY (preferred) or ORG_RELEASE_TOKEN so Cut Release can merge v${NEXT_VER} directly to main (PRs are blocked from bumping versions)."
+            exit 1
           fi
 
-          BRANCH="chore/release-v${NEXT_VER}"
-          git push --force origin "HEAD:refs/heads/${BRANCH}"
-          COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
-
-          if PR_URL="$(gh pr create \
-            --repo "${GITHUB_REPOSITORY}" \
-            --base main \
-            --head "${BRANCH}" \
-            --title "chore(release): v${NEXT_VER}" \
-            --body "Prepares release \`v${NEXT_VER}\`. Merging this PR into \`main\` automatically runs the full release build, Apple notarization, tag creation, and GitHub Release publishing." 2>&1)"; then
-            echo "Opened release PR: ${PR_URL}"
-            {
-              echo "### Release PR opened for \`v${NEXT_VER}\`"
-              echo ""
-              echo "- PR: ${PR_URL}"
-              echo "- Merging this PR into \`main\` automatically builds, notarizes macOS, cuts \`v${NEXT_VER}\`, and publishes all releases."
-              echo "- To merge directly to \`main\` automatically on future runs, configure org secret \`ORG_RELEASE_TOKEN\` (or \`ORG_RELEASE_APP_ID\` + \`ORG_RELEASE_APP_PRIVATE_KEY\`)."
-            } >> "${GITHUB_STEP_SUMMARY}"
-          else
-            echo "::notice::Pushed ${BRANCH}, but automatic PR creation was blocked (${PR_URL}). Open PR: ${COMPARE_URL}"
-            {
-              echo "### Release branch ready: \`${BRANCH}\` (\`v${NEXT_VER}\`)"
-              echo ""
-              echo "- [Open & merge PR for \`${BRANCH}\`](${COMPARE_URL}) to trigger the automatic \`v${NEXT_VER}\` release build, notarization, and tag cut."
-              echo "- Configure org secret \`ORG_RELEASE_TOKEN\` (or \`ORG_RELEASE_APP_ID\` + \`ORG_RELEASE_APP_PRIVATE_KEY\`) so **Cut Release** merges straight to \`main\` automatically."
-            } >> "${GITHUB_STEP_SUMMARY}"
-          fi
+          git push origin HEAD:main
+          SHA="$(git rev-parse --short HEAD)"
+          echo "Merged release bump commit ${SHA} (v${NEXT_VER}) to main via ${AUTH_MODE}."
+          {
+            echo "### Release \`v${NEXT_VER}\` started"
+            echo ""
+            echo "- Bumped all manifests & lockfiles to \`${NEXT_VER}\` and pushed commit \`${SHA}\` to \`main\` (via \`${AUTH_MODE}\`)."
+            echo "- The **CI & Selective Release** workflow on \`main\` will now verify version consistency, build all platforms (with Apple macOS notarization), cut tag \`v${NEXT_VER}\`, and publish the split GitHub Releases."
+          } >> "${GITHUB_STEP_SUMMARY}"
