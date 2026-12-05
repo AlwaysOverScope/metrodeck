@@ -230,6 +230,7 @@ export const useAppStore = defineStore('app', () => {
   const storageStatus = ref<StorageStatusResponse | null>(null);
   const extensions = ref<ExtensionPackage[]>([]);
   const extensionCatalog = ref<ExtensionCatalogItem[]>([]);
+  const daemonSupportedApis = ref<string[]>([]);
   const browserTabs = ref<BrowserPreviewTab[]>([]);
   const pendingFocusBrowserTabId = ref<string | null>(null);
 
@@ -1178,6 +1179,8 @@ export const useAppStore = defineStore('app', () => {
         api.listExtensions().catch(() => ({
           installed: [] as ExtensionPackage[],
           catalog: [] as ExtensionCatalogItem[],
+          incompatible_count: 0,
+          daemon_supported_apis: [] as string[],
         })),
         api.getAccountProfile().catch(() => null),
       ]);
@@ -1214,6 +1217,9 @@ export const useAppStore = defineStore('app', () => {
       }
       extensions.value = extRes.installed;
       extensionCatalog.value = extRes.catalog;
+      if (extRes.daemon_supported_apis && extRes.daemon_supported_apis.length > 0) {
+        daemonSupportedApis.value = extRes.daemon_supported_apis;
+      }
       void refreshBrowserTabs();
       if (acctRes) {
         accountProfileRes.value = acctRes;
@@ -3309,6 +3315,50 @@ export const useAppStore = defineStore('app', () => {
     extensions.value.filter((ext) => isExtensionUpdateAvailable(ext))
   );
 
+  const incompatibleExtensions = computed<ExtensionPackage[]>(() =>
+    extensions.value.filter(
+      (ext) =>
+        ext.compatibility_report?.compatible === false || Boolean(ext.auto_disabled_reason)
+    )
+  );
+
+  async function getUpdateCompatibility() {
+    const res = await api.getUpdateCompatibility();
+    if (res.daemon_supported_apis?.length) {
+      daemonSupportedApis.value = res.daemon_supported_apis;
+    }
+    return res;
+  }
+
+  async function simulateUpdateCompatibility(
+    req: import('@/types/protocol').SimulateCompatibilityRequest
+  ) {
+    const res = await api.simulateUpdateCompatibility(req);
+    if (res.daemon_supported_apis?.length) {
+      daemonSupportedApis.value = res.daemon_supported_apis;
+    }
+    if (req.apply) {
+      await refreshAll(true);
+    }
+    return res;
+  }
+
+  async function runCompatibilitySelfTest() {
+    return api.runCompatibilitySelfTest();
+  }
+
+  async function reconcileExtensions() {
+    const res = await api.reconcileExtensions();
+    await refreshAll(true);
+    const s = res.report.summary;
+    addToast(
+      s.auto_disabled_count > 0 ? 'warning' : 'success',
+      'Compatibility check complete',
+      `${s.compatible_count} compatible · ${s.auto_upgraded_count} auto-updated · ${s.auto_disabled_count} auto-disabled`
+    );
+    return res;
+  }
+
   async function upgradeExtension(id: string) {
     const res = await api.upgradeExtension(id);
     const idx = extensions.value.findIndex((e) => e.id === id);
@@ -4386,6 +4436,7 @@ export const useAppStore = defineStore('app', () => {
     storageStatus,
     extensions,
     extensionCatalog,
+    daemonSupportedApis,
     accountProfileRes,
     accountProfile,
     projectSecrets,
@@ -4582,8 +4633,13 @@ export const useAppStore = defineStore('app', () => {
     upgradeExtension,
     upgradeAllExtensions,
     outdatedExtensions,
+    incompatibleExtensions,
     extensionAvailableVersion,
     isExtensionUpdateAvailable,
+    getUpdateCompatibility,
+    simulateUpdateCompatibility,
+    runCompatibilitySelfTest,
+    reconcileExtensions,
     deleteExtension,
     discoverExtension,
     testExtensionAction,

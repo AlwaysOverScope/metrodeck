@@ -17,12 +17,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use metrodeck_protocol::{
-    AiProviderKind, CreateRemoteRepoRequest, DeclaredToolPermissions, ExtensionActionSpec,
-    ExtensionCatalogItem, ExtensionConfigField, ExtensionKind, ExtensionPackage,
-    ExtensionPermissionMode, ExtensionRuntime, ExtensionScope, ExtensionSecretField, HealthState,
-    InstallExtensionRequest, PermissionRule, PolicyEffect, ReviewWorkflowSpec,
-    TestExtensionActionRequest, ToolDefinition, ToolInvokeRequest, ToolTransport,
-    UpdateExtensionRequest,
+    AiProviderKind, CompatibilityRequirements, CompatibilityState, CreateRemoteRepoRequest,
+    DeclaredToolPermissions, ExtensionActionSpec, ExtensionCatalogItem, ExtensionConfigField,
+    ExtensionKind, ExtensionPackage, ExtensionPermissionMode, ExtensionRuntime, ExtensionScope,
+    ExtensionSecretField, HealthState, InstallExtensionRequest, PermissionRule, PolicyEffect,
+    ReviewWorkflowSpec, TestExtensionActionRequest, ToolDefinition, ToolInvokeRequest,
+    ToolTransport, UpdateExtensionRequest,
 };
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -130,8 +130,9 @@ pub fn semver_is_newer(candidate: &str, current: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
-/// Annotate an `ExtensionPackage` with live `is_set` flags from local Vault (never exposing values)
-/// plus latest available catalog version status (`available_version`, `update_available`).
+/// Annotate an `ExtensionPackage` with live `is_set` flags from local Vault (never exposing values),
+/// latest available catalog version status (`available_version`, `update_available`), and live
+/// compatibility report against the active daemon.
 pub fn hydrate_secret_flags(state: &AppState, mut ext: ExtensionPackage) -> ExtensionPackage {
     let secrets = load_extension_secrets(state, &ext.id);
     for field in &mut ext.secret_fields {
@@ -140,9 +141,10 @@ pub fn hydrate_secret_flags(state: &AppState, mut ext: ExtensionPackage) -> Exte
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
     }
-    if let Some(cat) = core_catalog_definitions().into_iter().find(|c| c.id == ext.id) {
+    let catalog = core_catalog_definitions();
+    if let Some(cat) = catalog.iter().find(|c| c.id == ext.id) {
         let newer = semver_is_newer(&cat.version, &ext.version);
-        ext.available_version = Some(cat.version);
+        ext.available_version = Some(cat.version.clone());
         ext.update_available = newer;
     } else if ext.available_version.as_deref().is_some() {
         ext.update_available = ext
@@ -153,7 +155,34 @@ pub fn hydrate_secret_flags(state: &AppState, mut ext: ExtensionPackage) -> Exte
     } else {
         ext.update_available = false;
     }
+    ext.compatibility = crate::compat::effective_extension_compatibility(&ext, &catalog);
+    let core_status_map: std::collections::HashMap<String, bool> = state
+        .store
+        .list_extensions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.kind == ExtensionKind::Core)
+        .map(|e| (e.id, e.enabled))
+        .collect();
+    let target = crate::compat::DaemonCompatProfile::current();
+    ext.compatibility_report = Some(crate::compat::evaluate_extension_compatibility(
+        &ext,
+        &target,
+        &catalog,
+        &core_status_map,
+        None,
+    ));
     ext
+}
+
+fn core_compat(apis: &[&str]) -> CompatibilityRequirements {
+    CompatibilityRequirements {
+        min_daemon_version: Some("0.2.0".into()),
+        max_daemon_version: None,
+        protocol_version: Some(1),
+        uses_apis: apis.iter().map(|s| (*s).to_string()).collect(),
+        min_sdk_version: None,
+    }
 }
 
 // ============================================================================
@@ -199,6 +228,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 options: vec![],
             }],
             secret_fields: vec![],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.git.remote_repos.v1",
+                "api.integrations.github.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["core".into(), "git".into(), "github".into()],
             installed: false,
             installed_version: None,
@@ -241,6 +277,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 options: vec![],
             }],
             secret_fields: vec![],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.git.remote_repos.v1",
+                "api.integrations.gitlab.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["core".into(), "git".into(), "gitlab".into()],
             installed: false,
             installed_version: None,
@@ -291,6 +334,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
             ],
             config_schema: vec![],
             secret_fields: vec![],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.git.workspace.v1",
+                "api.policy.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["core".into(), "git".into()],
             installed: false,
             installed_version: None,
@@ -343,6 +393,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 description: "Host-only bearer token sent to your billing webhook on approved invoice.send.".into(),
                 is_set: false,
             }],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.approvals.two_phase.v1",
+                "api.vault.extensions.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["core".into(), "finance".into(), "2-phase".into()],
             installed: false,
             installed_version: None,
@@ -401,6 +458,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 description: "Host-only API key for remote OpenAI-compatible transcription endpoints.".into(),
                 is_set: false,
             }],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.stt.transcribe.v1",
+                "api.vault.extensions.v1",
+                "ui.voice_input.v1",
+            ]),
             tags: vec!["core".into(), "voice".into(), "mobile".into()],
             installed: false,
             installed_version: None,
@@ -444,6 +508,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 },
             ],
             secret_fields: vec![],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.infra.routing.v1",
+                "host.udp_broadcast.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["core".into(), "infra".into(), "homelab".into()],
             installed: false,
             installed_version: None,
@@ -582,6 +653,12 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 },
             ],
             secret_fields: vec![],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.script.json_stdin.v1",
+                "api.policy.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["android".into(), "mobile".into(), "deploy".into(), "adb".into()],
             installed: false,
             installed_version: None,
@@ -642,6 +719,13 @@ pub fn core_catalog_definitions() -> Vec<ExtensionCatalogItem> {
                 },
             ],
             secret_fields: vec![],
+            compatibility: core_compat(&[
+                "daemon.protocol.v1",
+                "runtime.builtin.v1",
+                "api.browser_preview.v1",
+                "api.events.sse.v1",
+                "tools.lockai_spi.v1",
+            ]),
             tags: vec!["browser".into(), "preview".into(), "mcp".into(), "desktop".into(), "web".into()],
             installed: false,
             installed_version: None,
@@ -746,6 +830,9 @@ fn catalog_item_to_package(item: ExtensionCatalogItem) -> ExtensionPackage {
         secret_fields: item.secret_fields,
         actions: item.actions,
         required_domains: Vec::new(),
+        compatibility: item.compatibility,
+        compatibility_report: None,
+        auto_disabled_reason: None,
         health: HealthState::Healthy,
         health_detail: Some("Ready".into()),
         tags: item.tags,
@@ -812,6 +899,7 @@ pub fn sync_extension_to_tools_and_policy(
         let tool = ToolDefinition {
             name: action.name.clone(),
             provider_id: ext.id.clone(),
+            version: ext.version.clone(),
             category: ext.tags.first().cloned().unwrap_or_else(|| "extension".into()),
             description: action.description.clone(),
             args_hint: action.args_hint.clone(),
@@ -833,6 +921,9 @@ pub fn sync_extension_to_tools_and_policy(
                 requires_operator_opt_in: false,
             },
             review_workflow: action.review_workflow.clone(),
+            compatibility: ext.compatibility.clone(),
+            compatibility_report: ext.compatibility_report.clone(),
+            auto_disabled_reason: ext.auto_disabled_reason.clone(),
             enabled: ext.enabled,
             metadata,
             registered_at: ext.installed_at,
@@ -2104,6 +2195,15 @@ pub async fn api_list_extensions(State(state): State<AppState>) -> ApiResult<Val
         .map(|e| hydrate_secret_flags(&state, e))
         .collect();
     let outdated_count = installed.iter().filter(|e| e.update_available).count();
+    let incompatible_count = installed
+        .iter()
+        .filter(|e| {
+            e.compatibility_report
+                .as_ref()
+                .map(|r| !r.compatible)
+                .unwrap_or(false)
+        })
+        .count();
     let catalog: Vec<ExtensionCatalogItem> = core_catalog_definitions()
         .into_iter()
         .map(|mut item| {
@@ -2120,6 +2220,8 @@ pub async fn api_list_extensions(State(state): State<AppState>) -> ApiResult<Val
         "installed": installed,
         "catalog": catalog,
         "outdated_count": outdated_count,
+        "incompatible_count": incompatible_count,
+        "daemon_supported_apis": crate::compat::daemon_supported_apis(),
     })))
 }
 
@@ -2216,6 +2318,15 @@ pub async fn api_install_extension(
             secret_fields: req.secret_fields.clone(),
             actions: req.actions.clone(),
             required_domains: req.required_domains.clone(),
+            compatibility: req.compatibility.clone().unwrap_or_else(|| CompatibilityRequirements {
+                min_daemon_version: Some(crate::updater::DAEMON_VERSION.to_string()),
+                max_daemon_version: None,
+                protocol_version: Some(crate::updater::PROTOCOL_VERSION),
+                uses_apis: crate::compat::default_runtime_apis(runtime),
+                min_sdk_version: None,
+            }),
+            compatibility_report: None,
+            auto_disabled_reason: None,
             health: HealthState::Healthy,
             health_detail: Some("Installed".into()),
             tags: if req.tags.is_empty() {
@@ -2246,6 +2357,24 @@ pub async fn api_install_extension(
         for (k, v) in req.config_values {
             pkg.config_values.insert(k, v);
         }
+    }
+    if let Some(compat) = req.compatibility {
+        pkg.compatibility = compat;
+    }
+    let catalog_now = core_catalog_definitions();
+    pkg.compatibility = crate::compat::effective_extension_compatibility(&pkg, &catalog_now);
+    let target_now = crate::compat::DaemonCompatProfile::current();
+    let (compat_ok, compat_reasons, _) =
+        crate::compat::evaluate_requirements(&pkg.compatibility, &target_now);
+    if !compat_ok {
+        let reason = compat_reasons.join("; ");
+        pkg.enabled = false;
+        pkg.auto_disabled_reason = Some(reason.clone());
+        pkg.health = HealthState::Warning;
+        pkg.health_detail = Some(format!(
+            "Auto-disabled on install (incompatible with daemon v{}): {reason}",
+            target_now.daemon_version
+        ));
     }
 
     // Store any initial secrets strictly in local Vault (NEVER in SQLite or portable/)
@@ -2353,9 +2482,48 @@ pub async fn api_update_extension(
     if let Some(actions) = req.actions {
         ext.actions = actions;
     }
+    if let Some(compat) = req.compatibility {
+        ext.compatibility = compat;
+    }
     if let Some(ref secrets) = req.secrets {
         save_extension_secrets(&state, &ext.id, secrets)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+
+    // Enforce compatibility gate if caller is trying to enable an incompatible extension
+    let catalog_now = core_catalog_definitions();
+    let core_status_map: std::collections::HashMap<String, bool> = state
+        .store
+        .list_extensions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.kind == ExtensionKind::Core && e.id != ext.id)
+        .map(|e| (e.id, e.enabled))
+        .collect();
+    let compat_report = crate::compat::evaluate_extension_compatibility(
+        &ext,
+        &crate::compat::DaemonCompatProfile::current(),
+        &catalog_now,
+        &core_status_map,
+        None,
+    );
+    if ext.enabled && !compat_report.compatible {
+        let detail = compat_report.reasons.join("; ");
+        let hint = if let Some(ref ver) = compat_report.auto_upgrade_version {
+            format!(" Update to compatible v{ver} first.")
+        } else {
+            String::new()
+        };
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            format!(
+                "Cannot enable '{}' because it is incompatible with daemon v{}: {detail}.{hint}",
+                ext.name, compat_report.target_daemon_version
+            ),
+        ));
+    }
+    if compat_report.compatible {
+        ext.auto_disabled_reason = None;
     }
 
     let (saved, seq) = state
@@ -2562,6 +2730,7 @@ async fn upgrade_extension_inner(
         ext.actions = item.actions;
         ext.config_schema = item.config_schema.clone();
         ext.secret_fields = item.secret_fields;
+        ext.compatibility = item.compatibility;
         ext.tags = item.tags;
         // Backfill any newly added config_schema defaults without clobbering user values.
         for field in &item.config_schema {
@@ -2581,6 +2750,23 @@ async fn upgrade_extension_inner(
         {
             ext.config_values
                 .insert("backend".into(), json!("whisper_cli"));
+        }
+        let target_now = crate::compat::DaemonCompatProfile::current();
+        let (compat_ok, compat_reasons, _) =
+            crate::compat::evaluate_requirements(&ext.compatibility, &target_now);
+        if compat_ok {
+            if ext.auto_disabled_reason.is_some() {
+                ext.enabled = true;
+            }
+            ext.auto_disabled_reason = None;
+            ext.health = HealthState::Healthy;
+            ext.health_detail = Some(format!("Updated to v{}", ext.version));
+        } else {
+            let reason = compat_reasons.join("; ");
+            ext.enabled = false;
+            ext.auto_disabled_reason = Some(reason.clone());
+            ext.health = HealthState::Warning;
+            ext.health_detail = Some(format!("Auto-disabled (incompatible): {reason}"));
         }
         ext.updated_at = Utc::now();
         let (saved, _) = state
@@ -2620,6 +2806,7 @@ async fn upgrade_extension_inner(
         ext.config_schema = remote.config_schema.clone();
         ext.secret_fields = remote.secret_fields;
         ext.required_domains = remote.required_domains;
+        ext.compatibility = remote.compatibility;
         ext.tags = remote.tags;
         for field in &remote.config_schema {
             if !ext.config_values.contains_key(&field.key) {
@@ -2627,6 +2814,26 @@ async fn upgrade_extension_inner(
                     ext.config_values.insert(field.key.clone(), dv.clone());
                 }
             }
+        }
+        let target_now = crate::compat::DaemonCompatProfile::current();
+        let catalog_now = core_catalog_definitions();
+        let eff = crate::compat::effective_extension_compatibility(&ext, &catalog_now);
+        ext.compatibility = eff.clone();
+        let (compat_ok, compat_reasons, _) =
+            crate::compat::evaluate_requirements(&eff, &target_now);
+        if compat_ok {
+            if ext.auto_disabled_reason.is_some() {
+                ext.enabled = true;
+            }
+            ext.auto_disabled_reason = None;
+            ext.health = HealthState::Healthy;
+            ext.health_detail = Some(format!("Updated to v{}", ext.version));
+        } else {
+            let reason = compat_reasons.join("; ");
+            ext.enabled = false;
+            ext.auto_disabled_reason = Some(reason.clone());
+            ext.health = HealthState::Warning;
+            ext.health_detail = Some(format!("Auto-disabled (incompatible): {reason}"));
         }
         ext.updated_at = Utc::now();
         let (saved, _) = state
@@ -2758,6 +2965,9 @@ mod tests {
                 review_workflow: None,
             }],
             required_domains: vec![],
+            compatibility: Default::default(),
+            compatibility_report: None,
+            auto_disabled_reason: None,
             health: HealthState::Healthy,
             health_detail: None,
             tags: vec!["custom".into()],

@@ -76,6 +76,23 @@ fn default_high() -> String {
     "high".to_string()
 }
 
+/// Explicit compatibility contract declared by a tool provider stating which
+/// MetroDeck daemon versions, protocol version, and APIs it uses.
+/// Wire-compatible with `metrodeck_protocol::CompatibilityRequirements`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityRequirements {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default)]
+    pub uses_apis: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sdk_version: Option<String>,
+}
+
 /// Tool manifest registered with `metrodeck` via `POST /api/v1/tools`.
 /// Wire-compatible with `metrodeck_protocol::ToolDefinition`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +101,8 @@ pub struct ToolManifest {
     pub name: String,
     /// Owning provider/package ID, e.g. `"metrodeck-tools-invoice"`.
     pub provider_id: String,
+    #[serde(default = "default_manifest_version")]
+    pub version: String,
     #[serde(default)]
     pub category: String,
     #[serde(default)]
@@ -112,12 +131,19 @@ pub struct ToolManifest {
     /// Optional 2-phase human review workflow (e.g. draft -> phone review -> send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_workflow: Option<ReviewWorkflow>,
+    /// Declared MetroDeck daemon version, protocol, and API surface requirements.
+    #[serde(default)]
+    pub compatibility: CompatibilityRequirements,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     #[serde(default = "Utc::now")]
     pub registered_at: DateTime<Utc>,
+}
+
+fn default_manifest_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 fn default_timeout_ms() -> u64 {
@@ -176,6 +202,7 @@ mod tests {
         let manifest = ToolManifest {
             name: "invoice.create_draft".into(),
             provider_id: "metrodeck-tools-invoice".into(),
+            version: "0.2.1".into(),
             category: "finance".into(),
             description: "Create a draft invoice for phone review".into(),
             args_hint: "{ client, amount, currency, memo }".into(),
@@ -197,6 +224,17 @@ mod tests {
                 review_title: "Review & Send Invoice".into(),
                 notify_priority: "high".into(),
             }),
+            compatibility: CompatibilityRequirements {
+                min_daemon_version: Some("0.2.0".into()),
+                max_daemon_version: None,
+                protocol_version: Some(1),
+                uses_apis: vec![
+                    "daemon.protocol.v1".into(),
+                    "tools.http.invoke.v1".into(),
+                    "api.approvals.two_phase.v1".into(),
+                ],
+                min_sdk_version: Some("0.2.0".into()),
+            },
             enabled: true,
             metadata: BTreeMap::new(),
             registered_at: Utc::now(),

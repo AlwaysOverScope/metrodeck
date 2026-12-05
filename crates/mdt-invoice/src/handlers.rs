@@ -1,6 +1,6 @@
 use mdt_sdk::{
-    DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect, ReviewWorkflow, ToolManifest,
-    ToolTransport, health_router, verify_bearer_token,
+    CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
+    ReviewWorkflow, ToolManifest, ToolTransport, health_router, verify_bearer_token,
 };
 use axum::{
     Json, Router,
@@ -94,10 +94,28 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
     let endpoint = endpoint.trim_end_matches('/').to_string();
     let now = Utc::now();
 
+    let base_compat = |extra_apis: &[&str]| {
+        let mut uses_apis = vec![
+            "daemon.protocol.v1".to_string(),
+            "tools.http.invoke.v1".to_string(),
+        ];
+        for api in extra_apis {
+            uses_apis.push((*api).to_string());
+        }
+        CompatibilityRequirements {
+            min_daemon_version: Some("0.2.0".into()),
+            max_daemon_version: None,
+            protocol_version: Some(1),
+            uses_apis,
+            min_sdk_version: Some(env!("CARGO_PKG_VERSION").into()),
+        }
+    };
+
     vec![
         ToolManifest {
             name: "invoice.create_draft".into(),
             provider_id: PROVIDER_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "finance".into(),
             description: "Draft a client invoice in the local SQLite ledger and trigger a 2-phase human review notification on the operator's phone before sending.".into(),
             args_hint: "{ client: string, recipient_email?: string, line_items?: [{ description, quantity, unit_price }], amount?: number, tax_rate?: number, currency?: \"USD\", memo?: string }".into(),
@@ -119,6 +137,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
                 review_title: "Review & Send Invoice".into(),
                 notify_priority: "high".into(),
             }),
+            compatibility: base_compat(&["api.approvals.two_phase.v1", "tools.lockai_spi.v1"]),
             enabled: true,
             metadata: BTreeMap::from([("phase".into(), "draft".into())]),
             registered_at: now,
@@ -126,6 +145,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
         ToolManifest {
             name: "invoice.send".into(),
             provider_id: PROVIDER_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "finance".into(),
             description: "Finalize and send a reviewed invoice draft on the trusted host (never exposed directly to lock-ai sandboxes).".into(),
             args_hint: "{ draft_id: string, recipient_email?: string, memo?: string }".into(),
@@ -143,6 +163,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
                 requires_operator_opt_in: true,
             },
             review_workflow: None,
+            compatibility: base_compat(&["api.approvals.two_phase.v1", "api.vault.extensions.v1"]),
             enabled: true,
             metadata: BTreeMap::from([("phase".into(), "commit".into())]),
             registered_at: now,
@@ -150,6 +171,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
         ToolManifest {
             name: "invoice.list".into(),
             provider_id: PROVIDER_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "finance".into(),
             description: "List drafted and sent invoices from the local SQLite ledger.".into(),
             args_hint: "{ status?: \"draft\" | \"sent\", limit?: number }".into(),
@@ -162,6 +184,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
             expose_to_lockai: false,
             declared_permissions: DeclaredPermissions::default(),
             review_workflow: None,
+            compatibility: base_compat(&[]),
             enabled: true,
             metadata: BTreeMap::new(),
             registered_at: now,
@@ -169,6 +192,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
         ToolManifest {
             name: "invoice.get".into(),
             provider_id: PROVIDER_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "finance".into(),
             description: "Retrieve a single invoice draft or sent receipt by draft_id.".into(),
             args_hint: "{ draft_id: string }".into(),
@@ -181,6 +205,7 @@ pub fn default_manifests(endpoint: &str) -> Vec<ToolManifest> {
             expose_to_lockai: false,
             declared_permissions: DeclaredPermissions::default(),
             review_workflow: None,
+            compatibility: base_compat(&[]),
             enabled: true,
             metadata: BTreeMap::new(),
             registered_at: now,

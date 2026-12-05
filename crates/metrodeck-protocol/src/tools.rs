@@ -63,6 +63,65 @@ fn default_high() -> String {
     "high".to_string()
 }
 
+/// Explicit compatibility contract declared by an Extension or Tool stating which
+/// MetroDeck daemon versions, protocol version, and daemon APIs/capabilities it uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityRequirements {
+    /// Minimum compatible MetroDeck daemon version (inclusive SemVer, e.g. `"0.2.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_daemon_version: Option<String>,
+    /// Maximum compatible MetroDeck daemon version (inclusive SemVer, e.g. `"0.9.99"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daemon_version: Option<String>,
+    /// Expected MetroDeck daemon protocol version (e.g. `1`). `None` matches current v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    /// Explicit list of MetroDeck daemon APIs / runtime contracts this tool or extension uses
+    /// (e.g. `"daemon.protocol.v1"`, `"api.vault.extensions.v1"`, `"runtime.script.json_stdin.v1"`).
+    #[serde(default)]
+    pub uses_apis: Vec<String>,
+    /// Optional minimum `mdt-sdk` / tool bridge version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sdk_version: Option<String>,
+}
+
+/// Resolution outcome when evaluating a tool or extension against a target daemon profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibilityState {
+    /// Compatible with the target daemon version, protocol, and APIs.
+    Compatible,
+    /// Current version is incompatible with the target daemon, but a compatible newer version
+    /// is available and will be installed automatically on update.
+    AutoUpgradeAvailable,
+    /// Current version is incompatible with the target daemon and no compatible update exists;
+    /// it will be (or has been) automatically disabled.
+    Incompatible,
+}
+
+impl Default for CompatibilityState {
+    fn default() -> Self {
+        Self::Compatible
+    }
+}
+
+/// Evaluated compatibility status computed against a target MetroDeck daemon profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompatibilityReport {
+    pub state: CompatibilityState,
+    pub compatible: bool,
+    pub target_daemon_version: String,
+    pub target_protocol_version: u32,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub missing_apis: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_upgrade_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_upgrade_source: Option<String>,
+}
+
 /// Definition of an external or user-defined tool registered with `metrodeck`
 /// (typically supplied by `metrodeck-tools` such as STT, invoicing, home automation bridges).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +130,8 @@ pub struct ToolDefinition {
     pub name: String,
     /// Owning provider/package ID, e.g. `"metrodeck-tools-invoice"`, `"metrodeck-tools-stt"`.
     pub provider_id: String,
+    #[serde(default = "default_tool_version")]
+    pub version: String,
     #[serde(default)]
     pub category: String,
     #[serde(default)]
@@ -99,12 +160,25 @@ pub struct ToolDefinition {
     /// Optional 2-phase review workflow (e.g. draft -> phone review -> send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_workflow: Option<ReviewWorkflowSpec>,
+    /// Declared MetroDeck daemon version, protocol, and API surface requirements.
+    #[serde(default)]
+    pub compatibility: CompatibilityRequirements,
+    /// Computed compatibility report against the active daemon (populated on read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_report: Option<CompatibilityReport>,
+    /// Set when the daemon automatically disabled this tool due to broken compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_disabled_reason: Option<String>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     #[serde(default = "Utc::now")]
     pub registered_at: DateTime<Utc>,
+}
+
+fn default_tool_version() -> String {
+    "0.1.0".to_string()
 }
 
 fn default_timeout_ms() -> u64 {

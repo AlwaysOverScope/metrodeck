@@ -184,6 +184,7 @@ impl AppState {
             hub_lease,
         };
         crate::extensions::ensure_default_core_extensions(&app);
+        crate::compat::reconcile_compatibility_sync_on_startup(&app);
         app
     }
 }
@@ -638,6 +639,7 @@ fn seed_builtin_git_tools(store: &Store) {
         let def = ToolDefinition {
             name: name.into(),
             provider_id: "metrodeck-git".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "git".into(),
             description: description.into(),
             args_hint: args_hint.into(),
@@ -655,6 +657,20 @@ fn seed_builtin_git_tools(store: &Store) {
                 requires_operator_opt_in: false,
             },
             review_workflow: None,
+            compatibility: metrodeck_protocol::CompatibilityRequirements {
+                min_daemon_version: Some("0.2.0".into()),
+                max_daemon_version: None,
+                protocol_version: Some(1),
+                uses_apis: vec![
+                    "daemon.protocol.v1".into(),
+                    "runtime.builtin.v1".into(),
+                    "api.git.workspace.v1".into(),
+                    "tools.lockai_spi.v1".into(),
+                ],
+                min_sdk_version: None,
+            },
+            compatibility_report: None,
+            auto_disabled_reason: None,
             enabled: true,
             metadata: Default::default(),
             registered_at: now,
@@ -692,6 +708,7 @@ fn seed_builtin_notes_tools(store: &Store) {
         let def = ToolDefinition {
             name: name.into(),
             provider_id: "metrodeck-notes".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "notes".into(),
             description: description.into(),
             args_hint: args_hint.into(),
@@ -709,6 +726,20 @@ fn seed_builtin_notes_tools(store: &Store) {
                 requires_operator_opt_in: false,
             },
             review_workflow: None,
+            compatibility: metrodeck_protocol::CompatibilityRequirements {
+                min_daemon_version: Some("0.2.0".into()),
+                max_daemon_version: None,
+                protocol_version: Some(1),
+                uses_apis: vec![
+                    "daemon.protocol.v1".into(),
+                    "runtime.builtin.v1".into(),
+                    "api.notes.v1".into(),
+                    "tools.lockai_spi.v1".into(),
+                ],
+                min_sdk_version: None,
+            },
+            compatibility_report: None,
+            auto_disabled_reason: None,
             enabled: true,
             metadata: Default::default(),
             registered_at: now,
@@ -746,6 +777,7 @@ fn seed_builtin_orchestrator_tools(store: &Store) {
         let def = ToolDefinition {
             name: name.into(),
             provider_id: "metrodeck-orchestrator".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             category: "orchestrator".into(),
             description: description.into(),
             args_hint: args_hint.into(),
@@ -763,6 +795,20 @@ fn seed_builtin_orchestrator_tools(store: &Store) {
                 requires_operator_opt_in: false,
             },
             review_workflow: None,
+            compatibility: metrodeck_protocol::CompatibilityRequirements {
+                min_daemon_version: Some("0.2.0".into()),
+                max_daemon_version: None,
+                protocol_version: Some(1),
+                uses_apis: vec![
+                    "daemon.protocol.v1".into(),
+                    "runtime.builtin.v1".into(),
+                    "api.orchestrator.v1".into(),
+                    "tools.lockai_spi.v1".into(),
+                ],
+                min_sdk_version: None,
+            },
+            compatibility_report: None,
+            auto_disabled_reason: None,
             enabled: true,
             metadata: Default::default(),
             registered_at: now,

@@ -11,6 +11,8 @@ import type {
   ClawtreeSendRequest,
   ClawtreeSendResponse,
   ClawtreeSession,
+  CompatibilityReconciliationResult,
+  CompatibilitySelfTestReport,
   CompleteOnboardingRequest,
   ConnectInfraRequest,
   CreateProjectRequest,
@@ -73,6 +75,7 @@ import type {
   SetupSyncProfile,
   SetupTailscaleRequest,
   SetupTailscaleResponse,
+  SimulateCompatibilityRequest,
   StartOAuthLinkRequest,
   StartProviderLoginRequest,
   StorageStatusResponse,
@@ -1606,15 +1609,59 @@ export class AeApiClient {
   async listExtensions(): Promise<{
     installed: ExtensionPackage[];
     catalog: ExtensionCatalogItem[];
+    incompatible_count?: number;
+    daemon_supported_apis?: string[];
   }> {
     const data = await this.request<{
       installed?: ExtensionPackage[];
       catalog?: ExtensionCatalogItem[];
+      incompatible_count?: number;
+      daemon_supported_apis?: string[];
     }>('/api/v1/extensions');
     return {
       installed: data.installed ?? [],
       catalog: data.catalog ?? [],
+      incompatible_count: data.incompatible_count ?? 0,
+      daemon_supported_apis: data.daemon_supported_apis ?? [],
     };
+  }
+
+  async getUpdateCompatibility(): Promise<{
+    ok: boolean;
+    daemon_supported_apis: string[];
+    report: CompatibilityReconciliationResult;
+  }> {
+    return this.request('/api/v1/system/update/compatibility');
+  }
+
+  async simulateUpdateCompatibility(req: SimulateCompatibilityRequest): Promise<{
+    ok: boolean;
+    daemon_supported_apis: string[];
+    report: CompatibilityReconciliationResult;
+  }> {
+    return this.request('/api/v1/system/update/compatibility/simulate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async runCompatibilitySelfTest(): Promise<{
+    ok: boolean;
+    self_test: CompatibilitySelfTestReport;
+  }> {
+    return this.request('/api/v1/system/update/compatibility/self-test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async reconcileExtensions(): Promise<{
+    ok: boolean;
+    report: CompatibilityReconciliationResult;
+  }> {
+    return this.request('/api/v1/extensions/reconcile', {
+      method: 'POST',
+    });
   }
 
   async installExtension(
