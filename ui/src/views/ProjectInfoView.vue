@@ -1892,12 +1892,13 @@ async function copyPreviewContent() {
 .md-prose :deep(.md-ol) { margin: 0 0 10px; padding-left: 20px; }
 .md-prose :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 0.87em;
-  line-height: 1.38;
-  padding: 0.12em 0.44em;
-  border-radius: 5px;
+  font-size: 0.855em;
+  font-weight: 400;
+  line-height: 1.3;
+  padding: 0.08em 0.34em;
+  border-radius: 4px;
   background: var(--ae-md-code-bg);
-  border: 1px solid var(--ae-md-code-border);
+  border: none;
   color: var(--ae-md-code-fg);
 }
 .md-prose :deep(.md-code-wrap) {

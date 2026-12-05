@@ -7,6 +7,7 @@ export type ThemeMode = 'dark' | 'light';
 export type ThemePreference = 'system' | 'dark' | 'light';
 export type ThemePresetId =
   | 'oled-ink'
+  | 'led-ink'
   | 'obsidian-glass'
   | 'metro-signal'
   | 'warm-carbon'
@@ -28,10 +29,18 @@ export const THEME_PRESET_OPTIONS: ThemePresetMeta[] = [
   {
     id: 'oled-ink',
     name: 'OLED Ink',
-    tagline: 'Readable near-black ink & soft stone daylight',
-    darkBg: '#060608',
-    lightBg: '#F4F4F7',
-    swatches: ['#060608', '#171820', '#8B7DFF'],
+    tagline: 'True pitch-black OLED canvas & soft stone daylight',
+    darkBg: '#000000',
+    lightBg: '#ECEEF3',
+    swatches: ['#000000', '#0E1016', '#8B7DFF'],
+  },
+  {
+    id: 'led-ink',
+    name: 'LED Ink',
+    tagline: 'Ergonomic deep charcoal ink & soft stone daylight',
+    darkBg: '#090A0E',
+    lightBg: '#ECEEF3',
+    swatches: ['#090A0E', '#141720', '#8B7DFF'],
   },
   {
     id: 'obsidian-glass',
