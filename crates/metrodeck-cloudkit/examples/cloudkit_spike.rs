@@ -146,7 +146,7 @@ async fn main() {
     );
 }
 
-/// Real flow: broker /v1/cloudkit/start -> Apple sign-in -> broker callback -> this listener.
+/// Real flow: broker /v1/oauth/icloud/start -> Apple sign-in -> broker callback -> this listener.
 /// Without MD_CK_BROKER, falls back to pasting the token from the callback URL.
 async fn sign_in(apple_url: &str) -> String {
     let Ok(broker) = std::env::var("MD_CK_BROKER") else {
@@ -158,11 +158,11 @@ async fn sign_in(apple_url: &str) -> String {
     let state = format!("spike-{}", std::process::id());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
-    let redirect_to = format!("http://127.0.0.1:{port}/api/v1/account/cloudkit/callback");
+    let redirect_to = format!("http://127.0.0.1:{port}/api/v1/account/oauth/callback");
     let (tx, rx) = tokio::sync::oneshot::channel::<(String, String)>();
     let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
     let app = Router::new().route(
-        "/api/v1/account/cloudkit/callback",
+        "/api/v1/account/oauth/callback",
         get(move |Query(q): Query<std::collections::HashMap<String, String>>| {
             let tx = tx.clone();
             async move {
@@ -175,7 +175,7 @@ async fn sign_in(apple_url: &str) -> String {
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let start = format!(
-        "{}/v1/cloudkit/start?redirect_to={}&state={}&auth_url={}",
+        "{}/v1/oauth/icloud/start?redirect_to={}&state={}&auth_url={}",
         broker.trim_end_matches('/'),
         enc(&redirect_to),
         enc(&state),
