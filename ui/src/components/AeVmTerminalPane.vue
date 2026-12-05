@@ -11,6 +11,7 @@ import {
   resolveActiveTerminalTheme,
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
+import { stripAnsiControlSequences } from '@/utils/urlSafety';
 import {
   listenNativeSshData,
   listenNativeSshExit,
@@ -157,7 +158,7 @@ function pasteClipboard() {
   void navigator.clipboard
     .readText()
     .then((txt) => {
-      if (txt) sendRawInput(txt);
+      if (txt && term) term.paste(txt);
     })
     .catch(() => {});
   term?.focus();
@@ -347,7 +348,8 @@ async function connectNativeSsh(resetTerm: boolean) {
       if (disposed || payload.id !== id) return;
       connState.value = 'exited';
       emit('status', id, 'exited');
-      term?.write(`\r\n\x1b[90m[SSH session closed: ${payload.reason}]\x1b[0m\r\n`);
+      const safeReason = stripAnsiControlSequences(String(payload.reason ?? 'closed'));
+      term?.write(`\r\n\x1b[90m[SSH session closed: ${safeReason}]\x1b[0m\r\n`);
     });
 
     const scrollB64 = await sshNativeScrollback(id);
@@ -668,8 +670,8 @@ onMounted(() => {
     }
     if (mod && ev.shiftKey && ev.code === 'KeyV') {
       void navigator.clipboard.readText().then((txt) => {
-        if (txt) {
-          sendRawInput(txt);
+        if (txt && term) {
+          term.paste(txt);
         }
       });
       return false;

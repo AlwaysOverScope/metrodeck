@@ -224,9 +224,18 @@ pub struct CodeReviewCommitSummary {
 async fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let real_git = find_real_git_binary();
     let out = Command::new(&real_git)
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .arg("-C")
         .arg(repo)
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
         .map_err(|e| format!("git {:?} failed to execute: {e}", args))?;
@@ -246,7 +255,18 @@ async fn run_git_with_creds(
 ) -> Result<String, String> {
     let real_git = find_real_git_binary();
     let mut cmd = Command::new(&real_git);
-    cmd.arg("-C").arg(repo).args(args);
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .arg("-C")
+    .arg(repo)
+    .args(args)
+    .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(gb) = bundle {
         for (k, v) in &gb.env {
             cmd.env(k, v);
@@ -300,10 +320,60 @@ pub async fn resolve_repo_for_project(
     let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
 
     if let Some(sub) = repo_subpath.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_sub = sub.trim_start_matches('/').replace("..", "");
-        let cand = canon_root.join(&safe_sub);
-        if is_git_worktree_dir(&cand) {
-            return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
+        if sub.contains('\0') || sub.contains('\\') {
+            return Err(format!("invalid repo_subpath '{sub}'"));
+        }
+        let mut rel = PathBuf::new();
+        for comp in Path::new(sub).components() {
+            match comp {
+                std::path::Component::Normal(seg) => rel.push(seg),
+                _ => {
+                    return Err(format!(
+                        "repo_subpath '{sub}' must be a clean relative path without traversal"
+                    ));
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            return Err(format!("invalid repo_subpath '{sub}'"));
+        }
+        let mut cur = canon_root.clone();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            let meta = std::fs::symlink_metadata(&cur).map_err(|_| {
+                format!(
+                    "subpath '{sub}' inside project '{}' does not exist",
+                    project.name
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                let resolved_link = std::fs::canonicalize(&cur).map_err(|_| {
+                    format!(
+                        "subpath '{sub}' inside project '{}' contains an invalid symlink",
+                        project.name
+                    )
+                })?;
+                if !resolved_link.starts_with(&canon_root) {
+                    return Err(format!(
+                        "subpath '{sub}' escapes project root via symlink"
+                    ));
+                }
+            }
+        }
+        let canon_cand = std::fs::canonicalize(&cur).map_err(|_| {
+            format!(
+                "subpath '{sub}' inside project '{}' cannot be resolved",
+                project.name
+            )
+        })?;
+        if !canon_cand.starts_with(&canon_root) {
+            return Err(format!(
+                "subpath '{sub}' escapes project '{}' root",
+                project.name
+            ));
+        }
+        if is_git_worktree_dir(&canon_cand) {
+            return Ok(canon_cand);
         }
         return Err(format!(
             "subpath '{sub}' inside project '{}' is not a git worktree",
@@ -455,9 +525,16 @@ pub async fn submit_code_review(
         .await
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".into());
+    if initial_branch != "HEAD" {
+        crate::git::validate_git_ref_or_remote(&initial_branch, "branch")?;
+    }
 
+    if let Some(explicit_base) = req.base_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::git::validate_git_ref_or_remote(explicit_base, "base_branch")?;
+    }
     let base_branch =
         detect_base_branch(&repo, req.base_branch.as_deref(), &initial_branch).await;
+    crate::git::validate_git_ref_or_remote(&base_branch, "base_branch")?;
 
     let dirty_before = !run_git(&repo, &["status", "--porcelain"])
         .await
@@ -495,6 +572,7 @@ pub async fn submit_code_review(
         let short = &Uuid::new_v4().simple().to_string()[..6];
         target_branch = format!("ae/review-{short}");
     }
+    crate::git::validate_git_ref_or_remote(&target_branch, "branch")?;
 
     // Switch to or create the feature branch (preserving dirty working tree changes)
     if target_branch != initial_branch {
@@ -612,12 +690,34 @@ pub async fn submit_code_review(
     }
 
     // Collect changed file stats (`--name-status` + `--numstat`)
-    let status_raw = run_git(&repo, &["diff", "--name-status", &diff_base, "HEAD"])
-        .await
-        .unwrap_or_default();
-    let numstat_raw = run_git(&repo, &["diff", "--numstat", &diff_base, "HEAD"])
-        .await
-        .unwrap_or_default();
+    let status_raw = run_git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            &diff_base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let numstat_raw = run_git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            &diff_base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+    .unwrap_or_default();
 
     let mut status_by_path: HashMap<String, String> = HashMap::new();
     for line in status_raw.lines() {
@@ -661,9 +761,20 @@ pub async fn submit_code_review(
     }
 
     // Collect unified diff patch (safely truncated for preview payload; full file diff available via API)
-    let full_diff = run_git(&repo, &["diff", "--no-color", &diff_base, "HEAD"])
-        .await
-        .unwrap_or_default();
+    let full_diff = run_git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &diff_base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+    .unwrap_or_default();
     let (diff_patch, diff_truncated) = if full_diff.len() > MAX_DIFF_PREVIEW_BYTES {
         let mut end = MAX_DIFF_PREVIEW_BYTES;
         while end > 0 && !full_diff.is_char_boundary(end) {
@@ -1017,6 +1128,7 @@ async fn try_create_forge_pr(
         if let (Ok(http), Some(token)) = (
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(12))
+                .redirect(reqwest::redirect::Policy::none())
                 .build(),
             state.integrations.read_secret(&intg.id),
         ) {
@@ -1132,6 +1244,8 @@ pub async fn execute_approved_code_review(
     if !repo.is_dir() {
         return Err(format!("repository directory '{}' no longer exists", repo_path));
     }
+    let branch = crate::git::validate_git_ref_or_remote(branch, "branch")?;
+    let base_branch = crate::git::validate_git_ref_or_remote(base_branch, "base_branch")?;
 
     let project = state
         .store
@@ -1180,7 +1294,7 @@ pub async fn execute_approved_code_review(
             }
             run_git_with_creds(
                 repo,
-                &["push", "-u", "origin", branch],
+                &["push", "-u", "--", "origin", branch],
                 git_bundle.as_ref(),
             )
             .await?;
@@ -1212,7 +1326,7 @@ pub async fn execute_approved_code_review(
             }
             run_git_with_creds(
                 repo,
-                &["push", "-u", "origin", branch],
+                &["push", "-u", "--", "origin", branch],
                 git_bundle.as_ref(),
             )
             .await?;
@@ -1221,10 +1335,10 @@ pub async fn execute_approved_code_review(
         "merge_and_push" => {
             run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", branch, "-m", &merge_msg]).await?;
+            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, branch]).await?;
             merged = true;
             if remote_url.is_some() {
-                run_git_with_creds(repo, &["push", "origin", base_branch], git_bundle.as_ref())
+                run_git_with_creds(repo, &["push", "--", "origin", base_branch], git_bundle.as_ref())
                     .await?;
                 pushed = true;
             }
@@ -1232,7 +1346,7 @@ pub async fn execute_approved_code_review(
         "merge_local" => {
             run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", branch, "-m", &merge_msg]).await?;
+            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, branch]).await?;
             merged = true;
         }
         _ => {}
@@ -1876,5 +1990,44 @@ mod tests {
         assert!(err2.is_none());
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn repo_subpath_blocks_dotdot_obfuscation_and_symlink_escape() {
+        let dir = TestDir::new("subpath-sec");
+        let proj_dir = dir.path().join("project");
+        let outside_repo = dir.path().join("outside-repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&outside_repo).unwrap();
+        run_git(&outside_repo, &["init", "-b", "main"]).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_repo, proj_dir.join("escape_link")).unwrap();
+        }
+
+        let now = Utc::now();
+        let project = Project {
+            id: "proj_subpath_sec".into(),
+            name: "Subpath Sec".into(),
+            description: String::new(),
+            category: "dev".into(),
+            status: ProjectStatus::Active,
+            workspace_seed: Some(proj_dir.to_string_lossy().into_owned()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert!(resolve_repo_for_project(&project, Some("../outside-repo")).await.is_err());
+        assert!(resolve_repo_for_project(&project, Some("....//outside-repo")).await.is_err());
+        assert!(resolve_repo_for_project(&project, Some("/etc")).await.is_err());
+        #[cfg(unix)]
+        assert!(resolve_repo_for_project(&project, Some("escape_link")).await.is_err());
     }
 }

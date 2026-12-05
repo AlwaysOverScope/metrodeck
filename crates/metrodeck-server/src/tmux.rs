@@ -1691,7 +1691,21 @@ fn seed_runtime_onboarding_defaults(
                 if let Some(ws) = effective_cwd {
                     trust_paths.push(ws.to_string_lossy().to_string());
                     if let Ok(out) = std::process::Command::new("git")
-                        .args(["-C", &ws.to_string_lossy(), "rev-parse", "--git-common-dir"])
+                        .args([
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-C",
+                            &ws.to_string_lossy(),
+                            "rev-parse",
+                            "--git-common-dir",
+                        ])
+                        .env("GIT_TERMINAL_PROMPT", "0")
                         .output()
                     {
                         if out.status.success() {

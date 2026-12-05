@@ -3,14 +3,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::{HostError, HostResult};
 
 /// Allowed environment variable prefixes for reading host-side provider tokens.
-/// Prevents arbitrary host environment variables (e.g. `AWS_SECRET_ACCESS_KEY`,
-/// `METRODECK_VAULT_PASSPHRASE` is not prefixed unless opted in — wait, we block
-/// arbitrary env names outside these explicit infra prefixes).
+/// Narrow provider prefixes prevent arbitrary host secrets (e.g. `AWS_SECRET_ACCESS_KEY`,
+/// `METRODECK_VAULT_PASSPHRASE`, `METRODECK_API_TOKEN`) from ever being read via host config.
 pub const ALLOWED_SECRET_ENV_PREFIXES: &[&str] = &[
     "PVE_",
     "PROXMOX_",
     "CLOUD_",
-    "METRODECK_",
+    "DO_",
+    "DIGITALOCEAN_",
     "AE_INFRA_",
 ];
 
@@ -202,9 +202,12 @@ pub fn validate_docker_publish_port(port: &str) -> HostResult<&str> {
     Ok(port)
 }
 
-/// Validate an environment variable name used for reading provider secrets.
-/// Only allows explicit infra prefixes (`PVE_`, `PROXMOX_`, `CLOUD_`, `METRODECK_`, `AE_INFRA_`).
-pub fn validate_secret_env_name(env_name: &str) -> HostResult<&str> {
+/// Validate an environment variable name used for reading provider secrets against
+/// an explicit list of allowed prefixes.
+pub fn validate_secret_env_name_with_prefixes<'a>(
+    env_name: &'a str,
+    allowed_prefixes: &[&str],
+) -> HostResult<&'a str> {
     let trimmed = env_name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(HostError::Config(
@@ -219,16 +222,22 @@ pub fn validate_secret_env_name(env_name: &str) -> HostResult<&str> {
             "invalid secret env var name '{trimmed}': must match [A-Z0-9_]+"
         )));
     }
-    if !ALLOWED_SECRET_ENV_PREFIXES
+    if !allowed_prefixes
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
     {
         return Err(HostError::Config(format!(
             "disallowed secret env var '{trimmed}': must start with one of {}",
-            ALLOWED_SECRET_ENV_PREFIXES.join(", ")
+            allowed_prefixes.join(", ")
         )));
     }
     Ok(trimmed)
+}
+
+/// Validate an environment variable name used for reading provider secrets.
+/// Only allows explicit infra prefixes (`PVE_`, `PROXMOX_`, `CLOUD_`, `DO_`, `DIGITALOCEAN_`, `AE_INFRA_`).
+pub fn validate_secret_env_name(env_name: &str) -> HostResult<&str> {
+    validate_secret_env_name_with_prefixes(env_name, ALLOWED_SECRET_ENV_PREFIXES)
 }
 
 /// Validate a Proxmox node name (`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`, no `..`).
@@ -304,6 +313,7 @@ pub fn validate_path_id<'a>(field: &str, id: &'a str) -> HostResult<&'a str> {
 }
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
     // 169.254.0.0/16 (link-local / cloud IMDS)
     if ip.is_link_local() {
         return true;
@@ -313,7 +323,14 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         return true;
     }
     // 0.0.0.0/8 (unspecified / current network)
-    if ip.octets()[0] == 0 {
+    if octets[0] == 0 {
+        return true;
+    }
+    // 198.18.0.0/15 (RFC 2544 benchmarking / CGNAT-adjacent)
+    if octets[0] == 198 && (octets[1] & 0xfe) == 18 {
+        return true;
+    }
+    if ip.is_multicast() || ip.is_broadcast() {
         return true;
     }
     false
@@ -325,17 +342,44 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if (segs[0] & 0xffc0) == 0xfe80 {
         return true;
     }
+    // fec0::/10 (deprecated site-local)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
     // fd00:ec2::254 (AWS IPv6 IMDS)
     if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
         return true;
     }
-    if ip.is_unspecified() {
+    if ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
+    // ::ffff:0:0/96 (IPv4-mapped IPv6)
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
+    // ::/96 (deprecated IPv4-compatible IPv6; allow ::1 loopback)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() {
+        return true;
+    }
+    // 64:ff9b::/96 (RFC 6052 NAT64 well-known) and 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+    {
+        return true;
+    }
+    // 2002::/16 (6to4 tunneling)
+    if segs[0] == 0x2002 {
+        return true;
+    }
     false
+}
+
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
 }
 
 fn is_blocked_host_str(host: &str) -> bool {
@@ -351,10 +395,7 @@ fn is_blocked_host_str(host: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(&lower);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_blocked_ipv4(v4),
-            IpAddr::V6(v6) => is_blocked_ipv6(v6),
-        };
+        return is_blocked_ip(ip);
     }
     false
 }
@@ -375,7 +416,8 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Validate a remote infrastructure endpoint URL (Proxmox API, Cloud VM webhooks).
-/// Requires `https://`, rejects embedded credentials, and blocks cloud metadata / link-local IPs.
+/// Requires `https://`, rejects embedded credentials, query strings, fragments, and blocks
+/// cloud metadata / link-local / NAT64 / tunneling IPs.
 pub fn validate_https_endpoint(raw: &str) -> HostResult<String> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|e| HostError::Config(format!("invalid endpoint URL: {e}")))?;
@@ -388,6 +430,11 @@ pub fn validate_https_endpoint(raw: &str) -> HostResult<String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(HostError::Config(
             "endpoint URL must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(HostError::Config(
+            "endpoint URL must not contain a query string or fragment".into(),
         ));
     }
     let host = parsed
@@ -403,13 +450,19 @@ pub fn validate_https_endpoint(raw: &str) -> HostResult<String> {
 
 /// Validate a `lock-ai` daemon endpoint URL.
 /// Enforces `https://` for all non-loopback hosts; permits `http://` only for loopback
-/// (`localhost`, `127.0.0.0/8`, `::1`). Always blocks metadata/link-local IPs.
+/// (`localhost`, `127.0.0.0/8`, `::1`). Rejects query strings, fragments, credentials, and
+/// metadata/link-local/NAT64 IPs.
 pub fn validate_lockai_endpoint(raw: &str) -> HostResult<String> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|e| HostError::Config(format!("invalid lock-ai endpoint URL: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(HostError::Config(
             "lock-ai endpoint URL must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(HostError::Config(
+            "lock-ai endpoint URL must not contain a query string or fragment".into(),
         ));
     }
     let host = parsed
@@ -435,6 +488,62 @@ pub fn validate_lockai_endpoint(raw: &str) -> HostResult<String> {
         }
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Perform async DNS resolution on a validated endpoint URL and verify that every resolved
+/// `IpAddr` is outside blocked SSRF/metadata/tunneling ranges (and, for `http://` endpoints,
+/// resolves exclusively to loopback addresses).
+pub async fn verify_endpoint_dns(raw_url: &str) -> HostResult<()> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| HostError::Config(format!("invalid endpoint URL: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| HostError::Config("endpoint URL missing host".into()))?;
+    let is_http = parsed.scheme() == "http";
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(HostError::Config(format!(
+                "endpoint IP '{ip}' is blocked (metadata/link-local/reserved address)"
+            )));
+        }
+        if is_http && !ip.is_loopback() {
+            return Err(HostError::Config(format!(
+                "non-loopback HTTP endpoint IP '{ip}' is disallowed"
+            )));
+        }
+        return Ok(());
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .map_err(|e| HostError::Http(format!("DNS resolution failed for '{host}': {e}")))?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(HostError::Http(format!(
+            "DNS resolution returned no addresses for '{host}'"
+        )));
+    }
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_blocked_ip(ip) {
+            return Err(HostError::Config(format!(
+                "endpoint host '{host}' resolved to blocked address '{ip}'"
+            )));
+        }
+        if is_http && !ip.is_loopback() {
+            return Err(HostError::Config(format!(
+                "HTTP endpoint host '{host}' resolved to non-loopback address '{ip}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -491,9 +600,14 @@ mod tests {
         assert!(validate_secret_env_name("PVE_API_SECRET").is_ok());
         assert!(validate_secret_env_name("PROXMOX_TOKEN").is_ok());
         assert!(validate_secret_env_name("CLOUD_WEBHOOK_TOKEN").is_ok());
-        assert!(validate_secret_env_name("METRODECK_HOST_TOKEN").is_ok());
+        assert!(validate_secret_env_name("DO_API_TOKEN").is_ok());
+        assert!(validate_secret_env_name("DIGITALOCEAN_TOKEN").is_ok());
         assert!(validate_secret_env_name("AE_INFRA_TOKEN").is_ok());
 
+        // CRT-R2-C1: METRODECK_ master secrets must NEVER be readable via host provider config
+        assert!(validate_secret_env_name("METRODECK_VAULT_PASSPHRASE").is_err());
+        assert!(validate_secret_env_name("METRODECK_API_TOKEN").is_err());
+        assert!(validate_secret_env_name("METRODECK_HOST_TOKEN").is_err());
         assert!(validate_secret_env_name("AWS_SECRET_ACCESS_KEY").is_err());
         assert!(validate_secret_env_name("HOME").is_err());
         assert!(validate_secret_env_name("OPENAI_API_KEY").is_err());
@@ -501,21 +615,39 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_validation_blocks_http_and_metadata_ssrf() {
+    fn endpoint_validation_blocks_http_query_fragment_and_metadata_ssrf() {
         assert!(validate_https_endpoint("https://proxmox.lan:8006/api2/json").is_ok());
         assert!(validate_https_endpoint("http://proxmox.lan:8006/api2/json").is_err());
+        assert!(validate_https_endpoint("https://proxmox.lan:8006/api2?x=1").is_err());
+        assert!(validate_https_endpoint("https://proxmox.lan:8006/api2#frag").is_err());
         assert!(validate_https_endpoint("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_https_endpoint("https://[fe80::1]/api").is_err());
+        assert!(validate_https_endpoint("https://[fec0::1]/api").is_err());
         assert!(validate_https_endpoint("https://[fd00:ec2::254]/latest").is_err());
+        assert!(validate_https_endpoint("https://[64:ff9b::169.254.169.254]/latest").is_err());
+        assert!(validate_https_endpoint("https://[::169.254.169.254]/latest").is_err());
+        assert!(validate_https_endpoint("https://[2002:a9fe:a9fe::1]/latest").is_err());
+        assert!(validate_https_endpoint("https://198.18.0.1/api").is_err());
         assert!(validate_https_endpoint("https://100.100.100.200/latest").is_err());
         assert!(validate_https_endpoint("https://metadata.google.internal/computeMetadata").is_err());
 
         assert!(validate_lockai_endpoint("http://127.0.0.1:7700").is_ok());
         assert!(validate_lockai_endpoint("http://localhost:7700").is_ok());
         assert!(validate_lockai_endpoint("http://[::1]:7700").is_ok());
+        assert!(validate_lockai_endpoint("http://127.0.0.1:7700?foo=bar").is_err());
+        assert!(validate_lockai_endpoint("http://127.0.0.1:7700#frag").is_err());
         assert!(validate_lockai_endpoint("https://10.20.0.50:7700").is_ok());
         assert!(validate_lockai_endpoint("http://10.20.0.50:7700").is_err());
         assert!(validate_lockai_endpoint("https://169.254.169.254").is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_endpoint_dns_allows_loopback_and_blocks_reserved() {
+        assert!(verify_endpoint_dns("http://127.0.0.1:7700").await.is_ok());
+        assert!(verify_endpoint_dns("http://[::1]:7700").await.is_ok());
+        assert!(verify_endpoint_dns("https://[64:ff9b::169.254.169.254]").await.is_err());
+        assert!(verify_endpoint_dns("https://198.18.0.1").await.is_err());
+        assert!(verify_endpoint_dns("http://10.20.0.50:7700").await.is_err());
     }
 
     #[test]

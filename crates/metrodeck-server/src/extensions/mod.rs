@@ -27,6 +27,7 @@ pub use api::{
     api_list_extensions, api_preview_extension_source, api_test_extension_action,
     api_update_extension, api_upgrade_all_extensions, api_upgrade_extension,
 };
+pub(crate) use api::read_bounded_manifest_bytes;
 pub use browser::{
     api_close_browser_tab, api_list_browser_tabs, api_open_browser_tab, execute_browser_action,
     BrowserPreviewTab, ListBrowserTabsQuery,
@@ -85,7 +86,7 @@ pub fn validate_extension_id(ext_id: &str) -> Result<(), String> {
 
 /// Validate an outbound HTTP(S) URL against SSRF metadata/link-local targets and optional
 /// `required_domains` allowlists.
-pub(super) fn validate_outbound_http_url(
+pub(crate) fn validate_outbound_http_url(
     raw: &str,
     required_domains: &[String],
 ) -> Result<reqwest::Url, String> {
@@ -110,7 +111,11 @@ pub(super) fn validate_outbound_http_url(
     let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
         let o = v4.octets();
         let is_alibaba_meta = o == [100, 100, 100, 200];
-        v4.is_link_local() || v4.is_unspecified() || is_alibaba_meta
+        v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || is_alibaba_meta
     };
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         let blocked = match ip {
@@ -118,14 +123,34 @@ pub(super) fn validate_outbound_http_url(
             std::net::IpAddr::V6(v6) => {
                 let segs = v6.segments();
                 let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                // Deprecated IPv6 site-local (`fec0::/10`)
+                let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
                 // AWS EC2 IPv6 IMDS (`fd00:ec2::254`)
                 let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                // NAT64 well-known (`64:ff9b::/96`) & local-use (`64:ff9b:1::/48`)
+                let is_nat64 = segs[0] == 0x0064
+                    && segs[1] == 0xff9b
+                    && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                        || segs[2] == 0x0001);
+                // 6to4 (`2002::/16`)
+                let is_6to4 = segs[0] == 0x2002;
+                // Deprecated IPv4-compatible IPv6 (`::/96`, excluding `::1` loopback)
+                let is_v4_compat =
+                    segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified();
                 let is_mapped_blocked = v6.to_ipv4_mapped().is_some_and(is_blocked_v4);
-                is_link_local || v6.is_unspecified() || is_aws_imds_v6 || is_mapped_blocked
+                is_link_local
+                    || is_site_local
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_aws_imds_v6
+                    || is_nat64
+                    || is_6to4
+                    || is_v4_compat
+                    || is_mapped_blocked
             }
         };
         if blocked {
-            return Err(format!("blocked link-local/metadata IP host '{bare}'"));
+            return Err(format!("blocked link-local/metadata/special IP host '{bare}'"));
         }
     }
     if !required_domains.is_empty() {
@@ -138,6 +163,50 @@ pub(super) fn validate_outbound_http_url(
                 "target host '{bare}' is not permitted by extension required_domains ({})",
                 required_domains.join(", ")
             ));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Stricter variant of `validate_outbound_http_url` for remote manifest / Git / KB fetches:
+/// additionally blocks loopback, private RFC1918/CGNAT, IPv6 ULA, and local/internal hostnames.
+pub(crate) fn validate_outbound_remote_http_url(
+    raw: &str,
+    required_domains: &[String],
+) -> Result<reqwest::Url, String> {
+    let parsed = validate_outbound_http_url(raw, required_domains)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL must include a host".to_string())?;
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+    {
+        return Err(format!("blocked private/loopback host '{bare}'"));
+    }
+    let is_private_v4 = |v4: std::net::Ipv4Addr| -> bool {
+        let o = v4.octets();
+        let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+        v4.is_private() || v4.is_loopback() || is_cgnat
+    };
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => is_private_v4(v4),
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                v6.is_loopback()
+                    || is_ula
+                    || v6.to_ipv4_mapped().is_some_and(is_private_v4)
+            }
+        };
+        if blocked {
+            return Err(format!("blocked private/loopback IP host '{bare}'"));
         }
     }
     Ok(parsed)
@@ -1065,11 +1134,41 @@ mod tests {
 
     #[tokio::test]
     async fn extensions_security_gates_ssrf_v6_trust_patch_upgrade_env_scrub_and_kb_confinement() {
-        // 1. SSRF blocks IPv4-mapped IPv6, AWS IPv6 IMDS, Alibaba metadata
+        // 1. SSRF blocks IPv4-mapped IPv6, AWS IPv6 IMDS, Alibaba metadata, NAT64, 6to4, site-local, IPv4-compat
         assert!(validate_outbound_http_url("http://[::ffff:169.254.169.254]/latest/meta-data", &[]).is_err());
         assert!(validate_outbound_http_url("http://[fd00:ec2::254]/latest/meta-data", &[]).is_err());
         assert!(validate_outbound_http_url("http://100.100.100.200/latest/meta-data", &[]).is_err());
         assert!(validate_outbound_http_url("http://metadata.google.internal/computeMetadata/v1/", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[64:ff9b::169.254.169.254]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[2002:a9fe:a9fe::1]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[fec0::1]/secret", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[::169.254.169.254]/latest/meta-data", &[]).is_err());
+        // Remote manifest URL validator additionally blocks loopback & private RFC1918/ULA
+        assert!(validate_outbound_remote_http_url("http://127.0.0.1:8420/manifest.json", &[]).is_err());
+        assert!(validate_outbound_remote_http_url("https://10.0.0.5/manifest.json", &[]).is_err());
+        assert!(validate_outbound_remote_http_url("https://[::1]/manifest.json", &[]).is_err());
+        assert!(validate_outbound_remote_http_url("https://extensions.example.com/manifest.json", &[]).is_ok());
+        // Browser preview blocks IPv4-mapped/unspecified/sub.localhost daemon ports & UTF-8 titles never panic
+        let br_cfg = crate::AppConfig {
+            bind_addr: "127.0.0.1:8420".into(),
+            ..crate::AppConfig::default()
+        };
+        let br_state = AppState::new(br_cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        assert!(execute_browser_action(&br_state, "browser.open", &json!({ "url": "http://[::ffff:127.0.0.1]:8420/" }), Some("p1".into()), None, false).is_err());
+        assert!(execute_browser_action(&br_state, "browser.open", &json!({ "url": "http://sub.localhost:8420/" }), Some("p1".into()), None, false).is_err());
+        let utf8_open = execute_browser_action(
+            &br_state,
+            "browser.open",
+            &json!({ "url": "https://example.com/日本語パスがとても長いテスト用のURL文字列です" }),
+            Some("proj_br_1".into()),
+            None,
+            false,
+        )
+        .expect("UTF-8 browser URL must not panic");
+        let tab_id = utf8_open["tab"]["id"].as_str().unwrap().to_string();
+        assert!(execute_browser_action(&br_state, "browser.reload", &json!({ "tab_id": tab_id }), Some("proj_br_2".into()), None, false).is_err());
+        assert!(execute_browser_action(&br_state, "browser.close", &json!({ "tab_id": tab_id }), Some("proj_br_2".into()), None, false).is_err());
+        assert!(execute_browser_action(&br_state, "browser.close", &json!({ "tab_id": tab_id }), Some("proj_br_1".into()), None, false).is_ok());
 
         let tmp = std::env::temp_dir().join(format!("ae-ext-hardening-{}", Uuid::now_v7().simple()));
         let ws_dir = tmp.join("workspaces");

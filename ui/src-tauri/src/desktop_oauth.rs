@@ -15,7 +15,7 @@ fn is_http_get_request(first_line: &str) -> bool {
     first_line.split_whitespace().next() == Some("GET")
 }
 
-fn is_valid_loopback_host_header(req: &str) -> bool {
+fn is_valid_loopback_host_header(req: &str, expected_port: u16) -> bool {
     let header_block = req.split("\r\n\r\n").next().unwrap_or(req);
     let mut host_val: Option<&str> = None;
     for line in header_block.lines().skip(1) {
@@ -38,7 +38,7 @@ fn is_valid_loopback_host_header(req: &str) -> bool {
             || rest
                 .strip_prefix(':')
                 .and_then(|p| p.parse::<u16>().ok())
-                .is_some();
+                == Some(expected_port);
     }
     let (host, port_opt) = match lower.split_once(':') {
         Some((h, p)) => (h, Some(p)),
@@ -49,8 +49,38 @@ fn is_valid_loopback_host_header(req: &str) -> bool {
     }
     match port_opt {
         None => true,
-        Some(p) => p.parse::<u16>().is_ok(),
+        Some(p) => p.parse::<u16>().ok() == Some(expected_port),
     }
+}
+
+fn is_oauth_callback_path(path_and_query: &str) -> bool {
+    path_and_query == "/api/v1/account/oauth/callback"
+        || path_and_query.starts_with("/api/v1/account/oauth/callback?")
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn validate_external_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Refusing to open empty URL in system browser".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\0'))
+    {
+        return Err(
+            "Refusing to open URL containing whitespace, quotes, or control characters".to_string(),
+        );
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid URL for system browser: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Refusing to open non-HTTP(S) URL in system browser".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Refusing to open URL without a valid host".to_string());
+    }
+    Ok(parsed.as_str().to_string())
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
@@ -121,17 +151,19 @@ mod desktop {
     }
 
     pub fn open_browser(url: &str) -> Result<(), String> {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return Err("Refusing to open non-HTTP(S) URL in system browser".to_string());
-        }
+        let safe_url = validate_external_browser_url(url)?;
 
         #[cfg(target_os = "windows")]
         {
-            // Use rundll32 url.dll,FileProtocolHandler so query params with `&` are never
-            // misinterpreted as cmd.exe command separators!
-            let mut cmd = Command::new("rundll32.exe");
-            cmd.args(["url.dll,FileProtocolHandler", trimmed])
+            // Use System32 rundll32.exe url.dll,FileProtocolHandler so query params with `&` are
+            // never misinterpreted as cmd.exe command separators and PATH cannot be hijacked.
+            let root = std::env::var_os("SystemRoot")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let rundll = root.join("System32").join("rundll32.exe");
+            let mut cmd = Command::new(rundll);
+            cmd.args(["url.dll,FileProtocolHandler", safe_url.as_str()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -144,7 +176,7 @@ mod desktop {
         #[cfg(target_os = "macos")]
         {
             Command::new("open")
-                .arg(trimmed)
+                .arg(&safe_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -156,7 +188,7 @@ mod desktop {
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             Command::new("xdg-open")
-                .arg(trimmed)
+                .arg(&safe_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -207,7 +239,7 @@ mod desktop {
                         let _ = stream.flush();
                         continue;
                     }
-                    if !is_valid_loopback_host_header(&req) {
+                    if !is_valid_loopback_host_header(&req, port) {
                         let resp = format!(
                             "HTTP/1.1 403 Forbidden\r\n{SECURITY_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n"
                         );
@@ -220,7 +252,7 @@ mod desktop {
                         .nth(1)
                         .unwrap_or("/");
 
-                    if !path_and_query.starts_with("/api/v1/account/oauth/callback") {
+                    if !is_oauth_callback_path(path_and_query) {
                         let resp = format!(
                             "HTTP/1.1 204 No Content\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n"
                         );
@@ -373,7 +405,7 @@ fn run_cli_loopback_relay_listener(
                 let _ = stream.flush();
                 continue;
             }
-            if !is_valid_loopback_host_header(&req) {
+            if !is_valid_loopback_host_header(&req, port) {
                 let resp = format!(
                     "HTTP/1.1 403 Forbidden\r\n{SECURITY_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n"
                 );
@@ -667,5 +699,41 @@ mod tests {
         assert!(validate_auth_url_template("http://evil.example.com/auth").is_err());
         assert!(validate_auth_url_template("javascript:alert(1)").is_err());
         assert!(validate_auth_url_template("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn external_url_host_port_and_callback_path_validation() {
+        assert!(validate_external_browser_url("https://accounts.google.com/o/oauth2/v2/auth?a=1&b=2").is_ok());
+        assert!(validate_external_browser_url("http://127.0.0.1:8080/cb").is_ok());
+        for bad in [
+            "",
+            "https://example.com/foo bar",
+            "https://example.com/\"evil\"",
+            "https://example.com/'evil'",
+            "https://example.com/`whoami`",
+            "https://example.com/line\nbreak",
+            "https://example.com/null\0byte",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_external_browser_url(bad).is_err(),
+                "expected rejection for external URL: {bad:?}"
+            );
+        }
+
+        // Exact bound port check (bare loopback stays valid for existing test/client compat)
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: 127.0.0.1:43210\r\n\r\n", 43210));
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: localhost:43210\r\n\r\n", 43210));
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: [::1]:43210\r\n\r\n", 43210));
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 43210));
+        assert!(!is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n", 43210));
+        assert!(!is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: [::1]:9999\r\n\r\n", 43210));
+
+        // Exact OAuth callback path boundary
+        assert!(is_oauth_callback_path("/api/v1/account/oauth/callback"));
+        assert!(is_oauth_callback_path("/api/v1/account/oauth/callback?code=abc&state=123"));
+        assert!(!is_oauth_callback_path("/api/v1/account/oauth/callback-evil"));
+        assert!(!is_oauth_callback_path("/api/v1/account/oauth/callback/extra"));
     }
 }

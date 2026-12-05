@@ -34,7 +34,13 @@ import {
   isLocalhostUrl,
   raceInfraEndpoints,
 } from '@/services/endpointRace';
-import { exchangeBrokerOAuthCode } from '@/services/authBroker';
+import {
+  clearPendingPkce,
+  consumePendingOAuthCallbackState,
+  exchangeBrokerOAuthCode,
+  loadPendingPkce,
+} from '@/services/authBroker';
+import { formatServerSwitchConfirmMessage, safeHttpUrl } from '@/utils/urlSafety';
 import {
   createInitialCloudBundle,
   fetchGoogleUserInfo,
@@ -338,6 +344,38 @@ onMounted(() => {
   });
 });
 
+function normalizeOriginOrUrl(raw: string): string {
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return raw.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function confirmDeepLinkServerChange(
+  targetUrl: string,
+  sourceLabel: string,
+  opts?: { alwaysConfirm?: boolean; name?: string }
+): boolean {
+  const safe = safeHttpUrl(targetUrl);
+  if (!safe) {
+    triggerHaptic('deny');
+    app.addToast('danger', 'Invalid Server URL', 'Rejected deep link with unsupported URL scheme.');
+    return false;
+  }
+  const currentNorm = normalizeOriginOrUrl(settings.serverUrl);
+  const targetNorm = normalizeOriginOrUrl(safe);
+  if (!opts?.alwaysConfirm && currentNorm === targetNorm) {
+    return true;
+  }
+  const message = formatServerSwitchConfirmMessage(safe, sourceLabel, { name: opts?.name });
+  if (!message) return false;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    return window.confirm(message);
+  }
+  return false;
+}
+
 onMounted(async () => {
   window.addEventListener('resize', handleResize);
   window.addEventListener('keydown', handleGlobalZoomKeydown, true);
@@ -423,13 +461,21 @@ onMounted(async () => {
 
     // Handle standard browser OAuth callback:
     // 1) Direct stateless broker PKCE callback: metrodeck://auth/callback?code=...&state=...
-    // 2) Daemon-mediated callback: metrodeck://auth/callback?status=ok&provider=...&url=...
+    // 2) Daemon-mediated callback: metrodeck://auth/callback?status=ok&provider=...&url=...&state=...
     if (/^metrodeck:\/\/auth\/callback/i.test(link)) {
       try {
         const u = new URL(link);
         const err = u.searchParams.get('error');
         const status = u.searchParams.get('status');
+        const stateParam = u.searchParams.get('state')?.trim() || '';
         if (err || (status && status !== 'ok')) {
+          const pendingPkce = loadPendingPkce();
+          const pkceMatched = Boolean(pendingPkce && stateParam && pendingPkce.state === stateParam);
+          const daemonCheck = pkceMatched ? { valid: false } : consumePendingOAuthCallbackState(stateParam);
+          if (pkceMatched) clearPendingPkce();
+          if (!pkceMatched && !daemonCheck.valid) {
+            return;
+          }
           triggerHaptic('deny');
           const msg = err || 'OAuth authentication was cancelled.';
           app.failOAuthFlow(msg);
@@ -439,6 +485,16 @@ onMounted(async () => {
 
         // Case 1: Direct stateless PKCE broker callback (`?code=...&state=...`)
         if (u.searchParams.get('code')) {
+          const pendingPkce = loadPendingPkce();
+          if (!pendingPkce || !stateParam || pendingPkce.state !== stateParam) {
+            triggerHaptic('deny');
+            app.addToast(
+              'danger',
+              'Sign-In Rejected',
+              'Unsolicited or expired OAuth callback ignored.'
+            );
+            return;
+          }
           app.advanceOAuthFlow(
             'exchanging',
             'Completing sign-in…',
@@ -447,10 +503,16 @@ onMounted(async () => {
           void (async () => {
             try {
               const tokens = await exchangeBrokerOAuthCode(link);
-              const authBearer = tokens.idToken || tokens.accessToken;
+              // Never fall back to Google Drive accessToken as a MetroDeck daemon Bearer credential.
+              const authBearer = tokens.idToken || '';
 
               // If a specific host was targeted (e.g., scanned QR requiring login), connect directly
               if (tokens.targetServerUrl) {
+                if (!confirmDeepLinkServerChange(tokens.targetServerUrl, 'OAuth Sign-In')) {
+                  triggerHaptic('deny');
+                  app.clearOAuthFlow();
+                  return;
+                }
                 app.advanceOAuthFlow(
                   'connecting',
                   'Connecting to your Machine…',
@@ -543,7 +605,7 @@ onMounted(async () => {
                     (c) => c.kind !== 'localhost'
                   );
                   if (candidates.length === 0) continue;
-                  const race = await raceInfraEndpoints(candidates, authBearer, 2200, {
+                  const race = await raceInfraEndpoints(candidates, authBearer || undefined, 2200, {
                     preferTailscale,
                   });
                   if (race.reachable) {
@@ -640,7 +702,19 @@ onMounted(async () => {
           return;
         }
 
-        // Case 2: Daemon-mediated callback (`?status=ok&provider=...&url=...`)
+        // Case 2: Daemon-mediated callback (`?status=ok&provider=...&url=...&state=...`)
+        const stateCheck = consumePendingOAuthCallbackState(stateParam);
+        if (!stateCheck.valid) {
+          triggerHaptic('deny');
+          app.addToast(
+            'danger',
+            'Sign-In Rejected',
+            'Unsolicited or expired OAuth callback ignored.'
+          );
+          app.clearOAuthFlow();
+          return;
+        }
+
         const hostUrl = u.searchParams.get('url')?.trim();
         const token = u.searchParams.get('token')?.trim();
         const googleAccessToken =
@@ -673,6 +747,15 @@ onMounted(async () => {
                   'Signed in, no reachable Machine yet',
                   'Enable Host This Machine on your desktop or add a Machine.'
                 );
+                return;
+              }
+              if (
+                !confirmDeepLinkServerChange(winnerUrl, 'OAuth Sign-In Callback', {
+                  name: boot.winningInfra?.name,
+                })
+              ) {
+                triggerHaptic('deny');
+                app.clearOAuthFlow();
                 return;
               }
               app.advanceOAuthFlow(
@@ -729,6 +812,12 @@ onMounted(async () => {
           return;
         }
 
+        if (hostUrl && !confirmDeepLinkServerChange(hostUrl, 'OAuth Sign-In Callback')) {
+          triggerHaptic('deny');
+          app.clearOAuthFlow();
+          return;
+        }
+
         app.advanceOAuthFlow(
           'connecting',
           'Connecting to your Machine…',
@@ -768,6 +857,15 @@ onMounted(async () => {
 
     const parsed = parsePairingPayload(link);
     if (!parsed) return;
+    if (
+      !confirmDeepLinkServerChange(parsed.url, 'Pairing Deep Link', {
+        alwaysConfirm: true,
+        name: parsed.name,
+      })
+    ) {
+      triggerHaptic('deny');
+      return;
+    }
     // Never bypass login when a scanned pairing deep link targets an OIDC / login-required host
     if (parsed.authMode === 'oidc' || (!parsed.token && parsed.authMode === 'pairing_token')) {
       settings.setServerUrl(parsed.url);

@@ -197,7 +197,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Resolve the local root folder for a Project (returns `(is_local, Option<PathBuf>)`).
+/// Resolve the local root folder for a Project (returns `(is_local, Option<PathBuf>)`),
+/// refusing sensitive system/home directories even if present in synced project metadata.
 pub fn resolve_project_local_root(project: &Project) -> (bool, Option<PathBuf>) {
     if let Some(local) = project
         .metadata
@@ -206,7 +207,10 @@ pub fn resolve_project_local_root(project: &Project) -> (bool, Option<PathBuf>) 
         .map(str::trim)
         .filter(|s| !s.is_empty() && !looks_like_remote_url(s))
     {
-        return (true, Some(expand_tilde(local)));
+        if crate::routes::api::validate_local_path_not_sensitive(local, None, None).is_ok() {
+            return (true, Some(expand_tilde(local)));
+        }
+        return (false, None);
     }
     if let Some(seed) = project
         .workspace_seed
@@ -215,7 +219,10 @@ pub fn resolve_project_local_root(project: &Project) -> (bool, Option<PathBuf>) 
         .filter(|s| !s.is_empty())
     {
         if !looks_like_remote_url(seed) {
-            return (true, Some(expand_tilde(seed)));
+            if crate::routes::api::validate_local_path_not_sensitive(seed, None, None).is_ok() {
+                return (true, Some(expand_tilde(seed)));
+            }
+            return (false, None);
         }
         return (false, None);
     }
@@ -230,12 +237,17 @@ pub fn resolve_project_local_root_for_state(
 ) -> (bool, Option<PathBuf>) {
     let (is_local, root_opt) = resolve_project_local_root(project);
     if let Some(ref p) = root_opt {
+        if crate::routes::api::validate_workspace_seed(state, &p.to_string_lossy()).is_err() {
+            return (false, None);
+        }
         if p.is_dir() {
             return (true, root_opt);
         }
     }
     if let Some(host_repo) = crate::git::resolve_project_repo_dir_for_state(state, project) {
-        return (true, Some(host_repo));
+        if crate::routes::api::validate_workspace_seed(state, &host_repo.to_string_lossy()).is_ok() {
+            return (true, Some(host_repo));
+        }
     }
     (is_local, root_opt)
 }
@@ -727,6 +739,10 @@ fn resolve_project_code_roots(state: &AppState, project: &Project) -> Vec<Resolv
     let mut used_ids: HashSet<String> = HashSet::new();
 
     let mut push_candidate = |raw_path: PathBuf, preferred_name: Option<String>| {
+        if crate::routes::api::validate_workspace_seed(state, &raw_path.to_string_lossy()).is_err()
+        {
+            return;
+        }
         if !raw_path.is_dir() {
             return;
         }
@@ -735,6 +751,10 @@ fn resolve_project_code_roots(state: &AppState, project: &Project) -> Vec<Resolv
             return;
         }
         let canonical = fs::canonicalize(&worktree_dir).unwrap_or(worktree_dir);
+        if crate::routes::api::validate_workspace_seed(state, &canonical.to_string_lossy()).is_err()
+        {
+            return;
+        }
         if !seen_paths.insert(canonical.clone()) {
             return;
         }
@@ -861,9 +881,20 @@ fn resolve_project_code_roots(state: &AppState, project: &Project) -> Vec<Resolv
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .arg("-C")
         .arg(dir)
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?;
     if !out.status.success() {
@@ -907,14 +938,20 @@ fn collect_working_changes(repo_dir: &Path) -> Vec<TouchedCodeFile> {
         return Vec::new();
     };
     let mut numstats = HashMap::new();
-    if let Some(unstaged) = run_git_sync(repo_dir, &["diff", "--numstat"]) {
+    if let Some(unstaged) = run_git_sync(
+        repo_dir,
+        &["diff", "--no-ext-diff", "--no-textconv", "--numstat"],
+    ) {
         for (k, (i, d)) in parse_numstat_map(&unstaged) {
             let e = numstats.entry(k).or_insert((0usize, 0usize));
             e.0 += i;
             e.1 += d;
         }
     }
-    if let Some(staged) = run_git_sync(repo_dir, &["diff", "--cached", "--numstat"]) {
+    if let Some(staged) = run_git_sync(
+        repo_dir,
+        &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--numstat"],
+    ) {
         for (k, (i, d)) in parse_numstat_map(&staged) {
             let e = numstats.entry(k).or_insert((0usize, 0usize));
             e.0 += i;
@@ -1293,20 +1330,44 @@ pub fn read_project_code_diff(
             .ok_or_else(|| "valid commit sha is required for commit diff".to_string())?;
         run_git_sync(
             &selected.canonical_path,
-            &["show", "--no-color", "--format=", sha, "--", &rel_path],
+            &[
+                "show",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--format=",
+                sha,
+                "--",
+                &rel_path,
+            ],
         )
         .unwrap_or_default()
     } else {
         // Working tree diff against HEAD captures BOTH staged and unstaged edits
         let mut d = run_git_sync(
             &selected.canonical_path,
-            &["diff", "--no-color", "HEAD", "--", &rel_path],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "HEAD",
+                "--",
+                &rel_path,
+            ],
         )
         .unwrap_or_default();
         if d.trim().is_empty() {
             d = run_git_sync(
                 &selected.canonical_path,
-                &["diff", "--no-color", "--", &rel_path],
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                    &rel_path,
+                ],
             )
             .unwrap_or_default();
         }

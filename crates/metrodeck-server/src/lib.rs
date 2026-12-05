@@ -53,7 +53,8 @@ use tower_http::trace::TraceLayer;
 pub use state::{AppConfig, AppState};
 
 /// Respond with `Access-Control-Allow-Private-Network: true` when Chromium/Edge WebView2 sends
-/// a Private/Local Network Access preflight (`Access-Control-Request-Private-Network: true`).
+/// a Private/Local Network Access preflight (`Access-Control-Request-Private-Network: true`)
+/// from an explicitly allowlisted Origin.
 async fn private_network_access_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
     let requested_pna = req
         .headers()
@@ -61,8 +62,20 @@ async fn private_network_access_middleware(req: Request<axum::body::Body>, next:
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let origin_allowed = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|origin| {
+            let host = req
+                .headers()
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok());
+            auth::is_allowed_origin(origin, host)
+        })
+        .unwrap_or(false);
     let mut resp = next.run(req).await;
-    if requested_pna {
+    if requested_pna && origin_allowed {
         resp.headers_mut().insert(
             HeaderName::from_static("access-control-allow-private-network"),
             HeaderValue::from_static("true"),

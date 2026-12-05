@@ -5,7 +5,7 @@ use metrodeck_protocol::LockAiPluginManifest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::validate::{validate_lockai_endpoint, validate_path_id};
+use crate::validate::{validate_lockai_endpoint, validate_path_id, verify_endpoint_dns};
 use crate::{HostError, HostResult};
 
 /// Read-only mount specification forwarded to `lock-ai` (`runtime.Mount`).
@@ -50,6 +50,9 @@ impl LockAiClient {
         let Ok(base) = validate_lockai_endpoint(endpoint) else {
             return false;
         };
+        if verify_endpoint_dns(&base).await.is_err() {
+            return false;
+        }
         let url = format!("{base}/api/health");
         Self::apply_bearer(
             self.http.get(&url).timeout(Duration::from_secs(3)),
@@ -77,6 +80,7 @@ impl LockAiClient {
         api_token: Option<&str>,
     ) -> HostResult<Value> {
         let base = validate_lockai_endpoint(endpoint)?;
+        verify_endpoint_dns(&base).await?;
         let url = format!("{base}/api/plugins");
         let resp = Self::apply_bearer(self.http.post(&url).json(manifest), api_token)
             .send()
@@ -127,6 +131,7 @@ impl LockAiClient {
         api_token: Option<&str>,
     ) -> HostResult<Value> {
         let base = validate_lockai_endpoint(endpoint)?;
+        verify_endpoint_dns(&base).await?;
         let sandbox_id = validate_path_id("sandbox_id", sandbox_id)?;
         let url = format!("{base}/api/sandboxes");
         let mut payload = json!({
@@ -190,6 +195,7 @@ impl LockAiClient {
         api_token: Option<&str>,
     ) -> HostResult<Value> {
         let base = validate_lockai_endpoint(endpoint)?;
+        verify_endpoint_dns(&base).await?;
         let sandbox_id = validate_path_id("sandbox_id", sandbox_id)?;
         let url = format!("{base}/api/sandboxes/{sandbox_id}/sessions");
         let cmd_vec: Vec<&str> = command.split_whitespace().collect();
@@ -237,6 +243,7 @@ impl LockAiClient {
         api_token: Option<&str>,
     ) -> HostResult<Value> {
         let base = validate_lockai_endpoint(endpoint)?;
+        verify_endpoint_dns(&base).await?;
         let sandbox_id = validate_path_id("sandbox_id", sandbox_id)?;
         let session_id = validate_path_id("session_id", session_id)?;
         let url = format!("{base}/api/sandboxes/{sandbox_id}/sessions/{session_id}/input");
@@ -272,6 +279,7 @@ impl LockAiClient {
         api_token: Option<&str>,
     ) -> HostResult<Value> {
         let base = validate_lockai_endpoint(endpoint)?;
+        verify_endpoint_dns(&base).await?;
         let sandbox_id = validate_path_id("sandbox_id", sandbox_id)?;
         let request_id = validate_path_id("request_id", request_id)?;
         let action = if approve { "approve" } else { "deny" };

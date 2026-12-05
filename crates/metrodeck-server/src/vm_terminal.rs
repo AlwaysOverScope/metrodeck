@@ -1047,14 +1047,38 @@ fn build_command_for_host(
             ))
         }
         HostProviderKind::Docker => {
-            let runtime = config_str(&spec.config, "runtime").unwrap_or_else(|| "docker".into());
+            let runtime_raw =
+                config_str(&spec.config, "runtime").unwrap_or_else(|| "docker".into());
+            let runtime = match runtime_raw.trim().to_ascii_lowercase().as_str() {
+                "docker" => "docker",
+                "podman" => "podman",
+                "nerdctl" => "nerdctl",
+                other => {
+                    return Err(format!(
+                        "unsupported Docker runtime '{other}'; allowed values are docker, podman, nerdctl"
+                    ));
+                }
+            };
             let container = config_str(&spec.config, "container_name")
                 .unwrap_or_else(|| format!("lockai-{}", spec.id));
-            let mut cmd = CommandBuilder::new(&runtime);
+            let container_trimmed = container.trim();
+            if container_trimmed.is_empty()
+                || container_trimmed.starts_with('-')
+                || container_trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                || !container_trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
+                return Err(format!("invalid container_name '{container_trimmed}'"));
+            }
+            let mut cmd = CommandBuilder::new(runtime);
             cmd.args([
                 "exec",
                 "-it",
-                &container,
+                "--",
+                container_trimmed,
                 "/bin/sh",
                 "-lc",
                 "exec bash || exec sh",
@@ -1066,7 +1090,7 @@ fn build_command_for_host(
                 spec.name.clone(),
                 HostProviderKind::Docker,
                 VmTerminalTransport::DockerExec,
-                format!("{runtime} exec -it {container}"),
+                format!("{runtime} exec -it {container_trimmed}"),
                 None,
             ))
         }

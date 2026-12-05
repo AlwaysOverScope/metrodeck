@@ -159,19 +159,22 @@ fn subject_matches(pattern: &str, ctx: &EvalContext<'_>) -> bool {
     if p == "*" {
         return true;
     }
-    if let Some(target) = p.strip_prefix("entity:") {
+    let lower = p.to_ascii_lowercase();
+    if let Some(target) = lower.strip_prefix("entity:") {
         return ctx.entity_id.map(|v| glob_matches(target, v)).unwrap_or(false);
     }
-    if let Some(target) = p.strip_prefix("kind:") {
+    if let Some(target) = lower.strip_prefix("kind:") {
         return ctx.entity_kind.map(|v| glob_matches(target, v)).unwrap_or(false);
     }
-    if let Some(target) = p.strip_prefix("role:") {
+    if let Some(target) = lower.strip_prefix("role:") {
         return ctx.role.map(|v| glob_matches(target, v)).unwrap_or(false);
     }
-    if let Some(target) = p.strip_prefix("project:") {
+    if let Some(target) = lower.strip_prefix("project:") {
         return ctx.project_id.map(|v| glob_matches(target, v)).unwrap_or(false);
     }
-    ctx.entity_id.map(|v| v == p).unwrap_or(false)
+    ctx.entity_id
+        .map(|v| v.trim().eq_ignore_ascii_case(p))
+        .unwrap_or(false)
 }
 
 /// Simple wildcard glob matching supporting `*` (matches zero or more chars).
@@ -399,5 +402,38 @@ mod tests {
             PolicyProver::evaluate(&ctx, &[], Some(&builtin_tool), now).effect,
             PolicyEffect::Allow
         );
+    }
+
+    #[test]
+    fn subject_prefixes_and_bare_entity_ids_match_case_insensitively() {
+        let now = Utc::now();
+        let ctx = EvalContext {
+            entity_id: Some("Agent-Alpha"),
+            entity_kind: Some("Agent"),
+            role: Some("Worker"),
+            project_id: Some("Proj-42"),
+            capability: "tool.run",
+        };
+        for subject in [
+            "ENTITY:agent-alpha",
+            "KIND:agent",
+            "ROLE:worker",
+            "PROJECT:proj-42",
+            "agent-alpha",
+        ] {
+            let rules = vec![PermissionRule {
+                id: "r1".into(),
+                subject: subject.into(),
+                capability: "tool.run".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "case-insensitive deny".into(),
+            }];
+            assert_eq!(
+                PolicyProver::evaluate(&ctx, &rules, None, now).effect,
+                PolicyEffect::Deny,
+                "subject '{subject}' should match case-insensitively"
+            );
+        }
     }
 }
