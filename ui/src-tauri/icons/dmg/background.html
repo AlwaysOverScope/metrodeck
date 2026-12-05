@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<!--
+  MetroDeck DMG window background (source of truth).
+
+  Rendered to background.tiff (660x420 @1x + 1320x840 @2x) by
+  ui/scripts/render-dmg-background.sh. Geometry is pinned to bundle.macOS.dmg
+  in ui/src-tauri/tauri.macos.conf.json:
+    windowSize                 660 x 420  (Finder's title bar takes ~28px of the
+                                           window, so the bottom strip of the art
+                                           is plain canvas and may be cropped)
+    appPosition                (170, 190) icon centre, 128px icons
+    applicationFolderPosition  (490, 190)
+  Finder draws icon labels black in Light mode and white in Dark mode, so each
+  label sits on a mid-luminance pill (#6E7488, >= 4.5:1 against both).
+  Colours: Obsidian Glass dark surfaces + the brand mark's violet accent
+  (ui/src/styles/tokens.css, ui/src/components/AeBrandLogo.vue). No emojis.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: #090B10; }
+  body { width: 660px; height: 420px; overflow: hidden; }
+  svg { display: block; }
+  text { font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif; }
+</style>
+</head>
+<body>
+<svg width="660" height="420" viewBox="0 0 660 420" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="glowTop" cx="330" cy="-40" r="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8B7DFF" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#8B7DFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowApp" cx="170" cy="190" r="150" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8B7DFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#8B7DFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowDrop" cx="490" cy="190" r="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#34D399" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile" x1="0" y1="106" x2="0" y2="296" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#151A26" stop-opacity="0.78"/>
+      <stop offset="1" stop-color="#0B0E14" stop-opacity="0.78"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="274" y1="0" x2="394" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8B7DFF" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#B39DFF"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="22" y1="14" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8B7DFF"/>
+      <stop offset="1" stop-color="#C0B0FF"/>
+    </linearGradient>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="0.7" fill="#FFFFFF" fill-opacity="0.05"/>
+    </pattern>
+    <linearGradient id="gridFade" x1="0" y1="0" x2="0" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.9"/>
+      <stop offset="0.85" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="gridMask"><rect width="660" height="420" fill="url(#gridFade)"/></mask>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="660" height="420" fill="#090B10"/>
+  <rect width="660" height="420" fill="url(#grid)" mask="url(#gridMask)"/>
+  <rect width="660" height="420" fill="url(#glowTop)"/>
+  <rect width="660" height="420" fill="url(#glowApp)"/>
+  <rect width="660" height="420" fill="url(#glowDrop)"/>
+  <rect x="0" y="0" width="660" height="1" fill="#FFFFFF" fill-opacity="0.06"/>
+
+  <!-- Header: brand mark (AeBrandLogo.vue geometry) + wordmark -->
+  <g transform="translate(266 31) scale(0.40625)">
+    <rect x="2.5" y="2.5" width="59" height="59" rx="15" fill="#11151E" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2.5"/>
+    <path d="M13 17C13 15.3 14.3 14 16 14H17.5L22.5 19V47C22.5 48.7 21.2 50 19.5 50H16C14.3 50 13 48.7 13 47V17Z" fill="#F2F5FA"/>
+    <rect x="27.25" y="24" width="9.5" height="26" rx="3.2" fill="url(#mark)"/>
+    <path d="M41.5 19L46.5 14H48C49.7 14 51 15.3 51 17V47C51 48.7 49.7 50 48 50H44.5C42.8 50 41.5 48.7 41.5 47V19Z" fill="url(#mark)"/>
+    <circle cx="32" cy="16.5" r="4.6" fill="#34D399"/>
+  </g>
+  <text x="300" y="50.5" font-size="17" font-weight="600" fill="#F2F5FA" letter-spacing="-0.2">MetroDeck</text>
+
+  <!-- App tile (left) -->
+  <rect x="82" y="106" width="176" height="190" rx="22" fill="url(#tile)" stroke="#FFFFFF" stroke-opacity="0.10"/>
+  <rect x="104" y="106.5" width="132" height="1" fill="#FFFFFF" fill-opacity="0.08"/>
+
+  <!-- Drop target tile (right): dashed outline -->
+  <rect x="402" y="106" width="176" height="190" rx="22" fill="#0B0E14" fill-opacity="0.55"
+        stroke="#B39DFF" stroke-opacity="0.38" stroke-width="1.25" stroke-dasharray="5 5"/>
+
+  <!-- Label pills (Finder draws the filename labels on top of these) -->
+  <rect x="106" y="256" width="128" height="26" rx="13" fill="#6E7488"/>
+  <rect x="106.5" y="256.5" width="127" height="25" rx="12.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16"/>
+  <rect x="426" y="256" width="128" height="26" rx="13" fill="#6E7488"/>
+  <rect x="426.5" y="256.5" width="127" height="25" rx="12.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16"/>
+
+  <!-- Monoline arrow -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M276 190 H390" stroke="url(#arrow)" stroke-width="2" stroke-dasharray="0.01 8"/>
+    <path d="M382 181 L392 190 L382 199" stroke="#B39DFF" stroke-width="2"/>
+  </g>
+
+  <!-- Hint -->
+  <text x="330" y="337" text-anchor="middle" font-size="13" font-weight="500" fill="#B8C2D4">Drag MetroDeck to Applications to install</text>
+  <text x="330" y="357" text-anchor="middle" font-size="11" fill="#8C97AD">Then open it from your Applications folder</text>
+</svg>
+</body>
+</html>

@@ -206,6 +206,24 @@ fn releases_publish_only_from_new_version_tags() {
 }
 
 #[test]
+fn dmg_opens_as_branded_drag_to_install_window() {
+    // Tauri skips the Finder layout step on CI unless told not to; the DMG then shipped
+    // as a plain Finder window.
+    let dmg = &json(TAURI_MACOS_CONF)["bundle"]["macOS"]["dmg"];
+    assert!(dmg["background"].as_str().is_some_and(|p| !p.is_empty()), "DMG background image");
+    for key in ["windowSize", "appPosition", "applicationFolderPosition"] {
+        assert!(dmg[key].is_object(), "bundle.macOS.dmg.{key} must be set");
+    }
+    for needle in [
+        "TAURI_BUNDLER_DMG_IGNORE_CI: \"true\"",
+        "DMG has no .DS_Store",
+        "timeout-minutes: 30",
+    ] {
+        assert!(CI_WORKFLOW.contains(needle), "DMG layout CI guard lost: {needle}");
+    }
+}
+
+#[test]
 fn windows_host_mode_task_name_matches_installer() {
     // The uninstaller deletes the Host mode task by name; a rename would orphan it.
     let expected = format!(
