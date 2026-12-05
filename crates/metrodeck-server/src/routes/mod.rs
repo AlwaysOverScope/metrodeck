@@ -201,7 +201,10 @@ pub fn router(state: AppState) -> Router {
         )
         // Agent Shells (agy, claude, codex, custom) & Persistent Tmux Mode
         .route("/api/v1/agents", get(api::list_agents).post(api::spawn_agent))
-        .route("/api/v1/agents/{id}", delete(api::shutdown_agent))
+        .route(
+            "/api/v1/agents/{id}",
+            patch(api::update_agent).delete(api::shutdown_agent),
+        )
         .route("/api/v1/agents/{id}/shutdown", post(api::shutdown_agent))
         .route("/api/v1/agents/{id}/fork", post(api::fork_agent))
         .route("/api/v1/agents/{id}/interrupt", post(api::interrupt_agent))

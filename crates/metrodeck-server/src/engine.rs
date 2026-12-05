@@ -2637,6 +2637,10 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             }
         }
 
+        // Reload latest spec so a mid-turn rename or goal edit isn't clobbered.
+        if let Ok(fresh_spec) = state.store.get_agent_session(&agent_id) {
+            spec = fresh_spec;
+        }
         spec.status = next_status;
         spec.updated_at = Utc::now();
         let _ = state.store.upsert_agent_session(spec.clone());
@@ -2929,6 +2933,10 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         }
     }
 
+    // Reload latest spec before writing status/conversation_id so mid-turn renames are preserved.
+    if let Ok(fresh_spec) = state.store.get_agent_session(&agent_id) {
+        spec = fresh_spec;
+    }
     if let Some(cid) = &new_conv_id {
         spec.conversation_id = Some(cid.clone());
     }

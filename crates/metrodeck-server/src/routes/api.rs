@@ -728,6 +728,74 @@ pub async fn list_agents(
     Ok(Json(json!({ "agents": agents })))
 }
 
+#[derive(Debug, Deserialize, serde::Serialize)]
+pub struct UpdateAgentBody {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `PATCH /api/v1/agents/{id}` — Rename or update an agent session's display metadata without
+/// changing its unique `entity_id` or disrupting its running tmux session.
+pub async fn update_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateAgentBody>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
+        let res = crate::peer_federation::proxy_peer_patch(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let mut spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    if let Some(name) = body.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, "session name cannot be empty"));
+        }
+        spec.name = trimmed.to_string();
+    }
+
+    spec.updated_at = chrono::Utc::now();
+    state
+        .store
+        .upsert_agent_session(spec.clone())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.store.update_entity_name(&id, &spec.name);
+    crate::storage_sync::mark_storage_dirty("agent_rename");
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.updated",
+            Some(id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": id,
+                "name": spec.name,
+                "agent": spec,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent": spec,
+        "seq": ev.seq,
+    })))
+}
+
 pub async fn shutdown_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,

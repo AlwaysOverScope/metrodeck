@@ -333,6 +333,19 @@ export class AeApiClient {
     );
   }
 
+  async renameAgent(
+    id: string,
+    name: string
+  ): Promise<{ ok: boolean; agent: AgentSessionSpec; seq?: number }> {
+    return this.request<{ ok: boolean; agent: AgentSessionSpec; seq?: number }>(
+      `/api/v1/agents/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ name }),
+      }
+    );
+  }
+
   async forkAgent(id: string): Promise<{ ok: boolean; agent: AgentSessionSpec; forked_from: string }> {
     return this.request<{ ok: boolean; agent: AgentSessionSpec; forked_from: string }>(
       `/api/v1/agents/${encodeURIComponent(id)}/fork`,
