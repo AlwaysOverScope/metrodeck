@@ -527,6 +527,8 @@ jobs:
 
       - name: Build Tauri v2 desktop bundle
         working-directory: ui
+        # The DMG layout waits on Finder with no timeout of its own; never hang the job.
+        timeout-minutes: 30
         env:
           NO_STRIP: "true"
           # Run Tauri's Finder layout step on CI too (see preflight above);
@@ -572,7 +574,8 @@ jobs:
       # Runs after the bundle build so ui/dist and the sidecar exist for tauri-build.
       - name: Test desktop app (Core lifecycle invariants)
         shell: bash
-        run: cargo test --manifest-path ui/src-tauri/Cargo.toml
+        # --release reuses the bundle build's artifacts instead of a full debug rebuild.
+        run: cargo test --release --manifest-path ui/src-tauri/Cargo.toml
 
       - name: Verify macOS app signature
         if: runner.os == 'macOS'
