@@ -1269,6 +1269,7 @@ function updateLiveInteractivePrompt(
   if (next) {
     interactivePromptMisses.set(agentId, 0);
     interactivePromptSeenAt.set(agentId, Date.now());
+    app.markLivePromptSighted(agentId, true);
     const cur = liveInteractivePrompts[agentId];
     if (cur && interactivePromptKey(cur) === interactivePromptKey(next)) {
       return;
@@ -1278,11 +1279,13 @@ function updateLiveInteractivePrompt(
   }
   if (!liveInteractivePrompts[agentId]) {
     interactivePromptMisses.delete(agentId);
+    app.markLivePromptSighted(agentId, false);
     return;
   }
   if (opts?.immediateClear) {
     interactivePromptMisses.delete(agentId);
     interactivePromptSeenAt.delete(agentId);
+    app.markLivePromptSighted(agentId, false);
     liveInteractivePrompts[agentId] = null;
     return;
   }
@@ -1294,6 +1297,7 @@ function updateLiveInteractivePrompt(
   if (misses >= 3 && ageMs >= 3500) {
     interactivePromptMisses.delete(agentId);
     interactivePromptSeenAt.delete(agentId);
+    app.markLivePromptSighted(agentId, false);
     liveInteractivePrompts[agentId] = null;
   }
 }
@@ -1666,6 +1670,7 @@ async function fetchLiveTranscript(
     activeTranscriptAbort = new AbortController();
   }
   const signal = prefetchOnly ? undefined : activeTranscriptAbort?.signal;
+  const startQueueSeq = app.getQueueMutationSeq(agentId);
   try {
     const base = settings.serverUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = {};
@@ -1705,7 +1710,9 @@ async function fetchLiveTranscript(
     } else if (data.status && data.status !== 'needs_input') {
       updateLiveInteractivePrompt(agentId, null);
     }
-    if (Array.isArray(data.queued_prompts)) {
+    // Only apply `/transcript` queue snapshot if no newer SSE `agent.queue_updated`, ack, or
+    // local edit/send mutated this agent's queue while this GET was in flight (prevents flicker).
+    if (Array.isArray(data.queued_prompts) && app.getQueueMutationSeq(agentId) === startQueueSeq) {
       const serverItems = data.queued_prompts;
       const nowMs = Date.now();
       const serverNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
@@ -3800,12 +3807,15 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   const s = activeSession.value;
   const aid = s?.entityId;
   if (!aid || !s) return null;
-  // Never keep displaying a stale interactive prompt card once the session has left needs_input.
-  if (s.status && s.status !== 'needs_input') return null;
   const p = liveInteractivePrompts[aid];
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
   if (dismissedInteractivePromptKey.value === key) return null;
+  // Keep displaying a freshly-sighted live prompt even if a background `refreshAll` briefly
+  // flashes stale `working` status; `updateLiveInteractivePrompt` clears it immediately on
+  // `agent.approval_responded` / `agent.interactive_prompt_cleared` or after hysteresis.
+  const recentlySighted = Date.now() - (interactivePromptSeenAt.get(aid) ?? 0) < 6000;
+  if (s.status && s.status !== 'needs_input' && !recentlySighted) return null;
   return p;
 });
 
@@ -4049,6 +4059,7 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
           choice,
           always_allow: choice === 'allow_always',
           tool_pattern: promptInfo.tool_name || undefined,
+          expected_prompt_text: promptInfo.prompt_text || undefined,
         }),
       }
     );

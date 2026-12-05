@@ -454,7 +454,20 @@ pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
         .collect()
 }
 
+fn federated_approvals_fallback_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (Vec<ApprovalItem>, std::time::Instant)>>
+{
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Vec<ApprovalItem>, std::time::Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Fetch live approvals/questions from all reachable peer daemons and register their routes.
+/// Uses a short 12s fallback cache ONLY when a peer request transiently times out or errors
+/// (never when a peer responds cleanly with `[]`), so flaky links don't cause question cards
+/// to disappear and reappear on sync.
 pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> Vec<ApprovalItem> {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
@@ -470,28 +483,51 @@ pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> 
     let futs = peers.into_iter().map(|peer| {
         let client = client.clone();
         async move {
+            let cache_key = format!("{}::{}", peer.infra_id, pending_only);
             let url = format!(
                 "{}/api/v1/approvals?local_only=true&pending_only={}",
                 peer.base_url,
                 if pending_only { "true" } else { "false" }
             );
-            let resp =
-                send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
-                    .await
-                    .ok()?;
-            if !resp.status().is_success() {
-                return None;
+            let fetched: Option<Vec<ApprovalItem>> = async {
+                let resp =
+                    send_peer_request(state, &peer, &client, reqwest::Method::GET, &url, None)
+                        .await
+                        .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let body = resp.json::<Value>().await.ok()?;
+                let arr = body.get("approvals")?.as_array()?;
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Ok(appr) = serde_json::from_value::<ApprovalItem>(item.clone()) {
+                        record_remote_approval_route(&appr.id, &peer);
+                        list.push(appr);
+                    }
+                }
+                Some(list)
             }
-            let body = resp.json::<Value>().await.ok()?;
-            let arr = body.get("approvals")?.as_array()?;
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                if let Ok(appr) = serde_json::from_value::<ApprovalItem>(item.clone()) {
-                    record_remote_approval_route(&appr.id, &peer);
-                    list.push(appr);
+            .await;
+
+            if let Some(list) = fetched {
+                let mut guard = federated_approvals_fallback_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(cache_key, (list.clone(), std::time::Instant::now()));
+                return Some(list);
+            }
+
+            // Transient timeout/error: retain last known peer approvals for up to 12s to prevent flicker
+            let guard = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached, at)) = guard.get(&cache_key) {
+                if at.elapsed() < Duration::from_secs(12) {
+                    return Some(cached.clone());
                 }
             }
-            Some(list)
+            None
         }
     });
 

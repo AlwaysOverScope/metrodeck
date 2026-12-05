@@ -253,6 +253,51 @@ export const useAppStore = defineStore('app', () => {
   const notifications = ref<NotificationRecord[]>([]);
   const eventLog = ref<ServerEvent[]>([]);
   const agentQueues = ref<Record<string, QueuedPromptItem[]>>({});
+  const queueMutationSeqByAgent = new Map<string, number>();
+  const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
+  const livePromptSightedAtByAgent = new Map<string, number>();
+
+  function isTerminalApprovalStatus(status?: string | null): boolean {
+    return (
+      status === 'approved' ||
+      status === 'denied' ||
+      status === 'fulfilled' ||
+      status === 'expired' ||
+      status === 'cancelled'
+    );
+  }
+
+  function getQueueMutationSeq(agentId: string): number {
+    return queueMutationSeqByAgent.get(agentId) ?? 0;
+  }
+
+  function markLivePromptSighted(agentId: string, active: boolean) {
+    if (!agentId) return;
+    if (active) {
+      livePromptSightedAtByAgent.set(agentId, Date.now());
+    } else {
+      livePromptSightedAtByAgent.delete(agentId);
+    }
+  }
+
+  function upsertApprovalLocal(item: ApprovalItem) {
+    if (!item?.id) return;
+    if (isTerminalApprovalStatus(item.status)) {
+      terminalApprovalsCache.set(item.id, { item, at: Date.now() });
+    }
+    const idx = approvals.value.findIndex((a) => a.id === item.id);
+    if (idx >= 0) {
+      // Never regress a terminal approval back to pending from an older event/poll
+      if (isTerminalApprovalStatus(approvals.value[idx].status) && !isTerminalApprovalStatus(item.status)) {
+        return;
+      }
+      const next = [...approvals.value];
+      next[idx] = item;
+      approvals.value = next;
+    } else {
+      approvals.value = [item, ...approvals.value];
+    }
+  }
   const integrations = ref<ProviderIntegration[]>([]);
   const activeLogins = ref<Record<string, ProviderLoginSession>>({});
   const usageSummary = ref<UsageSummaryResponse | null>(null);
@@ -832,10 +877,26 @@ export const useAppStore = defineStore('app', () => {
           'items' in ev.payload
         ) {
           const items = (ev.payload as { items?: QueuedPromptItem[] }).items ?? [];
-          agentQueues.value = {
-            ...agentQueues.value,
-            [ev.entity_id]: items,
-          };
+          setAgentQueue(ev.entity_id, items);
+        }
+        if (
+          (ev.event_type === 'approval.created' || ev.event_type === 'approval.updated') &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'id' in ev.payload &&
+          'status' in ev.payload
+        ) {
+          upsertApprovalLocal(ev.payload as unknown as ApprovalItem);
+        }
+        if (ev.event_type === 'agent.interactive_prompt' && ev.entity_id) {
+          markLivePromptSighted(ev.entity_id, true);
+        } else if (
+          (ev.event_type === 'agent.approval_responded' ||
+            ev.event_type === 'agent.interactive_prompt_cleared' ||
+            ev.event_type === 'agent.prompted') &&
+          ev.entity_id
+        ) {
+          markLivePromptSighted(ev.entity_id, false);
         }
         if (
           ev.event_type === 'infra.health_changed' &&
@@ -1063,6 +1124,7 @@ export const useAppStore = defineStore('app', () => {
       const base = settings.serverUrl.replace(/\/+$/, '');
       const headers: Record<string, string> = {};
       if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
+      const startQueueSeq = getQueueMutationSeq(agentId);
       const resp = await fetch(
         `${base}/api/v1/agents/${encodeURIComponent(agentId)}/transcript`,
         { headers, signal: controller.signal }
@@ -1098,7 +1160,7 @@ export const useAppStore = defineStore('app', () => {
         messages: data.messages ?? [],
         fingerprint: `${data.source ?? 'none'}:${(data.messages ?? []).length}`,
       });
-      if (Array.isArray(data.queued_prompts)) {
+      if (Array.isArray(data.queued_prompts) && getQueueMutationSeq(agentId) === startQueueSeq) {
         setAgentQueue(agentId, data.queued_prompts);
       }
     } catch {
@@ -1382,17 +1444,54 @@ export const useAppStore = defineStore('app', () => {
         return true;
       }
 
+      const nowMs = Date.now();
+      // Prune expired terminal-approval guards (>30s old)
+      for (const [aid, entry] of terminalApprovalsCache.entries()) {
+        if (nowMs - entry.at > 30_000) {
+          terminalApprovalsCache.delete(aid);
+        }
+      }
+      // Preserve live `needs_input` while an interactive TUI prompt was positively sighted within
+      // the last 6s (not explicitly cleared) so `GET /api/v1/agents` doesn't blink the card out.
+      const mergedAgents = agentList.map((ag) => {
+        const sightedAt = livePromptSightedAtByAgent.get(ag.entity_id);
+        if (sightedAt && nowMs - sightedAt < 6_000 && ag.status !== 'needs_input') {
+          return { ...ag, status: 'needs_input' as const };
+        }
+        return ag;
+      });
+      const mergedCt = ctList.map((ct) => {
+        if (!ct.entity_id) return ct;
+        const sightedAt = livePromptSightedAtByAgent.get(ct.entity_id);
+        if (sightedAt && nowMs - sightedAt < 6_000 && ct.status !== 'needs_input') {
+          return { ...ct, status: 'needs_input' as const };
+        }
+        return ct;
+      });
+      // Never regress a terminal approval (answered on this PC or via SSE from another PC) back to
+      // pending if this refreshAll response was captured slightly before the decision committed.
+      const mergedApprovals = apprList.map((item) => {
+        const cachedTerm = terminalApprovalsCache.get(item.id);
+        if (cachedTerm && !isTerminalApprovalStatus(item.status)) {
+          return cachedTerm.item;
+        }
+        if (isTerminalApprovalStatus(item.status)) {
+          terminalApprovalsCache.set(item.id, { item, at: nowMs });
+        }
+        return item;
+      });
+
       overview.value = ov;
       projects.value = projList;
       tasks.value = taskList;
-      agents.value = agentList;
+      agents.value = mergedAgents;
       entities.value = entList;
-      approvals.value = apprList;
+      approvals.value = mergedApprovals;
       infraNodes.value = infraList;
       tools.value = toolList;
       permissions.value = permList;
       hosts.value = hostList;
-      clawtreeSessions.value = ctList;
+      clawtreeSessions.value = mergedCt;
       notifications.value = notifList;
       integrations.value = intRes.integrations ?? [];
       const loginMap: Record<string, ProviderLoginSession> = {};
@@ -1911,6 +2010,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function setAgentQueue(agentId: string, items: QueuedPromptItem[]) {
+    queueMutationSeqByAgent.set(agentId, (queueMutationSeqByAgent.get(agentId) ?? 0) + 1);
     agentQueues.value = {
       ...agentQueues.value,
       [agentId]: items,
@@ -2062,13 +2162,15 @@ export const useAppStore = defineStore('app', () => {
     // Optimistic 0ms UI update so clicking a question option or approval feels instantaneous.
     if (idx >= 0) {
       const next = [...approvals.value];
-      next[idx] = {
+      const optimistic: ApprovalItem = {
         ...next[idx],
         status: decision.approve ? 'approved' : 'denied',
         decision_note: decision.note ?? next[idx].decision_note ?? null,
         updated_at: new Date().toISOString(),
       };
+      next[idx] = optimistic;
       approvals.value = next;
+      terminalApprovalsCache.set(approvalId, { item: optimistic, at: Date.now() });
     }
 
     // When live online, submit directly to /api/v1/approvals/:id/decide for 0ms turnaround.
@@ -2078,17 +2180,15 @@ export const useAppStore = defineStore('app', () => {
     if (!settings.simulatedOffline && syncState.value === 'live_sse') {
       try {
         const res = await api.decideApprovalDirect(approvalId, payload);
-        const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
-        if (curIdx >= 0 && res.approval) {
-          const next = [...approvals.value];
-          next[curIdx] = res.approval;
-          approvals.value = next;
+        if (res.approval) {
+          upsertApprovalLocal(res.approval);
         }
         return res;
       } catch (err) {
         const isClientRejection =
           err instanceof ApiHttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
         if (isClientRejection) {
+          terminalApprovalsCache.delete(approvalId);
           if (prevItem) {
             const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
             if (curIdx >= 0) {
@@ -4918,6 +5018,8 @@ export const useAppStore = defineStore('app', () => {
     renameAgent,
     interruptAgent,
     setAgentQueue,
+    getQueueMutationSeq,
+    markLivePromptSighted,
     queuedCountForAgent,
     sendQueuedPromptNow,
     deleteQueuedPrompt,
