@@ -43,10 +43,24 @@ jobs:
     name: Bump Versions & Merge Release Commit to main
     runs-on: ubuntu-latest
     steps:
-      # 1. Mint a short-lived org GitHub App token if configured (preferred — triggers downstream CI cleanly).
+      # 1. Detect whether an org GitHub App is configured (GitHub forbids `secrets.*` directly in `if:`).
+      - name: Detect Org Release GitHub App credentials
+        id: detect_app
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.ORG_RELEASE_APP_ID }}
+          APP_KEY: ${{ secrets.ORG_RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          if [[ -n "${APP_ID}" && -n "${APP_KEY}" ]]; then
+            echo "has_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 2. Mint a short-lived org GitHub App token if configured (preferred — triggers downstream CI cleanly).
       - name: Mint Org Release GitHub App token
         id: app_token
-        if: ${{ secrets.ORG_RELEASE_APP_ID != '' && secrets.ORG_RELEASE_APP_PRIVATE_KEY != '' }}
+        if: steps.detect_app.outputs.has_app == 'true'
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.ORG_RELEASE_APP_ID }}
