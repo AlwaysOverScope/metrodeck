@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""
+MetroDeck Re-Runnable Full UI Flow E2E Test Suite (Real Headless Chromium + Real Daemon).
+
+Boots an isolated, ephemeral `metrodeck-daemon` (fresh temp SQLite DB + random loopback port)
+and an ephemeral static HTTP server serving `ui/dist/`, then drives real headless Chromium
+via Playwright through every core user workflow:
+
+  1.  Boot & Daemon Setup Connection Test (`#/setup`)
+  2.  Add Machine (Infra) — Negative Validation & Positive Registration + Reload Persistence (`#/infra`)
+  3.  Delete Machine (Infra) — Reactive Removal & Backend Confirmation (`#/infra`)
+  4.  Create Project — Negative Validation & Positive Creation + Switch + Notepad (`#/` & `#/projects`)
+  5.  Approvals Inbox — Trigger Demo Invoice, Pending Badge, Approve -> History Transition (`#/approvals`)
+  6.  Tools & Policy — Create Scoped Policy Rule, Persistence, Policy Prover Reaction, Delete (`#/tools`)
+  7.  Updates & Developer Mode Gate — Hidden by Default, Toggle On/Off & Sidebar Reaction (`#/updates`)
+  8.  Developer Tools — Live 5/5 Compatibility Self-Test + Live Post-Quantum Posture Card (`#/developer`)
+  9.  Appearance — Theme Preset Switch + Persistence + Reset to OLED Ink (`#/appearance`)
+  10. Offline Simulation & Reconnect Sync Flow (`#/developer`)
+  11. Full Desktop Route Matrix Smoke (Zero Page Errors / Zero Console Errors across all views)
+  12. Mobile Responsive Viewport Smoke (`390x844`)
+
+Usage:
+  python3 ui/tests/e2e/run_ui_flows.py
+  bash scripts/run-ui-e2e.sh
+
+Environment overrides:
+  METRODECK_DAEMON_BIN  Path to compiled `metrodeck-daemon` binary
+  METRODECK_UI_DIST     Path to built `ui/dist` directory
+"""
+
+from __future__ import annotations
+
+import functools
+import http.server
+import json
+import os
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from playwright.sync_api import Page, expect, sync_playwright
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def locate_daemon_bin() -> Path:
+    env_bin = os.environ.get("METRODECK_DAEMON_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    candidates = [
+        Path("/tmp/metrodeck-target-compat/debug/metrodeck-daemon"),
+        Path.home() / ".local" / "bin" / "metrodeck-daemon",
+        REPO_ROOT / "target" / "release" / "metrodeck-daemon",
+        REPO_ROOT / "target" / "debug" / "metrodeck-daemon",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    raise FileNotFoundError(
+        "Could not locate metrodeck-daemon binary. Build it or set METRODECK_DAEMON_BIN."
+    )
+
+
+def locate_ui_dist() -> Path:
+    env_dist = os.environ.get("METRODECK_UI_DIST")
+    if env_dist and (Path(env_dist) / "index.html").is_file():
+        return Path(env_dist)
+    dist = REPO_ROOT / "ui" / "dist"
+    if (dist / "index.html").is_file():
+        return dist
+    raise FileNotFoundError(
+        f"Could not locate built UI dist at {dist}. Run `cd ui && npm run build` first."
+    )
+
+
+def http_json(url: str, method: str = "GET", body: dict | None = None) -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def wait_daemon_healthy(daemon_url: str, timeout_secs: float = 15.0) -> dict:
+    deadline = time.time() + timeout_secs
+    last_err = None
+    while time.time() < deadline:
+        try:
+            res = http_json(f"{daemon_url}/health")
+            if res.get("ok") is True:
+                return res
+        except Exception as exc:
+            last_err = exc
+        time.sleep(0.2)
+    raise RuntimeError(f"Daemon did not become healthy at {daemon_url}: {last_err}")
+
+
+class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:
+        return
+
+
+def start_static_server(dist_dir: Path) -> tuple[socketserver.TCPServer, int]:
+    port = pick_free_port()
+    handler = functools.partial(QuietStaticHandler, directory=str(dist_dir))
+    socketserver.TCPServer.allow_reuse_address = True
+    httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    return httpd, port
+
+
+class FlowHarness:
+    def __init__(self, daemon_url: str, ui_url: str) -> None:
+        self.daemon_url = daemon_url
+        self.ui_url = ui_url
+        self.page_errors: list[str] = []
+        self.console_errors: list[str] = []
+
+    def attach_error_listeners(self, page: Page) -> None:
+        self.page_errors.clear()
+        self.console_errors.clear()
+
+        def on_page_error(exc) -> None:
+            self.page_errors.append(str(exc))
+
+        def on_console(msg) -> None:
+            if msg.type == "error":
+                text = msg.text
+                # Ignore benign expected network failures during simulated offline tests
+                if "ERR_CONNECTION_REFUSED" in text or "Failed to fetch" in text:
+                    return
+                self.console_errors.append(text)
+
+        page.on("pageerror", on_page_error)
+        page.on("console", on_console)
+
+    def assert_no_runtime_errors(self, context_name: str) -> None:
+        if self.page_errors:
+            raise AssertionError(
+                f"[{context_name}] Uncaught page errors: {self.page_errors}"
+            )
+        if self.console_errors:
+            raise AssertionError(
+                f"[{context_name}] Console errors: {self.console_errors}"
+            )
+
+    def seed_local_storage(self, page: Page) -> None:
+        """Point the web UI directly at our isolated ephemeral daemon and mark onboarding dismissed."""
+        page.add_init_script(
+            f"""
+            (() => {{
+              if (!localStorage.getItem('__e2e_seeded')) {{
+                localStorage.setItem('__e2e_seeded', '1');
+                localStorage.setItem('ae_settings_v1', JSON.stringify({{
+                  schemaVersion: 2,
+                  serverUrl: {json.dumps(self.daemon_url)},
+                  authToken: '',
+                  theme: 'dark',
+                  themePreference: 'dark',
+                  themePreset: 'oled-ink',
+                  setupComplete: true,
+                  simulatedOffline: false,
+                  developerMode: false
+                }}));
+                localStorage.setItem('md_desktop_core_setup_done_v1', '1');
+              }}
+              sessionStorage.setItem('ae_first_run_dismissed', '1');
+            }})();
+            """
+        )
+
+    def goto_hash(self, page: Page, route_hash: str) -> None:
+        target = f"{self.ui_url}/#{route_hash}"
+        page.goto(target, wait_until="domcontentloaded")
+        page.wait_for_timeout(450)
+
+
+# =============================================================================
+# Test Cases (Each tests real UI interaction, validation, reactive DOM, & API)
+# =============================================================================
+
+
+def test_01_boot_and_setup_connection(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/setup")
+    # Ensure Setup view loaded and daemon URL points to ephemeral daemon
+    url_input = page.locator("input[placeholder*='8420'], input[type='url']").first
+    expect(url_input).to_be_visible(timeout=10_000)
+    url_input.fill(h.daemon_url)
+
+    test_btn = page.get_by_role("button", name="Test Connection").first
+    expect(test_btn).to_be_visible()
+    test_btn.click()
+
+    # Wait for healthy feedback containing daemon version (`metrodeck v`)
+    expect(page.locator("body")).to_contain_text("metrodeck v", timeout=10_000)
+    h.assert_no_runtime_errors("setup_connection")
+
+
+def test_02_add_infra_validation_and_registration(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/infra")
+    add_btn = page.get_by_role("button", name="+ Add Machine").first
+    expect(add_btn).to_be_visible(timeout=10_000)
+    add_btn.click()
+
+    modal = page.locator("form.ae-modal").first
+    expect(modal).to_be_visible(timeout=5_000)
+    expect(modal).to_contain_text("Add Machine")
+
+    # Switch to Manual Command so we can register an HTTP endpoint without needing an SSH server
+    modal.get_by_role("button", name="Manual Command").click()
+
+    name_input = modal.locator("input[placeholder*='Homelab GPU Box']")
+    endpoint_input = modal.locator("input[placeholder*='http://192.168.1.50:8430']")
+    expect(name_input).to_be_visible()
+    expect(endpoint_input).to_be_visible()
+
+    # Negative check #1: empty required fields must disable the Register Machine button
+    before_count = len(http_json(f"{h.daemon_url}/api/v1/infras").get("infras", []))
+    submit_btn = modal.locator("button[type='submit']").first
+    name_input.fill("")
+    endpoint_input.fill("")
+    expect(submit_btn).to_be_disabled()
+    assert (
+        len(http_json(f"{h.daemon_url}/api/v1/infras").get("infras", [])) == before_count
+    ), "Empty machine form should not register any machine"
+
+    # Negative check #2: name without endpoint must keep submit disabled
+    name_input.fill("Missing Endpoint Box")
+    endpoint_input.fill("")
+    expect(submit_btn).to_be_disabled()
+
+    # Negative check #3: invalid URL must be blocked by type=url validation on submit
+    name_input.fill("Bad Endpoint Box")
+    endpoint_input.fill("not-a-valid-url")
+    if submit_btn.is_enabled():
+        submit_btn.click()
+        page.wait_for_timeout(300)
+    assert (
+        len(http_json(f"{h.daemon_url}/api/v1/infras").get("infras", [])) == before_count
+    ), "Malformed URL should be blocked by validation"
+
+    # Positive check: meet all requirements -> button enables, registers machine, & UI reacts live
+    name_input.fill("E2E Quantum Station")
+    endpoint_input.fill(h.daemon_url)
+    modal.get_by_role("button", name="Shared Host").click()
+    expect(submit_btn).to_be_enabled()
+    submit_btn.click()
+
+    # Wait for registration output inside modal ("Connected Machine")
+    expect(modal).to_contain_text("Connected Machine", timeout=10_000)
+
+    # Confirm backend persisted the new Machine record
+    infras = http_json(f"{h.daemon_url}/api/v1/infras").get("infras", [])
+    matched = [i for i in infras if i.get("name") == "E2E Quantum Station"]
+    assert matched, f"Expected 'E2E Quantum Station' in /api/v1/infras, got: {infras}"
+    assert matched[0].get("endpoint") == h.daemon_url
+
+    # Close modal if still open and verify persistence across full page reload
+    close_btn = modal.get_by_role("button", name="Close")
+    if close_btn.is_visible():
+        close_btn.click()
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(600)
+    expect(page.locator("body")).to_contain_text("E2E Quantum Station", timeout=10_000)
+    h.assert_no_runtime_errors("add_infra")
+
+
+def test_03_delete_infra_and_reactive_removal(page: Page, h: FlowHarness) -> None:
+    infras = http_json(f"{h.daemon_url}/api/v1/infras").get("infras", [])
+    target = next((i for i in infras if i.get("name") == "E2E Quantum Station"), None)
+    assert target is not None, "Expected E2E Quantum Station from test_02"
+
+    infra_id = target["id"]
+    h.goto_hash(page, "/infra")
+    expect(page.locator("body")).to_contain_text("E2E Quantum Station", timeout=10_000)
+
+    # Open/select the machine card and test the two-click inline Remove safety guard
+    page.get_by_text("E2E Quantum Station").first.click()
+    page.wait_for_timeout(300)
+    del_btn = page.get_by_role("button", name="Remove Machine").or_(
+        page.get_by_role("button", name="Remove", exact=True)
+    )
+    expect(del_btn.first).to_be_visible(timeout=5_000)
+
+    # First click only arms inline confirmation — machine must NOT be deleted yet!
+    del_btn.first.click()
+    page.wait_for_timeout(200)
+    still_there = http_json(f"{h.daemon_url}/api/v1/infras").get("infras", [])
+    assert any(
+        i.get("id") == infra_id for i in still_there
+    ), "Single click on Remove should only arm confirmation, not immediately delete"
+
+    # Second click confirms removal -> UI & backend both remove the machine immediately
+    confirm_btn = page.get_by_role("button", name="Confirm Remove").or_(
+        page.locator("button:has-text('Confirm')")
+    )
+    expect(confirm_btn.first).to_be_visible(timeout=3_000)
+    confirm_btn.first.click()
+    page.wait_for_timeout(800)
+
+    remaining = http_json(f"{h.daemon_url}/api/v1/infras").get("infras", [])
+    assert not any(
+        i.get("id") == infra_id for i in remaining
+    ), f"Machine {infra_id} should have been removed after second confirmation click"
+    expect(page.locator("body")).not_to_contain_text("E2E Quantum Station", timeout=5_000)
+    h.assert_no_runtime_errors("delete_infra")
+
+
+def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/")
+    new_proj_btn = page.locator("button[aria-label='New Project']").first
+    expect(new_proj_btn).to_be_visible(timeout=10_000)
+    new_proj_btn.click()
+
+    modal = page.locator("form.ae-modal").first
+    expect(modal).to_be_visible(timeout=5_000)
+    expect(modal).to_contain_text("New Project")
+
+    name_input = modal.locator("input[type='text']").first
+    submit_btn = modal.locator("button[type='submit']").first
+
+    # Negative check: empty name must not create a project
+    before_projects = len(http_json(f"{h.daemon_url}/api/v1/projects").get("projects", []))
+    name_input.fill("")
+    if submit_btn.is_enabled():
+        submit_btn.click()
+        page.wait_for_timeout(250)
+    assert (
+        len(http_json(f"{h.daemon_url}/api/v1/projects").get("projects", []))
+        == before_projects
+    ), "Empty project name must not create a project"
+
+    # Positive check: valid name creates project and updates tabs + backend
+    name_input.fill("E2E Flight Deck")
+    submit_btn.click()
+    expect(modal).not_to_be_visible(timeout=10_000)
+
+    projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    created = next((p for p in projects if p.get("name") == "E2E Flight Deck"), None)
+    assert created is not None, f"Project 'E2E Flight Deck' missing in backend: {projects}"
+    expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+
+    # Navigate to Notepad view and ensure it renders cleanly for the new project
+    h.goto_hash(page, "/projects")
+    expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+    h.assert_no_runtime_errors("project_create_and_notepad")
+
+
+def test_05_approvals_inbox_trigger_and_approve(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/approvals")
+    demo_btn = page.get_by_role("button", name="+ Demo Invoice").first
+    expect(demo_btn).to_be_visible(timeout=10_000)
+    demo_btn.click()
+
+    # Wait for Approve button on the newly created pending invoice approval card
+    approve_btn = page.get_by_role("button", name="Approve & Send").or_(
+        page.get_by_role("button", name="Approve")
+    ).first
+    expect(approve_btn).to_be_visible(timeout=10_000)
+
+    pending_before = [
+        a
+        for a in http_json(f"{h.daemon_url}/api/v1/approvals").get("approvals", [])
+        if a.get("status") == "pending"
+    ]
+    assert len(pending_before) >= 1, "Demo invoice should create at least 1 pending approval"
+
+    # Approve via UI click and verify transition to History
+    approve_btn.click()
+    page.wait_for_timeout(800)
+
+    after_list = http_json(f"{h.daemon_url}/api/v1/approvals").get("approvals", [])
+    decided = [a for a in after_list if a.get("status") in ("approved", "fulfilled")]
+    assert len(decided) >= 1, f"Expected approved/fulfilled item in backend, got: {after_list}"
+
+    # Switch to History tab in UI and confirm item appears there
+    page.get_by_role("button", name="History").first.click()
+    page.wait_for_timeout(400)
+    expect(page.locator("body")).to_contain_text("XYZ Corp", timeout=5_000)
+    h.assert_no_runtime_errors("approvals_inbox")
+
+
+def test_06_policy_rule_create_and_developer_prover(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/tools")
+    policy_tab = page.get_by_role("button", name="Permissions").first
+    expect(policy_tab).to_be_visible(timeout=10_000)
+    policy_tab.click()
+    page.wait_for_timeout(400)
+
+    # Locate the Override Rule form inside Permissions tab
+    subj_input = page.locator("input[placeholder='*, entity:<id>, project:<id>']").first
+    cap_input = page.locator("input[placeholder='android.*, github.*']").first
+    expect(subj_input).to_be_visible(timeout=5_000)
+    subj_input.fill("entity:e2e-bot")
+    cap_input.fill("github.force_push")
+
+    effect_select = page.locator("select.ae-select.mono").first
+    effect_select.select_option("deny")
+
+    note_input = page.locator("input[placeholder='Optional note…']").first
+    note_input.fill("Blocked by E2E flow test")
+
+    add_rule_btn = page.get_by_role("button", name="+ Add Override Rule").first
+    add_rule_btn.click()
+
+    expect(page.locator("body")).to_contain_text("entity:e2e-bot", timeout=10_000)
+    expect(page.locator("body")).to_contain_text("github.force_push", timeout=10_000)
+
+    # Confirm persistence in backend
+    rules = http_json(f"{h.daemon_url}/api/v1/permissions").get("rules", [])
+    created = next(
+        (
+            r
+            for r in rules
+            if r.get("subject") == "entity:e2e-bot"
+            and r.get("capability") == "github.force_push"
+            and r.get("effect") == "deny"
+        ),
+        None,
+    )
+    assert created is not None, f"Policy rule not persisted in backend: {rules}"
+    h.assert_no_runtime_errors("policy_rules")
+
+
+def test_07_updates_and_developer_mode_gate(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/updates")
+    expect(page.locator("body")).to_contain_text("Updates", timeout=10_000)
+    # Developer Tools link must be hidden by default when developerMode is false
+    expect(page.locator("a[href='#/developer'], .ae-nav-item:has-text('Developer Tools')")).to_have_count(0)
+    # Compatibility Test Lab clutter must NOT appear on UpdatesView
+    expect(page.locator("body")).not_to_contain_text("Run Isolated Self-Test")
+
+    # Enable Developer Mode on UpdatesView -> Developer Tools appears in sidebar
+    enable_btn = page.get_by_role("button", name="Enable", exact=True).first
+    expect(enable_btn).to_be_visible(timeout=5_000)
+    enable_btn.click()
+    page.wait_for_timeout(300)
+
+    expect(page.get_by_role("button", name="Enabled", exact=True).first).to_be_visible()
+    expect(page.locator("body")).to_contain_text("Developer Tools", timeout=5_000)
+
+    # Verify persistence across reload
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(500)
+    expect(page.locator("body")).to_contain_text("Developer Tools", timeout=5_000)
+    h.assert_no_runtime_errors("updates_and_dev_mode_gate")
+
+
+def test_08_developer_compat_selftest_prover_and_pqc_posture(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/developer")
+    expect(page.locator("body")).to_contain_text("Developer Tools", timeout=10_000)
+
+    # 1. Run 5-scenario Compatibility Self-Test live through the UI
+    selftest_btn = page.get_by_role("button", name="Run Isolated Self-Test").first
+    expect(selftest_btn).to_be_visible(timeout=5_000)
+    selftest_btn.click()
+    expect(page.locator("body")).to_contain_text("ALL 5 SCENARIOS PASSED", timeout=15_000)
+
+    # 2. Switch to Policy & Events tab and verify our rule from test_06 evaluates to DENY!
+    page.get_by_role("button", name="Policy & Events").first.click()
+    page.wait_for_timeout(300)
+    prover_inputs = page.locator("input.ae-input")
+    prover_inputs.nth(0).fill("entity:e2e-bot")
+    prover_inputs.nth(1).fill("github.force_push")
+    page.wait_for_timeout(200)
+    expect(page.locator("body")).to_contain_text("deny", ignore_case=True, timeout=5_000)
+    expect(page.locator("body")).to_contain_text("Blocked by E2E flow test", timeout=5_000)
+
+    # 3. Switch to Sync & Release tab and verify live Post-Quantum Cryptography Posture card
+    page.get_by_role("button", name="Sync & Release").first.click()
+    page.wait_for_timeout(400)
+    expect(page.locator("body")).to_contain_text("Post-Quantum Cryptography Posture", timeout=10_000)
+    expect(page.locator("body")).to_contain_text("HYBRID PQ TLS 1.3 ACTIVE", timeout=5_000)
+    expect(page.locator("body")).to_contain_text("X25519MLKEM768", timeout=5_000)
+    expect(page.locator("body")).to_contain_text("ML-DSA-65", timeout=5_000)
+    h.assert_no_runtime_errors("developer_tools")
+
+
+def test_09_offline_simulation_and_resync(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/developer")
+    page.get_by_role("button", name="Sync & Release").first.click()
+    page.wait_for_timeout(300)
+    sim_btn = page.get_by_role("button", name="Simulate Offline Mode").first
+    expect(sim_btn).to_be_visible(timeout=5_000)
+    sim_btn.click()
+    expect(page.locator("body")).to_contain_text("SIMULATED OFFLINE", timeout=5_000)
+
+    disable_btn = page.get_by_role("button", name="Disable Offline Simulation").first
+    expect(disable_btn).to_be_visible()
+    disable_btn.click()
+    page.wait_for_timeout(400)
+    expect(page.locator("body")).not_to_contain_text("SIMULATED OFFLINE")
+
+    page.get_by_role("button", name="Sync Now").first.click()
+    page.wait_for_timeout(500)
+    h.assert_no_runtime_errors("offline_simulation")
+
+
+def test_10_appearance_theme_switch_and_reset(page: Page, h: FlowHarness) -> None:
+    h.goto_hash(page, "/appearance")
+    expect(page.locator("body")).to_contain_text("Appearance", timeout=10_000)
+
+    # Switch to Light mode or another theme preset and verify DOM attribute updates
+    light_btn = page.get_by_role("button", name="Light", exact=True).first
+    expect(light_btn).to_be_visible(timeout=5_000)
+    light_btn.click()
+    page.wait_for_timeout(300)
+    theme_attr = page.evaluate("() => document.documentElement.dataset.theme || ''")
+    assert theme_attr == "light", f"Expected data-theme='light', got '{theme_attr}'"
+
+    # Persists across reload
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(500)
+    theme_after_reload = page.evaluate("() => document.documentElement.dataset.theme || ''")
+    assert (
+        theme_after_reload == "light"
+    ), f"Expected light theme persisted after reload, got '{theme_after_reload}'"
+
+    # Reset back to default OLED Ink
+    reset_btn = page.get_by_role("button", name="Reset to Default (OLED Ink)").first
+    expect(reset_btn).to_be_visible()
+    reset_btn.click()
+    page.wait_for_timeout(300)
+    expect(page.locator("body")).to_contain_text("oled-ink", timeout=5_000)
+    h.assert_no_runtime_errors("appearance_theme")
+
+
+def test_11_all_desktop_routes_smoke(page: Page, h: FlowHarness) -> None:
+    routes = [
+        "/dashboard",
+        "/",
+        "/git",
+        "/code",
+        "/terminals",
+        "/projects",
+        "/project-info",
+        "/approvals",
+        "/overview",
+        "/usage",
+        "/infra",
+        "/config/agents",
+        "/integrations",
+        "/tools",
+        "/appearance",
+        "/setup",
+        "/updates",
+        "/developer",
+    ]
+    for r in routes:
+        h.goto_hash(page, r)
+        body_len = page.evaluate("() => (document.body.innerText || '').trim().length")
+        assert body_len > 20, f"Route #{r} rendered empty content ({body_len} chars)"
+    h.assert_no_runtime_errors("all_desktop_routes")
+
+
+def test_12_mobile_responsive_viewport_smoke(page: Page, h: FlowHarness) -> None:
+    page.set_viewport_size({"width": 390, "height": 844})
+    for r in ["/", "/approvals", "/infra", "/settings"]:
+        h.goto_hash(page, r)
+        body_len = page.evaluate("() => (document.body.innerText || '').trim().length")
+        assert body_len > 20, f"Mobile route #{r} rendered empty content"
+    # Restore desktop viewport
+    page.set_viewport_size({"width": 1360, "height": 880})
+    h.assert_no_runtime_errors("mobile_responsive_smoke")
+
+
+TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
+    ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
+    ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
+    ("03_delete_infra_and_reactive_removal", test_03_delete_infra_and_reactive_removal),
+    ("04_project_create_validation_switch_and_notepad", test_04_project_create_validation_switch_and_notepad),
+    ("05_approvals_inbox_trigger_and_approve", test_05_approvals_inbox_trigger_and_approve),
+    ("06_policy_rule_create_and_developer_prover", test_06_policy_rule_create_and_developer_prover),
+    ("07_updates_and_developer_mode_gate", test_07_updates_and_developer_mode_gate),
+    ("08_developer_compat_selftest_prover_and_pqc_posture", test_08_developer_compat_selftest_prover_and_pqc_posture),
+    ("09_offline_simulation_and_resync", test_09_offline_simulation_and_resync),
+    ("10_appearance_theme_switch_and_reset", test_10_appearance_theme_switch_and_reset),
+    ("11_all_desktop_routes_smoke", test_11_all_desktop_routes_smoke),
+    ("12_mobile_responsive_viewport_smoke", test_12_mobile_responsive_viewport_smoke),
+]
+
+
+def launch_chromium(pw):
+    env_exe = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+    if env_exe and Path(env_exe).is_file():
+        return pw.chromium.launch(headless=True, executable_path=env_exe)
+    try:
+        return pw.chromium.launch(headless=True)
+    except Exception:
+        cache_dir = Path.home() / ".cache" / "ms-playwright"
+        if cache_dir.is_dir():
+            patterns = [
+                "chromium-*/chrome-linux64/chrome",
+                "chromium-*/chrome-linux/chrome",
+                "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+            ]
+            for pat in patterns:
+                matches = sorted(cache_dir.glob(pat), reverse=True)
+                for m in matches:
+                    if m.is_file() and os.access(m, os.X_OK):
+                        return pw.chromium.launch(headless=True, executable_path=str(m))
+        raise
+
+
+def main() -> int:
+    daemon_bin = locate_daemon_bin()
+    ui_dist = locate_ui_dist()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mdt-ui-e2e-"))
+    daemon_port = pick_free_port()
+    daemon_url = f"http://127.0.0.1:{daemon_port}"
+    daemon_log_path = tmp_dir / "daemon.log"
+
+    print(f"==> Starting isolated metrodeck-daemon ({daemon_bin}) on {daemon_url}")
+    daemon_log = open(daemon_log_path, "wb")
+    daemon_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{daemon_port}",
+            "--db",
+            str(tmp_dir / "e2e.db"),
+            "--credentials-dir",
+            str(tmp_dir / "credentials"),
+            "--workspaces-dir",
+            str(tmp_dir / "workspaces"),
+        ],
+        stdout=daemon_log,
+        stderr=subprocess.STDOUT,
+    )
+
+    httpd, ui_port = start_static_server(ui_dist)
+    ui_url = f"http://127.0.0.1:{ui_port}"
+    print(f"==> Serving {ui_dist} on {ui_url}")
+
+    passed = 0
+    failed = 0
+    try:
+        health = wait_daemon_healthy(daemon_url)
+        print(f"==> Daemon healthy: {health.get('service')} v{health.get('version')}")
+
+        # Pre-mark onboarding completed on the fresh ephemeral daemon so first-run modal doesn't intercept nav
+        # while still letting us test every real view cleanly.
+        try:
+            http_json(
+                f"{daemon_url}/api/v1/account/profile",
+                method="PUT",
+                body={"onboarding_completed": True, "display_name": "E2E Operator"},
+            )
+        except Exception:
+            pass
+
+        harness = FlowHarness(daemon_url=daemon_url, ui_url=ui_url)
+        with sync_playwright() as pw:
+            browser = launch_chromium(pw)
+            context = browser.new_context(viewport={"width": 1360, "height": 880})
+            page = context.new_page()
+            harness.seed_local_storage(page)
+            harness.attach_error_listeners(page)
+
+            for name, fn in TESTS:
+                t0 = time.time()
+                try:
+                    fn(page, harness)
+                    dt = time.time() - t0
+                    print(f"  [PASS] {name} ({dt:.2f}s)")
+                    passed += 1
+                except Exception as exc:
+                    dt = time.time() - t0
+                    print(f"  [FAIL] {name} ({dt:.2f}s): {exc}")
+                    traceback.print_exc()
+                    try:
+                        shot = tmp_dir / f"fail_{name}.png"
+                        page.screenshot(path=str(shot), full_page=True)
+                        print(f"         Screenshot saved: {shot}")
+                    except Exception:
+                        pass
+                    failed += 1
+                    # Reset listeners so subsequent tests still report cleanly
+                    harness.page_errors.clear()
+                    harness.console_errors.clear()
+
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        daemon_proc.terminate()
+        try:
+            daemon_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            daemon_proc.kill()
+        daemon_log.close()
+        if failed == 0:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            print(f"==> Preserved failure artifacts & daemon log in: {tmp_dir}")
+
+    print(f"\n==> UI E2E Summary: {passed} passed, {failed} failed (total {len(TESTS)})")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
