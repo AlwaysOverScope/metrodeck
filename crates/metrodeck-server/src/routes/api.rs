@@ -2748,4 +2748,96 @@ mod security_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn queue_actions_are_idempotent_when_already_handled_on_another_pc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-api-queue-idem-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let agent_id = format!("agt_qapi_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "Queue Idem Agent".into(),
+                project_id: None,
+                host_id: "local-pc".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                model: None,
+                effort: None,
+                role: "worker".into(),
+                status: metrodeck_protocol::EntityStatus::Working,
+                conversation_id: None,
+                clawtree_session: None,
+                lockai_session_id: None,
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+
+        // 1. Existing agent + missing queue item (already sent/removed on PC A) -> 200 OK idempotent
+        let Json(send_res) = send_queued_prompt_now(
+            State(state.clone()),
+            Path((agent_id.clone(), "q_already_sent_elsewhere".into())),
+        )
+        .await
+        .expect("send_queued_prompt_now should be idempotent for already-handled item");
+        assert_eq!(send_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            send_res.get("already_handled").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(send_res.get("count").and_then(|v| v.as_u64()), Some(0));
+
+        let Json(del_res) = delete_queued_prompt(
+            State(state.clone()),
+            Path((agent_id.clone(), "q_already_deleted_elsewhere".into())),
+        )
+        .await
+        .expect("delete_queued_prompt should be idempotent for already-handled item");
+        assert_eq!(del_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            del_res.get("already_handled").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(del_res.get("count").and_then(|v| v.as_u64()), Some(0));
+
+        // 2. Non-existent agent still returns 404 Not Found
+        let err_send = send_queued_prompt_now(
+            State(state.clone()),
+            Path(("agt_does_not_exist".into(), "q_missing".into())),
+        )
+        .await
+        .expect_err("unknown agent should still return 404");
+        assert_eq!(err_send.0, StatusCode::NOT_FOUND);
+
+        let err_del = delete_queued_prompt(
+            State(state),
+            Path(("agt_does_not_exist".into(), "q_missing".into())),
+        )
+        .await
+        .expect_err("unknown agent should still return 404");
+        assert_eq!(err_del.0, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
