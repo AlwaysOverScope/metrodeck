@@ -674,9 +674,10 @@ async function fetchAgentSnippet(entityId: string, force = false) {
     }),
     loading: !existing,
   };
+  const startQueueSeq = app.getQueueMutationSeq(entityId);
   try {
     const res = await app.getAgentTranscript(entityId);
-    if (Array.isArray(res.queued_prompts)) {
+    if (Array.isArray(res.queued_prompts) && app.getQueueMutationSeq(entityId) === startQueueSeq) {
       app.setAgentQueue(entityId, res.queued_prompts);
     }
     const summary = summarizeTranscript(res.messages ?? []);

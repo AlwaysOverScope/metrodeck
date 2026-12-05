@@ -3307,6 +3307,42 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
 /// Supports:
 /// - `allow_once` -> `"1"` (or `"y"` for `[y/n]` prompts) + Enter
 /// - `allow_always` -> `"2"` + Enter
+fn normalize_prompt_signature(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn recent_answered_tui_prompts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static ANSWERED: OnceLock<Mutex<HashMap<String, (String, std::time::Instant)>>> =
+        OnceLock::new();
+    ANSWERED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prompt_matches_expected(live_prompt_text: &str, expected: Option<&str>) -> bool {
+    let Some(exp) = expected.map(normalize_prompt_signature).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let live = normalize_prompt_signature(live_prompt_text);
+    if live.is_empty() {
+        return false;
+    }
+    live == exp || live.contains(&exp) || exp.contains(&live)
+}
+
+/// Send an interactive approval response into the agent's live tmux pane.
+///
+/// Idempotent across multiple connected devices:
+/// - Verifies an active interactive permission dialog is actually still present in the pane.
+/// - If `expected_prompt_text` is provided, verifies it matches the live dialog so a stale click
+///   from another PC can never approve a *subsequent* permission prompt.
+/// - Suppresses duplicate responses for the exact same dialog within a 4s redraw window.
+/// - Returns `Ok(false)` (no keys typed) when already answered elsewhere.
+///
+/// Supports:
+/// - `allow_once` -> `"1"` + Enter (or `"y"` + Enter for `[y/n]` prompts)
+/// - `allow_always` -> `"2"` (or `"3"` for AGY 6-option MCP dialogs) + Enter
 /// - `deny` -> `Escape` (or `"n"` + Enter for `[y/n]` prompts)
 /// - `option_1`..`option_4` -> `"1"`..`"4"` + Enter
 /// - Any other custom text -> literal text + Enter
@@ -3314,6 +3350,7 @@ pub async fn send_approval_response_to_tmux(
     state: &AppState,
     agent_id: &str,
     choice: &str,
+    expected_prompt_text: Option<&str>,
 ) -> Result<bool, String> {
     let lock = tmux_send_lock(agent_id);
     let _guard = lock.lock().await;
@@ -3341,6 +3378,32 @@ pub async fn send_approval_response_to_tmux(
     let pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
         .await
         .unwrap_or_default();
+
+    // Idempotency guard: if no live interactive prompt is visible on screen anymore (already
+    // answered on another PC or in tmux directly), OR if a different prompt replaced it, ignore!
+    let Some(live_prompt) = detect_interactive_prompt_in_pane(&pane) else {
+        return Ok(false);
+    };
+    if !prompt_matches_expected(&live_prompt.prompt_text, expected_prompt_text) {
+        return Ok(false);
+    }
+    let live_sig = format!(
+        "{}:{}",
+        live_prompt.kind,
+        normalize_prompt_signature(&live_prompt.prompt_text)
+    );
+    {
+        let mut guard = recent_answered_tui_prompts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_sig, prev_at)) = guard.get(agent_id) {
+            if *prev_sig == live_sig && prev_at.elapsed() < std::time::Duration::from_secs(4) {
+                return Ok(false);
+            }
+        }
+        guard.insert(agent_id.to_string(), (live_sig, std::time::Instant::now()));
+    }
+
     let pane_lower = pane.to_ascii_lowercase();
     let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
         && !pane_lower.contains("1. ");
@@ -3419,6 +3482,15 @@ pub async fn send_approval_response_to_tmux(
     updated.status = EntityStatus::Working;
     updated.updated_at = chrono::Utc::now();
     let _ = state.store.upsert_agent_session(updated);
+    let _ = state.store.append_event(
+        "agent.approval_responded",
+        Some(agent_id.to_string()),
+        project_id.clone(),
+        serde_json::json!({
+            "agent_id": agent_id,
+            "choice": normalized,
+        }),
+    );
     let _ = state.store.append_event(
         "agent.status_changed",
         Some(agent_id.to_string()),
