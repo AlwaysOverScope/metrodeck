@@ -997,6 +997,17 @@ const configNavItems = computed(() => [
     badge: app.updateAvailable || app.daemonRestartRequired ? 1 : 0,
     alert: app.updateAvailable || app.daemonRestartRequired,
   },
+  ...(settings.developerMode
+    ? [
+        {
+          path: '/developer',
+          label: 'Developer',
+          key: 'developer',
+          badge: 0,
+          alert: false,
+        },
+      ]
+    : []),
 ]);
 
 const activeMobileTabs = computed(() =>
@@ -1307,6 +1318,15 @@ const hasLowBatteryEmergency = computed(() =>
               <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
                 <path
                   d="M15.6 10a5.6 5.6 0 1 1-1.65-3.95L16 8M16 4.2V8h-3.8"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <svg v-else-if="item.key === 'developer'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                <path
+                  d="M7 6.5 3.5 10 7 13.5M13 6.5 16.5 10 13 13.5M11.2 4.5 8.8 15.5"
                   stroke="currentColor"
                   stroke-width="1.5"
                   stroke-linecap="round"

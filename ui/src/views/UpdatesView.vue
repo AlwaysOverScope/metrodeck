@@ -7,11 +7,7 @@ import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/service
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import AeMarkdown from '@/components/AeMarkdown.vue';
-import type {
-  CompatibilityReconciliationResult,
-  CompatibilitySelfTestReport,
-  UpdateChannel,
-} from '@/types/protocol';
+import type { UpdateChannel } from '@/types/protocol';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -32,126 +28,42 @@ const rollingBack = ref(false);
 const restarting = ref(false);
 const upgradingToolId = ref<string | null>(null);
 const upgradingAllTools = ref(false);
-const reconcilingCompat = ref(false);
-const runningSelfTest = ref(false);
-const simulatingCompat = ref(false);
-const compatReport = ref<CompatibilityReconciliationResult | null>(null);
-const selfTestReport = ref<CompatibilitySelfTestReport | null>(null);
-const simResult = ref<CompatibilityReconciliationResult | null>(null);
 const rebuildDashboard = ref(true);
 const autoRestartAfterUpdate = ref(false);
+const versionTapCount = ref(0);
+let versionTapTimer: ReturnType<typeof setTimeout> | null = null;
 
-const simForm = reactive({
-  target_daemon_version: '2.0.0',
-  target_protocol_version: 1,
-  removed_apis: [] as string[],
-});
-
-const supportedApisList = computed<string[]>(() => {
-  if (app.daemonSupportedApis.length > 0) return app.daemonSupportedApis;
-  return info.value?.supported_apis ?? [];
-});
-
-async function refreshCompatibilityReport() {
-  try {
-    const res = await app.getUpdateCompatibility();
-    compatReport.value = res.report;
-  } catch {
-    // older daemons may not expose compatibility endpoint yet
-  }
-}
-
-function toggleSimRemovedApi(apiName: string) {
-  const idx = simForm.removed_apis.indexOf(apiName);
-  if (idx >= 0) {
-    simForm.removed_apis.splice(idx, 1);
-  } else {
-    simForm.removed_apis.push(apiName);
-  }
-}
-
-async function handleRunSelfTest() {
-  if (runningSelfTest.value) return;
-  runningSelfTest.value = true;
-  try {
-    const res = await app.runCompatibilitySelfTest();
-    selfTestReport.value = res.self_test;
+function handleVersionPillTap() {
+  versionTapCount.value += 1;
+  if (versionTapTimer) clearTimeout(versionTapTimer);
+  if (versionTapCount.value >= 5) {
+    versionTapCount.value = 0;
+    const next = !settings.developerMode;
+    settings.setDeveloperMode(next);
     app.addToast(
-      res.ok ? 'success' : 'danger',
-      res.ok ? 'Compatibility self-test passed' : 'Compatibility self-test failed',
-      `${res.self_test.scenarios.filter((s) => s.passed).length}/${res.self_test.scenarios.length} scenarios (${res.self_test.duration_ms}ms)`
+      'info',
+      next ? 'Developer Mode enabled' : 'Developer Mode disabled',
+      next
+        ? 'Developer Tools panel is now visible in Settings.'
+        : 'Developer Tools panel has been hidden.'
     );
-  } catch (err) {
-    app.addToast('danger', 'Self-test failed', String(err));
-  } finally {
-    runningSelfTest.value = false;
+    return;
   }
+  versionTapTimer = setTimeout(() => {
+    versionTapCount.value = 0;
+  }, 1500);
 }
 
-async function handleRunSimulation() {
-  if (simulatingCompat.value) return;
-  simulatingCompat.value = true;
-  try {
-    const res = await app.simulateUpdateCompatibility({
-      target_daemon_version: simForm.target_daemon_version.trim() || undefined,
-      target_protocol_version: Number(simForm.target_protocol_version) || 1,
-      removed_apis: [...simForm.removed_apis],
-      apply: false,
-      fetch_remote: true,
-    });
-    simResult.value = res.report;
-  } catch (err) {
-    app.addToast('danger', 'Simulation failed', String(err));
-  } finally {
-    simulatingCompat.value = false;
-  }
-}
-
-function resetSimulation() {
-  simForm.target_daemon_version = '2.0.0';
-  simForm.target_protocol_version = info.value?.protocol_version ?? 1;
-  simForm.removed_apis = [];
-  simResult.value = null;
-}
-
-async function handleReconcileCompat() {
-  if (reconcilingCompat.value) return;
-  reconcilingCompat.value = true;
-  try {
-    const res = await app.reconcileExtensions();
-    compatReport.value = res.report;
-  } catch (err) {
-    app.addToast('danger', 'Compatibility check failed', String(err));
-  } finally {
-    reconcilingCompat.value = false;
-  }
-}
-
-function compatActionLabel(action: string, upgradedTo?: string | null): string {
-  switch (action) {
-    case 'kept':
-      return 'Compatible';
-    case 're_enabled':
-      return 'Re-enabled';
-    case 'would_upgrade':
-      return `Will Auto-Update → v${upgradedTo ?? '?'}`;
-    case 'upgraded':
-      return `Auto-Updated → v${upgradedTo ?? '?'}`;
-    case 'would_disable':
-      return 'Will Auto-Disable';
-    case 'disabled':
-      return 'Auto-Disabled';
-    case 'already_disabled':
-      return 'Disabled (Incompatible)';
-    default:
-      return action;
-  }
-}
-
-function compatActionPillClass(action: string): string {
-  if (action === 'kept' || action === 're_enabled') return 'ae-pill--success';
-  if (action === 'would_upgrade' || action === 'upgraded') return 'ae-pill--warning';
-  return 'ae-pill--danger';
+function toggleDeveloperMode() {
+  const next = !settings.developerMode;
+  settings.setDeveloperMode(next);
+  app.addToast(
+    'info',
+    next ? 'Developer Mode enabled' : 'Developer Mode disabled',
+    next
+      ? 'Developer Tools panel is now visible in the sidebar.'
+      : 'Developer Tools panel has been hidden.'
+  );
 }
 
 async function handleUpgradeTool(id: string) {
@@ -235,7 +147,6 @@ onMounted(async () => {
   await app.refreshUpdateStatus(true);
   syncConfigForm();
   ensurePolling();
-  void refreshCompatibilityReport();
 });
 
 onUnmounted(() => {
@@ -243,11 +154,14 @@ onUnmounted(() => {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  if (versionTapTimer) {
+    clearTimeout(versionTapTimer);
+    versionTapTimer = null;
+  }
 });
 
 async function handleCheckNow() {
   await app.checkForUpdates(false);
-  void refreshCompatibilityReport();
 }
 
 async function handleSaveConfig() {
@@ -367,11 +281,6 @@ function formatDate(iso?: string | null): string {
     return iso;
   }
 }
-
-function copyText(text: string) {
-  void navigator.clipboard?.writeText(text);
-  app.addToast('info', 'Copied to clipboard', text);
-}
 </script>
 
 <template>
@@ -379,7 +288,11 @@ function copyText(text: string) {
     <header class="ae-page-header">
       <div class="header-title-group">
         <h1 class="ae-page-title">Versioning &amp; Updates</h1>
-        <span class="ae-pill ae-pill--muted mono">
+        <span
+          class="ae-pill ae-pill--muted mono"
+          style="cursor: pointer; user-select: none"
+          @click="handleVersionPillTap"
+        >
           {{ formatShortVersion(info?.version ?? APP_VERSION) }}
         </span>
         <span v-if="status?.config.channel" class="ae-pill ae-pill--info mono">
@@ -621,7 +534,7 @@ function copyText(text: string) {
       </article>
     </section>
 
-    <!-- Installed Tools & Extensions Versioning & Compatibility Matrix -->
+    <!-- Installed Tools & Extensions Versioning Matrix -->
     <section class="ae-card tools-ver-card">
       <div class="card-head">
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
@@ -644,15 +557,6 @@ function copyText(text: string) {
           </span>
         </div>
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-          <button
-            type="button"
-            class="ae-btn ae-btn--ghost ae-btn--sm"
-            :disabled="reconcilingCompat"
-            title="Check compatibility and auto-update or auto-disable broken extensions"
-            @click="handleReconcileCompat"
-          >
-            {{ reconcilingCompat ? 'Checking…' : 'Verify Compatibility' }}
-          </button>
           <button
             v-if="app.outdatedExtensions.length > 0"
             type="button"
@@ -720,7 +624,6 @@ function copyText(text: string) {
               >
                 Disabled · Incompatible
               </span>
-              <span v-else class="ae-pill ae-pill--success mono">Compatible</span>
             </div>
             <div class="tools-ver-row__right">
               <span class="ae-pill mono">v{{ ext.version }}</span>
@@ -745,192 +648,10 @@ function copyText(text: string) {
           </div>
 
           <div
-            v-if="ext.compatibility?.uses_apis?.length || ext.compatibility?.min_daemon_version || ext.compatibility?.max_daemon_version"
-            class="tools-ver-apis mono"
-          >
-            <span class="muted">Uses:</span>
-            <span
-              v-for="apiName in ext.compatibility?.uses_apis ?? []"
-              :key="apiName"
-              class="api-chip"
-              :class="{
-                'api-chip--missing': ext.compatibility_report?.missing_apis?.includes(apiName),
-              }"
-            >
-              {{ apiName }}
-            </span>
-            <span v-if="ext.compatibility?.min_daemon_version" class="api-chip api-chip--bound">
-              daemon &gt;= v{{ ext.compatibility.min_daemon_version }}
-            </span>
-            <span v-if="ext.compatibility?.max_daemon_version" class="api-chip api-chip--bound">
-              daemon &lt;= v{{ ext.compatibility.max_daemon_version }}
-            </span>
-            <span v-if="ext.compatibility?.protocol_version" class="api-chip api-chip--bound">
-              proto v{{ ext.compatibility.protocol_version }}
-            </span>
-          </div>
-
-          <div
             v-if="ext.auto_disabled_reason || (ext.compatibility_report && !ext.compatibility_report.compatible)"
             class="tools-ver-reason mono"
           >
             {{ ext.auto_disabled_reason || ext.compatibility_report?.reasons?.join('; ') }}
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Compatibility & Breaking-Change Test Lab -->
-    <section class="ae-card compat-lab-card">
-      <div class="card-head">
-        <div>
-          <h3 class="card-title">Compatibility &amp; Breaking-Change Test Lab</h3>
-          <p class="muted" style="font-size: 12px; margin: 3px 0 0">
-            Verify that breaking updates automatically upgrade extensions with compatible releases
-            and disable any tool or extension that lacks one.
-          </p>
-        </div>
-        <button
-          type="button"
-          class="ae-btn ae-btn--primary ae-btn--sm"
-          :disabled="runningSelfTest"
-          @click="handleRunSelfTest"
-        >
-          {{ runningSelfTest ? 'Running Self-Test…' : 'Run Isolated Self-Test' }}
-        </button>
-      </div>
-
-      <!-- Isolated Self-Test Results -->
-      <div v-if="selfTestReport" class="selftest-box">
-        <div class="selftest-head">
-          <span
-            class="ae-pill mono"
-            :class="selfTestReport.ok ? 'ae-pill--success' : 'ae-pill--danger'"
-          >
-            {{ selfTestReport.ok ? 'ALL 5 SCENARIOS PASSED' : 'SELF-TEST FAILED' }}
-          </span>
-          <span class="muted mono" style="font-size: 11px">
-            Simulated daemon v{{ selfTestReport.simulated_target.daemon_version }} (proto v{{
-              selfTestReport.simulated_target.protocol_version
-            }}) · {{ selfTestReport.duration_ms }}ms · zero live DB mutations
-          </span>
-        </div>
-        <div class="selftest-list">
-          <div v-for="sc in selfTestReport.scenarios" :key="sc.id" class="selftest-row">
-            <span
-              class="ae-pill mono"
-              :class="sc.passed ? 'ae-pill--success' : 'ae-pill--danger'"
-            >
-              {{ sc.passed ? 'PASS' : 'FAIL' }}
-            </span>
-            <div class="selftest-copy">
-              <div class="selftest-title">{{ sc.title }}</div>
-              <div class="muted mono" style="font-size: 11px">
-                Result: {{ sc.actual }}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Dry-Run Breaking Update Simulator Against Real Installed Extensions & Tools -->
-      <div class="sim-box">
-        <div class="overline" style="margin-bottom: 8px">
-          Dry-Run Breaking Update Simulator (Tests Your Installed Extensions &amp; Tools)
-        </div>
-        <div class="sim-controls">
-          <div class="ae-field">
-            <label class="ae-label">Simulated Target Daemon Version</label>
-            <input
-              v-model="simForm.target_daemon_version"
-              type="text"
-              class="ae-input mono"
-              placeholder="2.0.0"
-            />
-          </div>
-          <div class="ae-field">
-            <label class="ae-label">Simulated Protocol Version</label>
-            <input
-              v-model.number="simForm.target_protocol_version"
-              type="number"
-              min="1"
-              class="ae-input mono"
-            />
-          </div>
-          <div class="sim-btn-group">
-            <button
-              type="button"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="simulatingCompat"
-              @click="handleRunSimulation"
-            >
-              {{ simulatingCompat ? 'Simulating…' : 'Simulate Update (Dry-Run)' }}
-            </button>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="resetSimulation"
-            >
-              Reset
-            </button>
-          </div>
-        </div>
-
-        <div v-if="supportedApisList.length > 0" class="sim-apis-block">
-          <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">
-            Click any daemon API below to simulate removing/breaking it in the target release
-            <span v-if="simForm.removed_apis.length > 0" class="mono" style="color: #fb7185">
-              ({{ simForm.removed_apis.length }} removed)
-            </span>
-          </div>
-          <div class="sim-apis-grid">
-            <button
-              v-for="apiName in supportedApisList"
-              :key="apiName"
-              type="button"
-              class="api-toggle mono"
-              :class="{ 'api-toggle--removed': simForm.removed_apis.includes(apiName) }"
-              @click="toggleSimRemovedApi(apiName)"
-            >
-              {{ simForm.removed_apis.includes(apiName) ? '× ' : '' }}{{ apiName }}
-            </button>
-          </div>
-        </div>
-
-        <div v-if="simResult" class="sim-results">
-          <div class="sim-summary mono">
-            <span>Target: v{{ simResult.target.daemon_version }} (proto v{{ simResult.target.protocol_version }})</span>
-            <span class="ok-text">{{ simResult.summary.compatible_count }} compatible</span>
-            <span class="warn-text">{{ simResult.summary.auto_upgraded_count }} auto-update</span>
-            <span style="color: #fb7185">{{ simResult.summary.auto_disabled_count }} auto-disable</span>
-          </div>
-
-          <div class="sim-rows">
-            <div v-for="item in simResult.extensions" :key="`ext-${item.id}`" class="sim-row">
-              <div class="sim-row__head">
-                <span class="tools-ver-name">{{ item.name }}</span>
-                <span class="muted mono" style="font-size: 11px">{{ item.id }} · v{{ item.current_version }}</span>
-                <span class="ae-pill mono" :class="compatActionPillClass(item.action_taken)">
-                  {{ compatActionLabel(item.action_taken, item.upgraded_to) }}
-                </span>
-              </div>
-              <div v-if="item.report.reasons.length > 0" class="tools-ver-reason mono">
-                {{ item.report.reasons.join('; ') }}
-              </div>
-            </div>
-
-            <div v-for="tool in simResult.tools" :key="`tool-${tool.name}`" class="sim-row">
-              <div class="sim-row__head">
-                <span class="tools-ver-name">{{ tool.name }}</span>
-                <span class="muted mono" style="font-size: 11px">tool · {{ tool.provider_id }} · v{{ tool.version }}</span>
-                <span class="ae-pill mono" :class="compatActionPillClass(tool.action_taken)">
-                  {{ compatActionLabel(tool.action_taken) }}
-                </span>
-              </div>
-              <div v-if="tool.report.reasons.length > 0" class="tools-ver-reason mono">
-                {{ tool.report.reasons.join('; ') }}
-              </div>
-            </div>
           </div>
         </div>
       </div>
@@ -1000,35 +721,11 @@ function copyText(text: string) {
 
       <article v-if="!isAndroid" class="ae-card release-cli-card">
         <div class="card-head">
-          <h3 class="card-title">Release Bump &amp; Rollback</h3>
+          <h3 class="card-title">Rollback &amp; Developer Mode</h3>
         </div>
 
         <div class="form-stack">
           <div>
-            <div class="overline">Unified SemVer Bump (Syncs Rust + Dashboard + Tauri)</div>
-            <div class="cmd-row mono">
-              <code>./scripts/bump-version.sh minor --tag</code>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="copyText('./scripts/bump-version.sh minor --tag')"
-              >
-                Copy
-              </button>
-            </div>
-            <div class="cmd-row mono" style="margin-top: 6px">
-              <code>metrodeck update --check</code>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="copyText('metrodeck update --check')"
-              >
-                Copy
-              </button>
-            </div>
-          </div>
-
-          <div class="rollback-box">
             <div class="overline">Binary Rollback Backups ({{ backups.length }})</div>
             <p v-if="backups.length === 0" class="muted" style="font-size: 12px; margin: 6px 0 0">
               Automatic backups are created before every release binary swap so you can roll back
@@ -1048,6 +745,31 @@ function copyText(text: string) {
               >
                 {{ rollingBack ? 'Restoring…' : `Rollback to v${backups[0].version_label}` }}
               </button>
+            </div>
+          </div>
+
+          <div class="rollback-box">
+            <div class="dev-mode-row">
+              <div>
+                <div class="overline">App Development Mode</div>
+                <p class="muted" style="font-size: 12px; margin: 4px 0 0">
+                  Unlocks the unified Developer Tools panel (Compatibility Test Lab, Policy Prover,
+                  Sync Simulator &amp; Release CLI).
+                </p>
+              </div>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                :class="settings.developerMode ? 'ae-btn--primary' : 'ae-btn--ghost'"
+                @click="toggleDeveloperMode"
+              >
+                {{ settings.developerMode ? 'Enabled' : 'Enable' }}
+              </button>
+            </div>
+            <div v-if="settings.developerMode" style="margin-top: 10px">
+              <RouterLink to="/developer" class="ae-btn ae-btn--ghost ae-btn--sm">
+                Open Developer Tools →
+              </RouterLink>
             </div>
           </div>
         </div>
@@ -1310,32 +1032,6 @@ function copyText(text: string) {
   background: #f43f5e;
 }
 
-.tools-ver-apis {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  font-size: 10.5px;
-}
-
-.api-chip {
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--ae-bg-elevated, rgba(148, 163, 184, 0.1));
-  border: 1px solid var(--ae-border-subtle);
-  color: var(--ae-text-secondary);
-}
-
-.api-chip--bound {
-  color: var(--ae-text-muted);
-}
-
-.api-chip--missing {
-  border-color: rgba(244, 63, 94, 0.45);
-  background: rgba(244, 63, 94, 0.14);
-  color: #fda4af;
-}
-
 .tools-ver-reason {
   font-size: 11px;
   color: #fb7185;
@@ -1345,143 +1041,11 @@ function copyText(text: string) {
   border: 1px solid rgba(244, 63, 94, 0.24);
 }
 
-.compat-lab-card {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.selftest-box {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-}
-
-.selftest-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.selftest-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.selftest-row {
+.dev-mode-row {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-}
-
-.selftest-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.selftest-title {
-  font-size: 12.5px;
-  font-weight: 550;
-}
-
-.sim-box {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--ae-border-subtle);
-}
-
-.sim-controls {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
-  gap: 10px;
-  align-items: end;
-}
-
-.sim-btn-group {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.sim-apis-block {
-  display: flex;
-  flex-direction: column;
-}
-
-.sim-apis-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.api-toggle {
-  padding: 3px 8px;
-  border-radius: 5px;
-  font-size: 10.5px;
-  cursor: pointer;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-secondary);
-  transition: border-color 0.12s, background 0.12s, color 0.12s;
-}
-
-.api-toggle:hover {
-  border-color: var(--ae-border);
-}
-
-.api-toggle--removed {
-  border-color: rgba(244, 63, 94, 0.5);
-  background: rgba(244, 63, 94, 0.15);
-  color: #fda4af;
-  text-decoration: line-through;
-}
-
-.sim-results {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-}
-
-.sim-summary {
-  display: flex;
-  gap: 14px;
-  flex-wrap: wrap;
-  font-size: 11.5px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--ae-border-subtle);
-}
-
-.sim-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.sim-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.sim-row__head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .tools-ver-row__main {

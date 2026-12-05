@@ -18,6 +18,7 @@ import TerminalsView from '@/views/TerminalsView.vue';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import MobileSettingsView from '@/views/MobileSettingsView.vue';
 import AppearanceView from '@/views/AppearanceView.vue';
+import DeveloperView from '@/views/DeveloperView.vue';
 
 export const router = createRouter({
   // Hash history guarantees clean routing on Tauri custom protocols & static web servers
@@ -138,6 +139,12 @@ export const router = createRouter({
       name: 'updates',
       component: UpdatesView,
       meta: { title: 'Updates', area: 'config' },
+    },
+    {
+      path: '/developer',
+      name: 'developer',
+      component: DeveloperView,
+      meta: { title: 'Developer Tools', area: 'config' },
     },
     {
       path: '/connect',

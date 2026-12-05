@@ -58,6 +58,15 @@ const configItems = computed(() => [
     label: 'Updates',
     badge: app.updateAvailable || app.daemonRestartRequired ? 1 : 0,
   },
+  ...(settings.developerMode
+    ? [
+        {
+          path: '/developer',
+          label: 'Developer Tools',
+          badge: 0,
+        },
+      ]
+    : []),
 ]);
 
 const lastSyncedLabel = computed(() => {
@@ -83,6 +92,11 @@ function syncDriveNow() {
 function toggleOffline() {
   triggerHaptic('click');
   settings.toggleSimulatedOffline();
+}
+
+function toggleDevMode() {
+  triggerHaptic('click');
+  settings.toggleDeveloperMode();
 }
 
 function handleSignOut() {
@@ -141,6 +155,13 @@ function handleSignOut() {
             <span class="row-label">Offline Mode</span>
           </div>
           <span class="row-state">{{ settings.simulatedOffline ? 'ON' : 'AUTO' }}</span>
+        </button>
+
+        <button type="button" class="settings-row" @click="toggleDevMode">
+          <div class="row-body">
+            <span class="row-label">Developer Mode</span>
+          </div>
+          <span class="row-state">{{ settings.developerMode ? 'ON' : 'OFF' }}</span>
         </button>
 
         <button type="button" class="settings-row settings-row--danger" @click="handleSignOut">
