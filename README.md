@@ -30,6 +30,10 @@ Grab the installer for your platform from the [**MetroDeck App Download**](https
 | **Linux** | [Debian / Ubuntu (`.deb`)](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/MetroDeck_0.1.0_amd64.deb) · [AppImage](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/MetroDeck_0.1.0_amd64.AppImage) |
 | **Self-Hosted Web** | [Static Web Bundle (`.tar.gz`)](https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.1.0/metrodeck-ui-web.tar.gz) |
 
+> **macOS DEV builds:** the macOS app is not notarized by Apple yet, so the first launch is blocked with "Apple could not verify 'MetroDeck' is free of malware". Drag MetroDeck to Applications, open it once, click **Done**, then go to **System Settings → Privacy & Security** and click **Open Anyway**. On macOS 15 and newer, right-click → Open no longer skips this check.
+>
+> If an older build says **"MetroDeck is damaged and can't be opened"**, run `xattr -dr com.apple.quarantine /Applications/MetroDeck.app`, or download a newer release.
+
 ### 2. Run the Core Server
 
 Download the server & CLI for your machine from [**MetroDeck Core**](https://github.com/AlwaysOverScope/metrodeck/releases/latest), or install directly on Linux / WSL:
