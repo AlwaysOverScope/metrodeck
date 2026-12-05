@@ -52,19 +52,38 @@ pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
     }
 }
 
+/// Optional private tmux server socket (`AE_TMUX_SOCKET`, matching Clawtree's
+/// `CLAWTREE_TMUX_SOCKET` pattern) so integration tests & crash simulations run completely
+/// isolated from user tmux sessions.
+pub fn tmux_socket_name() -> Option<String> {
+    std::env::var("AE_TMUX_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Shorthand for a native `tmux` subprocess command honoring `AE_TMUX_SOCKET`.
+pub fn tmux_command() -> Command {
+    tmux_command_for(SessionExecutionTarget::Native, None)
+}
+
 /// Build a `tmux` subprocess command, transparently routing through `wsl.exe [-d <distro>] -- tmux`
-/// when a Windows-hosted daemon targets a WSL execution session.
+/// when a Windows-hosted daemon targets a WSL execution session, and honoring `AE_TMUX_SOCKET`.
 pub fn tmux_command_for(target: SessionExecutionTarget, distro: Option<&str>) -> Command {
-    if crate::interop::is_cross_to_wsl(target) {
-        let mut c = Command::new("wsl.exe");
+    let mut c = if crate::interop::is_cross_to_wsl(target) {
+        let mut cmd = Command::new("wsl.exe");
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
-            c.args(["-d", d]);
+            cmd.args(["-d", d]);
         }
-        c.args(["--", "tmux"]);
-        c
+        cmd.args(["--", "tmux"]);
+        cmd
     } else {
         Command::new("tmux")
+    };
+    if let Some(sock) = tmux_socket_name() {
+        c.args(["-L", &sock]);
     }
+    c
 }
 
 fn tmux_pty_attach_command(
@@ -72,27 +91,27 @@ fn tmux_pty_attach_command(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> CommandBuilder {
-    if crate::interop::is_cross_to_wsl(target) {
-        let mut cmd = CommandBuilder::new("wsl.exe");
+    let mut cmd = if crate::interop::is_cross_to_wsl(target) {
+        let mut c = CommandBuilder::new("wsl.exe");
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("-d");
-            cmd.arg(d);
+            c.arg("-d");
+            c.arg(d);
         }
-        cmd.arg("--");
-        cmd.arg("tmux");
-        cmd.arg("attach-session");
-        cmd.arg("-t");
-        cmd.arg(format!("={session_name}"));
-        cmd.env("TERM", "xterm-256color");
-        cmd
+        c.arg("--");
+        c.arg("tmux");
+        c
     } else {
-        let mut cmd = CommandBuilder::new("tmux");
-        cmd.arg("attach-session");
-        cmd.arg("-t");
-        cmd.arg(format!("={session_name}"));
-        cmd.env("TERM", "xterm-256color");
-        cmd
+        CommandBuilder::new("tmux")
+    };
+    if let Some(sock) = tmux_socket_name() {
+        cmd.arg("-L");
+        cmd.arg(sock);
     }
+    cmd.arg("attach-session");
+    cmd.arg("-t");
+    cmd.arg(format!("={session_name}"));
+    cmd.env("TERM", "xterm-256color");
+    cmd
 }
 
 fn format_attach_command(
@@ -960,6 +979,18 @@ mod tests {
         assert!(dock_shells[0].command.contains("1m 30s timer running"));
         assert_eq!(dock_subs.len(), 2);
         assert_eq!(dock_total, 3);
+
+        // AGY scroll view (`/usage`, `/artifact`) must NEVER trigger a permission prompt
+        let agy_scroll_view = concat!(
+            "    Quota available\n",
+            "  │Would you like to approve higher limits? 1. Yes\n",
+            "  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close\n",
+            "                                                            auto · Gemini 4 Neon · high\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(agy_scroll_view).is_none(),
+            "AGY scroll view must not trigger interactive permission prompt"
+        );
     }
 }
 
@@ -2584,6 +2615,17 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         lower.contains("[y/n]") || lower.contains("(y/n)") || lower.contains("[y/n/a]")
     });
     if has_idle_footer_chrome && has_bare_idle_prompt && !bottom_has_inline_yn {
+        return None;
+    }
+
+    // Guard: full-screen AGY / Claude scroll views (`/usage`, `/artifact`, `/help`) show
+    // `↑/↓ Scroll` / `pgup/pgdown` / `esc Close` — never treat scroll views as permission prompts!
+    let is_scroll_view = bottom_raw.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("↑/↓ scroll")
+            || (lower.contains("pgup/pgdown") && lower.contains("esc close"))
+    });
+    if is_scroll_view && !bottom_has_inline_yn {
         return None;
     }
 

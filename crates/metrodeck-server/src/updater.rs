@@ -150,6 +150,12 @@ pub struct UpdateConfig {
     pub source_repo_dir: Option<String>,
     #[serde(default)]
     pub dashboard_repo_dir: Option<String>,
+    /// Optional hybrid `Ed25519 + ML-DSA-65` verifying public key (`mdk_hpk1:...`) for release binaries.
+    #[serde(default)]
+    pub signing_public_key: Option<String>,
+    /// When `true`, refuse to install downloaded release binaries unless a valid hybrid PQ signature verifies.
+    #[serde(default)]
+    pub require_pq_signature: bool,
 }
 
 fn default_channel() -> String {
@@ -185,6 +191,8 @@ impl Default for UpdateConfig {
             source_repo_dir: detect_source_repo_dir().map(|p| p.to_string_lossy().into_owned()),
             dashboard_repo_dir: detect_dashboard_repo_dir()
                 .map(|p| p.to_string_lossy().into_owned()),
+            signing_public_key: None,
+            require_pq_signature: false,
         }
     }
 }
@@ -213,6 +221,20 @@ pub struct DataSchemaVersions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqcPostureInfo {
+    pub tls_outbound_pqc_active: bool,
+    pub tls_kx_groups: Vec<String>,
+    pub daemon_tls_enabled: bool,
+    pub vault_at_rest: String,
+    pub vault_asymmetric_kem: String,
+    pub oidc_supported_algs: Vec<String>,
+    pub release_signing: String,
+    pub release_signing_key_configured: bool,
+    pub release_signature_required: bool,
+    pub ssh_kex_preferred: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildVersionInfo {
     pub service: String,
     pub version: String,
@@ -228,6 +250,8 @@ pub struct BuildVersionInfo {
     pub supported_apis: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_versions: Option<DataSchemaVersions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_status: Option<PqcPostureInfo>,
     pub started_at: DateTime<Utc>,
     pub uptime_secs: u64,
     pub executable_path: Option<String>,
@@ -260,6 +284,8 @@ pub struct UpdateCheckResult {
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
     pub asset_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_pq_signature: Option<String>,
     pub incoming_commits: Vec<IncomingCommit>,
     pub status_message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -624,6 +650,27 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         vault_archive_version: 2,
     });
 
+    let pqc_status = Some(PqcPostureInfo {
+        tls_outbound_pqc_active: metrodeck_vault::is_pqc_rustls_provider_active(),
+        tls_kx_groups: metrodeck_vault::active_tls_kx_group_names(),
+        daemon_tls_enabled: state.config.tls_cert_path.is_some()
+            && state.config.tls_key_path.is_some(),
+        vault_at_rest: "Argon2id (32 MiB) + ChaCha20-Poly1305 (256-bit)".to_string(),
+        vault_asymmetric_kem: "Hybrid X25519 + ML-KEM-768 (NIST FIPS 203) + HKDF-SHA256".to_string(),
+        oidc_supported_algs: crate::auth::SUPPORTED_OIDC_ALGS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        release_signing: "SHA-256 + Hybrid Ed25519/ML-DSA-65 (NIST FIPS 204)".to_string(),
+        release_signing_key_configured: cfg
+            .signing_public_key
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false),
+        release_signature_required: cfg.require_pq_signature,
+        ssh_kex_preferred: "mlkem768x25519-sha256".to_string(),
+    });
+
     BuildVersionInfo {
         service: "metrodeck".to_string(),
         version: DAEMON_VERSION.to_string(),
@@ -637,6 +684,7 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         protocol_version: PROTOCOL_VERSION,
         supported_apis: crate::compat::daemon_supported_apis(),
         schema_versions,
+        pqc_status,
         started_at: *started_at,
         uptime_secs: started_inst.elapsed().as_secs(),
         executable_path: std::env::current_exe()
@@ -658,6 +706,8 @@ struct CustomManifestAsset {
     url: String,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    pq_signature: Option<String>,
     #[serde(default)]
     name: Option<String>,
 }
@@ -805,6 +855,7 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         asset_url: asset.map(|a| a.url.clone()),
         asset_name: asset.and_then(|a| a.name.clone()),
         asset_sha256: asset.and_then(|a| a.sha256.clone()),
+        asset_pq_signature: asset.and_then(|a| a.pq_signature.clone()),
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("Update v{} available from custom manifest.", manifest.version.trim_start_matches('v'))
@@ -927,6 +978,7 @@ async fn check_github_releases(
             asset_url: None,
             asset_name: None,
             asset_sha256: None,
+            asset_pq_signature: None,
             incoming_commits: Vec::new(),
             status_message: if drift {
                 "Newer local binary detected on disk — restart daemon to activate.".into()
@@ -977,6 +1029,7 @@ async fn check_github_releases(
         asset_url,
         asset_name,
         asset_sha256,
+        asset_pq_signature: None,
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("New {channel} release v{avail_str} is available.")
@@ -1007,6 +1060,7 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
             asset_url: None,
             asset_name: None,
             asset_sha256: None,
+            asset_pq_signature: None,
             incoming_commits: Vec::new(),
             status_message:
                 "No local git source workspace detected; switch channel to Stable/Beta or set a Custom Manifest URL."
@@ -1100,6 +1154,7 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
         asset_url: None,
         asset_name: None,
         asset_sha256: None,
+        asset_pq_signature: None,
         incoming_commits,
         status_message,
         target_protocol_version: None,
@@ -1131,6 +1186,7 @@ pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
                 asset_url: None,
                 asset_name: None,
                 asset_sha256: None,
+                asset_pq_signature: None,
                 incoming_commits: Vec::new(),
                 status_message: e,
                 target_protocol_version: None,
@@ -1203,7 +1259,7 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
 
     let outcome: Result<String, String> = match strategy {
         "git" => apply_git_source_update(&cfg, req.rebuild_dashboard).await,
-        "release" => apply_release_binary_update(&check).await,
+        "release" => apply_release_binary_update(&cfg, &check).await,
         other => Err(format!("unknown update strategy '{other}'")),
     };
 
@@ -1412,7 +1468,60 @@ async fn apply_git_source_update(
     Ok("Rebuild complete. Restart metrodeck-daemon to activate the new version.".to_string())
 }
 
-async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String, String> {
+/// Verify a downloaded release binary against a hybrid `Ed25519 + ML-DSA-65` (FIPS 204)
+/// signature when configured or required. Returns `Ok(true)` if cryptographically verified,
+/// `Ok(false)` if optional and no key/signature was present, or `Err(...)` (fail-closed)
+/// on any verification failure or missing mandatory signature.
+pub fn verify_release_pq_signature(
+    binary_bytes: &[u8],
+    asset_pq_signature: Option<&str>,
+    signing_public_key: Option<&str>,
+    require_pq_signature: bool,
+) -> Result<bool, String> {
+    let sig_opt = asset_pq_signature.map(str::trim).filter(|s| !s.is_empty());
+    let pk_opt = signing_public_key.map(str::trim).filter(|s| !s.is_empty());
+    match (pk_opt, sig_opt) {
+        (Some(pk_raw), Some(sig_raw)) => {
+            let vk = metrodeck_vault::HybridVerifyingKey::from_encoded(pk_raw)
+                .map_err(|e| format!("Invalid configured hybrid PQ verifying key: {e}"))?;
+            let sig = metrodeck_vault::HybridSignature::from_encoded(sig_raw)
+                .map_err(|e| format!("Invalid release hybrid PQ signature: {e}"))?;
+            if !vk.verify(binary_bytes, &sig) {
+                return Err(
+                    "Hybrid Ed25519 + ML-DSA-65 release signature verification FAILED — refusing to install binary"
+                        .into(),
+                );
+            }
+            Ok(true)
+        }
+        (Some(_), None) => {
+            if require_pq_signature {
+                Err("Release metadata did not include a hybrid PQ signature (require_pq_signature=true)".into())
+            } else {
+                Ok(false)
+            }
+        }
+        (None, Some(_)) => {
+            if require_pq_signature {
+                Err("Hybrid PQ signature verification is required, but no signing_public_key is configured".into())
+            } else {
+                Ok(false)
+            }
+        }
+        (None, None) => {
+            if require_pq_signature {
+                Err("Hybrid PQ signature verification is required, but neither signing_public_key nor asset_pq_signature is present".into())
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+async fn apply_release_binary_update(
+    cfg: &UpdateConfig,
+    check: &UpdateCheckResult,
+) -> Result<String, String> {
     let url = check.asset_url.as_deref().ok_or_else(|| {
         format!(
             "No downloadable release binary found for target '{}' (current channel: {}).",
@@ -1488,7 +1597,18 @@ async fn apply_release_binary_update(check: &UpdateCheckResult) -> Result<String
         }
         push_job_log("Verified SHA-256 checksum.");
     } else {
-        push_job_log("No published SHA-256 for this asset; installing unverified.");
+        push_job_log("No published SHA-256 for this asset.");
+    }
+
+    // Hybrid Post-Quantum (`Ed25519 + ML-DSA-65`, FIPS 204) signature verification before binary swap.
+    let pq_verified = verify_release_pq_signature(
+        &bytes,
+        check.asset_pq_signature.as_deref(),
+        cfg.signing_public_key.as_deref(),
+        cfg.require_pq_signature,
+    )?;
+    if pq_verified {
+        push_job_log("Verified Hybrid Post-Quantum signature (Ed25519 + ML-DSA-65, FIPS 204).");
     }
 
     let staged_path = dir.join(format!("{exe_name}.new"));
@@ -1658,6 +1778,10 @@ pub struct UpdateConfigPatch {
     pub dashboard_repo: Option<String>,
     #[serde(default)]
     pub custom_manifest_url: Option<String>,
+    #[serde(default)]
+    pub signing_public_key: Option<String>,
+    #[serde(default)]
+    pub require_pq_signature: Option<bool>,
 }
 
 /// `PUT /api/v1/system/update/config`
@@ -1704,6 +1828,26 @@ pub async fn api_update_config(
         } else {
             Some(trimmed)
         };
+    }
+    if let Some(pk) = patch.signing_public_key {
+        let trimmed = pk.trim().to_string();
+        if trimmed.is_empty() {
+            cfg.signing_public_key = None;
+        } else {
+            metrodeck_vault::HybridVerifyingKey::from_encoded(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("invalid hybrid signing public key: {e}")
+                    })),
+                )
+            })?;
+            cfg.signing_public_key = Some(trimmed);
+        }
+    }
+    if let Some(req_sig) = patch.require_pq_signature {
+        cfg.require_pq_signature = req_sig;
     }
 
     save_update_config(&state, &cfg).map_err(|e| {
@@ -1857,5 +2001,25 @@ mod tests {
         assert!(SemVer::parse("0.1").is_none());
         assert!(SemVer::parse("not-a-version").is_none());
         assert!(SemVer::parse("1.2.3.4").is_none());
+    }
+
+    #[test]
+    fn hybrid_pq_release_signature_enforces_integrity_and_fail_closed() {
+        let kp = metrodeck_vault::HybridSigningKeypair::generate().unwrap();
+        let pk = kp.verifying_key().to_encoded();
+        let bin = b"metrodeck-daemon-elf-binary-payload";
+        let sig = kp.sign(bin).unwrap().to_encoded();
+
+        // Valid signature verifies
+        assert_eq!(
+            verify_release_pq_signature(bin, Some(&sig), Some(&pk), true),
+            Ok(true)
+        );
+        // Tampered binary fails closed even if optional
+        assert!(verify_release_pq_signature(b"tampered-binary", Some(&sig), Some(&pk), false).is_err());
+        // Missing signature rejected when required
+        assert!(verify_release_pq_signature(bin, None, Some(&pk), true).is_err());
+        // Missing signature allowed when optional
+        assert_eq!(verify_release_pq_signature(bin, None, Some(&pk), false), Ok(false));
     }
 }

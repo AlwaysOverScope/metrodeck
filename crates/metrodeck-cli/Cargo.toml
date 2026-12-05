@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 metrodeck-protocol.workspace = true
+metrodeck-vault.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

@@ -246,6 +246,31 @@ enum Cmd {
     ClawtreeSessions,
     /// Send a message via the Clawtree alternative view.
     ClawtreeSend { to: String, message: String },
+    /// Generate a hybrid Post-Quantum (`Ed25519 + ML-DSA-65`) release signing keypair.
+    PqcKeygen {
+        /// Optional path to write the private signing key (`mdk_hsk1:...`, mode 0600).
+        #[arg(long)]
+        out_secret: Option<PathBuf>,
+    },
+    /// Sign a release binary or artifact with a hybrid `Ed25519 + ML-DSA-65` signing key.
+    PqcSign {
+        /// File to sign.
+        file: PathBuf,
+        /// Path to the `mdk_hsk1:...` private signing key file (or set `METRODECK_RELEASE_SIGNING_KEY`).
+        #[arg(long, env = "METRODECK_RELEASE_SIGNING_KEY_FILE")]
+        key_file: Option<PathBuf>,
+    },
+    /// Verify a hybrid `Ed25519 + ML-DSA-65` release signature against a file.
+    PqcVerify {
+        /// File to verify.
+        file: PathBuf,
+        /// Hybrid signature string (`mdk_hsig1:...`).
+        #[arg(long)]
+        signature: String,
+        /// Hybrid verifying public key (`mdk_hpk1:...`).
+        #[arg(long)]
+        public_key: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +283,9 @@ struct ClientOpts {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Enable pure-Rust hybrid Post-Quantum TLS 1.3 (`X25519MLKEM768`) for all outbound CLI HTTPS.
+    let pqc_tls_active = metrodeck_vault::install_pqc_rustls_provider();
+
     let Cli {
         server,
         client_id,
@@ -285,6 +313,8 @@ async fn main() -> Result<()> {
                 "build_profile": env!("AE_BUILD_PROFILE"),
                 "target": env!("AE_TARGET_TRIPLE"),
                 "build_time": env!("AE_BUILD_TIME"),
+                "pqc_tls_active": pqc_tls_active,
+                "tls_kx_groups": metrodeck_vault::active_tls_kx_group_names(),
             });
             let url = format!("{}/api/v1/system/version", opts.server.trim_end_matches('/'));
             let daemon_info = match http.get(&url).send().await {
@@ -795,6 +825,79 @@ async fn main() -> Result<()> {
                 CommandAction::ClawtreeSend { to, message },
             )
             .await?;
+        }
+        Cmd::PqcKeygen { out_secret } => {
+            let kp = metrodeck_vault::HybridSigningKeypair::generate()?;
+            let pub_encoded = kp.verifying_key().to_encoded();
+            let sec_encoded = kp.to_encoded()?;
+            if let Some(path) = out_secret {
+                std::fs::write(&path, format!("{sec_encoded}\n"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "algorithm": "Ed25519 + ML-DSA-65 (NIST FIPS 204)",
+                        "public_key": pub_encoded,
+                        "secret_key_path": path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "algorithm": "Ed25519 + ML-DSA-65 (NIST FIPS 204)",
+                        "public_key": pub_encoded,
+                        "secret_key": sec_encoded,
+                    }))?
+                );
+            }
+        }
+        Cmd::PqcSign { file, key_file } => {
+            let key_raw = if let Some(path) = key_file {
+                std::fs::read_to_string(&path)?
+            } else if let Ok(env_key) = std::env::var("METRODECK_RELEASE_SIGNING_KEY") {
+                env_key
+            } else {
+                anyhow::bail!("Provide --key-file or set METRODECK_RELEASE_SIGNING_KEY");
+            };
+            let kp = metrodeck_vault::HybridSigningKeypair::from_encoded(&key_raw)?;
+            let bytes = std::fs::read(&file)?;
+            let sig = kp.sign(&bytes)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "file": file.display().to_string(),
+                    "bytes": bytes.len(),
+                    "algorithm": "Ed25519 + ML-DSA-65 (NIST FIPS 204)",
+                    "public_key": kp.verifying_key().to_encoded(),
+                    "signature": sig.to_encoded(),
+                }))?
+            );
+        }
+        Cmd::PqcVerify {
+            file,
+            signature,
+            public_key,
+        } => {
+            let vk = metrodeck_vault::HybridVerifyingKey::from_encoded(&public_key)?;
+            let sig = metrodeck_vault::HybridSignature::from_encoded(&signature)?;
+            let bytes = std::fs::read(&file)?;
+            let valid = vk.verify(&bytes, &sig);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "file": file.display().to_string(),
+                    "valid": valid,
+                    "algorithm": "Ed25519 + ML-DSA-65 (NIST FIPS 204)",
+                }))?
+            );
+            if !valid {
+                anyhow::bail!("Hybrid Ed25519 + ML-DSA-65 signature verification FAILED");
+            }
         }
     }
 

@@ -156,18 +156,32 @@ jobs:
           VER="${TAG#v}"
           [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Tag ${TAG} is not vMAJOR.MINOR.PATCH"; exit 1; }
           ws_ver() { awk -F'"' '/^\[(workspace\.)?package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' "$1"; }
+          js_ver() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$1"; }
           FAIL=0
-          check() {
-            if [[ "$2" != "${VER}" ]]; then
-              echo "::error file=$1::version is '$2' but the tag is ${TAG}. Bump every manifest before tagging."
+          # The release sets every manifest to the tag's version itself (no manual bump needed),
+          # but the manifests on main must agree with each other first.
+          CUR="$(ws_ver Cargo.toml)"
+          for pair in \
+            "ui/src-tauri/Cargo.toml=$(ws_ver ui/src-tauri/Cargo.toml)" \
+            "ui/win-installer/Cargo.toml=$(ws_ver ui/win-installer/Cargo.toml)" \
+            "ui/package.json=$(js_ver ui/package.json)" \
+            "ui/src-tauri/tauri.conf.json=$(js_ver ui/src-tauri/tauri.conf.json)"; do
+            f="${pair%%=*}"; v="${pair#*=}"
+            if [[ "${v}" != "${CUR}" ]]; then
+              echo "::error file=${f}::version ${v} disagrees with Cargo.toml ${CUR}. Fix the manifests on main (scripts/bump-version.sh ${CUR}) before tagging."
               FAIL=1
             fi
-          }
-          check Cargo.toml "$(ws_ver Cargo.toml)"
-          check ui/src-tauri/Cargo.toml "$(ws_ver ui/src-tauri/Cargo.toml)"
-          check ui/win-installer/Cargo.toml "$(ws_ver ui/win-installer/Cargo.toml)"
-          check ui/package.json "$(python3 -c 'import json;print(json.load(open("ui/package.json"))["version"])')"
-          check ui/src-tauri/tauri.conf.json "$(python3 -c 'import json;print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          done
+          newest() { printf '%s\n' "$@" | sort -V | tail -n1; }
+          if [[ "${VER}" != "${CUR}" && "$(newest "${VER}" "${CUR}")" != "${VER}" ]]; then
+            echo "::error::${TAG} is older than the version on main (${CUR}). Tag a newer version."
+            FAIL=1
+          fi
+          LAST="$(git tag -l 'v[0-9]*' | grep -vx "${TAG}" | sed 's/^v//' | sort -V | tail -n1 || true)"
+          if [[ -n "${LAST}" && "$(newest "${VER}" "${LAST}")" != "${VER}" ]]; then
+            echo "::error::${TAG} is not newer than the latest version tag v${LAST}."
+            FAIL=1
+          fi
           git fetch -q origin main
           if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
             echo "::error::${TAG} points at a commit that is not on main"
@@ -298,6 +312,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -350,6 +369,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -395,6 +419,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -434,6 +463,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -639,6 +673,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -1022,3 +1061,35 @@ jobs:
               [ -n "${asset}" ] && gh release delete-asset "${TAG}" "${asset}" --yes || true
             done <<< "${STALE_CORE}"
           fi
+
+  # After a tag release, record the released version on main (the build already used it).
+  sync-release-version:
+    name: Commit release version to main
+    needs: [changes, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Bump manifests on main to the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          CUR="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' Cargo.toml)"
+          if [[ "${CUR}" == "${VER}" ]]; then
+            echo "main already at ${VER}"
+            exit 0
+          fi
+          if [[ "$(printf '%s\n' "${VER}" "${CUR}" | sort -V | tail -n1)" != "${VER}" ]]; then
+            echo "::warning::main is already at ${CUR} (newer than ${VER}); leaving it alone"
+            exit 0
+          fi
+          bash scripts/bump-version.sh "${VER}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(release): v${VER} [skip ci]"
+          git push origin HEAD:main
