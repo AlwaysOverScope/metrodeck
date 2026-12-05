@@ -63,15 +63,8 @@ def resolve_adb(config: dict[str, Any]) -> tuple[str, bool]:
     if which_adb_exe:
         candidates.append(which_adb_exe)
 
-    # Common WSL / Linux / homelab SDK paths
-    candidates.extend(
-        [
-            "$HOME/Android/Sdk/platform-tools/adb.exe",
-            "/mnt/c/Users/user/AppData/Local/Android/Sdk/platform-tools/adb.exe",
-            "$HOME/Android/Sdk/platform-tools/adb",
-            os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
-        ]
-    )
+    # Standard Linux/macOS SDK fallback
+    candidates.append(os.path.expanduser("~/Android/Sdk/platform-tools/adb"))
 
     for c in candidates:
         if c and os.path.isfile(c):
