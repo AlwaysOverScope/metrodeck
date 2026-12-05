@@ -450,7 +450,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP="ui/src-tauri/target/release/bundle/macos/MetroDeck.app"
+          # Verify the app inside the shipped DMG (Tauri removes the
+          # intermediate .app when only the dmg bundle is requested).
+          DMG="$(ls ui/src-tauri/target/release/bundle/dmg/*.dmg | head -n1)"
+          MNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "${MNT}" "${DMG}" >/dev/null
+          trap 'hdiutil detach "${MNT}" >/dev/null 2>&1 || true' EXIT
+          APP="$(ls -d "${MNT}"/*.app | head -n1)"
+          echo "Verifying ${APP} from $(basename "${DMG}")"
           codesign --verify --deep --strict --verbose=2 "${APP}"
           codesign -dv --verbose=2 "${APP}" 2>&1 | grep -E "Authority|TeamIdentifier|Signature|flags" || true
           if xcrun stapler validate "${APP}"; then
