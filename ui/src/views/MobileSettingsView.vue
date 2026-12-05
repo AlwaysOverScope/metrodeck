@@ -89,11 +89,6 @@ function syncDriveNow() {
   void app.syncFromGoogleDrive(false);
 }
 
-function toggleOffline() {
-  triggerHaptic('click');
-  settings.toggleSimulatedOffline();
-}
-
 function toggleDevMode() {
   triggerHaptic('click');
   settings.toggleDeveloperMode();
@@ -148,13 +143,6 @@ function handleSignOut() {
             <span class="row-label">Switch or Pair Machine</span>
           </div>
           <span class="row-chev" aria-hidden="true">›</span>
-        </button>
-
-        <button type="button" class="settings-row" @click="toggleOffline">
-          <div class="row-body">
-            <span class="row-label">Offline Mode</span>
-          </div>
-          <span class="row-state">{{ settings.simulatedOffline ? 'ON' : 'AUTO' }}</span>
         </button>
 
         <button type="button" class="settings-row" @click="toggleDevMode">

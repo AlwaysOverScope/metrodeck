@@ -135,6 +135,7 @@ class FlowHarness:
     def __init__(self, daemon_url: str, ui_url: str) -> None:
         self.daemon_url = daemon_url
         self.ui_url = ui_url
+        self.pw: Any = None
         self.page_errors: list[str] = []
         self.console_errors: list[str] = []
 
@@ -499,6 +500,21 @@ def test_08_developer_compat_selftest_prover_and_pqc_posture(page: Page, h: Flow
 
 
 def test_09_offline_simulation_and_resync(page: Page, h: FlowHarness) -> None:
+    # Verify normal Sync & Outbox drawer has NO user-facing "Subway Offline Mode" toggle
+    h.goto_hash(page, "/overview")
+    expect(page.locator("body")).to_contain_text("Setup Readiness", timeout=10_000)
+    status_btn = page.locator("button.status-btn").first
+    expect(status_btn).to_be_visible(timeout=5_000)
+    status_btn.click()
+    page.wait_for_timeout(300)
+    expect(page.locator("body")).to_contain_text("Sync & Outbox", timeout=5_000)
+    expect(page.locator("body")).not_to_contain_text("Subway Offline Mode")
+    expect(page.locator("body")).to_contain_text("Automatic offline queueing active")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+
+    # Toggle offline simulation via Developer tools and verify Overview Setup Readiness
+    # waits for daemon connection instead of showing stale/premature readiness cards.
     h.goto_hash(page, "/developer")
     page.get_by_role("button", name="Sync & Release").first.click()
     page.wait_for_timeout(300)
@@ -507,6 +523,13 @@ def test_09_offline_simulation_and_resync(page: Page, h: FlowHarness) -> None:
     sim_btn.click()
     expect(page.locator("body")).to_contain_text("SIMULATED OFFLINE", timeout=5_000)
 
+    h.goto_hash(page, "/overview")
+    expect(page.locator("body")).to_contain_text("Waiting for daemon connection", timeout=5_000)
+    expect(page.locator(".tier-readiness-grid")).to_have_count(0)
+
+    h.goto_hash(page, "/developer")
+    page.get_by_role("button", name="Sync & Release").first.click()
+    page.wait_for_timeout(300)
     disable_btn = page.get_by_role("button", name="Disable Offline Simulation").first
     expect(disable_btn).to_be_visible()
     disable_btn.click()
@@ -514,7 +537,11 @@ def test_09_offline_simulation_and_resync(page: Page, h: FlowHarness) -> None:
     expect(page.locator("body")).not_to_contain_text("SIMULATED OFFLINE")
 
     page.get_by_role("button", name="Sync Now").first.click()
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(600)
+
+    # Once reconnected, Overview Setup Readiness renders the live readiness cards
+    h.goto_hash(page, "/overview")
+    expect(page.locator(".tier-readiness-grid")).to_be_visible(timeout=10_000)
     h.assert_no_runtime_errors("offline_simulation")
 
 
@@ -586,6 +613,106 @@ def test_12_mobile_responsive_viewport_smoke(page: Page, h: FlowHarness) -> None
     h.assert_no_runtime_errors("mobile_responsive_smoke")
 
 
+def test_13_tauri_lna_and_cors_preflight(page: Page, h: FlowHarness) -> None:
+    """Regression guard for Windows WebView2 / Chromium 142+ Local Network Access (LNA)
+    blocking `http://tauri.localhost` -> daemon fetches (leaving the desktop app stuck on
+    'Reconnecting'), plus strict CORS preflight for `Authorization` and PNA headers.
+    """
+    import http.client
+    import shlex
+    from urllib.parse import urlparse
+
+    tauri_conf_path = REPO_ROOT / "ui" / "src-tauri" / "tauri.conf.json"
+    tauri_cfg = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+    browser_args_str = tauri_cfg["app"]["windows"][0].get("additionalBrowserArgs", "")
+    assert "LocalNetworkAccessChecks" in browser_args_str, (
+        f"tauri.conf.json must disable LocalNetworkAccessChecks in additionalBrowserArgs: {browser_args_str!r}"
+    )
+
+    # 1. Verify live daemon CORS preflight explicitly allows Authorization + Private-Network
+    parsed = urlparse(h.daemon_url)
+    for path, method, req_hdrs in [
+        ("/api/v1/sync", "POST", "authorization,content-type"),
+        ("/api/v1/events/stream?after_seq=0", "GET", "authorization,last-event-id"),
+    ]:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request(
+            "OPTIONS",
+            path,
+            headers={
+                "Origin": "http://tauri.localhost",
+                "Access-Control-Request-Method": method,
+                "Access-Control-Request-Headers": req_hdrs,
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        assert resp.status == 200, f"OPTIONS {path} failed with HTTP {resp.status}"
+        assert hdrs.get("access-control-allow-private-network") == "true", (
+            f"OPTIONS {path} missing Access-Control-Allow-Private-Network: true (got {hdrs})"
+        )
+        allowed_hdrs = hdrs.get("access-control-allow-headers", "").lower()
+        assert "authorization" in allowed_hdrs, (
+            f"OPTIONS {path} must explicitly echo 'authorization' in Access-Control-Allow-Headers (got {allowed_hdrs!r})"
+        )
+
+    # 2. Verify real Chromium from `http://tauri.localhost` with tauri.conf.json flags
+    #    can complete POST /api/v1/sync and open GET /api/v1/events/stream without LNA blocking.
+    chromium_args = [
+        tok for tok in shlex.split(browser_args_str) if tok.startswith("--disable-features=")
+    ]
+    b2 = launch_chromium(h.pw, extra_args=chromium_args)
+    try:
+        p2 = b2.new_page()
+        p2.route(
+            "http://tauri.localhost/",
+            lambda route: route.fulfill(
+                status=200, content_type="text/html", body="<html><body>tauri-lna-test</body></html>"
+            ),
+        )
+        p2.goto("http://tauri.localhost/", wait_until="load")
+        result = p2.evaluate(
+            """async (daemonUrl) => {
+                const syncResp = await fetch(`${daemonUrl}/api/v1/sync`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer test-token',
+                    },
+                    body: JSON.stringify({ client_id: 'lna-e2e', after_seq: 0, limit: 10, commands: [] }),
+                });
+                const sseCtrl = new AbortController();
+                const sseResp = await fetch(`${daemonUrl}/api/v1/events/stream?after_seq=0`, {
+                    method: 'GET',
+                    headers: {
+                        'Accept': 'text/event-stream',
+                        'Last-Event-ID': '0',
+                        'Authorization': 'Bearer test-token',
+                    },
+                    signal: sseCtrl.signal,
+                });
+                const reader = sseResp.body.getReader();
+                const first = await reader.read();
+                const firstText = new TextDecoder().decode(first.value || new Uint8Array());
+                sseCtrl.abort();
+                return {
+                    syncStatus: syncResp.status,
+                    sseStatus: sseResp.status,
+                    sseFirstChunk: firstText,
+                };
+            }""",
+            h.daemon_url,
+        )
+    finally:
+        b2.close()
+    assert result["syncStatus"] == 200, f"Tauri origin /api/v1/sync failed: {result}"
+    assert result["sseStatus"] == 200, f"Tauri origin /api/v1/events/stream failed: {result}"
+    assert "connected" in result["sseFirstChunk"], f"Unexpected SSE handshake chunk: {result}"
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -599,15 +726,19 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("10_appearance_theme_switch_and_reset", test_10_appearance_theme_switch_and_reset),
     ("11_all_desktop_routes_smoke", test_11_all_desktop_routes_smoke),
     ("12_mobile_responsive_viewport_smoke", test_12_mobile_responsive_viewport_smoke),
+    ("13_tauri_lna_and_cors_preflight", test_13_tauri_lna_and_cors_preflight),
 ]
 
 
-def launch_chromium(pw):
+def launch_chromium(pw, extra_args: list[str] | None = None):
+    launch_kwargs: dict[str, Any] = {"headless": True}
+    if extra_args:
+        launch_kwargs["args"] = extra_args
     env_exe = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
     if env_exe and Path(env_exe).is_file():
-        return pw.chromium.launch(headless=True, executable_path=env_exe)
+        return pw.chromium.launch(executable_path=env_exe, **launch_kwargs)
     try:
-        return pw.chromium.launch(headless=True)
+        return pw.chromium.launch(**launch_kwargs)
     except Exception:
         cache_dir = Path.home() / ".cache" / "ms-playwright"
         if cache_dir.is_dir():
@@ -620,7 +751,7 @@ def launch_chromium(pw):
                 matches = sorted(cache_dir.glob(pat), reverse=True)
                 for m in matches:
                     if m.is_file() and os.access(m, os.X_OK):
-                        return pw.chromium.launch(headless=True, executable_path=str(m))
+                        return pw.chromium.launch(executable_path=str(m), **launch_kwargs)
         raise
 
 
@@ -673,6 +804,7 @@ def main() -> int:
 
         harness = FlowHarness(daemon_url=daemon_url, ui_url=ui_url)
         with sync_playwright() as pw:
+            harness.pw = pw
             browser = launch_chromium(pw)
             context = browser.new_context(viewport={"width": 1360, "height": 880})
             page = context.new_page()

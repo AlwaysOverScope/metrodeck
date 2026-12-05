@@ -164,3 +164,32 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tauri_conf_disables_webview2_local_network_access_blocking() {
+        let raw = include_str!("../tauri.conf.json");
+        let cfg: serde_json::Value =
+            serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
+        let args = cfg["app"]["windows"][0]["additionalBrowserArgs"]
+            .as_str()
+            .expect("main window must configure additionalBrowserArgs for WebView2 LNA");
+        for required in [
+            "--autoplay-policy=no-user-gesture-required",
+            "msWebOOUI",
+            "msPdfOOUI",
+            "msSmartScreenProtection",
+            "LocalNetworkAccessChecks",
+            "LocalNetworkAccessChecksWebSockets",
+            "BlockInsecurePrivateNetworkRequests",
+            "PrivateNetworkAccessRespectPreflightResults",
+            "msWebViewAllowLocalNetworkAccessChecks",
+        ] {
+            assert!(
+                args.contains(required),
+                "additionalBrowserArgs missing required flag `{required}`: {args}"
+            );
+        }
+    }
+}
