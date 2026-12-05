@@ -565,15 +565,24 @@ watch(renderedHtml, () => {
 .ae-md {
   min-width: 0;
   max-width: 100%;
-  font-size: 15px;
-  line-height: 1.75;
-  color: var(--ae-text-primary);
+  font-size: 14.5px;
+  font-weight: 400;
+  line-height: 1.72;
+  letter-spacing: -0.003em;
+  color: color-mix(in srgb, var(--ae-text-primary) 88%, var(--ae-text-secondary));
+  -webkit-font-smoothing: antialiased;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
+.ae-md :deep(strong),
+.ae-md :deep(b) {
+  color: var(--ae-text-primary);
+  font-weight: 600;
+}
+
 .ae-md :deep(.md-p) {
-  margin: 0 0 13px;
+  margin: 0 0 15px;
   min-width: 0;
   max-width: 100%;
 }
@@ -660,13 +669,16 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 0.87em;
-  line-height: 1.38;
-  padding: 0.12em 0.44em;
-  border-radius: 5px;
+  font-size: 0.855em;
+  font-weight: 400;
+  line-height: 1.3;
+  padding: 0.08em 0.34em;
+  border-radius: 4px;
   background: var(--ae-md-code-bg);
-  border: 1px solid var(--ae-md-code-border);
+  border: none;
   color: var(--ae-md-code-fg);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -675,16 +687,16 @@ watch(renderedHtml, () => {
   display: inline-flex;
   align-items: baseline;
   gap: 1px;
-  padding: 0.1em 0.48em;
+  padding: 0.06em 0.36em;
   margin: 0 1px;
-  border-radius: 5px;
+  border-radius: 4px;
   border: 1px solid var(--ae-md-file-border);
   background: var(--ae-md-file-bg);
   color: var(--ae-md-file-fg);
   font-family: var(--ae-font-mono);
-  font-size: 0.85em;
-  font-weight: 500;
-  line-height: 1.38;
+  font-size: 0.84em;
+  font-weight: 450;
+  line-height: 1.3;
   vertical-align: baseline;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -692,8 +704,8 @@ watch(renderedHtml, () => {
 
 .ae-md :deep(.md-file-chip:hover) {
   color: var(--ae-text-primary);
-  border-color: var(--ae-border-strong);
-  background: color-mix(in srgb, var(--ae-md-file-bg) 82%, var(--ae-text-primary) 18%);
+  border-color: var(--ae-border-default);
+  background: color-mix(in srgb, var(--ae-text-primary) 10%, transparent);
 }
 
 .ae-md :deep(.md-file-chip--copied) {
