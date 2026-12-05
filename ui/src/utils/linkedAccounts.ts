@@ -18,7 +18,8 @@
 export interface LinkedAccountCandidate {
   id: string;
   name: string;
-  provider: string;
+  /** A provider kind string, or `{ custom: name }` for custom providers. */
+  provider: unknown;
   auth_method?: string;
   status: string;
   account_label?: string | null;

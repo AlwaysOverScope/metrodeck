@@ -447,6 +447,7 @@ onMounted(() => {
   void app.refreshOnePasswordStatus().catch(() => {});
   void app.refreshHashiCorpVaultStatus().catch(() => {});
   void app.refreshDefaultSecretVault().catch(() => {});
+  void loadSessionSyncPolicy();
   syncLoginPolling();
   applyIntegrationsRouteAction();
 });
@@ -550,6 +551,65 @@ async function addAndLoginAccount(group: IntegrationGroup) {
 // Accounts synced from another device that are not signed in here. OAuth sessions are never
 // copied between devices (see utils/linkedAccounts.ts for why), so each needs a sign-in here.
 const linkedElsewhere = computed(() => accountsLinkedElsewhere(app.integrations));
+
+// Per-device switch: carry CLI sign-ins in the encrypted vault (off by default for the
+// terms-of-service reasons in utils/linkedAccounts.ts). Can be enabled per agent/provider.
+const SESSION_SYNC_PROVIDERS: Array<{ id: import('@/types/protocol').CliSessionProvider; label: string }> = [
+  { id: 'anthropic', label: 'Claude Code' },
+  { id: 'openai', label: 'OpenAI Codex' },
+  { id: 'gemini', label: 'Gemini / AGY' },
+  { id: 'github', label: 'GitHub CLI' },
+  { id: 'gitlab', label: 'GitLab CLI' },
+];
+const sessionSyncPolicy = ref<import('@/types/protocol').CliSessionSyncPolicy | null>(null);
+const sessionSyncSaving = ref(false);
+
+function sessionSyncAllowed(id: import('@/types/protocol').CliSessionProvider): boolean {
+  const p = sessionSyncPolicy.value;
+  if (!p) return false;
+  return p.per_provider[id] ?? p.sync_cli_sessions;
+}
+
+async function loadSessionSyncPolicy() {
+  try {
+    sessionSyncPolicy.value = await app.getCliSessionSyncPolicy();
+  } catch {
+    sessionSyncPolicy.value = null; // older daemon without the setting
+  }
+}
+
+async function toggleSessionSync(id: import('@/types/protocol').CliSessionProvider, on: boolean) {
+  const cur = sessionSyncPolicy.value;
+  if (!cur) return;
+  sessionSyncSaving.value = true;
+  try {
+    const per_provider = { ...cur.per_provider };
+    if (on === cur.sync_cli_sessions) delete per_provider[id];
+    else per_provider[id] = on;
+    sessionSyncPolicy.value = await app.setCliSessionSyncPolicy({
+      sync_cli_sessions: cur.sync_cli_sessions,
+      per_provider,
+    });
+  } catch (err) {
+    app.addToast('danger', err instanceof Error ? err.message : String(err));
+  } finally {
+    sessionSyncSaving.value = false;
+  }
+}
+
+async function resetSessionSync() {
+  sessionSyncSaving.value = true;
+  try {
+    sessionSyncPolicy.value = await app.setCliSessionSyncPolicy({
+      sync_cli_sessions: false,
+      per_provider: {},
+    });
+  } catch (err) {
+    app.addToast('danger', err instanceof Error ? err.message : String(err));
+  } finally {
+    sessionSyncSaving.value = false;
+  }
+}
 
 async function reloginAccount(acc: ProviderIntegration) {
   if (acc.auth_method === 'api_key' || acc.metadata?.external_secret_ref) {
@@ -2413,6 +2473,36 @@ const defaultVaultIsConnected = computed(() => {
         </div>
       </section>
     </div>
+
+    <section v-if="sessionSyncPolicy" class="ae-card session-sync-card">
+      <div class="session-sync-card__head">
+        <strong>Sign-in sync across devices</strong>
+        <span class="muted">
+          Off by default: each device signs in to agent CLIs on its own, because providers treat
+          these sign-ins as personal to one device. Turn one on to carry it in your encrypted
+          vault again. The receiving device must allow it too.
+        </span>
+      </div>
+      <label v-for="p in SESSION_SYNC_PROVIDERS" :key="p.id" class="check-inline session-sync-card__row">
+        <input
+          type="checkbox"
+          :checked="sessionSyncAllowed(p.id)"
+          :disabled="sessionSyncSaving"
+          @change="toggleSessionSync(p.id, ($event.target as HTMLInputElement).checked)"
+        />
+        <span>{{ p.label }}</span>
+      </label>
+      <div>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="sessionSyncSaving"
+          @click="resetSessionSync"
+        >
+          Reset to per-device sign-in
+        </button>
+      </div>
+    </section>
 
     <!-- 1Password Configuration & Vaults Modal -->
     <Teleport to="body">
@@ -4464,6 +4554,22 @@ const defaultVaultIsConnected = computed(() => {
 .account-label {
   font-size: 13px;
   font-weight: 550;
+}
+
+.session-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.session-sync-card__head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.session-sync-card__row {
+  font-size: 12.5px;
 }
 
 .linked-banner {

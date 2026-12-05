@@ -405,6 +405,11 @@ pub fn router(state: AppState) -> Router {
                 .delete(crate::secrets::api_delete_secret),
         )
         .route(
+            "/api/v1/secrets/session-sync-policy",
+            get(crate::secrets::api_get_cli_session_sync_policy)
+                .put(crate::secrets::api_set_cli_session_sync_policy),
+        )
+        .route(
             "/api/v1/secrets/verify-all",
             post(crate::secrets::api_verify_all_secrets),
         )

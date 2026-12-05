@@ -187,27 +187,29 @@ pub async fn verify_secret_access(state: &AppState, backend_filter: Option<&str>
         .filter(|t| backend_filter.map(|b| t.backend == b).unwrap_or(true))
         .collect();
 
-    let items: Vec<AccessCheckItem> = stream::iter(targets.iter())
-        .map(|t| {
-            let secrets = &secrets;
+    // Iterate owned targets: a closure over `&AccessTarget` makes the handler future fail the
+    // `Send` higher-ranked lifetime check that axum requires.
+    let secrets_ref = &secrets;
+    let items: Vec<AccessCheckItem> = stream::iter(targets.into_iter().map(|t| {
             async move {
-                let res = resolve_target(state, t, secrets).await;
+                let res = resolve_target(state, &t, secrets_ref).await;
                 let (ok, error) = match res {
                     Ok(()) => (true, None),
                     Err(e) => (false, Some(e)),
                 };
+                let hint = error.as_deref().and_then(|e| hint_for_failure(t.backend, e));
                 AccessCheckItem {
                     kind: t.kind,
-                    id: t.id.clone(),
-                    name: t.name.clone(),
+                    id: t.id,
+                    name: t.name,
                     backend: t.backend,
-                    reference: t.reference.clone(),
+                    reference: t.reference,
                     ok,
-                    hint: error.as_deref().and_then(|e| hint_for_failure(t.backend, e)),
+                    hint,
                     error,
                 }
             }
-        })
+        }))
         .buffer_unordered(CONCURRENCY)
         .collect()
         .await;

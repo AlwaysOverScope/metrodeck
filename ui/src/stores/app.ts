@@ -4206,6 +4206,16 @@ export const useAppStore = defineStore('app', () => {
     return api.verifyAllSecrets(backend);
   }
 
+  async function getCliSessionSyncPolicy() {
+    return (await api.getCliSessionSyncPolicy()).policy;
+  }
+
+  async function setCliSessionSyncPolicy(
+    policy: Omit<import('@/types/protocol').CliSessionSyncPolicy, 'updated_at'>
+  ) {
+    return (await api.setCliSessionSyncPolicy(policy)).policy;
+  }
+
   async function configureBitwarden(req: import('@/types/protocol').ConfigureBitwardenRequest) {
     if (shouldUseNativeBws() && req.mode !== 'vault') {
       const res = await bwsNativeConfigure(req.bws_access_token, req.server_url);
@@ -5034,6 +5044,8 @@ export const useAppStore = defineStore('app', () => {
     refreshBitwardenStatus,
     configureBitwarden,
     verifyAllSecrets,
+    getCliSessionSyncPolicy,
+    setCliSessionSyncPolicy,
     unlockBitwarden,
     disconnectBitwarden,
     testBitwardenRef,

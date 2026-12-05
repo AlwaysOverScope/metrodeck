@@ -2288,6 +2288,15 @@ export interface SecretAccessCheckResponse {
   message: string;
 }
 
+/** Per-device switch for carrying CLI OAuth sessions in the E2EE vault (default: off). */
+export type CliSessionProvider = 'anthropic' | 'openai' | 'gemini' | 'github' | 'gitlab';
+
+export interface CliSessionSyncPolicy {
+  sync_cli_sessions: boolean;
+  per_provider: Partial<Record<CliSessionProvider, boolean>>;
+  updated_at?: string | null;
+}
+
 export interface ConfigureBitwardenRequest {
   mode?: 'vault' | 'secrets_manager';
   server_url?: string | null;
