@@ -414,10 +414,30 @@ jobs:
         shell: bash
         run: bash ui/scripts/prepare-daemon-sidecar.sh aarch64-apple-darwin
 
+      # The themed DMG window (background, icon positions, window size) is laid
+      # out by Finder via AppleScript inside Tauri's bundle_dmg.sh. Tauri skips
+      # that step whenever CI=true unless TAURI_BUNDLER_DMG_IGNORE_CI=true (set on
+      # the build step below). GitHub's macOS images run a logged-in GUI session
+      # and pre-grant osascript/bash/the runner AppleEvents access to Finder
+      # (runner-images configure-tccdb-macos.sh), so the layout can run here.
+      # Fail fast with a clear message if Finder automation is unavailable,
+      # instead of hanging or silently shipping a plain DMG.
+      - name: Preflight Finder automation (DMG layout)
+        if: runner.os == 'macOS'
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          open -a Finder || true
+          osascript -e 'tell application "Finder" to get name of startup disk'
+
       - name: Build Tauri v2 desktop bundle
         working-directory: ui
         env:
           NO_STRIP: "true"
+          # Run Tauri's Finder layout step on CI too (see preflight above);
+          # without it the DMG ships with no background or icon positions.
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
           # macOS Developer ID signing + notarization. Secrets are staged under
           # MD_* names and only exported to Tauri when set, because Tauri treats
           # an empty APPLE_CERTIFICATE as "present" and fails the build. Without
@@ -467,6 +487,34 @@ jobs:
           trap 'hdiutil detach "${MNT}" >/dev/null 2>&1 || true' EXIT
           APP="$(ls -d "${MNT}"/*.app | head -n1)"
           echo "Verifying ${APP} from $(basename "${DMG}")"
+          # The themed window layout must have been applied (a skipped Finder
+          # step still produces a valid but plain DMG): background image present
+          # and a .DS_Store that references it and positions both icons.
+          test -s "${MNT}/.background/background.tiff"
+          test -L "${MNT}/Applications"
+          if [[ ! -s "${MNT}/.DS_Store" ]]; then
+            echo "::error::DMG has no .DS_Store: the Finder layout step was skipped (TAURI_BUNDLER_DMG_IGNORE_CI) or failed"
+            exit 1
+          fi
+          python3 - "${MNT}/.DS_Store" "$(basename "${APP}")" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          def rec(name, code):
+              # .DS_Store records are <utf-16be filename><4-byte code>.
+              return name.encode("utf-16-be") + code
+          checks = {
+              "window settings (bwsp)": [rec(".", b"bwsp")],
+              "icon view settings (icvp)": [rec(".", b"icvp")],
+              # The icvp plist holds an alias to .background/background.tiff.
+              "background reference": [b"background.tiff", "background.tiff".encode("utf-16-be")],
+              "app icon position": [rec(sys.argv[2], b"Iloc")],
+              "Applications icon position": [rec("Applications", b"Iloc")],
+          }
+          missing = [k for k, needles in checks.items() if not any(n in data for n in needles)]
+          if missing:
+              sys.exit("DMG layout not applied; .DS_Store is missing: " + ", ".join(missing))
+          print("DMG layout OK (.DS_Store has window, background and icon positions)")
+          PY
           codesign --verify --deep --strict --verbose=2 "${APP}"
           # The bundled Core daemon must ship inside the app, signed, and runnable.
           test -x "${APP}/Contents/MacOS/metrodeck-daemon"
