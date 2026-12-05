@@ -1,5 +1,12 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
+import {
+  mergeApprovalUpsert,
+  preserveLivePromptOnAgents,
+  preserveLivePromptOnClawtree,
+  reconcileApprovalsWithTerminalCache,
+  shouldApplyTranscriptQueueSnapshot,
+} from '@/utils/syncReconcile';
 import type {
   AccountProfileResponse,
   AgentBackgroundActivity,
@@ -257,16 +264,6 @@ export const useAppStore = defineStore('app', () => {
   const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
   const livePromptSightedAtByAgent = new Map<string, number>();
 
-  function isTerminalApprovalStatus(status?: string | null): boolean {
-    return (
-      status === 'approved' ||
-      status === 'denied' ||
-      status === 'fulfilled' ||
-      status === 'expired' ||
-      status === 'cancelled'
-    );
-  }
-
   function getQueueMutationSeq(agentId: string): number {
     return queueMutationSeqByAgent.get(agentId) ?? 0;
   }
@@ -281,22 +278,12 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function upsertApprovalLocal(item: ApprovalItem) {
-    if (!item?.id) return;
-    if (isTerminalApprovalStatus(item.status)) {
-      terminalApprovalsCache.set(item.id, { item, at: Date.now() });
-    }
-    const idx = approvals.value.findIndex((a) => a.id === item.id);
-    if (idx >= 0) {
-      // Never regress a terminal approval back to pending from an older event/poll
-      if (isTerminalApprovalStatus(approvals.value[idx].status) && !isTerminalApprovalStatus(item.status)) {
-        return;
-      }
-      const next = [...approvals.value];
-      next[idx] = item;
-      approvals.value = next;
-    } else {
-      approvals.value = [item, ...approvals.value];
-    }
+    approvals.value = mergeApprovalUpsert(
+      approvals.value,
+      item,
+      terminalApprovalsCache,
+      Date.now()
+    );
   }
   const integrations = ref<ProviderIntegration[]>([]);
   const activeLogins = ref<Record<string, ProviderLoginSession>>({});
@@ -1160,7 +1147,10 @@ export const useAppStore = defineStore('app', () => {
         messages: data.messages ?? [],
         fingerprint: `${data.source ?? 'none'}:${(data.messages ?? []).length}`,
       });
-      if (Array.isArray(data.queued_prompts) && getQueueMutationSeq(agentId) === startQueueSeq) {
+      if (
+        Array.isArray(data.queued_prompts) &&
+        shouldApplyTranscriptQueueSnapshot(startQueueSeq, getQueueMutationSeq(agentId))
+      ) {
         setAgentQueue(agentId, data.queued_prompts);
       }
     } catch {
@@ -1445,41 +1435,21 @@ export const useAppStore = defineStore('app', () => {
       }
 
       const nowMs = Date.now();
-      // Prune expired terminal-approval guards (>30s old)
-      for (const [aid, entry] of terminalApprovalsCache.entries()) {
-        if (nowMs - entry.at > 30_000) {
-          terminalApprovalsCache.delete(aid);
-        }
-      }
-      // Preserve live `needs_input` while an interactive TUI prompt was positively sighted within
-      // the last 6s (not explicitly cleared) so `GET /api/v1/agents` doesn't blink the card out.
-      const mergedAgents = agentList.map((ag) => {
-        const sightedAt = livePromptSightedAtByAgent.get(ag.entity_id);
-        if (sightedAt && nowMs - sightedAt < 6_000 && ag.status !== 'needs_input') {
-          return { ...ag, status: 'needs_input' as const };
-        }
-        return ag;
-      });
-      const mergedCt = ctList.map((ct) => {
-        if (!ct.entity_id) return ct;
-        const sightedAt = livePromptSightedAtByAgent.get(ct.entity_id);
-        if (sightedAt && nowMs - sightedAt < 6_000 && ct.status !== 'needs_input') {
-          return { ...ct, status: 'needs_input' as const };
-        }
-        return ct;
-      });
-      // Never regress a terminal approval (answered on this PC or via SSE from another PC) back to
-      // pending if this refreshAll response was captured slightly before the decision committed.
-      const mergedApprovals = apprList.map((item) => {
-        const cachedTerm = terminalApprovalsCache.get(item.id);
-        if (cachedTerm && !isTerminalApprovalStatus(item.status)) {
-          return cachedTerm.item;
-        }
-        if (isTerminalApprovalStatus(item.status)) {
-          terminalApprovalsCache.set(item.id, { item, at: nowMs });
-        }
-        return item;
-      });
+      const mergedAgents = preserveLivePromptOnAgents(
+        agentList,
+        livePromptSightedAtByAgent,
+        nowMs
+      );
+      const mergedCt = preserveLivePromptOnClawtree(
+        ctList,
+        livePromptSightedAtByAgent,
+        nowMs
+      );
+      const mergedApprovals = reconcileApprovalsWithTerminalCache(
+        apprList,
+        terminalApprovalsCache,
+        nowMs
+      );
 
       overview.value = ov;
       projects.value = projList;
