@@ -4,9 +4,10 @@ export const LEGAL_PRODUCT = "MetroDeck";
 export const LEGAL_SITE_URL = "https://metrodeck.app";
 export const LEGAL_BROKER_URL = "https://auth.metrodeck.app";
 export const LEGAL_REPO_URL = "https://github.com/AlwaysOverScope/metrodeck";
-export const LEGAL_PRIVACY_EMAIL = "privacy@metrodeck.app";
-export const LEGAL_LEGAL_EMAIL = "legal@metrodeck.app";
-export const LEGAL_SECURITY_EMAIL = "security@metrodeck.app";
+export const LEGAL_SUPPORT_EMAIL = "support@alwaysoverscope.com";
+export const LEGAL_PRIVACY_EMAIL = "support@alwaysoverscope.com";
+export const LEGAL_LEGAL_EMAIL = "support@alwaysoverscope.com";
+export const LEGAL_SECURITY_EMAIL = "support@alwaysoverscope.com";
 
 export const GOOGLE_LIMITED_USE_POLICY_URL =
   "https://developers.google.com/terms/api-services-user-data-policy";
@@ -149,7 +150,7 @@ export const PRIVACY_POLICY = {
       heading: "9. Changes & Contact",
       paragraphs: [
         "We may update this Privacy Policy prospectively to reflect technical, legal, or operational changes by posting a revised version at https://metrodeck.app/privacy with an updated Effective Date.",
-        "For private privacy inquiries or GDPR/UK GDPR/CCPA data-subject requests (no GitHub account or public posting required), email us at privacy@metrodeck.app. For security vulnerability reports, email security@metrodeck.app or use private GitHub Security Advisories at https://github.com/AlwaysOverScope/metrodeck/security/advisories. Public, non-confidential bug reports may be filed at https://github.com/AlwaysOverScope/metrodeck/issues.",
+        "For private privacy inquiries, GDPR/UK GDPR/CCPA data-subject requests, or security vulnerability reports (no GitHub account or public posting required), email us at support@alwaysoverscope.com (security reports may also be submitted via private GitHub Security Advisories at https://github.com/AlwaysOverScope/metrodeck/security/advisories). Public, non-confidential bug reports may be filed at https://github.com/AlwaysOverScope/metrodeck/issues.",
       ],
     },
   ],
@@ -239,7 +240,7 @@ export const TERMS_OF_SERVICE = {
         "User Content: You retain all ownership and intellectual property rights in your source code, prompts, notes, repositories, and configurations. AlwaysOverScope claims no ownership over your data.",
         'Trademarks & Nominative Fair Use: The "MetroDeck" and "AlwaysOverScope" names, logos, and brand assets are trademarks or brand identifiers of AlwaysOverScope. While the MIT and Apache-2.0 licenses grant broad copyright rights to use, modify, and redistribute the software, they do not grant trademark rights to distribute modified forks under the official MetroDeck name or logo in a manner implying official endorsement. You may make truthful, descriptive statements indicating compatibility or origin (e.g., "built with MetroDeck" or "forked from MetroDeck") provided you do not imply official endorsement, sponsorship, or affiliation.',
         "Contributions & Feedback: Unless you explicitly state otherwise in writing, any code, patch, pull request, or documentation intentionally submitted for inclusion in a MetroDeck repository (as defined in Apache-2.0 Section 5) is licensed to AlwaysOverScope and all recipients under the dual MIT OR Apache-2.0 license without additional terms or conditions. If you submit non-code feature ideas or feedback, you grant AlwaysOverScope a perpetual, worldwide, irrevocable, royalty-free license to use and incorporate that feedback without attribution, confidentiality, or compensation.",
-        "Copyright / DMCA & Trademark Notices: Send intellectual property or DMCA notices to legal@metrodeck.app (for hosted website issues) or via GitHub's DMCA takedown process for content hosted on github.com/AlwaysOverScope/metrodeck.",
+        "Copyright / DMCA & Trademark Notices: Send intellectual property or DMCA notices to support@alwaysoverscope.com (for hosted website issues) or via GitHub's DMCA takedown process for content hosted on github.com/AlwaysOverScope/metrodeck.",
       ],
     },
     {
@@ -272,7 +273,7 @@ export const TERMS_OF_SERVICE = {
         "Export Controls & Sanctions: You represent that you are not located in, or a resident or national of, any country or territory subject to comprehensive U.S. or applicable trade embargoes, and are not listed on any applicable government restricted-party list (such as the U.S. OFAC SDN list). You agree to comply with all applicable export control and sanctions laws.",
         "Governing Law: These Terms are governed by the laws of the United States and the State of New Jersey (where AlwaysOverScope operates), without regard to conflict-of-laws principles, except where mandatory local or consumer laws in your jurisdiction apply. Any permitted judicial dispute arising out of these Terms shall be brought in the state or federal courts of competent jurisdiction in New Jersey, unless otherwise required by mandatory applicable law.",
         "Survival, Entire Agreement, Assignment & Force Majeure: Sections 1 (Open-Source Precedence), 3 (AI Agents & High-Risk Exclusion), 5 (Third-Party Services), 6 (IP, Trademarks & Contributions), 7 (Warranty Disclaimer), 8 (Limitation of Liability, Time-Bar & Class Waiver), 9 (Indemnification), and 10 (General Terms) survive any termination or cessation of use. Together with our Privacy Policy (and, for open-source software, the applicable MIT or Apache-2.0 license), these Terms constitute the entire agreement regarding the Hosted Services and supersede prior oral or written understandings or marketing statements. If any provision is held unenforceable, it will be enforced to the maximum extent permissible and the remaining provisions will remain in full force. Failure to enforce any right is not a waiver. You may not assign these Terms without our prior written consent; AlwaysOverScope may assign these Terms in connection with entity formation, reorganization, merger, or transfer of the MetroDeck project. We are not liable for delays or failures caused by events beyond our reasonable control, including outages of third-party providers (such as Cloudflare, GitHub, or Google).",
-        "Prospective Changes & Contact: We may update these Terms prospectively by posting a revised version at https://metrodeck.app/terms with an updated Effective Date; revised Terms do not apply retroactively to disputes that arose prior to the Effective Date. Continued use of the Hosted Services after the Effective Date constitutes acceptance. Questions regarding these Terms may be sent to legal@metrodeck.app or filed at https://github.com/AlwaysOverScope/metrodeck/issues.",
+        "Prospective Changes & Contact: We may update these Terms prospectively by posting a revised version at https://metrodeck.app/terms with an updated Effective Date; revised Terms do not apply retroactively to disputes that arose prior to the Effective Date. Continued use of the Hosted Services after the Effective Date constitutes acceptance. Questions regarding these Terms may be sent to support@alwaysoverscope.com or filed at https://github.com/AlwaysOverScope/metrodeck/issues.",
       ],
     },
   ],
