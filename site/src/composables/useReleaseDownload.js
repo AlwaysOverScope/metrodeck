@@ -2,36 +2,43 @@ import { ref, onMounted } from "vue";
 
 const REPO = "AlwaysOverScope/metrodeck";
 const RELEASES_FALLBACK_PAGE = `https://github.com/${REPO}/releases/latest`;
+const RELEASES_DOWNLOAD_PREFIX = `/${REPO}/releases/download/`;
+const RELEASES_PAGE_PREFIX = `/${REPO}/releases/`;
 const RELEASES_LIST_API = `https://api.github.com/repos/${REPO}/releases?per_page=25`;
 const RELEASES_LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
-export function isTrustedReleaseDownloadUrl(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return false;
+export function isValidDownloadUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return false;
   try {
-    const parsed = new URL(raw);
-    return (
-      parsed.protocol === "https:" &&
-      parsed.hostname === "github.com" &&
-      parsed.pathname.startsWith(`/${REPO}/releases/download/`)
-    );
+    const u = new URL(url);
+    if (u.protocol !== "https:" || u.hostname !== "github.com") return false;
+    if (u.username || u.password || u.port) return false;
+    if (!u.pathname.startsWith(RELEASES_DOWNLOAD_PREFIX)) return false;
+    if (u.pathname.length <= RELEASES_DOWNLOAD_PREFIX.length) return false;
+    if (u.pathname.includes("..")) return false;
+    return true;
   } catch {
     return false;
   }
 }
 
-export function isTrustedReleasePageUrl(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return false;
+export function isValidReleasePageUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return false;
   try {
-    const parsed = new URL(raw);
-    return (
-      parsed.protocol === "https:" &&
-      parsed.hostname === "github.com" &&
-      parsed.pathname.startsWith(`/${REPO}/releases/`)
-    );
+    const u = new URL(url);
+    if (u.protocol !== "https:" || u.hostname !== "github.com") return false;
+    if (u.username || u.password || u.port) return false;
+    if (!u.pathname.startsWith(RELEASES_PAGE_PREFIX)) return false;
+    if (u.pathname.length <= RELEASES_PAGE_PREFIX.length) return false;
+    if (u.pathname.includes("..")) return false;
+    return true;
   } catch {
     return false;
   }
 }
+
+export const isTrustedReleaseDownloadUrl = isValidDownloadUrl;
+export const isTrustedReleasePageUrl = isValidReleasePageUrl;
 
 let cachedReleasesPromise = null;
 

@@ -69,7 +69,7 @@ impl Store {
         let conn = Connection::open(path_ref)?;
         let store = Self::init_connection(conn, Some(path_ref))?;
         #[cfg(unix)]
-        if newly_created {
+        {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::Permissions::from_mode(0o600);
             let _ = std::fs::set_permissions(path_ref, mode.clone());
@@ -879,7 +879,7 @@ impl Store {
                 return Err(StoreError::NotFound(format!("managed infra {id}")));
             }
             // Also clean up any matching telemetry snapshot row for this infra ID.
-            let _ = conn.execute("DELETE FROM infra_nodes WHERE node_id = ?1", params![id]);
+            let _ = conn.execute("DELETE FROM infra_snapshots WHERE node_id = ?1", params![id]);
         }
         // Record a durable sync tombstone so Google Drive / Git / Account sync never resurrects it.
         let _ = self.record_sync_tombstone(id);
@@ -1114,6 +1114,40 @@ impl Store {
             serde_json::to_value(item)?,
         )?;
         Ok(ev.seq)
+    }
+
+    /// Atomically claim a `Pending` approval decision using SQLite CAS
+    /// (`WHERE id = ?1 AND status = '"pending"'`).
+    ///
+    /// Returns `Ok(Some(seq))` if this caller won the atomic claim and persisted `item`,
+    /// or `Ok(None)` if the approval does not exist or is no longer `Pending` (preventing
+    /// concurrent double-decision / double-execution races).
+    pub fn claim_approval_decision(&self, item: &ApprovalItem) -> StoreResult<Option<i64>> {
+        let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+        let affected = {
+            let conn = self.lock()?;
+            conn.execute(
+                "UPDATE approvals SET status = ?2, payload_json = ?3, updated_at = ?4
+                 WHERE id = ?1 AND status = ?5",
+                params![
+                    item.id,
+                    serde_json::to_string(&item.status)?,
+                    serde_json::to_string(item)?,
+                    item.updated_at.to_rfc3339(),
+                    pending_status,
+                ],
+            )?
+        };
+        if affected == 0 {
+            return Ok(None);
+        }
+        let ev = self.append_event(
+            "approval.updated",
+            item.requester_entity_id.clone(),
+            item.project_id.clone(),
+            serde_json::to_value(item)?,
+        )?;
+        Ok(Some(ev.seq))
     }
 
     pub fn get_approval(&self, id: &str) -> StoreResult<ApprovalItem> {
@@ -2968,14 +3002,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn store_open_creates_new_sqlite_db_with_0600_permissions() {
+    fn store_open_creates_and_reopens_sqlite_db_with_0600_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = std::env::temp_dir().join(format!("mdt-perm-test-{}", Uuid::now_v7().simple()));
         let db_path = tmp.join("secure.db");
-        let _store = Store::open(&db_path).unwrap();
-        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "newly created SQLite DB must be 0600");
+        {
+            let _store = Store::open(&db_path).unwrap();
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "newly created SQLite DB must be 0600");
+        }
+        // Loosen permissions and verify reopening tightens them back to 0600 unconditionally
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _reopened = Store::open(&db_path).unwrap();
+        let mode_after = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600, "reopened SQLite DB must be tightened to 0600");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claim_approval_decision_cas_prevents_double_claim() {
+        use metrodeck_protocol::ApprovalKind;
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let item = ApprovalItem {
+            id: "apr_cas_1".into(),
+            kind: ApprovalKind::ToolActionReview,
+            title: "Test CAS".into(),
+            summary: "Test".into(),
+            status: ApprovalStatus::Pending,
+            requester_entity_id: None,
+            project_id: None,
+            target: Some("invoice.send".into()),
+            preview: serde_json::json!({}),
+            on_approve_action: None,
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+        store.create_approval(item.clone()).unwrap();
+
+        let mut approved = item.clone();
+        approved.status = ApprovalStatus::Approved;
+        approved.decided_by = Some("op-1".into());
+        assert!(store.claim_approval_decision(&approved).unwrap().is_some());
+
+        // Second concurrent claim must lose CAS and return Ok(None)
+        let mut second = item;
+        second.status = ApprovalStatus::Approved;
+        second.decided_by = Some("op-2".into());
+        assert!(store.claim_approval_decision(&second).unwrap().is_none());
     }
 }

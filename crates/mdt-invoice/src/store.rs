@@ -109,7 +109,20 @@ impl InvoiceLedger {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("open SQLite ledger at {}", path.display()))?;
-        Self::init(conn)
+        let ledger = Self::init(conn)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(path, mode.clone());
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(sidecar, mode.clone());
+                }
+            }
+        }
+        Ok(ledger)
     }
 
     /// Open an isolated in-memory SQLite database (useful for tests).

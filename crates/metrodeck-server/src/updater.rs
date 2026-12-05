@@ -1133,6 +1133,33 @@ fn is_disallowed_manifest_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || is_cgnat
 }
 
+fn is_disallowed_manifest_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_ll = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_nat64_well_known = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_ula
+        || is_ll
+        || is_site_local
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_6to4
+        || is_v4_compat
+        || v6.to_ipv4_mapped().is_some_and(is_disallowed_manifest_ipv4)
+}
+
 fn validate_custom_manifest_url(raw: &str) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     let parsed =
@@ -1154,6 +1181,8 @@ fn validate_custom_manifest_url(raw: &str) -> Result<reqwest::Url, String> {
         || bare.ends_with(".localhost")
         || bare.ends_with(".local")
         || bare.ends_with(".internal")
+        || bare == "metadata.google.internal"
+        || bare == "metadata.goog"
     {
         return Err(format!(
             "custom_manifest_url host '{bare}' is not permitted"
@@ -1162,17 +1191,7 @@ fn validate_custom_manifest_url(raw: &str) -> Result<reqwest::Url, String> {
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         let blocked = match ip {
             std::net::IpAddr::V4(v4) => is_disallowed_manifest_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                let is_ll = (seg0 & 0xffc0) == 0xfe80;
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || is_ula
-                    || is_ll
-                    || v6.to_ipv4_mapped().is_some_and(is_disallowed_manifest_ipv4)
-            }
+            std::net::IpAddr::V6(v6) => is_disallowed_manifest_ipv6(v6),
         };
         if blocked {
             return Err(format!(
@@ -1181,6 +1200,51 @@ fn validate_custom_manifest_url(raw: &str) -> Result<reqwest::Url, String> {
         }
     }
     Ok(parsed)
+}
+
+/// Build an HTTPS-only release download client whose redirect policy refuses HTTP downgrades
+/// and any redirect to loopback, private, or cloud-metadata IP ranges.
+fn build_safe_release_download_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects while downloading release asset");
+        }
+        if let Err(reason) = validate_custom_manifest_url(attempt.url().as_str()) {
+            return attempt.error(format!("blocked unsafe redirect: {reason}"));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("http client error: {e}"))
+}
+
+/// Write staged executable bytes to a brand-new unique file (`create_new(true)`) so pre-existing
+/// symlinks or predictable `.new` paths can never be hijacked.
+fn write_unique_staged_file(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let staged_path = dir.join(format!("{prefix}.{}", uuid::Uuid::now_v7().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let mut f = opts
+        .open(&staged_path)
+        .map_err(|e| format!("failed creating unique staged file {}: {e}", staged_path.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("failed writing staged binary {}: {e}", staged_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod +x staged binary failed: {e}"))?;
+    }
+    Ok(staged_path)
 }
 
 async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
@@ -1211,6 +1275,10 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         _ => manifest.version.trim_start_matches('v') != DAEMON_VERSION,
     };
     let asset = manifest.assets.get(DAEMON_TARGET_TRIPLE);
+    if let Some(a) = asset {
+        validate_custom_manifest_url(&a.url)
+            .map_err(|e| format!("invalid release asset.url in custom manifest: {e}"))?;
+    }
     let drift = detect_binary_drift();
     let avail_str = manifest.version.trim_start_matches(['v', 'V']).to_string();
     let (cli_asset, tools_archive) = companion_assets_from_components(&manifest.components);
@@ -2057,15 +2125,9 @@ fn swap_companion_binary(src_file: &Path, dest_path: &Path) -> Result<(), String
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("invalid destination filename '{}'", dest_path.display()))?;
-    let staged = parent.join(format!("{fname}.new"));
-    std::fs::copy(src_file, &staged)
-        .map_err(|e| format!("failed staging {}: {e}", staged.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod +x {} failed: {e}", staged.display()))?;
-    }
+    let bytes = std::fs::read(src_file)
+        .map_err(|e| format!("failed reading {}: {e}", src_file.display()))?;
+    let staged = write_unique_staged_file(parent, &format!("{fname}.new"), &bytes)?;
     if dest_path.is_file() {
         let backup = parent.join(format!("{fname}.bak.{DAEMON_VERSION}"));
         let _ = std::fs::copy(dest_path, &backup);
@@ -2236,7 +2298,7 @@ async fn update_installed_companion_tools_from_release(
             cli.download_url.as_deref(),
             cli.asset_sha256.as_deref(),
         ) {
-            (Some(dest_str), Some(url), Some(sha)) if url.trim().starts_with("https://") => {
+            (Some(dest_str), Some(url), Some(sha)) if validate_custom_manifest_url(url).is_ok() => {
                 set_job_phase("installing", format!("Auto-updating installed {} CLI…", cli.name));
                 match client
                     .get(url)
@@ -2337,7 +2399,7 @@ async fn update_installed_companion_tools_from_release(
             sample.asset_name.as_deref(),
             sample.asset_sha256.as_deref(),
         ) {
-            (Some(url), Some(archive_name), Some(sha)) if url.trim().starts_with("https://") => {
+            (Some(url), Some(archive_name), Some(sha)) if validate_custom_manifest_url(url).is_ok() => {
                 set_job_phase(
                     "installing",
                     format!("Auto-updating installed companion tools from {archive_name}…"),
@@ -2459,15 +2521,11 @@ async fn apply_release_binary_update(
         .unwrap_or("metrodeck-daemon");
 
     set_job_phase("downloading", format!("Downloading {url}…"));
-    if !url.trim().starts_with("https://") {
-        return Err("Refusing to download daemon update over non-HTTPS URL".into());
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+    let validated_asset_url = validate_custom_manifest_url(url)
+        .map_err(|e| format!("Refusing to download daemon update from unsafe URL: {e}"))?;
+    let client = build_safe_release_download_client(120)?;
     let resp = client
-        .get(url)
+        .get(validated_asset_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
@@ -2499,16 +2557,7 @@ async fn apply_release_binary_update(
         push_job_log("Verified Hybrid Post-Quantum signature (Ed25519 + ML-DSA-65, FIPS 204).");
     }
 
-    let staged_path = dir.join(format!("{exe_name}.new"));
-    std::fs::write(&staged_path, &bytes)
-        .map_err(|e| format!("failed writing staged binary: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod +x staged binary failed: {e}"))?;
-    }
+    let staged_path = write_unique_staged_file(dir, &format!("{exe_name}.new"), &bytes)?;
 
     set_job_phase("installing", "Backing up current binary and installing update…");
     let backup_path = dir.join(format!("{exe_name}.bak.{DAEMON_VERSION}"));

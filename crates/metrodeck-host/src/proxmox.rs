@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::validate::{
     validate_https_endpoint, validate_pve_node, validate_pve_vm_type, validate_pve_vmid,
-    validate_secret_env_name,
+    validate_secret_env_name, verify_endpoint_dns,
 };
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
@@ -144,6 +144,7 @@ impl HostProvider for ProxmoxProvider {
 
     async fn spin_up(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
         let cfg = Self::extract_pve_config(spec)?;
+        verify_endpoint_dns(&cfg.api_url).await?;
         let client = Self::build_pve_client(cfg.insecure_tls)?;
 
         // Check if target VM exists; if not and template_vmid is configured, clone it first.
@@ -205,6 +206,7 @@ impl HostProvider for ProxmoxProvider {
 
     async fn spin_down(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
         let cfg = Self::extract_pve_config(spec)?;
+        verify_endpoint_dns(&cfg.api_url).await?;
         let client = Self::build_pve_client(cfg.insecure_tls)?;
 
         let stop_url = format!(
@@ -229,6 +231,7 @@ impl HostProvider for ProxmoxProvider {
 
     async fn status(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
         let cfg = Self::extract_pve_config(spec)?;
+        verify_endpoint_dns(&cfg.api_url).await?;
         let client = Self::build_pve_client(cfg.insecure_tls)?;
 
         let status_url = format!(

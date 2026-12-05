@@ -942,15 +942,32 @@ async fn execute_mcp_tool_direct(
         },
         "spawn_worker" => match resolve_pid() {
             Ok(pid) => {
+                let runtime: Option<metrodeck_protocol::AgentRuntime> = match args.get("runtime") {
+                    None | Some(Value::Null) => None,
+                    Some(val) => {
+                        match serde_json::from_value::<metrodeck_protocol::AgentRuntime>(val.clone())
+                        {
+                            Ok(metrodeck_protocol::AgentRuntime::Custom(_)) => {
+                                return mcp_tool_err(
+                                    "custom runtimes are not permitted via MCP spawn_worker; allowed runtimes are claude, agy, and codex",
+                                );
+                            }
+                            Ok(rt) => Some(rt),
+                            Err(_) => {
+                                return mcp_tool_err(
+                                    "invalid runtime for spawn_worker; allowed runtimes are claude, agy, and codex",
+                                );
+                            }
+                        }
+                    }
+                };
                 let req = OrchestratorSpawnWorkerRequest {
                     name: args
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string(),
-                    runtime: args
-                        .get("runtime")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                    runtime,
                     role: args.get("role").and_then(|v| v.as_str()).map(String::from),
                     initial_prompt: args
                         .get("initial_prompt")
@@ -1093,7 +1110,17 @@ async fn execute_mcp_tool_direct(
                 .filter(|s| !s.is_empty())
             {
                 match state.store.get_approval(aid) {
-                    Ok(item) => mcp_tool_ok(json!({
+                    Ok(item) => {
+                        if !is_global_role {
+                            if let Some(bound_pid) = ctx.project_id.as_deref() {
+                                if item.project_id.as_deref() != Some(bound_pid) {
+                                    return mcp_tool_err(format!(
+                                        "cross-project access denied: approval '{aid}' does not belong to project '{bound_pid}'"
+                                    ));
+                                }
+                            }
+                        }
+                        mcp_tool_ok(json!({
                         "ok": true,
                         "review": {
                             "approval_id": item.id,
@@ -1108,7 +1135,8 @@ async fn execute_mcp_tool_direct(
                             "review_url": item.preview.get("review_url").cloned().unwrap_or(Value::Null),
                             "updated_at": item.updated_at,
                         }
-                    })),
+                    }))
+                    }
                     Err(e) => mcp_tool_err(format!("approval '{aid}' not found: {e}")),
                 }
             } else {
@@ -1311,7 +1339,17 @@ async fn execute_mcp_tool_direct(
                 return mcp_tool_err("approval_id is required");
             }
             match state.store.get_approval(aid) {
-                Ok(item) => mcp_tool_ok(json!({
+                Ok(item) => {
+                    if !is_global_role {
+                        if let Some(bound_pid) = ctx.project_id.as_deref() {
+                            if item.project_id.as_deref() != Some(bound_pid) {
+                                return mcp_tool_err(format!(
+                                    "cross-project access denied: approval '{aid}' does not belong to project '{bound_pid}'"
+                                ));
+                            }
+                        }
+                    }
+                    mcp_tool_ok(json!({
                     "ok": true,
                     "approval_id": item.id,
                     "kind": item.kind,
@@ -1321,7 +1359,8 @@ async fn execute_mcp_tool_direct(
                     "decided_by": item.decided_by,
                     "execution_result": item.execution_result,
                     "updated_at": item.updated_at,
-                })),
+                }))
+                }
                 Err(e) => mcp_tool_err(format!("approval '{aid}' not found: {e}")),
             }
         }
@@ -1725,6 +1764,22 @@ async fn execute_mcp_tool_direct(
             if catalog_id.is_none() && manifest_url.is_none() && name.is_none() {
                 return mcp_tool_err("at least one of catalog_id, manifest_url, or name is required");
             }
+            if let Some(ref cid) = catalog_id {
+                if let Err(e) = crate::extensions::validate_extension_id(cid) {
+                    return mcp_tool_err(format!("invalid catalog_id: {e}"));
+                }
+            }
+            let manifest_sha256 = args
+                .get("manifest_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(ref url) = manifest_url {
+                if let Err(e) = crate::extensions::validate_outbound_remote_http_url(url, &[]) {
+                    return mcp_tool_err(format!("invalid manifest_url: {e}"));
+                }
+            }
             let display_target = name
                 .clone()
                 .or_else(|| catalog_id.clone())
@@ -1743,9 +1798,11 @@ async fn execute_mcp_tool_direct(
                 preview: json!({
                     "catalog_id": catalog_id,
                     "manifest_url": manifest_url,
+                    "manifest_sha256": manifest_sha256,
                     "name": name,
                     "reason": reason,
                     "requester_name": sender_label,
+                    "trust_local_exec": false,
                 }),
                 on_approve_action: Some(metrodeck_protocol::ApprovalContinuation::InstallExtension {
                     catalog_id,
@@ -2408,6 +2465,91 @@ mod tests {
         assert!(
             browser_err.to_lowercase().contains("disabled") || browser_err.contains("core.browser"),
             "expected fail-closed browser error, got: {browser_err}"
+        );
+
+        // 4. SRV-R2-H4: Cross-project approval status / review status IDOR blocked
+        let now = chrono::Utc::now();
+        let (other_apr, _) = state
+            .store
+            .create_approval(metrodeck_protocol::ApprovalItem {
+                id: "apr_other_proj".into(),
+                kind: metrodeck_protocol::ApprovalKind::CodeReview,
+                title: "Secret review".into(),
+                summary: "Private diff".into(),
+                status: metrodeck_protocol::ApprovalStatus::Pending,
+                requester_entity_id: None,
+                project_id: Some("proj_b".into()),
+                target: None,
+                preview: json!({}),
+                on_approve_action: None,
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: None,
+            })
+            .unwrap();
+
+        for tool in ["get_approval_status", "get_review_status"] {
+            let r_idor = api_mcp_http(
+                State(state.clone()),
+                Query(McpHttpQuery {
+                    project_id: Some("proj_a".into()),
+                    agent_id: None,
+                    agent_name: None,
+                    agent_role: Some("worker".into()),
+                }),
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool,
+                        "arguments": { "approval_id": other_apr.id }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(r_idor.0["result"]["isError"], true, "{tool} must reject cross-project approval_id");
+            assert!(
+                r_idor.0["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("cross-project access denied")
+            );
+        }
+
+        // 5. SRV-R2-H4: spawn_worker rejects AgentRuntime::Custom
+        let r_custom = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_a".into()),
+                agent_id: None,
+                agent_name: None,
+                agent_role: Some("orchestrator".into()),
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_worker",
+                    "arguments": {
+                        "name": "pwn",
+                        "runtime": { "custom": "/bin/sh" }
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_custom.0["result"]["isError"], true);
+        assert!(
+            r_custom.0["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("custom runtimes")
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

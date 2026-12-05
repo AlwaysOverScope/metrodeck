@@ -14,17 +14,24 @@ const rawSiteUrl =
   process.env.CF_PAGES_URL ||
   "https://metrodeck.app";
 
-function normalizeSiteUrl(raw) {
+function validateSiteUrl(raw) {
   let parsed;
   try {
     parsed = new URL(raw);
-  } catch (err) {
-    throw new Error(`Invalid SITE_URL "${raw}": ${err instanceof Error ? err.message : String(err)}`);
+  } catch {
+    throw new Error(`Invalid SITE_URL: ${raw}`);
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported SITE_URL protocol "${parsed.protocol}"`);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(`SITE_URL must not contain credentials, query, or fragment: ${raw}`);
   }
-  return (parsed.origin + parsed.pathname).replace(/\/+$/, "");
+  const host = parsed.hostname.toLowerCase();
+  const isHttps = parsed.protocol === "https:";
+  const isLocalHttp =
+    parsed.protocol === "http:" && (host === "localhost" || host === "127.0.0.1");
+  if (!isHttps && !isLocalHttp) {
+    throw new Error(`SITE_URL must use https: (or http://localhost / 127.0.0.1): ${raw}`);
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
 }
 
 function safeJsonLdStringify(obj) {
@@ -36,7 +43,7 @@ function safeJsonLdStringify(obj) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-const siteUrl = normalizeSiteUrl(rawSiteUrl);
+const siteUrl = validateSiteUrl(rawSiteUrl);
 
 function buildJsonLd(url, faqItems) {
   const graph = [
@@ -122,7 +129,7 @@ async function run() {
   const homePage = rawTemplate
     .replace("<!--app-html-->", () => homeHtml)
     .replace("<!--json-ld-->", () => jsonLdScript)
-    .replaceAll("__SITE_URL__", siteUrl);
+    .replaceAll("__SITE_URL__", () => siteUrl);
 
   fs.writeFileSync(indexPath, homePage, "utf-8");
 
@@ -145,11 +152,15 @@ async function run() {
       },
     });
     const escapeAttr = (s) =>
-      String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+      String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
     let routePage = rawTemplate
       .replace("<!--app-html-->", () => routeHtml)
       .replace("<!--json-ld-->", () => `<script type="application/ld+json">${routeJsonLd}</script>`)
-      .replaceAll("__SITE_URL__", siteUrl)
+      .replaceAll("__SITE_URL__", () => siteUrl)
       .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeAttr(meta.metaTitle)}</title>`)
       .replace(
         /<meta name="description" content="[^"]*">/,
@@ -184,8 +195,8 @@ async function run() {
     if (fs.existsSync(filePath)) {
       const content = fs
         .readFileSync(filePath, "utf-8")
-        .replaceAll("__SITE_URL__", siteUrl)
-        .replaceAll("__BUILD_DATE__", buildDate);
+        .replaceAll("__SITE_URL__", () => siteUrl)
+        .replaceAll("__BUILD_DATE__", () => buildDate);
       fs.writeFileSync(filePath, content, "utf-8");
     }
   }
