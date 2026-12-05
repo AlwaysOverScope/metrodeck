@@ -17,4 +17,5 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+reqwest = { workspace = true }
 ring = "0.17"

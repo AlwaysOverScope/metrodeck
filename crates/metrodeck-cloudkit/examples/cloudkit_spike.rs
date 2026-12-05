@@ -94,18 +94,22 @@ async fn main() {
 
     // 3. Private database: zone, records, change tracking
     report.push(("Create private zone".into(), ck.ensure_zone(ZONE).await.map(|_| ZONE.into()).map_err(|e| e.to_string())));
+    // Uses the real schema's VaultEnvelope type (see schema/README.md); it must exist in the
+    // Development schema: the web API never creates record types on the fly.
     let note = |text: &str| RecordOperation {
         operation_type: OperationType::ForceUpdate,
-        record: Record::new("SpikeNote", "spike-note").with_field("text", json!(text)),
+        record: Record::new("VaultEnvelope", "spike-envelope")
+            .with_field("envelope", json!(text))
+            .with_field("deleted", json!(0)),
     };
-    report.push(("Write record".into(), first_ok(ck.modify_records(ZONE, &[note("hello")]).await)));
+    report.push(("Write record".into(), first_ok(ck.modify_records(ZONE, &[note("spike ciphertext v1")]).await)));
     let changes = ck.record_changes(ZONE, None).await;
     let sync_token = changes.as_ref().ok().and_then(|c| c.sync_token.clone());
     report.push((
         "Fetch zone changes (full)".into(),
         changes.map(|c| format!("{} records, syncToken {}", c.records.len(), if c.sync_token.is_some() { "yes" } else { "no" })).map_err(|e| e.to_string()),
     ));
-    report.push(("Update record".into(), first_ok(ck.modify_records(ZONE, &[note("hello again")]).await)));
+    report.push(("Update record".into(), first_ok(ck.modify_records(ZONE, &[note("spike ciphertext v2")]).await)));
     report.push((
         "Fetch zone changes (incremental)".into(),
         ck.record_changes(ZONE, sync_token.as_deref())
@@ -121,14 +125,20 @@ async fn main() {
     let blob: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     let digest = sha256(&blob);
     let asset_check = async {
-        let value = ck.upload_asset(ZONE, "SpikeBlob", "spike-blob", "data", blob.clone()).await?;
-        let rec = Record::new("SpikeBlob", "spike-blob").with_field("data", value);
-        ck.modify_records(ZONE, &[RecordOperation { operation_type: OperationType::ForceUpdate, record: rec }]).await?;
-        let found = ck.lookup_records(ZONE, &["spike-blob"]).await?;
+        let value = ck.upload_asset(ZONE, "SyncBundle", "spike-bundle", "bundle", blob.clone()).await?;
+        let rec = Record::new("SyncBundle", "spike-bundle")
+            .with_field("bundle", value)
+            .with_field("formatVersion", json!(1))
+            .with_field("deviceId", json!("spike"));
+        let written = ck.modify_records(ZONE, &[RecordOperation { operation_type: OperationType::ForceUpdate, record: rec }]).await?;
+        if let Some(RecordResult::Err { server_error_code, reason, .. }) = written.first() {
+            return Err(CloudKitError::Server { status: 200, code: server_error_code.clone(), reason: reason.clone() });
+        }
+        let found = ck.lookup_records(ZONE, &["spike-bundle"]).await?;
         let RecordResult::Ok(r) = &found[0] else {
             return Err(CloudKitError::InvalidResponse(format!("{:?}", found[0])));
         };
-        let bytes = ck.download_asset(r.field("data").unwrap_or(&Value::Null), "spike.bin").await?;
+        let bytes = ck.download_asset(r.field("bundle").unwrap_or(&Value::Null), "spike.bin").await?;
         Ok::<_, CloudKitError>(bytes)
     };
     report.push((
