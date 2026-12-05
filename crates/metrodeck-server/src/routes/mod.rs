@@ -46,6 +46,18 @@ pub fn router(state: AppState) -> Router {
             post(crate::updater::api_update_rollback),
         )
         .route(
+            "/api/v1/system/update/compatibility",
+            get(crate::compat::api_update_compatibility),
+        )
+        .route(
+            "/api/v1/system/update/compatibility/simulate",
+            post(crate::compat::api_simulate_compatibility),
+        )
+        .route(
+            "/api/v1/system/update/compatibility/self-test",
+            post(crate::compat::api_compatibility_self_test),
+        )
+        .route(
             "/api/v1/system/restart",
             post(crate::updater::api_system_restart),
         )
@@ -548,6 +560,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/extensions/upgrade-all",
             post(crate::extensions::api_upgrade_all_extensions),
+        )
+        .route(
+            "/api/v1/extensions/reconcile",
+            post(crate::compat::api_reconcile_extensions),
         )
         .route(
             "/api/v1/extensions/{id}",

@@ -1821,17 +1821,38 @@ pub async fn ingest_infra(
 // -----------------------------------------------------------------------------
 
 pub async fn list_tools(State(state): State<AppState>) -> ApiResult<Value> {
-    let tools = state
+    let target = crate::compat::DaemonCompatProfile::current();
+    let tools: Vec<ToolDefinition> = state
         .store
         .list_tools()
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "tools": tools })))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .map(|mut t| {
+            t.compatibility = crate::compat::effective_tool_compatibility(&t);
+            t.compatibility_report = Some(crate::compat::evaluate_tool_compatibility(&t, &target));
+            t
+        })
+        .collect();
+    Ok(Json(json!({
+        "tools": tools,
+        "daemon_supported_apis": crate::compat::daemon_supported_apis(),
+    })))
 }
 
 pub async fn register_tool(
     State(state): State<AppState>,
-    Json(tool): Json<ToolDefinition>,
+    Json(mut tool): Json<ToolDefinition>,
 ) -> ApiResult<Value> {
+    let target = crate::compat::DaemonCompatProfile::current();
+    tool.compatibility = crate::compat::effective_tool_compatibility(&tool);
+    let report = crate::compat::evaluate_tool_compatibility(&tool, &target);
+    if !report.compatible {
+        tool.enabled = false;
+        tool.auto_disabled_reason = Some(report.reasons.join("; "));
+    } else {
+        tool.auto_disabled_reason = None;
+    }
+    tool.compatibility_report = Some(report);
     let saved = state
         .tools
         .register_tool(tool)

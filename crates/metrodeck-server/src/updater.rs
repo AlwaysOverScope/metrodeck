@@ -205,6 +205,8 @@ pub struct BuildVersionInfo {
     pub target_triple: String,
     pub build_profile: String,
     pub protocol_version: u32,
+    #[serde(default)]
+    pub supported_apis: Vec<String>,
     pub started_at: DateTime<Utc>,
     pub uptime_secs: u64,
     pub executable_path: Option<String>,
@@ -239,6 +241,10 @@ pub struct UpdateCheckResult {
     pub asset_sha256: Option<String>,
     pub incoming_commits: Vec<IncomingCommit>,
     pub status_message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_protocol_version: Option<u32>,
+    #[serde(default)]
+    pub removed_apis: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +257,8 @@ pub struct UpdateJobState {
     pub error: Option<String>,
     pub logs: Vec<String>,
     pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_summary: Option<crate::compat::CompatibilitySummary>,
 }
 
 impl Default for UpdateJobState {
@@ -264,6 +272,7 @@ impl Default for UpdateJobState {
             error: None,
             logs: Vec::new(),
             restart_required: false,
+            compatibility_summary: None,
         }
     }
 }
@@ -284,6 +293,13 @@ struct UpdaterRuntimeState {
 fn runtime_state() -> &'static Mutex<UpdaterRuntimeState> {
     static STATE: OnceLock<Mutex<UpdaterRuntimeState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(UpdaterRuntimeState::default()))
+}
+
+pub fn last_checked_available_version() -> Option<String> {
+    runtime_state()
+        .lock()
+        .ok()
+        .and_then(|g| g.last_check.as_ref().and_then(|c| c.available_version.clone()))
 }
 
 fn push_job_log(line: impl Into<String>) {
@@ -585,6 +601,7 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         target_triple: DAEMON_TARGET_TRIPLE.to_string(),
         build_profile: DAEMON_BUILD_PROFILE.to_string(),
         protocol_version: PROTOCOL_VERSION,
+        supported_apis: crate::compat::daemon_supported_apis(),
         started_at: *started_at,
         uptime_secs: started_inst.elapsed().as_secs(),
         executable_path: std::env::current_exe()
@@ -619,6 +636,10 @@ struct CustomManifest {
     release_url: Option<String>,
     #[serde(default)]
     published_at: Option<String>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
+    #[serde(default)]
+    removed_apis: Vec<String>,
     #[serde(default)]
     assets: HashMap<String, CustomManifestAsset>,
 }
@@ -715,6 +736,8 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         } else {
             format!("Up to date (v{DAEMON_VERSION}).")
         },
+        target_protocol_version: manifest.protocol_version,
+        removed_apis: manifest.removed_apis,
     })
 }
 
@@ -808,6 +831,8 @@ async fn check_github_releases(
             } else {
                 format!("No published {channel} releases found on {repo} yet (running v{DAEMON_VERSION}).")
             },
+            target_protocol_version: None,
+            removed_apis: Vec::new(),
         });
     };
 
@@ -854,6 +879,8 @@ async fn check_github_releases(
         } else {
             format!("You are running the latest {channel} release (v{DAEMON_VERSION}).")
         },
+        target_protocol_version: None,
+        removed_apis: Vec::new(),
     })
 }
 
@@ -878,6 +905,8 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
             status_message:
                 "No local git source workspace detected; switch channel to Stable/Beta or set a Custom Manifest URL."
                     .into(),
+            target_protocol_version: None,
+            removed_apis: Vec::new(),
         };
     };
 
@@ -967,6 +996,8 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
         asset_sha256: None,
         incoming_commits,
         status_message,
+        target_protocol_version: None,
+        removed_apis: Vec::new(),
     }
 }
 
@@ -996,6 +1027,8 @@ pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
                 asset_sha256: None,
                 incoming_commits: Vec::new(),
                 status_message: e,
+                target_protocol_version: None,
+                removed_apis: Vec::new(),
             },
         }
     } else if cfg.channel == "git" {
@@ -1070,19 +1103,94 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
 
     match outcome {
         Ok(msg) => {
+            // Reconcile extension & tool compatibility against the target daemon version:
+            // auto-upgrade any broken extension that has a compatible newer version, and
+            // auto-disable any broken extension/tool without a compatible update.
+            set_job_phase(
+                "installing",
+                "Checking extension & tool compatibility for target version…",
+            );
+            let mut compat_target = crate::compat::DaemonCompatProfile::current();
+            if let Some(ref avail) = check.available_version {
+                if !avail.trim().is_empty() {
+                    compat_target.daemon_version = avail.trim_start_matches(['v', 'V']).to_string();
+                }
+            }
+            if let Some(proto) = check.target_protocol_version {
+                compat_target.protocol_version = proto;
+            }
+            if !check.removed_apis.is_empty() {
+                let removed: std::collections::HashSet<&str> =
+                    check.removed_apis.iter().map(String::as_str).collect();
+                compat_target
+                    .supported_apis
+                    .retain(|api| !removed.contains(api.as_str()));
+            }
+            let compat_res = crate::compat::reconcile_compatibility(
+                &state,
+                &compat_target,
+                None,
+                true,
+                true,
+            )
+            .await;
+            for ext in &compat_res.extensions {
+                match ext.action_taken.as_str() {
+                    "upgraded" => push_job_log(format!(
+                        "[compat] Auto-updated {} (v{} → v{}) for daemon v{} compatibility",
+                        ext.name,
+                        ext.current_version,
+                        ext.upgraded_to.as_deref().unwrap_or("?"),
+                        compat_target.daemon_version
+                    )),
+                    "disabled" => push_job_log(format!(
+                        "[compat] Auto-disabled {} (v{}): {}",
+                        ext.name,
+                        ext.current_version,
+                        ext.report.reasons.join("; ")
+                    )),
+                    "re_enabled" => push_job_log(format!(
+                        "[compat] Re-enabled {} (compatible with daemon v{})",
+                        ext.name, compat_target.daemon_version
+                    )),
+                    _ => {}
+                }
+            }
+            for tool in &compat_res.tools {
+                if tool.action_taken == "disabled" {
+                    push_job_log(format!(
+                        "[compat] Auto-disabled standalone tool '{}': {}",
+                        tool.name,
+                        tool.report.reasons.join("; ")
+                    ));
+                }
+            }
+            push_job_log(format!(
+                "[compat] Checked {} tool(s)/extension(s): {} compatible, {} auto-updated, {} auto-disabled.",
+                compat_res.summary.total_checked,
+                compat_res.summary.compatible_count,
+                compat_res.summary.auto_upgraded_count,
+                compat_res.summary.auto_disabled_count,
+            ));
+
             if let Ok(mut guard) = runtime_state().lock() {
                 guard.job.state = "completed".into();
                 guard.job.finished_at = Some(Utc::now());
                 guard.job.message = Some(msg.clone());
                 guard.job.error = None;
                 guard.job.restart_required = true;
+                guard.job.compatibility_summary = Some(compat_res.summary.clone());
                 guard.job.logs.push(format!("[completed] {msg}"));
             }
             let _ = state.store.append_event(
                 "system.update_applied",
                 None,
                 None,
-                json!({ "strategy": strategy, "message": msg }),
+                json!({
+                    "strategy": strategy,
+                    "message": msg,
+                    "compatibility_summary": compat_res.summary,
+                }),
             );
             if req.auto_restart {
                 let _ = schedule_self_restart();
@@ -1519,6 +1627,7 @@ pub async fn api_update_apply(
             error: None,
             logs: vec!["[checking] Starting update job…".into()],
             restart_required: false,
+            compatibility_summary: None,
         };
     }
 

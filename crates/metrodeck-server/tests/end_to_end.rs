@@ -250,6 +250,7 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     let draft_tool = ToolDefinition {
         name: "invoice.create_draft".into(),
         provider_id: "metrodeck-tools-invoice".into(),
+        version: "0.2.1".into(),
         category: "billing".into(),
         description: "Generate a draft invoice and ping operator phone to review & send".into(),
         args_hint: r#"{"client":"Acme","amount":2500,"currency":"USD","memo":"Nov milestone"}"#
@@ -272,6 +273,9 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
             review_title: "Review & Send Invoice".into(),
             notify_priority: "high".into(),
         }),
+        compatibility: Default::default(),
+        compatibility_report: None,
+        auto_disabled_reason: None,
         enabled: true,
         metadata: Default::default(),
         registered_at: Utc::now(),
@@ -280,6 +284,7 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     let send_tool = ToolDefinition {
         name: "invoice.send".into(),
         provider_id: "metrodeck-tools-invoice".into(),
+        version: "0.2.1".into(),
         category: "billing".into(),
         description: "Send an approved invoice using host-side credentials".into(),
         args_hint: r#"{"draft_id":"INV-123"}"#.into(),
@@ -292,6 +297,9 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
         expose_to_lockai: false, // NEVER exposed directly to untrusted sandboxes
         declared_permissions: Default::default(),
         review_workflow: None,
+        compatibility: Default::default(),
+        compatibility_report: None,
+        auto_disabled_reason: None,
         enabled: true,
         metadata: Default::default(),
         registered_at: Utc::now(),
@@ -3085,4 +3093,114 @@ async fn cross_machine_default_vault_and_external_ref_sync_activates_on_second_m
         std::env::remove_var(&env_key);
     }
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn extension_and_tool_compatibility_endpoints_simulate_self_test_and_gate_reenable() {
+    let store = Store::open_in_memory().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.enable_local_agent_exec = false;
+    let app = build_router(AppState::new(cfg, store));
+
+    // 1. GET /api/v1/extensions includes declared uses_apis, compatibility_report, and daemon_supported_apis
+    let (st_list, list_body) = json_req(&app, "GET", "/api/v1/extensions", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let supported = list_body["daemon_supported_apis"]
+        .as_array()
+        .expect("daemon_supported_apis array");
+    assert!(supported.iter().any(|v| v == "daemon.protocol.v1"));
+    assert!(supported.iter().any(|v| v == "api.stt.transcribe.v1"));
+    let installed = list_body["installed"].as_array().expect("installed array");
+    let stt = installed
+        .iter()
+        .find(|e| e["id"] == "core.stt")
+        .expect("core.stt seeded");
+    assert!(stt["compatibility"]["uses_apis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "api.stt.transcribe.v1"));
+    assert_eq!(stt["compatibility_report"]["compatible"], true);
+
+    // 2. POST /api/v1/system/update/compatibility/self-test passes all 5 isolated breaking scenarios
+    let (st_self, self_body) = json_req(
+        &app,
+        "POST",
+        "/api/v1/system/update/compatibility/self-test",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_self, StatusCode::OK);
+    assert_eq!(self_body["ok"], true, "self-test failed: {self_body}");
+    assert_eq!(
+        self_body["self_test"]["scenarios"].as_array().unwrap().len(),
+        5
+    );
+
+    // 3. Dry-run simulation removing `api.stt.transcribe.v1` predicts core.stt would_disable without mutating DB
+    let (st_sim, sim_body) = json_req(
+        &app,
+        "POST",
+        "/api/v1/system/update/compatibility/simulate",
+        Some(json!({
+            "target_daemon_version": "0.9.0",
+            "target_protocol_version": 1,
+            "removed_apis": ["api.stt.transcribe.v1"],
+            "apply": false,
+            "fetch_remote": false
+        })),
+    )
+    .await;
+    assert_eq!(st_sim, StatusCode::OK);
+    assert_eq!(sim_body["report"]["applied"], false);
+    let sim_stt = sim_body["report"]["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "core.stt")
+        .expect("core.stt in sim report");
+    assert_eq!(sim_stt["action_taken"], "would_disable");
+    assert_eq!(sim_stt["report"]["compatible"], false);
+
+    // Confirm dry-run did NOT disable core.stt
+    let (st_get_stt, get_stt) = json_req(&app, "GET", "/api/v1/extensions/core.stt", None).await;
+    assert_eq!(st_get_stt, StatusCode::OK);
+    assert_eq!(get_stt["extension"]["enabled"], true);
+
+    // 4. Installing a custom extension using a removed/unknown API auto-disables it on install,
+    //    and trying to PATCH enabled=true returns 409 Conflict!
+    let (st_inst, inst_body) = json_req(
+        &app,
+        "POST",
+        "/api/v1/extensions",
+        Some(json!({
+            "id": "ext.broken_api_demo",
+            "name": "Broken Legacy Tool",
+            "version": "1.0.0",
+            "runtime": "http",
+            "endpoint": "http://127.0.0.1:9991",
+            "enabled": true,
+            "compatibility": {
+                "min_daemon_version": "0.1.0",
+                "protocol_version": 1,
+                "uses_apis": ["daemon.protocol.v1", "api.removed_legacy.v0"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::OK);
+    assert_eq!(inst_body["extension"]["enabled"], false);
+    assert!(inst_body["extension"]["auto_disabled_reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("api.removed_legacy.v0"));
+
+    let (st_patch, patch_body) = json_req(
+        &app,
+        "PATCH",
+        "/api/v1/extensions/ext.broken_api_demo",
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::CONFLICT, "expected 409: {patch_body}");
 }

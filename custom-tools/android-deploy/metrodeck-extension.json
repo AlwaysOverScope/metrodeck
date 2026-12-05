@@ -136,5 +136,15 @@
     }
   ],
   "required_domains": [],
+  "compatibility": {
+    "min_daemon_version": "0.2.0",
+    "protocol_version": 1,
+    "uses_apis": [
+      "daemon.protocol.v1",
+      "runtime.script.json_stdin.v1",
+      "api.policy.v1",
+      "tools.lockai_spi.v1"
+    ]
+  },
   "tags": ["android", "mobile", "deploy", "adb", "custom"]
 }
