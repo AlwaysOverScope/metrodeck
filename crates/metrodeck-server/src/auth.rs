@@ -711,7 +711,7 @@ pub async fn daemon_auth_middleware(
     // 1. Always enforce Origin allowlist (blocks cross-origin browser attacks against localhost
     //    even in Disabled auth mode or on loopback connections).
     let host_header = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+    let origin_allowed = if let Some(origin_val) = req.headers().get(header::ORIGIN) {
         let allowed = origin_val
             .to_str()
             .map(|o| is_allowed_origin(o, host_header))
@@ -722,10 +722,15 @@ pub async fn daemon_auth_middleware(
                 "cross-origin request blocked by daemon origin policy",
             );
         }
-    }
+        true
+    } else {
+        false
+    };
 
-    // 1b. Block cross-site browser mutating requests via Sec-Fetch-Site.
-    if !matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS) {
+    // 1b. Block cross-site browser mutating requests via Sec-Fetch-Site unless the request
+    //     carries an explicitly allowlisted Origin (e.g. Tauri Desktop WebView2 at
+    //     `http://tauri.localhost` or a Tailscale web UI talking to a loopback/LAN daemon).
+    if !origin_allowed && !matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS) {
         if let Some(sfs) = req
             .headers()
             .get("sec-fetch-site")
@@ -1335,7 +1340,7 @@ mod tests {
         let state = AppState::new(cfg, store);
         let app = build_router(state);
 
-        // Sec-Fetch-Site: cross-site blocks mutating POST even with valid bearer token
+        // Sec-Fetch-Site: cross-site without allowlisted Origin blocks mutating POST
         let resp = app
             .clone()
             .oneshot(
@@ -1350,6 +1355,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Sec-Fetch-Site: cross-site WITH explicitly allowlisted Tauri Origin passes origin/CSRF check
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/sync")
+                    .header(header::ORIGIN, "http://tauri.localhost")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::from(r#"{"client_id":"desktop","after_seq":0,"limit":10,"commands":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
 
         // Sec-Fetch-Site: cross-site does not block GET
         let resp = app
