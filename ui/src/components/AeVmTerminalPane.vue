@@ -47,7 +47,13 @@ const hostEl = ref<HTMLElement | null>(null);
 const connState = ref<'connecting' | 'connected' | 'disconnected' | 'exited'>('connecting');
 const copiedSelection = ref(false);
 const ctrlArmed = ref(false);
+const defaultFontSize = computed(() => (isMobile.value ? 13 : 15));
 const fontSize = ref<number>(isMobile.value ? 13 : 15);
+const canvasCtxMenu = ref<{
+  x: number;
+  y: number;
+  selection: string;
+} | null>(null);
 
 let term: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
@@ -165,6 +171,80 @@ function adjustFontSize(delta: number) {
   if (term) {
     term.options.fontSize = next;
     requestAnimationFrame(() => fitIfNeeded(true));
+  }
+}
+
+function resetFontSize() {
+  const target = defaultFontSize.value;
+  if (fontSize.value === target) return;
+  fontSize.value = target;
+  triggerHaptic('tick');
+  if (term) {
+    term.options.fontSize = target;
+    requestAnimationFrame(() => fitIfNeeded(true));
+  }
+}
+
+function openCanvasContextMenu(ev: MouseEvent) {
+  const menuW = 216;
+  const menuH = 296;
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  const selection = term?.getSelection() ?? '';
+  canvasCtxMenu.value = { x, y, selection };
+}
+
+function closeCanvasContextMenu() {
+  canvasCtxMenu.value = null;
+}
+
+function ctxCopySelection() {
+  const sel = canvasCtxMenu.value?.selection || term?.getSelection() || '';
+  closeCanvasContextMenu();
+  if (!sel) return;
+  void navigator.clipboard
+    .writeText(sel)
+    .then(() => {
+      copiedSelection.value = true;
+      setTimeout(() => {
+        copiedSelection.value = false;
+      }, 1200);
+    })
+    .catch(() => {});
+  term?.focus();
+}
+
+function ctxPasteClipboard() {
+  closeCanvasContextMenu();
+  pasteClipboard();
+}
+
+function ctxSelectAll() {
+  closeCanvasContextMenu();
+  term?.selectAll();
+  term?.focus();
+}
+
+function ctxClearTerminal() {
+  closeCanvasContextMenu();
+  term?.clear();
+  term?.focus();
+}
+
+function ctxReconnectTerminal() {
+  closeCanvasContextMenu();
+  connect(true);
+}
+
+function ctxCloseTerminal() {
+  closeCanvasContextMenu();
+  emit('close', props.terminal.id);
+}
+
+function handlePaneKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && canvasCtxMenu.value) {
+    ev.preventDefault();
+    closeCanvasContextMenu();
   }
 }
 
@@ -401,6 +481,12 @@ function focusTerminal() {
   term?.focus();
 }
 
+function onPaneMouseDown(ev: MouseEvent) {
+  // Preserve xterm text selection on right-click so Copy Selection works cleanly
+  if (ev.button === 2) return;
+  focusTerminal();
+}
+
 function attachVmTouchScroll(container: HTMLElement) {
   const STEP_PX = 20;
   let startX = 0;
@@ -604,6 +690,7 @@ onMounted(() => {
   });
   resizeObs.observe(hostEl.value);
   window.addEventListener('resize', handleViewportResize);
+  window.addEventListener('keydown', handlePaneKeydown);
   window.visualViewport?.addEventListener('resize', handleViewportResize);
 
   connect(false);
@@ -661,6 +748,7 @@ onUnmounted(() => {
   if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
   resizeObs?.disconnect();
   window.removeEventListener('resize', handleViewportResize);
+  window.removeEventListener('keydown', handlePaneKeydown);
   window.visualViewport?.removeEventListener('resize', handleViewportResize);
   closeSocket();
   try {
@@ -680,7 +768,7 @@ onUnmounted(() => {
       'vm-term-pane--active': active,
       'vm-term-pane--mobile': isMobile,
     }"
-    @mousedown="focusTerminal"
+    @mousedown="onPaneMouseDown"
   >
     <div v-if="showHeader" class="vm-term-bar">
       <div class="vm-term-bar__left">
@@ -764,7 +852,122 @@ onUnmounted(() => {
         </template>
       </div>
     </div>
-    <div ref="hostEl" class="vm-term-canvas" @click="focusTerminal" />
+    <div
+      ref="hostEl"
+      class="vm-term-canvas"
+      @click="focusTerminal"
+      @contextmenu.prevent.stop="openCanvasContextMenu"
+    />
+
+    <!-- Right-Click Terminal Context Menu -->
+    <Teleport to="body">
+      <div
+        v-if="canvasCtxMenu"
+        class="vm-ctx-backdrop"
+        @click="closeCanvasContextMenu"
+        @contextmenu.prevent="closeCanvasContextMenu"
+      >
+        <div
+          class="vm-ctx-menu"
+          role="menu"
+          aria-label="VM terminal actions"
+          :style="{ left: `${canvasCtxMenu.x}px`, top: `${canvasCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="vm-ctx-menu__header">
+            <span class="vm-ctx-menu__title">{{ terminal.label }}</span>
+            <span class="vm-ctx-menu__sub mono">{{ terminal.target_summary }}</span>
+          </div>
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            :disabled="!canvasCtxMenu.selection"
+            @click="ctxCopySelection"
+          >
+            <span>Copy Selection</span>
+            <span class="vm-ctx-kbd mono">Ctrl+Shift+C</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxPasteClipboard"
+          >
+            <span>Paste</span>
+            <span class="vm-ctx-kbd mono">Ctrl+Shift+V</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxSelectAll"
+          >
+            <span>Select All</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxClearTerminal"
+          >
+            <span>Clear Scrollback</span>
+          </button>
+          <div class="vm-ctx-zoom-row">
+            <span class="vm-ctx-zoom-label">Font Size</span>
+            <div class="vm-ctx-zoom-controls">
+              <button
+                type="button"
+                class="vm-ctx-zoom-btn mono"
+                title="Decrease font size"
+                @click="adjustFontSize(-1)"
+              >
+                A-
+              </button>
+              <button
+                type="button"
+                class="vm-ctx-zoom-btn mono"
+                title="Reset font size"
+                @click="resetFontSize"
+              >
+                {{ fontSize }}px
+              </button>
+              <button
+                type="button"
+                class="vm-ctx-zoom-btn mono"
+                title="Increase font size"
+                @click="adjustFontSize(1)"
+              >
+                A+
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxReconnectTerminal"
+          >
+            <span>Reconnect Stream</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item vm-ctx-item--danger"
+            role="menuitem"
+            @click="ctxCloseTerminal"
+          >
+            <span>Close Terminal</span>
+          </button>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- Touch / Mobile SSH Extra-Keys Bar -->
     <div v-if="isMobile" class="vm-term-keys" role="toolbar" aria-label="Terminal extra keys">
@@ -1014,5 +1217,133 @@ onUnmounted(() => {
   background: var(--ae-accent-primary, #006fff);
   border-color: var(--ae-accent-primary, #006fff);
   color: #fff;
+}
+
+.vm-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+}
+
+.vm-ctx-menu {
+  position: fixed;
+  width: 216px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vm-ctx-menu__header {
+  padding: 5px 8px 7px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  margin-bottom: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vm-ctx-menu__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-ctx-menu__sub {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-ctx-item {
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.vm-ctx-item:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.vm-ctx-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.vm-ctx-item--danger {
+  color: var(--ae-rose-fg);
+}
+
+.vm-ctx-item--danger:hover:not(:disabled) {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.vm-ctx-kbd {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.vm-ctx-sep {
+  height: 1px;
+  background: var(--ae-border-subtle);
+  margin: 4px 2px;
+}
+
+.vm-ctx-zoom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 9px;
+}
+
+.vm-ctx-zoom-label {
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.vm-ctx-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.vm-ctx-zoom-btn {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.vm-ctx-zoom-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border-default);
 }
 </style>

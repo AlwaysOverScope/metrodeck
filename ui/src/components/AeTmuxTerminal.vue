@@ -83,6 +83,7 @@ const TMUX_HISTORY_SETTLE_MS = 240;
 const TMUX_HISTORY_MAX_STREAM_MS = 1400;
 const TMUX_HISTORY_FALLBACK_MS = 2800;
 const TMUX_RECOVER_FALLBACK_MS = 3600;
+const WS_RESIZE_DEBOUNCE_MS = 120;
 const TOUCH_SCROLL_STEP_PX = 22;
 const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
 
@@ -95,9 +96,11 @@ interface TerminalPane {
   connState: 'connecting' | 'connected' | 'disconnected';
   historyState: 'idle' | 'loading' | 'reloading' | 'ready';
   hasReceivedOutput: boolean;
+  pendingResetOnFirstFrame: boolean;
   firstByteAt: number;
   historySettleTimer: ReturnType<typeof setTimeout> | null;
   historyFallbackTimer: ReturnType<typeof setTimeout> | null;
+  wsResizeTimer: ReturnType<typeof setTimeout> | null;
   connectSeq: number;
   connectingSince: number;
   connectTimer: ReturnType<typeof setTimeout> | null;
@@ -363,7 +366,7 @@ function hasUsableLayout(): boolean {
   return el.clientWidth > 40 && el.clientHeight > 40;
 }
 
-function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true) {
+function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true, immediateWs = false) {
   if (pane.disposed || !hasUsableLayout()) return;
   try {
     const proposed = pane.fitAddon.proposeDimensions();
@@ -388,14 +391,37 @@ function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true) {
     pane.ws.readyState === WebSocket.OPEN &&
     (cols !== pane.lastSentCols || rows !== pane.lastSentRows)
   ) {
-    pane.lastSentCols = cols;
-    pane.lastSentRows = rows;
-    pane.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    const flushResize = () => {
+      pane.wsResizeTimer = null;
+      if (pane.disposed || !pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+      const curCols = pane.term.cols;
+      const curRows = pane.term.rows;
+      if (curCols <= 0 || curRows <= 0) return;
+      if (curCols === pane.lastSentCols && curRows === pane.lastSentRows) return;
+      pane.lastSentCols = curCols;
+      pane.lastSentRows = curRows;
+      pane.ws.send(JSON.stringify({ type: 'resize', cols: curCols, rows: curRows }));
+    };
+
+    if (pane.wsResizeTimer) {
+      clearTimeout(pane.wsResizeTimer);
+      pane.wsResizeTimer = null;
+    }
+    if (immediateWs) {
+      flushResize();
+    } else {
+      // Debounce WS resize frames so sidebar drags / mobile keyboard animations don't flood Ink with SIGWINCH
+      pane.wsResizeTimer = setTimeout(flushResize, WS_RESIZE_DEBOUNCE_MS);
+    }
   }
 }
 
 function closePaneSocket(pane: TerminalPane) {
   clearPaneHistoryTimers(pane);
+  if (pane.wsResizeTimer) {
+    clearTimeout(pane.wsResizeTimer);
+    pane.wsResizeTimer = null;
+  }
   if (pane.reconnectTimer) {
     clearTimeout(pane.reconnectTimer);
     pane.reconnectTimer = null;
@@ -514,6 +540,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
   if (resetBeforeConnect) {
     pane.term.reset();
     pane.hasReceivedOutput = false;
+    pane.pendingResetOnFirstFrame = false;
+  } else if (pane.hasReceivedOutput) {
+    // Defer reset until the first frame of the fresh attach arrives (zero black flash + zero ghost lines)
+    pane.pendingResetOnFirstFrame = true;
   }
 
   pane.connState = 'connecting';
@@ -574,7 +604,7 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       syncHeaderFromPane(pane);
       // Only send a resize if container dimensions changed while the WS handshake was in flight.
       if (props.visible && props.agentId === pane.agentId) {
-        fitPaneIfNeeded(pane, true);
+        fitPaneIfNeeded(pane, true, true);
         if (!showDirectInput.value) {
           pane.term.focus();
         }
@@ -584,6 +614,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
     socket.onmessage = (ev) => {
       if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
       if (ev.data instanceof ArrayBuffer) {
+        if (pane.pendingResetOnFirstFrame) {
+          pane.pendingResetOnFirstFrame = false;
+          pane.term.reset();
+        }
         pane.term.write(new Uint8Array(ev.data));
         notePaneHistoryFrame(pane, seq);
       } else if (typeof ev.data === 'string') {
@@ -622,6 +656,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
           } catch {
             // Not JSON control frame — fall through and render as terminal text
           }
+        }
+        if (pane.pendingResetOnFirstFrame) {
+          pane.pendingResetOnFirstFrame = false;
+          pane.term.reset();
         }
         pane.term.write(ev.data);
         notePaneHistoryFrame(pane, seq);
@@ -995,12 +1033,14 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     term,
     fitAddon,
     ws: null,
-    connState: 'connecting',
-    historyState: 'loading',
+    connState: 'disconnected',
+    historyState: 'idle',
     hasReceivedOutput: false,
+    pendingResetOnFirstFrame: false,
     firstByteAt: 0,
     historySettleTimer: null,
     historyFallbackTimer: null,
+    wsResizeTimer: null,
     connectSeq: 0,
     connectingSince: 0,
     connectTimer: null,
@@ -1061,12 +1101,17 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   });
 
   panes.set(agentId, pane);
-  connectPane(pane, false);
+  // Only connect once the Tmux tab is visible and has real pixel dimensions; connecting while
+  // hidden opens a phantom client at fallback cols/rows that fights active clients for geometry.
+  if (props.visible && hasUsableLayout()) {
+    connectPane(pane, false);
+  }
   return pane;
 }
 
 function activateSession(agentId: string) {
   if (!agentId || disposed || !poolEl.value) return;
+  if (!props.visible) return;
 
   const pane = getOrCreatePane(agentId);
   if (!pane) return;
@@ -1082,20 +1127,23 @@ function activateSession(agentId: string) {
     pane.connState === 'connecting' &&
     pane.connectingSince > 0 &&
     Date.now() - pane.connectingSince > WS_CONNECT_TIMEOUT_MS;
-  if (pane.connState === 'disconnected' || stuckConnecting) {
-    connectPane(pane, false);
+  const needsConnect = !pane.ws || pane.connState === 'disconnected' || stuckConnecting;
+  if (needsConnect) {
+    requestAnimationFrame(() => {
+      if (props.agentId !== pane.agentId || !props.visible || pane.disposed) return;
+      connectPane(pane, false);
+    });
+    return;
   }
 
-  if (props.visible) {
-    requestAnimationFrame(() => {
-      if (props.agentId === pane.agentId && props.visible) {
-        fitPaneIfNeeded(pane, true);
-        if (!showDirectInput.value) {
-          pane.term.focus();
-        }
+  requestAnimationFrame(() => {
+    if (props.agentId === pane.agentId && props.visible) {
+      fitPaneIfNeeded(pane, true, true);
+      if (!showDirectInput.value) {
+        pane.term.focus();
       }
-    });
-  }
+    }
+  });
 }
 
 function scheduleActiveResize() {
@@ -1116,7 +1164,7 @@ function handleWindowResize() {
 }
 
 function kickActiveIfStuck() {
-  if (disposed || !props.agentId) return;
+  if (disposed || !props.agentId || !props.visible) return;
   const active = panes.get(props.agentId);
   if (!active || active.disposed) return;
   const stuckConnecting =
@@ -1135,6 +1183,28 @@ function kickActiveIfStuck() {
 function handleVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
     kickActiveIfStuck();
+  }
+}
+
+function redrawActive() {
+  const pane = panes.get(props.agentId);
+  if (!pane || pane.disposed) {
+    if (props.agentId) activateSession(props.agentId);
+    return;
+  }
+  fitPaneIfNeeded(pane, false);
+  if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+    pane.term.reset();
+    const cols = pane.term.cols || 120;
+    const rows = pane.term.rows || 36;
+    pane.lastSentCols = cols;
+    pane.lastSentRows = rows;
+    pane.ws.send(JSON.stringify({ type: 'refresh', cols, rows }));
+    if (!showDirectInput.value) {
+      pane.term.focus();
+    }
+  } else {
+    connectPane(pane, true);
   }
 }
 
@@ -1255,10 +1325,8 @@ watch(
     for (const pane of panes.values()) {
       if (pane.disposed) continue;
       pane.term.options.fontFamily = stack;
-      try {
-        pane.fitAddon.fit();
-      } catch {
-        // ignore hidden pane fit errors
+      if (props.visible && pane.agentId === props.agentId) {
+        fitPaneIfNeeded(pane, true, true);
       }
     }
   }
@@ -1362,6 +1430,14 @@ onUnmounted(() => {
           @click="copyAttachCommand"
         >
           <span>{{ copied ? 'Copied!' : attachCmd }}</span>
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          title="Clear local terminal glitches and force a clean full-width tmux redraw"
+          @click="redrawActive"
+        >
+          Redraw
         </button>
         <button
           type="button"

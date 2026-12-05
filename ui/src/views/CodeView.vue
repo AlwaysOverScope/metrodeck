@@ -6,10 +6,13 @@ import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import type {
   ApprovalItem,
+  CodeFileDiffResponse,
+  CodeFileItem,
   CodeReviewAction,
   CodeReviewPreview,
   FilePreviewResponse,
-  ProjectWorkspaceInfo,
+  ProjectCodeOverview,
+  TouchedCodeFile,
   VsCodeStatusResponse,
 } from '@/types/protocol';
 
@@ -116,12 +119,18 @@ function reloadVsCodeIframe() {
   void refreshVsCodeStatus();
 }
 
-// --- Built-in read-only Code View state ---
-const workspaceInfo = ref<ProjectWorkspaceInfo | null>(null);
+// --- Built-in read-only Code View state (Multi-Repo + Touched + Full Recursive Tree + Live Diffs) ---
+const codeOverview = ref<ProjectCodeOverview | null>(null);
+const selectedRepoId = ref<string | null>(null);
+const filesRailMode = ref<'touched' | 'all'>('touched');
 const filesLoading = ref(false);
 const fileFilter = ref('');
 const activeFilePath = ref<string | null>(null);
+const activeFileViewMode = ref<'source' | 'diff'>('source');
+const activeDiffScope = ref<'working' | 'commit'>('working');
+const activeDiffCommitSha = ref<string | null>(null);
 const filePreview = ref<FilePreviewResponse | null>(null);
+const fileDiffPreview = ref<CodeFileDiffResponse | null>(null);
 const fileReadLoading = ref(false);
 const codeWrap = ref(false);
 const copiedCode = ref(false);
@@ -180,8 +189,7 @@ interface DiffLine {
   text: string;
 }
 
-const parsedDiffLines = computed<DiffLine[]>(() => {
-  const raw = displayedDiff.value;
+function parseUnifiedDiff(raw: string): DiffLine[] {
   if (!raw) return [];
   return raw.split('\n').map((line) => {
     if (
@@ -199,7 +207,12 @@ const parsedDiffLines = computed<DiffLine[]>(() => {
     if (line.startsWith('-')) return { kind: 'del', text: line };
     return { kind: 'ctx', text: line };
   });
-});
+}
+
+const parsedDiffLines = computed<DiffLine[]>(() => parseUnifiedDiff(displayedDiff.value));
+const parsedCodeFileDiffLines = computed<DiffLine[]>(() =>
+  parseUnifiedDiff(fileDiffPreview.value?.diff ?? '')
+);
 
 const execResult = computed<Record<string, unknown> | null>(() => {
   const res = selectedReview.value?.execution_result;
@@ -256,9 +269,11 @@ watch(
 watch(
   () => activeProject.value?.id,
   () => {
-    workspaceInfo.value = null;
+    codeOverview.value = null;
+    selectedRepoId.value = null;
     activeFilePath.value = null;
     filePreview.value = null;
+    fileDiffPreview.value = null;
     mobileFileOpen.value = false;
     if (activeTab.value === 'vscode') void refreshVsCodeStatus();
     if (activeTab.value === 'files') void loadWorkspaceFiles();
@@ -267,7 +282,7 @@ watch(
 
 watch(activeTab, (tab) => {
   if (tab === 'vscode') void refreshVsCodeStatus();
-  if (tab === 'files' && !workspaceInfo.value) void loadWorkspaceFiles();
+  if (tab === 'files' && !codeOverview.value) void loadWorkspaceFiles();
   syncVsCodePolling();
 });
 
@@ -453,25 +468,41 @@ async function openDesktopVsCode(opts?: { path?: string | null; file?: string | 
   }
 }
 
-async function loadWorkspaceFiles() {
+async function loadWorkspaceFiles(repoOverride?: string | null) {
   const pid = activeProject.value?.id;
   if (!pid) return;
   filesLoading.value = true;
   try {
-    workspaceInfo.value = await app.projectWorkspaceInfo(pid);
-    // On desktop, auto-select a sensible starting file so the review pane is immediately populated
+    const reqRepo = repoOverride !== undefined ? repoOverride : selectedRepoId.value;
+    const overview = await app.projectCodeOverview(pid, reqRepo);
+    codeOverview.value = overview;
+    selectedRepoId.value = overview.active_repo_id ?? null;
+
+    const totalTouched = overview.working_changes.length + overview.recent_changes.length;
+    if (totalTouched === 0 && filesRailMode.value === 'touched') {
+      filesRailMode.value = 'all';
+    } else if (overview.working_changes.length > 0 && !activeFilePath.value) {
+      filesRailMode.value = 'touched';
+    }
+
+    // On desktop, auto-select a sensible starting file so the Code View pane is immediately populated
     if (
       !activeFilePath.value &&
       typeof window !== 'undefined' &&
       window.innerWidth > 900
     ) {
-      const files = (workspaceInfo.value?.entries ?? []).filter((e) => e.kind === 'file');
-      const preferred =
-        files.find((f) => f.rel_path.toLowerCase() === 'readme.md') ??
-        files.find((f) => /\.(rs|ts|vue|tsx|py|go)$/i.test(f.rel_path)) ??
-        files[0];
-      if (preferred) {
-        void openFilePreview(preferred.rel_path, false);
+      if (overview.working_changes.length > 0) {
+        void openTouchedFile(overview.working_changes[0], 'working', false);
+      } else if (overview.recent_changes.length > 0) {
+        void openTouchedFile(overview.recent_changes[0], 'commit', false);
+      } else if (overview.files.length > 0) {
+        const preferred =
+          overview.files.find((f) => f.rel_path.toLowerCase() === 'readme.md') ??
+          overview.files.find((f) => /\.(rs|ts|vue|tsx|py|go)$/i.test(f.rel_path)) ??
+          overview.files[0];
+        if (preferred) {
+          void openFilePreview(preferred.rel_path, false);
+        }
       }
     }
   } finally {
@@ -479,10 +510,60 @@ async function loadWorkspaceFiles() {
   }
 }
 
-const filteredFiles = computed(() => {
-  const entries = workspaceInfo.value?.entries ?? [];
+async function selectCodeRepo(repoId: string) {
+  if (selectedRepoId.value === repoId && codeOverview.value) return;
+  selectedRepoId.value = repoId;
+  activeFilePath.value = null;
+  filePreview.value = null;
+  fileDiffPreview.value = null;
+  collapsedDirs.value = {};
+  await loadWorkspaceFiles(repoId);
+}
+
+const filteredWorkingChanges = computed<TouchedCodeFile[]>(() => {
+  const list = codeOverview.value?.working_changes ?? [];
   const q = fileFilter.value.trim().toLowerCase();
-  const files = entries.filter((e) => e.kind === 'file');
+  if (!q) return list;
+  return list.filter((c) => c.rel_path.toLowerCase().includes(q));
+});
+
+const filteredRecentChanges = computed<TouchedCodeFile[]>(() => {
+  const workingSet = new Set((codeOverview.value?.working_changes ?? []).map((c) => c.rel_path));
+  const list = (codeOverview.value?.recent_changes ?? []).filter((c) => !workingSet.has(c.rel_path));
+  const q = fileFilter.value.trim().toLowerCase();
+  if (!q) return list;
+  return list.filter(
+    (c) =>
+      c.rel_path.toLowerCase().includes(q) ||
+      (c.commit_subject ?? '').toLowerCase().includes(q)
+  );
+});
+
+const totalTouchedCount = computed(() => {
+  const working = codeOverview.value?.working_changes ?? [];
+  const workingSet = new Set(working.map((c) => c.rel_path));
+  const recent = (codeOverview.value?.recent_changes ?? []).filter((c) => !workingSet.has(c.rel_path));
+  return working.length + recent.length;
+});
+
+const workingDirtyCount = computed(() => codeOverview.value?.working_changes.length ?? 0);
+
+const activeFileTouchedInfo = computed<{
+  scope: 'working' | 'commit';
+  file: TouchedCodeFile;
+} | null>(() => {
+  const path = activeFilePath.value;
+  if (!path || !codeOverview.value) return null;
+  const w = codeOverview.value.working_changes.find((c) => c.rel_path === path);
+  if (w) return { scope: 'working', file: w };
+  const r = codeOverview.value.recent_changes.find((c) => c.rel_path === path);
+  if (r) return { scope: 'commit', file: r };
+  return null;
+});
+
+const filteredFiles = computed<CodeFileItem[]>(() => {
+  const files = codeOverview.value?.files ?? [];
+  const q = fileFilter.value.trim().toLowerCase();
   if (!q) return files;
   return files.filter((e) => e.rel_path.toLowerCase().includes(q));
 });
@@ -542,6 +623,7 @@ interface GroupedFileDir {
     name: string;
     badge: { label: string; tone: string };
     sizeLabel: string;
+    gitStatus?: string | null;
   }>;
 }
 
@@ -558,6 +640,7 @@ const groupedFiles = computed<GroupedFileDir[]>(() => {
       name,
       badge: fileExtBadge(entry.rel_path),
       sizeLabel: formatByteSize(entry.size_bytes),
+      gitStatus: entry.git_status ?? null,
     });
   }
   const dirs = Array.from(map.entries()).sort(([a], [b]) => {
@@ -696,7 +779,10 @@ const totalCodeLines = computed(() => {
 });
 
 async function copyActiveFileContent() {
-  const txt = filePreview.value?.content;
+  const txt =
+    activeFileViewMode.value === 'diff'
+      ? fileDiffPreview.value?.diff
+      : filePreview.value?.content;
   if (!txt || typeof navigator === 'undefined' || !navigator.clipboard) return;
   try {
     await navigator.clipboard.writeText(txt);
@@ -714,17 +800,62 @@ async function openFilePreview(path: string, openMobileDetail = true) {
   const pid = activeProject.value?.id;
   if (!pid) return;
   activeFilePath.value = path;
+  activeFileViewMode.value = 'source';
+  fileDiffPreview.value = null;
   if (openMobileDetail) {
     mobileFileOpen.value = true;
   }
   fileReadLoading.value = true;
   try {
-    filePreview.value = await app.projectReadFile(pid, path);
+    filePreview.value = await app.projectReadFile(pid, path, selectedRepoId.value);
   } catch (e) {
     filePreview.value = null;
     app.addToast('warning', 'Cannot read file', e instanceof Error ? e.message : String(e));
   } finally {
     fileReadLoading.value = false;
+  }
+}
+
+async function openTouchedFile(
+  item: TouchedCodeFile,
+  scope: 'working' | 'commit',
+  openMobileDetail = true
+) {
+  const pid = activeProject.value?.id;
+  if (!pid) return;
+  activeFilePath.value = item.rel_path;
+  activeFileViewMode.value = 'diff';
+  activeDiffScope.value = scope;
+  activeDiffCommitSha.value = item.commit_sha ?? null;
+  filePreview.value = null;
+  if (openMobileDetail) {
+    mobileFileOpen.value = true;
+  }
+  fileReadLoading.value = true;
+  try {
+    fileDiffPreview.value = await app.projectCodeDiff(pid, item.rel_path, {
+      repo: selectedRepoId.value,
+      scope,
+      sha: item.commit_sha ?? null,
+    });
+  } catch (e) {
+    fileDiffPreview.value = null;
+    app.addToast('warning', 'Cannot load diff', e instanceof Error ? e.message : String(e));
+  } finally {
+    fileReadLoading.value = false;
+  }
+}
+
+async function switchActiveFileViewMode(mode: 'source' | 'diff') {
+  const path = activeFilePath.value;
+  if (!path || activeFileViewMode.value === mode) return;
+  if (mode === 'source') {
+    await openFilePreview(path, false);
+    return;
+  }
+  const info = activeFileTouchedInfo.value;
+  if (info) {
+    await openTouchedFile(info.file, info.scope, false);
   }
 }
 
@@ -749,7 +880,7 @@ function statusBadgeClass(status: string): string {
 }
 
 function fileStatusClass(st: string): string {
-  if (st === 'A') return 'fstat--add';
+  if (st === 'A' || st === 'U') return 'fstat--add';
   if (st === 'D') return 'fstat--del';
   if (st === 'R') return 'fstat--ren';
   return 'fstat--mod';
@@ -778,6 +909,7 @@ function fileStatusClass(st: string): string {
             @click="activeTab = 'files'"
           >
             <span>Code View</span>
+            <span v-if="workingDirtyCount > 0" class="tab-badge mono">{{ workingDirtyCount }}</span>
           </button>
           <button
             type="button"
@@ -1341,14 +1473,54 @@ function fileStatusClass(st: string): string {
       </div>
     </section>
 
-    <!-- TAB 2: BUILT-IN READ-ONLY CODE VIEW (Desktop & Android) -->
+    <!-- TAB 2: BUILT-IN READ-ONLY CODE VIEW (Multi-Repo + Touched Changes + Full Recursive Repo Files) -->
     <section
       v-else
       class="files-layout"
       :class="{ 'files-layout--detail': mobileFileOpen && Boolean(activeFilePath) }"
     >
       <aside class="files-rail">
+        <!-- Multi-Repo Switcher (when project links or contains multiple repos) -->
+        <div v-if="(codeOverview?.repos.length ?? 0) > 1" class="code-repo-strip" role="tablist" aria-label="Project Repositories">
+          <button
+            v-for="repo in codeOverview!.repos"
+            :key="repo.id"
+            type="button"
+            role="tab"
+            class="code-repo-pill mono"
+            :class="{ 'code-repo-pill--active': selectedRepoId === repo.id }"
+            :title="repo.abs_path"
+            @click="selectCodeRepo(repo.id)"
+          >
+            <span>{{ repo.name }}</span>
+            <span v-if="repo.dirty_count > 0" class="code-repo-dirty">{{ repo.dirty_count }}</span>
+          </button>
+        </div>
+
         <div class="files-rail-head">
+          <div class="code-rail-modes" role="tablist" aria-label="Code View Filter">
+            <button
+              type="button"
+              role="tab"
+              class="code-rail-mode-btn"
+              :class="{ 'code-rail-mode-btn--active': filesRailMode === 'touched' }"
+              @click="filesRailMode = 'touched'"
+            >
+              <span>Touched</span>
+              <span class="code-rail-mode-cnt mono">{{ totalTouchedCount }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="code-rail-mode-btn"
+              :class="{ 'code-rail-mode-btn--active': filesRailMode === 'all' }"
+              @click="filesRailMode = 'all'"
+            >
+              <span>All Files</span>
+              <span class="code-rail-mode-cnt mono">{{ codeOverview?.total_files ?? 0 }}</span>
+            </button>
+          </div>
+
           <div class="files-search-wrap">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" class="files-search-icon" aria-hidden="true">
               <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4" />
@@ -1362,19 +1534,115 @@ function fileStatusClass(st: string): string {
             />
           </div>
           <div class="files-rail-meta">
-            <span class="mono">{{ filteredFiles.length }} files</span>
+            <span class="mono">
+              <template v-if="codeOverview?.active_repo_branch">
+                {{ codeOverview.active_repo_branch }} ·
+              </template>
+              {{ filesRailMode === 'touched' ? `${filteredWorkingChanges.length + filteredRecentChanges.length} touched` : `${filteredFiles.length} files` }}
+              <template v-if="filesRailMode === 'all' && codeOverview?.truncated">
+                (of {{ codeOverview.total_files }})
+              </template>
+            </span>
             <button
               type="button"
               class="link-btn"
               :disabled="filesLoading"
-              @click="loadWorkspaceFiles"
+              @click="loadWorkspaceFiles()"
             >
               Refresh
             </button>
           </div>
         </div>
 
-        <div v-if="filesLoading" class="diff-loading">Scanning workspace…</div>
+        <div v-if="filesLoading" class="diff-loading">Scanning repository…</div>
+
+        <!-- MODE A: TOUCHED CODE (Uncommitted Working Changes + Recent Commits) -->
+        <div v-else-if="filesRailMode === 'touched'" class="files-list">
+          <div
+            v-if="filteredWorkingChanges.length === 0 && filteredRecentChanges.length === 0"
+            class="empty-rail"
+          >
+            <p class="empty-title">No touched files</p>
+            <p class="empty-sub">
+              {{
+                fileFilter.trim()
+                  ? 'No touched files match your search filter.'
+                  : 'Working tree is clean. Switch to All Files to browse the full repository.'
+              }}
+            </p>
+            <button
+              v-if="!fileFilter.trim()"
+              type="button"
+              class="ae-btn ae-btn--sm"
+              @click="filesRailMode = 'all'"
+            >
+              Browse All Files
+            </button>
+          </div>
+
+          <template v-else>
+            <div v-if="filteredWorkingChanges.length > 0" class="touched-section">
+              <div class="touched-section-head">
+                <span class="overline">Uncommitted Changes</span>
+                <span class="dir-count mono">{{ filteredWorkingChanges.length }}</span>
+              </div>
+              <button
+                v-for="item in filteredWorkingChanges"
+                :key="`w:${item.rel_path}`"
+                type="button"
+                class="touched-row"
+                :class="{ 'touched-row--active': activeFilePath === item.rel_path && activeDiffScope === 'working' }"
+                @click="openTouchedFile(item, 'working', true)"
+              >
+                <span class="fstat mono" :class="fileStatusClass(item.status)">{{ item.status }}</span>
+                <span class="touched-row__info">
+                  <span class="touched-row__name mono" :title="item.rel_path">
+                    {{ item.rel_path.split('/').pop() }}
+                  </span>
+                  <span class="touched-row__dir mono" :title="item.rel_path">
+                    {{ item.rel_path.includes('/') ? item.rel_path.slice(0, item.rel_path.lastIndexOf('/')) : '.' }}
+                  </span>
+                </span>
+                <span class="cf-counts mono">
+                  <span v-if="item.insertions" class="stat-ins">+{{ item.insertions }}</span>
+                  <span v-if="item.deletions" class="stat-del">-{{ item.deletions }}</span>
+                </span>
+              </button>
+            </div>
+
+            <div v-if="filteredRecentChanges.length > 0" class="touched-section">
+              <div class="touched-section-head">
+                <span class="overline">Recently Committed</span>
+                <span class="dir-count mono">{{ filteredRecentChanges.length }}</span>
+              </div>
+              <button
+                v-for="item in filteredRecentChanges"
+                :key="`c:${item.commit_sha}:${item.rel_path}`"
+                type="button"
+                class="touched-row"
+                :class="{ 'touched-row--active': activeFilePath === item.rel_path && activeDiffScope === 'commit' }"
+                @click="openTouchedFile(item, 'commit', true)"
+              >
+                <span class="fstat mono" :class="fileStatusClass(item.status)">{{ item.status }}</span>
+                <span class="touched-row__info">
+                  <span class="touched-row__name mono" :title="item.rel_path">
+                    {{ item.rel_path.split('/').pop() }}
+                  </span>
+                  <span class="touched-row__dir mono" :title="item.commit_subject || item.rel_path">
+                    <template v-if="item.commit_sha">{{ item.commit_sha }} · </template>
+                    {{ item.rel_path.includes('/') ? item.rel_path.slice(0, item.rel_path.lastIndexOf('/')) : '.' }}
+                  </span>
+                </span>
+                <span class="cf-counts mono">
+                  <span v-if="item.insertions" class="stat-ins">+{{ item.insertions }}</span>
+                  <span v-if="item.deletions" class="stat-del">-{{ item.deletions }}</span>
+                </span>
+              </button>
+            </div>
+          </template>
+        </div>
+
+        <!-- MODE B: ALL REPO FILES (Full Recursive Tree) -->
         <div v-else-if="groupedFiles.length === 0" class="empty-rail">
           <p class="empty-title">No files found</p>
           <p class="empty-sub">
@@ -1411,7 +1679,7 @@ function fileStatusClass(st: string): string {
                 />
               </svg>
               <span class="dir-name mono" :title="group.dir">
-                {{ group.dir === '.' ? (activeProject?.name || 'root') : group.dir }}
+                {{ group.dir === '.' ? (codeOverview?.active_repo_name || activeProject?.name || 'root') : group.dir }}
               </span>
               <span class="dir-count mono">{{ group.files.length }}</span>
             </button>
@@ -1429,7 +1697,14 @@ function fileStatusClass(st: string): string {
                   {{ f.badge.label }}
                 </span>
                 <span class="file-name mono" :title="f.rel_path">{{ f.name }}</span>
-                <span v-if="f.sizeLabel" class="file-size mono">{{ f.sizeLabel }}</span>
+                <span
+                  v-if="f.gitStatus"
+                  class="fstat mono"
+                  :class="fileStatusClass(f.gitStatus)"
+                >
+                  {{ f.gitStatus }}
+                </span>
+                <span v-else-if="f.sizeLabel" class="file-size mono">{{ f.sizeLabel }}</span>
               </button>
             </div>
           </div>
@@ -1440,7 +1715,7 @@ function fileStatusClass(st: string): string {
         <div v-if="!activeFilePath" class="empty-detail">
           <p class="empty-title">Built-In Code View</p>
           <p class="empty-sub">
-            Select any file on the left to inspect syntax-highlighted source code in read-only review mode.
+            Inspect touched diffs or browse every file across your project's repositories in read-only mode.
           </p>
         </div>
         <template v-else>
@@ -1461,13 +1736,39 @@ function fileStatusClass(st: string): string {
               </div>
             </div>
             <div class="code-view-bar__right">
+              <div v-if="activeFileTouchedInfo" class="code-mode-seg" role="tablist" aria-label="File Display Mode">
+                <button
+                  type="button"
+                  role="tab"
+                  class="code-mode-seg__btn"
+                  :class="{ 'code-mode-seg__btn--active': activeFileViewMode === 'diff' }"
+                  @click="switchActiveFileViewMode('diff')"
+                >
+                  Diff
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="code-mode-seg__btn"
+                  :class="{ 'code-mode-seg__btn--active': activeFileViewMode === 'source' }"
+                  @click="switchActiveFileViewMode('source')"
+                >
+                  Source
+                </button>
+              </div>
               <span class="ae-pill ae-pill--slate mono">{{ activeFileLanguage }}</span>
-              <span class="ae-pill ae-pill--slate mono">Read-only</span>
-              <span v-if="filePreview" class="code-meta-stat mono">
+              <span
+                v-if="activeFileViewMode === 'diff' && activeDiffCommitSha"
+                class="ae-pill ae-pill--slate mono"
+              >
+                {{ activeDiffCommitSha }}
+              </span>
+              <span v-if="activeFileViewMode === 'source' && filePreview" class="code-meta-stat mono">
                 {{ totalCodeLines }} lines
                 <template v-if="filePreview.size_bytes != null"> · {{ formatByteSize(filePreview.size_bytes) }}</template>
               </span>
               <button
+                v-if="activeFileViewMode === 'source'"
                 type="button"
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 :class="{ 'code-tool-active': codeWrap }"
@@ -1478,7 +1779,7 @@ function fileStatusClass(st: string): string {
               <button
                 type="button"
                 class="ae-btn ae-btn--ghost ae-btn--sm"
-                :disabled="!filePreview?.content"
+                :disabled="activeFileViewMode === 'diff' ? !fileDiffPreview?.diff : !filePreview?.content"
                 @click="copyActiveFileContent"
               >
                 {{ copiedCode ? 'Copied' : 'Copy' }}
@@ -1486,7 +1787,42 @@ function fileStatusClass(st: string): string {
             </div>
           </div>
 
-          <div v-if="fileReadLoading" class="diff-loading">Loading file…</div>
+          <div v-if="fileReadLoading" class="diff-loading">
+            {{ activeFileViewMode === 'diff' ? 'Loading diff…' : 'Loading file…' }}
+          </div>
+
+          <!-- DIFF VIEW FOR TOUCHED FILES -->
+          <div
+            v-else-if="activeFileViewMode === 'diff'"
+            class="code-canvas"
+          >
+            <div v-if="fileDiffPreview?.truncated" class="code-trunc-banner mono">
+              Diff truncated for preview (256 KB limit)
+            </div>
+            <div v-if="parsedCodeFileDiffLines.length > 0" class="diff-view mono">
+              <div
+                v-for="(line, idx) in parsedCodeFileDiffLines"
+                :key="idx"
+                class="diff-line"
+                :class="`diff-line--${line.kind}`"
+              >
+                {{ line.text }}
+              </div>
+            </div>
+            <div v-else class="empty-detail">
+              <p class="empty-title">No text diff available</p>
+              <p class="empty-sub">This file may be binary, empty, or identical to HEAD.</p>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                @click="switchActiveFileViewMode('source')"
+              >
+                View Source
+              </button>
+            </div>
+          </div>
+
+          <!-- SOURCE VIEW -->
           <div
             v-else-if="filePreview"
             class="code-canvas"
@@ -1504,7 +1840,7 @@ function fileStatusClass(st: string): string {
           </div>
           <div v-else class="empty-detail">
             <p class="empty-title">Unable to preview this file</p>
-            <p class="empty-sub">Binary or unreadable file content.</p>
+            <p class="empty-sub">Binary, deleted, or unreadable file content.</p>
           </div>
         </template>
       </div>
@@ -3031,5 +3367,189 @@ function fileStatusClass(st: string): string {
   .field-row {
     flex-direction: column;
   }
+}
+
+.code-repo-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.code-repo-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.code-repo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all var(--ae-duration-fast) ease;
+}
+
+.code-repo-pill:hover {
+  border-color: var(--ae-border-default);
+  color: var(--ae-text-primary);
+}
+
+.code-repo-pill--active {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-weight: 600;
+}
+
+.code-repo-dirty {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.code-rail-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  margin-bottom: 8px;
+}
+
+.code-rail-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: all var(--ae-duration-fast) ease;
+}
+
+.code-rail-mode-btn:hover {
+  color: var(--ae-text-primary);
+}
+
+.code-rail-mode-btn--active {
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.code-rail-mode-cnt {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-secondary);
+}
+
+.touched-section {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 6px;
+}
+
+.touched-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px 4px;
+}
+
+.touched-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border: none;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ae-duration-fast) ease;
+}
+
+.touched-row:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.touched-row--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
+}
+
+.touched-row__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.touched-row__name {
+  font-size: 12px;
+  font-weight: 550;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.touched-row__dir {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.code-mode-seg__btn {
+  padding: 3px 9px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.code-mode-seg__btn--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
 }
 </style>

@@ -73,6 +73,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/projects/{id}", patch(api::update_project))
         .route("/api/v1/projects/{id}/infras", put(api::update_project_infras))
         .route("/api/v1/projects/{id}/info", get(api::project_workspace_info))
+        .route("/api/v1/projects/{id}/code", get(api::project_code_overview))
+        .route("/api/v1/projects/{id}/code/diff", get(api::project_code_diff))
         .route("/api/v1/projects/{id}/fs/file", get(api::project_read_file))
         // SDD Disk-Backed Notes / Scratchpad Vault (shared by Obsidian UI & AI Agents)
         .route("/api/v1/notes", get(api::notes_list))
