@@ -43,7 +43,7 @@ const REPOS = [
 
           <h3 class="ss-headline">Built to be extensible. No black boxes.</h3>
           <p class="ss-copy">
-            MetroDeck is dual-licensed open source built in Rust and Vue &mdash; designed to be
+            MetroDeck is dual-licensed open source built in Rust and Vue, designed to be
             extended with your own host tools, custom extensions, and workflows. Bring your own
             agent subscriptions, self-host every binary, and audit the exact policy and sync code
             running on your hardware.

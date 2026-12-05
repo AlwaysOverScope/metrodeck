@@ -20,7 +20,7 @@ const PROJECTS = ref([
     branch: "feat/invoice-sync",
     color: "#8B7DFF",
     file: "Scratchpad.md",
-    note: `# Contract A — Billing Tasks\n\n- [ ] Prevent duplicate invoices if a request retries\n- [ ] Add PDF export button to the billing page\n- [ ] Ask for approval before sending the $4,250 invoice`,
+    note: `# Contract A: Billing Tasks\n\n- [ ] Prevent duplicate invoices if a request retries\n- [ ] Add PDF export button to the billing page\n- [ ] Ask for approval before sending the $4,250 invoice`,
   },
   {
     id: "homelab-ops",
@@ -232,7 +232,7 @@ async function openQuickNote() {
 function buildSimulatedReply(excerpt, agent, proj, extraNote) {
   const low = excerpt.toLowerCase();
   if (low.includes("duplicate") || low.includes("retries")) {
-    return `Added a retry guard to invoice.rs on ${proj.branch} — 4 billing tests passing in sandbox.`;
+    return `Added a retry guard to invoice.rs on ${proj.branch}. 4 billing tests passing in sandbox.`;
   }
   if (low.includes("pdf") || low.includes("export")) {
     return `Added the PDF export action to BillingView.vue and verified invoice rendering.`;
@@ -247,10 +247,10 @@ function buildSimulatedReply(excerpt, agent, proj, extraNote) {
     return `Configured automatic graceful shutdown when UPS battery drops below 20%.`;
   }
   if (low.includes("post-quantum") || low.includes("quantum") || low.includes("ssh") || low.includes("vpn")) {
-    return `Enabled hybrid post-quantum key exchange across SSH and VPN tunnels — all peers verified.`;
+    return `Enabled hybrid post-quantum key exchange across SSH and VPN tunnels. All peers verified.`;
   }
   if (low.includes("mobile") || low.includes("signal")) {
-    return `Verified offline queue replays cleanly once signal returns — zero duplicate runs.`;
+    return `Verified offline queue replays cleanly once signal returns, with zero duplicate runs.`;
   }
   if (low.includes("test suite") || low.includes("v0.2.0")) {
     return `Running the full test suite inside ${proj.name} sandbox on ${proj.branch}.`;
@@ -259,9 +259,9 @@ function buildSimulatedReply(excerpt, agent, proj, extraNote) {
     return `Built the Windows setup installer and drafted the GitHub Release upload.`;
   }
   if (extraNote) {
-    return `Picked up on ${proj.branch} with note ("${extraNote.slice(0, 48)}") — streaming changes to Work view.`;
+    return `Picked up on ${proj.branch} with note ("${extraNote.slice(0, 48)}"). Streaming changes to Work view.`;
   }
-  return `Picked up on ${proj.branch} — ${agent.short} is working on this selection inside the sandbox.`;
+  return `Picked up on ${proj.branch}. ${agent.short} is working on this selection inside the sandbox.`;
 }
 
 function dispatchSelection(agentId = activeAgentId.value) {
@@ -416,7 +416,7 @@ onBeforeUnmount(() => {
               </span>
               <div>
                 <strong>Highlight-to-agent Spec Notepad</strong>
-                <p>Highlight any line in your markdown scratchpad and press <kbd class="wt-inline-kbd mono">{{ sendShortcutLabel }}</kbd> to send it straight to an agent &mdash; with live status bubbles inline.</p>
+                <p>Highlight any line in your markdown scratchpad and press <kbd class="wt-inline-kbd mono">{{ sendShortcutLabel }}</kbd> to send it straight to an agent with live status bubbles inline.</p>
               </div>
             </div>
 
@@ -428,7 +428,7 @@ onBeforeUnmount(() => {
               </span>
               <div>
                 <strong>Drop-in custom extensions</strong>
-                <p>Register your own host scripts, APIs, or CLIs as Custom Extensions &mdash; gated by the same approval engine.</p>
+                <p>Register your own host scripts, APIs, or CLIs as Custom Extensions, gated by the same approval engine.</p>
               </div>
             </div>
           </div>

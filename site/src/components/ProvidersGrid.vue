@@ -15,10 +15,10 @@ onMounted(() => {
 
 const PLATFORMS = [
   { id: "win", name: "Windows", available: true },
-  { id: "mac", name: "macOS", available: false },
-  { id: "linux", name: "Linux", available: false },
-  { id: "android", name: "Android", available: false },
-  { id: "web", name: "Web / LAN", available: false },
+  { id: "mac", name: "macOS", available: true },
+  { id: "linux", name: "Linux", available: true },
+  { id: "android", name: "Android", available: true },
+  { id: "ios", name: "iPhone", available: false },
 ];
 
 const AGENTS = [
@@ -108,8 +108,8 @@ const HOSTS = [
             :title="
               plat.available
                 ? downloads[plat.id]?.assetName
-                  ? `Download ${downloads[plat.id].assetName}`
-                  : `Download MetroDeck for ${plat.name}`
+                  ? `Download ${downloads[plat.id].assetName} (Alpha build)`
+                  : `Download MetroDeck for ${plat.name} (Alpha build)`
                 : undefined
             "
           >
@@ -137,10 +137,11 @@ const HOSTS = [
                   <circle cx="9.5" cy="12" r="0.8" fill="currentColor" stroke="none" />
                   <circle cx="14.5" cy="12" r="0.8" fill="currentColor" stroke="none" />
                 </svg>
-                <!-- Web / LAN -->
+                <!-- iPhone -->
                 <svg v-else width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="12" cy="12" r="9" />
-                  <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+                  <rect x="6.5" y="2.5" width="11" height="19" rx="2.5" />
+                  <line x1="10.5" y1="5.5" x2="13.5" y2="5.5" />
+                  <circle cx="12" cy="18.25" r="0.8" fill="currentColor" stroke="none" />
                 </svg>
               </span>
 
@@ -157,7 +158,7 @@ const HOSTS = [
             <div class="platform-card-bottom">
               <strong>{{ plat.name }}</strong>
               <span v-if="plat.available" class="platform-status-swap mono">
-                <span class="platform-status platform-status--rest is-live">Available</span>
+                <span class="platform-status platform-status--rest is-live">Alpha build</span>
                 <span class="platform-status platform-status--hover" aria-hidden="true">
                   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M12 3v12" />

@@ -252,7 +252,7 @@ function focusTerm() {
         <div class="tmux-copy-col">
           <p class="tmux-lead">
             Not everything needs an agent. Open a direct shell on your local workstation, homelab servers, or cloud VMs
-            straight from MetroDeck &mdash; no juggling SSH configs, IP addresses, or jump hosts.
+            straight from MetroDeck, with no juggling SSH configs, IP addresses, or jump hosts.
           </p>
 
           <div class="tmux-points">
@@ -280,7 +280,7 @@ function focusTerm() {
               </span>
               <div>
                 <strong>Persistent shells over your private VPN</strong>
-                <p>Connect securely over Tailscale, NetBird, or WireGuard &mdash; remote VM shells stay alive even when your laptop sleeps.</p>
+                <p>Connect securely over Tailscale, NetBird, or WireGuard so remote VM shells stay alive even when your laptop sleeps.</p>
               </div>
             </div>
 
