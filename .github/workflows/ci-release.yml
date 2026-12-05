@@ -568,7 +568,8 @@ jobs:
       - name: Build Tauri v2 desktop bundle
         working-directory: ui
         # The DMG layout waits on Finder with no timeout of its own; never hang the job.
-        timeout-minutes: 30
+        # Tag builds also wait for Apple notarization (~25 min seen, can take hours on a bad day).
+        timeout-minutes: ${{ startsWith(github.ref, 'refs/tags/v') && 120 || 30 }}
         env:
           NO_STRIP: "true"
           # Run Tauri's Finder layout step on CI too (see preflight above);
@@ -595,7 +596,11 @@ jobs:
               export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
               export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD}"
               export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
-              if [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
+              # Notarize only release (v* tag) builds: only tags publish installers, and
+              # notarization adds ~25 min. PR/main builds are still Developer ID signed.
+              if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+                echo "Not a release tag; skipping notarization (signed only)"
+              elif [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
                 echo "Notarization enabled"
                 export APPLE_ID="${MD_APPLE_ID}"
                 export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
@@ -667,7 +672,11 @@ jobs:
           if xcrun stapler validate "${APP}"; then
             spctl -a -vvv -t exec "${APP}"
           else
-            echo "::warning::App is not notarized; Gatekeeper will require Open Anyway"
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::warning::App is not notarized; Gatekeeper will require Open Anyway"
+            else
+              echo "App not notarized (expected: only v* tag builds are notarized)"
+            fi
           fi
 
       - name: Build custom OLED Ink Windows installer
