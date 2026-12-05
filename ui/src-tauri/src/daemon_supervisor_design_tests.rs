@@ -199,12 +199,14 @@ fn releases_publish_only_from_new_version_tags() {
         "sync-release-version:",
         "pull-requests: write",
         "chore/release-v${VER}",
+        "build-ui-android:",
+        "apksigner\" verify",
     ] {
         assert!(CI_WORKFLOW.contains(needle), "release gating lost: {needle}");
     }
     assert_eq!(
         CI_WORKFLOW.matches("- name: Apply release version from tag").count(),
-        5,
+        6,
         "every build job must build with the tag's version"
     );
     assert_eq!(
