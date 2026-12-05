@@ -1,24 +1,27 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
-import DashboardView from '@/views/DashboardView.vue';
+// Keep the primary Workspace view eager for instant first paint; lazy-load secondary views
+// so cold boot on WebView2 and Android only parses what is needed immediately.
 import WorkView from '@/views/WorkView.vue';
-import MissionControlView from '@/views/MissionControlView.vue';
-import SetupWizardView from '@/views/SetupWizardView.vue';
-import InfraMonitorView from '@/views/InfraMonitorView.vue';
-import ProjectsView from '@/views/ProjectsView.vue';
-import ProjectInfoView from '@/views/ProjectInfoView.vue';
-import ApprovalsView from '@/views/ApprovalsView.vue';
-import ToolsPolicyView from '@/views/ToolsPolicyView.vue';
-import IntegrationsView from '@/views/IntegrationsView.vue';
-import AgentsConfigView from '@/views/AgentsConfigView.vue';
-import GitResourcesView from '@/views/GitResourcesView.vue';
-import UsageLimitsView from '@/views/UsageLimitsView.vue';
-import CodeView from '@/views/CodeView.vue';
-import UpdatesView from '@/views/UpdatesView.vue';
-import TerminalsView from '@/views/TerminalsView.vue';
 import MobileConnectView from '@/views/MobileConnectView.vue';
-import MobileSettingsView from '@/views/MobileSettingsView.vue';
-import AppearanceView from '@/views/AppearanceView.vue';
-import DeveloperView from '@/views/DeveloperView.vue';
+
+const DashboardView = () => import('@/views/DashboardView.vue');
+const MissionControlView = () => import('@/views/MissionControlView.vue');
+const SetupWizardView = () => import('@/views/SetupWizardView.vue');
+const InfraMonitorView = () => import('@/views/InfraMonitorView.vue');
+const ProjectsView = () => import('@/views/ProjectsView.vue');
+const ProjectInfoView = () => import('@/views/ProjectInfoView.vue');
+const ApprovalsView = () => import('@/views/ApprovalsView.vue');
+const ToolsPolicyView = () => import('@/views/ToolsPolicyView.vue');
+const IntegrationsView = () => import('@/views/IntegrationsView.vue');
+const AgentsConfigView = () => import('@/views/AgentsConfigView.vue');
+const GitResourcesView = () => import('@/views/GitResourcesView.vue');
+const UsageLimitsView = () => import('@/views/UsageLimitsView.vue');
+const CodeView = () => import('@/views/CodeView.vue');
+const UpdatesView = () => import('@/views/UpdatesView.vue');
+const TerminalsView = () => import('@/views/TerminalsView.vue');
+const MobileSettingsView = () => import('@/views/MobileSettingsView.vue');
+const AppearanceView = () => import('@/views/AppearanceView.vue');
+const DeveloperView = () => import('@/views/DeveloperView.vue');
 
 export const router = createRouter({
   // Hash history guarantees clean routing on Tauri custom protocols & static web servers
