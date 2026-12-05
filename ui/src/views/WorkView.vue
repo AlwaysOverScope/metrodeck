@@ -2582,7 +2582,8 @@ function scheduleTranscriptPoll() {
       entityId &&
       (showBgPanel.value ||
         activeSession.value?.status === 'working' ||
-        activeSession.value?.status === 'waiting_on_subagents')
+        activeSession.value?.status === 'waiting_on_subagents' ||
+        (bgActivityByAgent[entityId]?.active_count ?? 0) > 0)
     ) {
       void fetchBackgroundActivity(entityId);
     }
@@ -2611,9 +2612,7 @@ function handleWorkResumeSync() {
   const entityId = activeSession.value?.entityId;
   if (entityId) {
     void fetchLiveTranscript(entityId, false);
-    if (showBgPanel.value) {
-      void fetchBackgroundActivity(entityId);
-    }
+    void fetchBackgroundActivity(entityId);
   }
   scheduleTranscriptPoll();
 }
@@ -3254,14 +3253,16 @@ function openSubagentSession(subagentId: string) {
   selectSession(`agent:${target.entity_id}`);
 }
 
-// Keep background-activity badge fresh when switching sessions or when an agent returns to idle
-// so stale `Bg N` counts never linger once background shells/subagents finish.
+// Keep background-activity badge fresh on initial load, when switching sessions, or when status changes
 watch(
   () => [activeSession.value?.entityId, activeSession.value?.status] as const,
-  ([entityId, status], [prevId, prevStatus]) => {
+  ([entityId, status], prev) => {
     if (!entityId) return;
+    const prevId = prev?.[0];
+    const prevStatus = prev?.[1];
     if (
       entityId !== prevId ||
+      status === 'working' ||
       status === 'waiting_on_subagents' ||
       prevStatus === 'waiting_on_subagents' ||
       (prevStatus === 'working' && status === 'idle') ||
@@ -3269,7 +3270,8 @@ watch(
     ) {
       void fetchBackgroundActivity(entityId);
     }
-  }
+  },
+  { immediate: true }
 );
 
 async function sendBgShellInput() {
@@ -6775,6 +6777,29 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
 
+          <!-- Live Background Shells & Subagents Pill (visible immediately when active) -->
+          <button
+            v-if="activeSession?.entityId && activeBgActivity.active_count > 0"
+            type="button"
+            class="stage-bg-pill"
+            :class="{ 'stage-bg-pill--open': showBgPanel }"
+            title="Show active background shells, tasks & subagents"
+            @click="toggleBgPanel"
+          >
+            <span class="stage-bg-pill__dot" aria-hidden="true" />
+            <span class="mono">
+              <template v-if="activeBgActivity.subagents.length > 0 && activeBgActivity.shells.length > 0">
+                {{ activeBgActivity.subagents.length }} sub · {{ activeBgActivity.shells.length }} bg
+              </template>
+              <template v-else-if="activeBgActivity.subagents.length > 0">
+                {{ activeBgActivity.subagents.length }} {{ activeBgActivity.subagents.length === 1 ? 'subagent' : 'subagents' }}
+              </template>
+              <template v-else>
+                {{ activeBgActivity.shells.length }} bg {{ activeBgActivity.shells.length === 1 ? 'task' : 'tasks' }}
+              </template>
+            </span>
+          </button>
+
           <!-- Desktop: 2-button Chat | Tmux switch -->
           <div
             v-if="activeSession?.entityId"
@@ -7108,12 +7133,14 @@ async function quickApproveSessionReview(approvalId: string) {
 
         <div v-else class="bg-panel__grid">
           <div v-if="activeBgActivity.shells.length > 0" class="bg-panel__section">
-            <div class="bg-panel__subhead mono">SHELLS</div>
+            <div class="bg-panel__subhead mono">SHELLS &amp; TASKS</div>
             <div v-for="sh in activeBgActivity.shells" :key="sh.id" class="bg-item">
               <div class="bg-item__row">
                 <span class="sdot" :class="sh.status === 'running' ? 'sdot--blue sdot--working' : 'sdot--idle'" />
                 <span class="bg-item__cmd mono" :title="sh.command">{{ sh.command }}</span>
-                <span class="bg-item__meta mono">pid {{ sh.pid }} · {{ sh.status || 'running' }}</span>
+                <span class="bg-item__meta mono">
+                  {{ sh.pid > 0 ? `pid ${sh.pid} · ${sh.status || 'running'}` : (sh.status || 'running') }}
+                </span>
                 <div class="bg-item__btns">
                   <button
                     type="button"
@@ -11089,6 +11116,43 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-icon-btn:hover {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
+}
+
+.stage-bg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-indigo-border);
+  background: var(--ae-indigo-bg);
+  color: var(--ae-indigo-fg);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.stage-bg-pill:hover,
+.stage-bg-pill--open {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
+}
+
+.stage-bg-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ae-indigo-fg);
+  animation: ae-pulse-dot 1.8s ease-in-out infinite;
+}
+
+@keyframes ae-pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
 }
 
 .stage-more-wrap {

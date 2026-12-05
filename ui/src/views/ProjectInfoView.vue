@@ -1892,25 +1892,45 @@ async function copyPreviewContent() {
 .md-prose :deep(.md-ol) { margin: 0 0 10px; padding-left: 20px; }
 .md-prose :deep(.md-inline-code) {
   font-family: var(--ae-font-mono);
-  font-size: 0.88em;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
+  font-size: 0.87em;
+  line-height: 1.38;
+  padding: 0.12em 0.44em;
+  border-radius: 5px;
+  background: var(--ae-md-code-bg);
+  border: 1px solid var(--ae-md-code-border);
+  color: var(--ae-md-code-fg);
 }
 .md-prose :deep(.md-code-wrap) {
   margin: 10px 0;
   border-radius: var(--ae-radius-sm);
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-term-bg);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-md-block-bg);
   overflow: hidden;
+}
+.md-prose :deep(.md-code-lang) {
+  font-size: 10.5px;
+  color: var(--ae-text-secondary);
+  background: var(--ae-md-block-header);
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
 }
 .md-prose :deep(.md-code-block) {
   margin: 0;
   padding: 10px 12px;
   overflow-x: auto;
-  font-size: 12px;
-  color: var(--ae-term-fg);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ae-md-block-fg);
+}
+.md-prose :deep(.md-quote) {
+  margin: 8px 0;
+  padding: 8px 14px;
+  border-left: 3px solid var(--ae-md-quote-border);
+  background: var(--ae-md-quote-bg);
+  border-radius: 0 7px 7px 0;
+  color: var(--ae-md-quote-fg);
 }
 
 .file-pre {

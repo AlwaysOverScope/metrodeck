@@ -911,6 +911,55 @@ mod tests {
         assert_eq!(agy_info.options.len(), 6);
         assert!(agy_info.prompt_text.contains("Allow calling this tool?"));
         assert!(!agy_info.prompt_text.contains("Navigate"));
+
+        // Active AGY working pane with 8-dot Braille spinner (`⣻`), 5 parallel subagents,
+        // `esc to cancel` footer, and prose mentioning approve/? must NEVER false-positive!
+        let agy_working_subagents = concat!(
+            "  All five parallel security audit subagents are currently inspecting the source code.\n",
+            "  Should we approve/verify findings across all 5 repos?\n",
+            "  1. Audit core control plane\n",
+            "  2. Audit auth broker and infra\n",
+            "⣻  Relying on external hashing utilities causes silent verification bypasses... 3s\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "  ● Agent(research: Lock-AI Sandbox Kernel Auditor) · Gemini 4 Neon  Literal IP validation... · 2h14m9s\n",
+            "  ● Agent(research: Auth Broker and Infra Auditor) · Gemini 4 Neon  Unscoped tenant IDs... · 2h14m9s\n",
+            "  ● Agent(research: Frontend Tauri CI Auditor) · Gemini 4 Neon  Reading file · 2h14m9s\n",
+            "  ● Agent(research: Vault Host Tools Auditor) · Gemini 4 Neon  Reading file · 2h14m9s\n",
+            "  ↓ 1 more\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "esc to cancel                                auto · Gemini 4 Neon · high · 5 subagent(s)\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(agy_working_subagents).is_none(),
+            "active AGY working pane with esc to cancel + subagents must NOT trigger permission prompt"
+        );
+        let (parsed_subs, total_subs) = parse_agy_subagents_from_pane(agy_working_subagents);
+        assert_eq!(total_subs, 5);
+        assert_eq!(parsed_subs.len(), 5);
+        assert_eq!(parsed_subs[0].name, "Lock-AI Sandbox Kernel Auditor");
+        assert_eq!(parsed_subs[0].kind, "agy:research");
+        assert_eq!(parsed_subs[0].status, "running");
+
+        // Live AGY dock with BOTH background tasks/timers (`● [01:20:24] 1m 30s timer running` + `1 task(s)`)
+        // AND 2 subagents (`2 subagent(s)`), sitting at `? for shortcuts` footer.
+        let agy_dock_tasks_and_subs = concat!(
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "  ● [01:20:24] 1m 30s timer running\n",
+            "  ● Agent(research: Lock-AI Sandbox Kernel Auditor) · Gemini 4 Neon  Checking LD_PRELOAD... · 2h18m33s\n",
+            "  ● Agent(research: Frontend Tauri CI Auditor) · Gemini 4 Neon  Inspecting workflows... · 2h18m34s\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "? for shortcuts                     auto · Gemini 4 Neon · high · 2 subagent(s) · 1 task(s) · /tasks\n"
+        );
+        assert!(detect_interactive_prompt_in_pane(agy_dock_tasks_and_subs).is_none());
+        let (dock_shells, dock_subs, dock_total) = parse_tui_background_dock(agy_dock_tasks_and_subs);
+        assert_eq!(dock_shells.len(), 1);
+        assert!(dock_shells[0].command.contains("1m 30s timer running"));
+        assert_eq!(dock_subs.len(), 2);
+        assert_eq!(dock_total, 3);
     }
 }
 
@@ -2487,6 +2536,57 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         return None;
     }
 
+    // Guard: in AGY (`antigravity-cli`), active working turns display a bare `>` input box,
+    // a Braille spinner line above it, live `● Agent(...)` subagents below it, and a footer
+    // starting with `esc to cancel   auto · ...`. That working chrome is NOT a permission dialog.
+    let bottom_12: Vec<&str> = non_empty[non_empty.len().saturating_sub(12)..]
+        .iter()
+        .copied()
+        .filter(|l| !is_tui_rule_line(l.trim()))
+        .collect();
+    let has_agy_working_chrome = bottom_12.iter().any(|l| {
+        let t = l.trim_start();
+        let lower = t.to_ascii_lowercase();
+        t.chars()
+            .next()
+            .map(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            .unwrap_or(false)
+            || lower.starts_with("● agent(")
+            || lower.starts_with("• agent(")
+            || (lower.starts_with("esc to cancel")
+                && (lower.contains("subagent(s)") || lower.contains(" · ")))
+    });
+    let has_bare_prompt_in_bottom_12 = bottom_12.iter().any(|l| {
+        let t = l
+            .trim()
+            .trim_matches('\u{00a0}')
+            .trim_start_matches(['│', '┃', ' '])
+            .trim_end_matches(['│', '┃', ' '])
+            .trim()
+            .trim_matches('\u{00a0}');
+        matches!(t, "❯" | ">" | "›" | "»")
+    });
+    let bottom_12_has_explicit_dialog = bottom_12.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("allow calling this tool")
+            || lower.contains("allow tool call")
+            || lower.contains("allow this tool")
+            || lower.contains("do you want to proceed")
+            || lower.contains("yes, allow")
+            || lower.contains("allow once")
+            || lower.contains("allow for this session")
+            || lower.contains("don't ask again")
+            || lower.contains("don\u{2019}t ask again")
+            || lower.contains("bypass permissions")
+            || lower.contains("yes, i accept")
+            || lower.contains("[y/n]")
+            || lower.contains("(y/n)")
+            || lower.contains("[y/n/a]")
+    });
+    if has_agy_working_chrome && has_bare_prompt_in_bottom_12 && !bottom_12_has_explicit_dialog {
+        return None;
+    }
+
     let tail_start = non_empty.len().saturating_sub(14);
     let tail = &non_empty[tail_start..];
 
@@ -2506,6 +2606,8 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || lower.contains("bypass permissions on")
             || lower.contains("ctrl+o to expand")
             || lower.contains("ctrl+e to expand")
+            || (lower.starts_with("esc to cancel")
+                && (lower.contains("subagent(s)") || lower.contains(" · ")))
         {
             return true;
         }
@@ -2519,6 +2621,14 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || trimmed.starts_with("✔ ")
             || trimmed.starts_with("✓ ")
             || trimmed.starts_with("⎿ ")
+            || lower.starts_with("● agent(")
+            || lower.starts_with("• agent(")
+            || (trimmed.starts_with("↓ ") && lower.contains("more"))
+            || trimmed
+                .chars()
+                .next()
+                .map(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+                .unwrap_or(false)
         {
             return true;
         }
@@ -2582,6 +2692,17 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         }
     }
 
+    let has_approval_option = options.iter().any(|opt| {
+        let low = opt.to_ascii_lowercase();
+        low.contains("yes")
+            || low.contains("allow")
+            || low.contains("approve")
+            || low.contains("deny")
+            || low.contains("reject")
+            || low.contains("always")
+            || low.contains("once")
+    });
+
     let has_explicit_trigger = joined_lower.contains("do you want to proceed")
         || joined_lower.contains("allow calling this tool")
         || joined_lower.contains("allow tool call")
@@ -2594,12 +2715,8 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         || joined_lower.contains("1. yes")
         || has_yn
         || is_bypass_dialog
-        || (joined_lower.contains("esc to cancel") && (!options.is_empty() || joined_lower.contains('?')))
         || (joined_lower.contains("approve")
-            && (!options.is_empty()
-                || has_yn
-                || joined_lower.contains("esc to cancel")
-                || joined_lower.contains("approve?")));
+            && (has_approval_option || has_yn || joined_lower.contains("approve?")));
 
     if !has_explicit_trigger {
         return None;
@@ -3047,6 +3164,180 @@ fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
 
 /// Collect active background shell processes (via tmux panes + `/proc` descendant tree) and
 /// subagents (Claude `subagents/*.jsonl` + spawned child worker sessions) for an agent session.
+/// Parse live TUI background tasks/shells and subagents rendered in the bottom dock below the
+/// bare input prompt (`>` / `❯`) and summarized in the footer (`N subagent(s)`, `N task(s)`,
+/// `N background task(s)`, `N local shell(s)`).
+pub fn parse_tui_background_dock(
+    pane_text: &str,
+) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>, usize) {
+    let non_empty: Vec<&str> = pane_text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+
+    let parse_count_before = |lower: &str, needle: &str| -> usize {
+        if let Some(pos) = lower.find(needle) {
+            let prefix = lower[..pos].trim_end();
+            if let Some(num_tok) = prefix.split_whitespace().last() {
+                if let Ok(n) = num_tok.parse::<usize>() {
+                    return n;
+                }
+            }
+        }
+        0
+    };
+
+    // 1. Check bottom 4 non-rule lines for AGY/Claude footer counts (`N subagent(s)`, `N task(s)`,
+    //    `N background task(s)`, `N local shell(s)`).
+    let mut footer_subagents: usize = 0;
+    let mut footer_tasks: usize = 0;
+    for line in non_empty
+        .iter()
+        .rev()
+        .filter(|l| !is_tui_rule_line(l.trim()))
+        .take(4)
+    {
+        let lower = line.to_ascii_lowercase();
+        footer_subagents = footer_subagents.max(parse_count_before(&lower, "subagent(s)"));
+        footer_tasks = footer_tasks
+            .max(parse_count_before(&lower, "background task(s)"))
+            .max(parse_count_before(&lower, "background task"))
+            .max(parse_count_before(&lower, "local shell(s)"))
+            .max(parse_count_before(&lower, "task(s)"));
+    }
+
+    // 2. Only inspect dock rows BELOW the last bare TUI input prompt (`>` / `❯`) so scrolled-up
+    //    chat history never false-positives as live background shells or subagents.
+    let tail_window = &non_empty[non_empty.len().saturating_sub(24)..];
+    let prompt_pos = tail_window.iter().rposition(|l| {
+        let t = l
+            .trim()
+            .trim_matches('\u{00a0}')
+            .trim_start_matches(['│', '┃', ' '])
+            .trim_end_matches(['│', '┃', ' '])
+            .trim()
+            .trim_matches('\u{00a0}');
+        matches!(t, ">" | "❯" | "›" | "»")
+    });
+
+    let mut shells = Vec::new();
+    let mut subagents = Vec::new();
+    let mut seen_sub_names: HashSet<String> = HashSet::new();
+    let mut seen_shell_cmds: HashSet<String> = HashSet::new();
+
+    if let Some(pidx) = prompt_pos {
+        for raw in &tail_window[(pidx + 1)..] {
+            let trimmed = raw.trim();
+            if is_tui_rule_line(trimmed) {
+                continue;
+            }
+            let after_bullet = trimmed
+                .strip_prefix("● ")
+                .or_else(|| trimmed.strip_prefix("• "))
+                .map(str::trim_start);
+            let Some(rest) = after_bullet else {
+                continue;
+            };
+            if let Some(after_agent) = rest.strip_prefix("Agent(") {
+                let Some(close_idx) = after_agent.find(')') else {
+                    continue;
+                };
+                let inside = after_agent[..close_idx].trim();
+                let trailing = after_agent[close_idx + 1..].trim();
+                let (kind, name) = if let Some((ty, role)) = inside.split_once(':') {
+                    (format!("agy:{}", ty.trim()), role.trim().to_string())
+                } else {
+                    ("agy:subagent".to_string(), inside.to_string())
+                };
+                if name.is_empty() || !seen_sub_names.insert(name.clone()) {
+                    continue;
+                }
+                let summary_clean = trailing.trim_start_matches(['·', '•', ' ']).trim();
+                let summary = if summary_clean.is_empty() {
+                    None
+                } else {
+                    Some(summary_clean.to_string())
+                };
+                let idx = subagents.len() + 1;
+                subagents.push(AgentSubagentInfo {
+                    id: format!("agy-subagent-{idx}"),
+                    name,
+                    kind,
+                    status: "running".to_string(),
+                    summary,
+                    updated_at: None,
+                });
+            } else {
+                // Non-Agent dock row below `>`: AGY background shell / task / timer
+                // e.g. `● [01:20:24] 1m 30s timer running` or `● [01:18:05] cargo test --workspace`
+                let lower = rest.to_ascii_lowercase();
+                if lower.contains("bypass permissions") || lower.contains("shift+tab") {
+                    continue;
+                }
+                let cmd_label = rest.trim().to_string();
+                if cmd_label.is_empty() || !seen_shell_cmds.insert(cmd_label.clone()) {
+                    continue;
+                }
+                let idx = shells.len() + 1;
+                shells.push(AgentBackgroundShell {
+                    id: format!("tui-task-{idx}"),
+                    pid: 0,
+                    command: cmd_label,
+                    status: "running".to_string(),
+                    tmux_window: Some("bg-task".to_string()),
+                    output_preview: None,
+                });
+            }
+        }
+    }
+
+    let total_subs = subagents.len().max(footer_subagents);
+    if total_subs > subagents.len() {
+        let hidden = total_subs - subagents.len();
+        for i in 0..hidden {
+            let idx = subagents.len() + 1;
+            subagents.push(AgentSubagentInfo {
+                id: format!("agy-subagent-hidden-{}", i + 1),
+                name: format!("AGY Subagent #{idx}"),
+                kind: "agy:subagent".to_string(),
+                status: "running".to_string(),
+                summary: Some("Running in background (collapsed in TUI)".to_string()),
+                updated_at: None,
+            });
+        }
+    }
+
+    let total_tasks = shells.len().max(footer_tasks);
+    if total_tasks > shells.len() {
+        let hidden = total_tasks - shells.len();
+        for i in 0..hidden {
+            let idx = shells.len() + 1;
+            shells.push(AgentBackgroundShell {
+                id: format!("tui-task-hidden-{}", i + 1),
+                pid: 0,
+                command: format!("Background task #{idx} (collapsed in TUI)"),
+                status: "running".to_string(),
+                tmux_window: Some("bg-task".to_string()),
+                output_preview: None,
+            });
+        }
+    }
+
+    let total_active = total_subs + total_tasks;
+    (shells, subagents, total_active)
+}
+
+/// Parse live AGY (`antigravity-cli`) background subagents displayed in the bottom TUI dock.
+pub fn parse_agy_subagents_from_pane(pane_text: &str) -> (Vec<AgentSubagentInfo>, usize) {
+    let (_, subagents, _) = parse_tui_background_dock(pane_text);
+    let count = subagents.len();
+    (subagents, count)
+}
+
 pub async fn collect_agent_background_activity(
     state: &AppState,
     agent_id: &str,
@@ -3204,6 +3495,29 @@ pub async fn collect_agent_background_activity(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 2b. Inspect live TUI bottom dock (AGY / Claude) for active background shells, tasks, timers,
+    //     and subagents that run inside the CLI daemon rather than as direct child PIDs of tmux.
+    if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
+        if let Ok(pane) = capture_pane_plain_for(&sess_name, exec_target, exec_distro).await {
+            let (dock_shells, dock_subs, _) = parse_tui_background_dock(&pane);
+            if activity.shells.is_empty() {
+                for sh in dock_shells {
+                    activity.shells.push(sh);
+                }
+            } else {
+                // Only add dock tasks not already represented by a live OS process shell
+                for sh in dock_shells {
+                    if !sh.id.starts_with("tui-task-hidden-") {
+                        activity.shells.push(sh);
+                    }
+                }
+            }
+            for sub in dock_subs {
+                activity.subagents.push(sub);
             }
         }
     }
