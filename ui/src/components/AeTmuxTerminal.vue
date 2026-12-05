@@ -109,6 +109,7 @@ interface TerminalPane {
   recoveryTimer: ReturnType<typeof setTimeout> | null;
   lastSentCols: number;
   lastSentRows: number;
+  lastReclaimAt: number;
   lastUsedAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   termDataSeq: number;
@@ -1049,6 +1050,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     recoveryTimer: null,
     lastSentCols: 0,
     lastSentRows: 0,
+    lastReclaimAt: 0,
     lastUsedAt: Date.now(),
     reconnectTimer: null,
     termDataSeq: 0,
@@ -1109,6 +1111,21 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   return pane;
 }
 
+function reclaimPaneGeometry(pane: TerminalPane) {
+  if (pane.disposed || !props.visible || !hasUsableLayout()) return;
+  if (!pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  if (now - pane.lastReclaimAt < 400) return;
+  pane.lastReclaimAt = now;
+  fitPaneIfNeeded(pane, false);
+  const cols = pane.term.cols;
+  const rows = pane.term.rows;
+  if (cols <= 0 || rows <= 0) return;
+  pane.lastSentCols = cols;
+  pane.lastSentRows = rows;
+  pane.ws.send(JSON.stringify({ type: 'refresh', cols, rows }));
+}
+
 function activateSession(agentId: string) {
   if (!agentId || disposed || !poolEl.value) return;
   if (!props.visible) return;
@@ -1138,7 +1155,9 @@ function activateSession(agentId: string) {
 
   requestAnimationFrame(() => {
     if (props.agentId === pane.agentId && props.visible) {
-      fitPaneIfNeeded(pane, true, true);
+      // Reclaim tmux window geometry even when local cols === lastSentCols (e.g. another client
+      // like a phone resized the shared tmux window while this warm desktop pane stayed open).
+      reclaimPaneGeometry(pane);
       if (!showDirectInput.value) {
         pane.term.focus();
       }
@@ -1177,6 +1196,8 @@ function kickActiveIfStuck() {
     active.ws.readyState === WebSocket.CLOSING;
   if (active.connState === 'disconnected' || stuckConnecting || deadSocket) {
     connectPane(active, false);
+  } else if (active.connState === 'connected') {
+    reclaimPaneGeometry(active);
   }
 }
 
