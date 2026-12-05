@@ -139,6 +139,8 @@ pub fn run() {
             daemon_supervisor::open_daemon_logs,
             desktop_oauth::open_external_url,
             desktop_oauth::desktop_oauth_loopback_start,
+            desktop_oauth::cli_oauth_loopback_relay_listen,
+            desktop_oauth::cli_oauth_loopback_relay_cancel,
             bitwarden_sm::bws_native_status,
             bitwarden_sm::bws_native_configure,
             bitwarden_sm::bws_native_list_secrets,

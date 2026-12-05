@@ -1,42 +1,52 @@
-//! `metrodeck` Core Control Plane Server (`ae-daemon`).
+//! `metrodeck-server` — Core Control Plane Daemon (`metrodeck-daemon`).
 //!
-//! Exposes versioned HTTP + resumable SSE endpoints for `metrodeck`,
-//! Android (Tauri v2 + Vue 3), CLI clients, `metrodeck-tools`, Clawtree, and `lock-ai` SPI.
+//! Exposes versioned HTTP, WebSocket, MCP (`POST /mcp` & `--mcp` stdio), and resumable SSE
+//! endpoints for MetroDeck Desktop (Tauri v2 + Vue 3), Android, CLI clients, host-side tools
+//! (`mdt-*`), Clawtree views, and `lock-ai` SPI bridges.
 
-pub mod account_sync;
+// Core control-plane state, HTTP routing, authentication, compatibility, and self-updater
 pub mod auth;
-pub mod code_review;
 pub mod compat;
-pub mod engine;
-pub mod extensions;
-pub mod git;
-pub mod infra_leases;
-pub mod infra_registry;
-pub mod integrations;
-pub mod interop;
-pub mod mcp;
-pub mod notes;
-pub mod orchestrator;
-pub mod peer_federation;
-pub mod project_fs;
-pub mod recovery;
 pub mod routes;
-pub mod secrets;
 pub mod state;
-pub mod storage_sync;
+pub mod updater;
+
+// Agent execution, tmux/PTY lifecycle, session recovery, transcripts, usage quotas, and MCP
+pub mod engine;
+pub mod mcp;
+pub mod orchestrator;
+pub mod recovery;
 pub mod tmux;
 pub mod transcript;
-pub mod updater;
 pub mod usage;
 pub mod vm_terminal;
 pub mod vscode;
+
+// Extensions v2, project workspace explorer, SDD notes vault, Git, and code review
+pub mod code_review;
+pub mod extensions;
+pub mod git;
+pub mod notes;
+pub mod project_fs;
+
+// Provider integrations, host-side secrets, and multi-device encrypted sync
+pub mod account_sync;
+pub mod integrations;
+pub mod secrets;
+pub mod storage_sync;
+
+// Multi-machine homelab fleet, rotating infra leases, peer federation, and WSL/Windows interop
+pub mod infra_leases;
+pub mod infra_registry;
+pub mod interop;
+pub mod peer_federation;
 
 use axum::http::{HeaderName, HeaderValue, Request};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::Router;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{AllowHeaders, Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 pub use state::{AppConfig, AppState};
@@ -62,18 +72,27 @@ async fn private_network_access_middleware(req: Request<axum::body::Body>, next:
 
 /// Build the full Axum `Router` (reused by both `ae-daemon` binary and integration tests).
 pub fn build_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, req_parts| {
+            let host = req_parts
+                .headers
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok());
+            origin
+                .to_str()
+                .map(|o| auth::is_allowed_origin(o, host))
+                .unwrap_or(false)
+        }))
+        .allow_methods(Any)
+        .allow_headers(AllowHeaders::mirror_request());
+
     routes::router(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state,
             auth::daemon_auth_middleware,
         ))
         .layer(CompressionLayer::new())
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(AllowHeaders::mirror_request()),
-        )
+        .layer(cors)
         .layer(axum::middleware::from_fn(private_network_access_middleware))
         .layer(TraceLayer::new_for_http())
 }

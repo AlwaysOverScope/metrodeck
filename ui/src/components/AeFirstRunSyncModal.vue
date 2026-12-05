@@ -436,7 +436,7 @@ async function selectProvider(p: SyncIdentityProvider) {
       (app.syncAuthExpired || !isLocalhostUrl(settings.serverUrl))
     ) {
       step.value = 'waiting';
-      const result = await app.signInWithBroker(p);
+      const result = await app.signInWithBroker(p, { showOverlay: false });
       if (result.ok) {
         await handleOAuthCompleted();
         return;
@@ -468,7 +468,7 @@ async function selectProvider(p: SyncIdentityProvider) {
       /401|missing Authorization|unauthorized/i.test(msg)
     ) {
       step.value = 'waiting';
-      const result = await app.signInWithBroker(p);
+      const result = await app.signInWithBroker(p, { showOverlay: false });
       if (result.ok) {
         await handleOAuthCompleted();
         return;

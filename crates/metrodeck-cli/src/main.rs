@@ -1,3 +1,8 @@
+//! `metrodeck-cli` — Offline-capable command-line client for `metrodeck-daemon`.
+//!
+//! Maintains a local SQLite outbox so commands, approvals, and prompt dispatches queue durably
+//! while offline and replay idempotently once connectivity returns.
+
 mod outbox;
 
 use std::path::PathBuf;

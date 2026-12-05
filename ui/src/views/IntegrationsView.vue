@@ -15,6 +15,11 @@ import {
   openAuthBrowser,
   triggerHaptic,
 } from '@/services/androidBridge';
+import {
+  cancelCliOAuthLoopbackRelay,
+  isTauriRuntime,
+  listenCliOAuthLoopbackRelay,
+} from '@/services/tauriBridge';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 
@@ -229,6 +234,59 @@ const isDeviceCodeFlow = computed(() => {
   );
 });
 
+function extractLoopbackRedirectTarget(authUrl: string): { port: number; path: string } | null {
+  try {
+    const outer = new URL(authUrl);
+    const redir =
+      outer.searchParams.get('redirect_uri') || outer.searchParams.get('redirect_to');
+    if (!redir) return null;
+    const inner = new URL(redir);
+    if (inner.protocol !== 'http:') return null;
+    const host = inner.hostname.toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1') return null;
+    const port = Number(inner.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
+    return { port, path: inner.pathname || '/' };
+  } catch {
+    return null;
+  }
+}
+
+let activeRelayKey: string | null = null;
+
+async function armLocalLoopbackRelayForUrl(integrationId: string, url: string): Promise<void> {
+  if (!isTauriRuntime() || (!isAndroid.value && !isRemoteClient.value)) return;
+  const target = extractLoopbackRedirectTarget(url);
+  if (!target) return;
+  const key = `${integrationId}:${target.port}:${target.path}`;
+  if (activeRelayKey === key) return;
+  activeRelayKey = key;
+
+  void listenCliOAuthLoopbackRelay(target.port, target.path)
+    .then(async (callbackUrl) => {
+      if (activeRelayKey === key) activeRelayKey = null;
+      if (!callbackUrl) return;
+      if (isAndroid.value) triggerHaptic('tick');
+      app.addToast('info', 'Completing sign-in…', 'Relaying browser callback to host');
+      try {
+        await app.sendIntegrationLoginInput(integrationId, callbackUrl);
+        await app.pollIntegrationLogin(integrationId).catch(() => {});
+      } catch (err) {
+        app.addToast(
+          'warning',
+          'Could not relay callback',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    })
+    .catch(() => {
+      if (activeRelayKey === key) activeRelayKey = null;
+    });
+
+  // Give the local loopback TCP socket a brief moment to bind before opening the browser
+  await new Promise((resolve) => setTimeout(resolve, 140));
+}
+
 watch(
   () => activeLoginSession.value?.auth_url,
   (url) => {
@@ -237,10 +295,20 @@ watch(
     const key = `${activeLoginSession.value?.session_id ?? loginModalId.value}:${url}`;
     if (autoOpenedAuthUrl.value === key) return;
     autoOpenedAuthUrl.value = key;
+    const targetId = loginModalId.value;
     triggerHaptic('click');
-    openAuthBrowser(url);
+    void armLocalLoopbackRelayForUrl(targetId, url).then(() => {
+      openAuthBrowser(url);
+    });
   }
 );
+
+watch(loginModalId, (nextId) => {
+  if (!nextId) {
+    activeRelayKey = null;
+    void cancelCliOAuthLoopbackRelay();
+  }
+});
 
 async function copyCodeAndOpenBrowser() {
   const code = activeLoginSession.value?.user_code;
@@ -369,6 +437,8 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   viewActive = false;
+  activeRelayKey = null;
+  void cancelCliOAuthLoopbackRelay();
   window.removeEventListener('keydown', onIntegrationsKeydown);
   document.removeEventListener('visibilitychange', handleVisibilityReturn);
   stopPolling();
@@ -863,6 +933,7 @@ async function openActiveLoginBrowser() {
   // instead of popping a browser window on the remote daemon host!
   if (isAndroid.value || isRemoteClient.value) {
     if (isAndroid.value) triggerHaptic('click');
+    await armLocalLoopbackRelayForUrl(item.id, url);
     openAuthBrowser(url);
     return;
   }
@@ -2708,7 +2779,7 @@ async function runBitwardenRefTest() {
                   v-model="loginInputText"
                   type="text"
                   class="ae-input mono"
-                  placeholder="Paste code if prompted…"
+                  placeholder="Paste code or localhost callback URL…"
                 />
                 <button type="submit" class="ae-btn ae-btn--primary ae-btn--sm">Submit</button>
               </form>

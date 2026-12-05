@@ -41,6 +41,7 @@ use crate::updater::{SemVer, DAEMON_VERSION, PROTOCOL_VERSION};
 pub fn daemon_supported_apis() -> Vec<String> {
     vec![
         "daemon.protocol.v1",
+        "api.agent_rules.v1",
         "api.approvals.two_phase.v1",
         "api.browser_preview.v1",
         "api.events.sse.v1",

@@ -27,7 +27,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: http: https:; font-src 'self' data: https://fonts.gstatic.com; media-src 'self' blob: data:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; frame-src http: https:; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

@@ -1352,6 +1352,53 @@ exit 0
     }
 
     pub fn send_login_input(&self, id: &str, input: String) -> Result<(), String> {
+        let trimmed = input.trim();
+        let relay_target = {
+            let guard = self
+                .active_logins
+                .lock()
+                .map_err(|_| "login state lock poisoned".to_string())?;
+            let handle = guard
+                .get(id)
+                .ok_or_else(|| format!("no active login session for integration '{id}'"))?;
+            handle
+                .state
+                .auth_url
+                .as_deref()
+                .and_then(extract_loopback_callback_target)
+                .and_then(|(port, path)| parse_matching_loopback_callback(trimmed, port, &path))
+        };
+
+        if let Some((port, local_url)) = relay_target {
+            let logins = self.active_logins.clone();
+            let id_owned = id.to_string();
+            tokio::spawn(async move {
+                let msg = match reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                {
+                    Ok(client) => match client.get(&local_url).send().await {
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            format!("Relayed OAuth callback to localhost:{port} (HTTP {code})")
+                        }
+                        Err(e) => {
+                            format!("Failed to relay OAuth callback to localhost:{port}: {e}")
+                        }
+                    },
+                    Err(e) => format!("Failed to build callback relay HTTP client: {e}"),
+                };
+                if let Ok(mut guard) = logins.lock() {
+                    if let Some(handle) = guard.get_mut(&id_owned) {
+                        handle.state.output_lines.push(msg);
+                    }
+                }
+            });
+            return Ok(());
+        }
+
         let guard = self
             .active_logins
             .lock()
@@ -3855,4 +3902,90 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn loopback_callback_relay_validates_port_and_blocks_ssrf() {
+        let auth_url = "https://claude.ai/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Flocalhost%3A40011%2Fcallback&state=st1";
+        let target = extract_loopback_callback_target(auth_url).expect("should parse redirect_uri");
+        assert_eq!(target, (40011, "/callback".to_string()));
+
+        // Matching localhost callback is accepted and normalized to 127.0.0.1
+        let ok = parse_matching_loopback_callback(
+            "http://localhost:40011/callback?code=xyz&state=st1",
+            target.0,
+            &target.1,
+        );
+        assert_eq!(
+            ok,
+            Some((40011, "http://127.0.0.1:40011/callback?code=xyz&state=st1".to_string()))
+        );
+
+        // Wrong port rejected
+        assert!(parse_matching_loopback_callback(
+            "http://localhost:8420/callback?code=xyz",
+            target.0,
+            &target.1,
+        )
+        .is_none());
+
+        // Non-loopback host SSRF rejected
+        assert!(parse_matching_loopback_callback(
+            "http://169.254.169.254:40011/callback?code=xyz",
+            target.0,
+            &target.1,
+        )
+        .is_none());
+    }
+}
+
+fn extract_loopback_callback_target(auth_url: &str) -> Option<(u16, String)> {
+    let parsed = reqwest::Url::parse(auth_url).ok()?;
+    let redirect = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri" || k == "redirect_to")
+        .map(|(_, v)| v.into_owned())?;
+    let redir_url = reqwest::Url::parse(&redirect).ok()?;
+    if redir_url.scheme() != "http" {
+        return None;
+    }
+    let host = redir_url.host_str()?.to_ascii_lowercase();
+    if host != "localhost" && host != "127.0.0.1" {
+        return None;
+    }
+    let port = redir_url.port()?;
+    if port < 1024 {
+        return None;
+    }
+    let path = redir_url.path().to_string();
+    Some((port, if path.is_empty() { "/".to_string() } else { path }))
+}
+
+fn parse_matching_loopback_callback(
+    input: &str,
+    expected_port: u16,
+    expected_path: &str,
+) -> Option<(u16, String)> {
+    let parsed = reqwest::Url::parse(input.trim()).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "localhost" && host != "127.0.0.1" {
+        return None;
+    }
+    if parsed.port()? != expected_port {
+        return None;
+    }
+    let path = parsed.path();
+    let norm_expected = expected_path.trim_end_matches('/');
+    let norm_actual = path.trim_end_matches('/');
+    if norm_actual != norm_expected && !path.starts_with(&format!("{norm_expected}/")) {
+        return None;
+    }
+    let mut local_url = format!("http://127.0.0.1:{expected_port}{path}");
+    if let Some(q) = parsed.query() {
+        local_url.push('?');
+        local_url.push_str(q);
+    }
+    Some((expected_port, local_url))
 }

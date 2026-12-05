@@ -233,6 +233,7 @@ function handleToolsKeydown(ev: KeyboardEvent) {
 onMounted(() => {
   window.addEventListener('keydown', handleToolsKeydown);
   void fetchToolAllowRules();
+  void app.refreshExtensions();
 });
 
 onUnmounted(() => {
@@ -243,6 +244,7 @@ watch(
   () => settings.serverUrl,
   () => {
     void fetchToolAllowRules();
+    void app.refreshExtensions();
   }
 );
 
@@ -452,6 +454,244 @@ const drawerDraft = reactive({
   secret_inputs: {} as Record<string, string>,
 });
 
+interface FleetRuleResourceDraft {
+  id: string;
+  title: string;
+  kind: 'markdown_file' | 'markdown_inline' | 'file_path' | 'url' | 'note';
+  enabled: boolean;
+  inject_mode: 'inline' | 'reference';
+  source: string;
+  content: string;
+  tags: string[];
+}
+
+const fleetGlobalRules = ref('');
+const fleetResources = ref<FleetRuleResourceDraft[]>([]);
+const fleetAutoSync = ref(true);
+const fleetMaxInlineChars = ref(16000);
+const fleetMdUploadInput = ref<HTMLInputElement | null>(null);
+const expandedKbId = ref<string | null>(null);
+const showFleetCompiledPreview = ref(false);
+const showAddKbForm = ref(false);
+const newKbDraft = reactive({
+  title: '',
+  kind: 'markdown_inline' as FleetRuleResourceDraft['kind'],
+  inject_mode: 'inline' as 'inline' | 'reference',
+  source: '',
+  content: '',
+  tags_text: '',
+});
+
+function parseFleetResourcesFromExt(ext: ExtensionPackage): FleetRuleResourceDraft[] {
+  const raw = ext.config_values?.resources;
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      arr = [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr.map((item, idx) => {
+    const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const rawKind = String(obj.kind ?? 'markdown_inline');
+    const kind: FleetRuleResourceDraft['kind'] =
+      rawKind === 'markdown_file' ||
+      rawKind === 'markdown_inline' ||
+      rawKind === 'file_path' ||
+      rawKind === 'url' ||
+      rawKind === 'note'
+        ? rawKind
+        : 'markdown_inline';
+    const rawMode = String(obj.inject_mode ?? (kind === 'url' ? 'reference' : 'inline'));
+    const inject_mode: 'inline' | 'reference' = rawMode === 'reference' ? 'reference' : 'inline';
+    return {
+      id: String(obj.id ?? `kb-${idx + 1}`),
+      title: String(obj.title ?? obj.source ?? `Resource ${idx + 1}`),
+      kind,
+      enabled: obj.enabled !== false,
+      inject_mode,
+      source: String(obj.source ?? ''),
+      content: String(obj.content ?? ''),
+      tags: Array.isArray(obj.tags) ? obj.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+    };
+  });
+}
+
+function kbKindLabel(kind: FleetRuleResourceDraft['kind']): string {
+  switch (kind) {
+    case 'markdown_file':
+      return 'MD FILE';
+    case 'markdown_inline':
+      return 'MD DOC';
+    case 'file_path':
+      return 'FILE PATH';
+    case 'url':
+      return 'URL';
+    case 'note':
+      return 'SPEC NOTE';
+  }
+}
+
+function formatCharCount(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k chars`;
+  return `${n} chars`;
+}
+
+function triggerMdFileUpload() {
+  fleetMdUploadInput.value?.click();
+}
+
+async function handleMdFilesSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement | null;
+  const files = input?.files;
+  if (!files || files.length === 0) return;
+
+  let added = 0;
+  for (const file of Array.from(files)) {
+    if (file.size > 512 * 1024) {
+      app.addToast('warning', `Skipped ${file.name}`, 'Files attached to the Knowledge Base must be under 512 KB.');
+      continue;
+    }
+    try {
+      const text = await file.text();
+      const baseTitle = file.name.replace(/\.(md|markdown|txt)$/i, '').replace(/[-_]+/g, ' ').trim();
+      const id = `kb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      fleetResources.value.push({
+        id,
+        title: baseTitle || file.name,
+        kind: 'markdown_file',
+        enabled: true,
+        inject_mode: text.length <= 8000 ? 'inline' : 'reference',
+        source: file.name,
+        content: text,
+        tags: [],
+      });
+      added++;
+    } catch (err) {
+      app.addToast('danger', `Could not read ${file.name}`, String(err));
+    }
+  }
+
+  if (input) input.value = '';
+  if (added > 0) {
+    app.addToast(
+      'success',
+      `Attached ${added} Markdown file${added === 1 ? '' : 's'}`,
+      'Click Save Settings to sync to your agent fleet.'
+    );
+  }
+}
+
+function openAddKbForm(presetKind: FleetRuleResourceDraft['kind']) {
+  newKbDraft.kind = presetKind;
+  newKbDraft.title = '';
+  newKbDraft.source = '';
+  newKbDraft.content = '';
+  newKbDraft.tags_text = '';
+  newKbDraft.inject_mode = presetKind === 'url' ? 'reference' : 'inline';
+  showAddKbForm.value = true;
+}
+
+function commitNewKbResource() {
+  const title = newKbDraft.title.trim() || newKbDraft.source.trim();
+  if (!title) {
+    app.addToast('warning', 'Title required', 'Enter a title or source for the resource.');
+    return;
+  }
+  if ((newKbDraft.kind === 'file_path' || newKbDraft.kind === 'url' || newKbDraft.kind === 'note') && !newKbDraft.source.trim()) {
+    app.addToast('warning', 'Source required', 'Provide the file path, note name, or URL.');
+    return;
+  }
+  const id = `kb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const tags = newKbDraft.tags_text
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  fleetResources.value.push({
+    id,
+    title,
+    kind: newKbDraft.kind,
+    enabled: true,
+    inject_mode: newKbDraft.kind === 'url' ? 'reference' : newKbDraft.inject_mode,
+    source: newKbDraft.source.trim(),
+    content: newKbDraft.content,
+    tags,
+  });
+  showAddKbForm.value = false;
+  expandedKbId.value = id;
+}
+
+function removeKbResource(id: string) {
+  fleetResources.value = fleetResources.value.filter((r) => r.id !== id);
+  if (expandedKbId.value === id) expandedKbId.value = null;
+}
+
+function updateKbTags(res: FleetRuleResourceDraft, raw: string) {
+  res.tags = raw
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+const fleetInlineCharsUsed = computed(() => {
+  let total = 0;
+  for (const res of fleetResources.value) {
+    if (!res.enabled || res.inject_mode !== 'inline' || res.kind === 'url') continue;
+    total += res.content.trim().length;
+  }
+  return total;
+});
+
+const fleetCompiledPreview = computed(() => {
+  const rules = fleetGlobalRules.value.trim();
+  const active = fleetResources.value.filter((r) => r.enabled);
+  if (!rules && active.length === 0) {
+    return '(No global rules or attached knowledge base resources yet.)';
+  }
+  const budget = Math.max(1000, Math.min(120000, Number(fleetMaxInlineChars.value) || 16000));
+  const lines: string[] = ['## MetroDeck Global Fleet Rules'];
+  if (rules) lines.push(rules);
+
+  const inlineBlocks: string[] = [];
+  const refLines: string[] = [];
+  let used = 0;
+  for (const res of active) {
+    const trimmed = res.content.trim();
+    if (res.inject_mode === 'inline' && res.kind !== 'url' && trimmed && used + trimmed.length <= budget) {
+      used += trimmed.length;
+      const srcMeta = res.source.trim() ? ` (\`${res.source.trim()}\`)` : '';
+      inlineBlocks.push(`#### ${res.title}${srcMeta}\n${trimmed}`);
+    } else {
+      const srcStr = res.source.trim() ? ` — \`${res.source.trim()}\`` : '';
+      const tagStr = res.tags.length ? ` [tags: ${res.tags.join(', ')}]` : '';
+      refLines.push(`- **${res.title}** (\`id: ${res.id}\`, \`${res.kind}\`)${srcStr}${tagStr}`);
+    }
+  }
+  if (inlineBlocks.length) {
+    lines.push('\n### Fleet Knowledge Base (Attached Documents)\n' + inlineBlocks.join('\n\n'));
+  }
+  if (refLines.length) {
+    lines.push(
+      '\n### Additional Knowledge Base Resources (On-Demand via MCP)\n' +
+        'Use MetroDeck MCP `agent_rules_read_resource` or `agent_rules_search_kb` to read these attached resources when relevant:\n' +
+        refLines.join('\n')
+    );
+  }
+  return lines.join('\n');
+});
+
+const visibleDrawerConfigFields = computed(() => {
+  const ext = selectedExt.value;
+  if (!ext) return [];
+  if (ext.id === 'core.agent_rules') {
+    const handled = new Set(['global_rules', 'resources', 'auto_sync_profiles', 'max_inline_chars']);
+    return (ext.config_schema ?? []).filter((f) => !handled.has(f.key));
+  }
+  return ext.config_schema ?? [];
+});
+
 const savingDrawer = ref(false);
 const copiedManifest = ref(false);
 
@@ -487,6 +727,18 @@ function syncDrawerFromExt(ext: ExtensionPackage) {
     cfgMap[field.key] = val;
   }
   drawerDraft.config_values = cfgMap;
+
+  if (ext.id === 'core.agent_rules') {
+    fleetGlobalRules.value = String(ext.config_values?.global_rules ?? '');
+    fleetResources.value = parseFleetResourcesFromExt(ext);
+    const rawAuto = ext.config_values?.auto_sync_profiles;
+    fleetAutoSync.value = rawAuto === false || rawAuto === 'false' ? false : true;
+    const rawMax = Number(ext.config_values?.max_inline_chars ?? 16000);
+    fleetMaxInlineChars.value = Number.isFinite(rawMax) && rawMax >= 1000 ? rawMax : 16000;
+    showAddKbForm.value = false;
+    expandedKbId.value = null;
+    showFleetCompiledPreview.value = false;
+  }
 
   const secMap: Record<string, string> = {};
   for (const sf of ext.secret_fields ?? []) {
@@ -567,6 +819,25 @@ async function saveDrawerChanges() {
       } else {
         cfgOut[f.key] = raw;
       }
+    }
+
+    if (ext.id === 'core.agent_rules') {
+      cfgOut.global_rules = fleetGlobalRules.value;
+      cfgOut.resources = fleetResources.value.map((r) => ({
+        id: r.id,
+        title: r.title.trim() || r.source.trim() || 'Untitled Resource',
+        kind: r.kind,
+        enabled: r.enabled,
+        inject_mode: r.kind === 'url' ? 'reference' : r.inject_mode,
+        source: r.source.trim(),
+        content: r.content,
+        tags: r.tags,
+      })) as unknown as JsonValue;
+      cfgOut.auto_sync_profiles = fleetAutoSync.value;
+      cfgOut.max_inline_chars = Math.max(
+        1000,
+        Math.min(120000, Number(fleetMaxInlineChars.value) || 16000)
+      );
     }
 
     const secretUpdates: Record<string, string> = {};
@@ -718,19 +989,94 @@ async function installCatalogItem(item: ExtensionCatalogItem) {
 }
 
 const manifestImportUrl = ref('');
+const repoImportRef = ref('');
+const repoImportSubpath = ref('');
 const importingManifest = ref(false);
+const previewingSource = ref(false);
+const sourcePreview = ref<import('@/types/protocol').PreviewExtensionSourceResponse | null>(null);
+const sourcePreviewError = ref<string | null>(null);
+const sourceTrustAccepted = ref(false);
+
+function classifyExternalExtensionInput(raw: string): import('@/types/protocol').PreviewExtensionSourceRequest {
+  const clean = raw.trim();
+  const gitRef = repoImportRef.value.trim() || undefined;
+  const manifestSubpath = repoImportSubpath.value.trim() || undefined;
+  const lower = clean.toLowerCase();
+  const isHttp = lower.startsWith('http://') || lower.startsWith('https://');
+  const isRawJsonUrl = isHttp && (lower.endsWith('.json') || lower.includes('/raw/') || lower.includes('raw.githubusercontent.com'));
+  const isGitUrl =
+    lower.startsWith('ssh://') ||
+    lower.startsWith('git@') ||
+    (isHttp && !isRawJsonUrl);
+
+  if (isRawJsonUrl) {
+    return { manifest_url: clean };
+  }
+  if (isGitUrl) {
+    return {
+      git_repo_url: clean,
+      git_ref: gitRef,
+      manifest_subpath: manifestSubpath,
+    };
+  }
+  return {
+    local_manifest_path: clean,
+    manifest_subpath: manifestSubpath,
+  };
+}
+
+function resetSourcePreview() {
+  sourcePreview.value = null;
+  sourcePreviewError.value = null;
+  sourceTrustAccepted.value = false;
+}
+
+async function inspectExternalExtensionSource() {
+  if (!manifestImportUrl.value.trim()) return;
+  previewingSource.value = true;
+  sourcePreviewError.value = null;
+  sourcePreview.value = null;
+  sourceTrustAccepted.value = false;
+  try {
+    const req = classifyExternalExtensionInput(manifestImportUrl.value);
+    sourcePreview.value = await app.previewExtensionSource(req);
+  } catch (err) {
+    sourcePreviewError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    previewingSource.value = false;
+  }
+}
 
 async function submitManifestUrlImport() {
   if (!manifestImportUrl.value.trim()) return;
+  if (!sourcePreview.value) {
+    await inspectExternalExtensionSource();
+    return;
+  }
+  if (sourcePreview.value.requires_trust_confirmation && !sourceTrustAccepted.value) {
+    app.addToast(
+      'warning',
+      'Trust confirmation required',
+      'Review the command and permissions, then check the trust box before installing.'
+    );
+    return;
+  }
   importingManifest.value = true;
   try {
-    const res = await app.installExtension({ manifest_url: manifestImportUrl.value.trim() });
+    const req = classifyExternalExtensionInput(manifestImportUrl.value);
+    const res = await app.installExtension({
+      ...req,
+      trust_local_exec: sourceTrustAccepted.value,
+    });
     manifestImportUrl.value = '';
+    repoImportRef.value = '';
+    repoImportSubpath.value = '';
+    resetSourcePreview();
     showCustomBuilder.value = false;
     activeTab.value = 'installed';
     openExtensionDrawer(res.extension);
   } catch (err) {
-    app.addToast('danger', 'Manifest import failed', String(err));
+    app.addToast('danger', 'Extension install failed', String(err));
   } finally {
     importingManifest.value = false;
   }
@@ -2092,11 +2438,364 @@ const simulatedDecision = computed(() => {
               </div>
             </div>
 
+            <!-- Dedicated Fleet Agent Rules & Knowledge Base Editor for core.agent_rules -->
+            <template v-if="selectedExt.id === 'core.agent_rules'">
+              <div class="drawer-box">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; flex-wrap: wrap">
+                  <span class="overline">Global Fleet Rules (Markdown)</span>
+                  <span class="muted mono" style="font-size: 11px">
+                    {{ formatCharCount(fleetGlobalRules.trim().length) }}
+                  </span>
+                </div>
+                <p class="muted" style="margin: 0 0 8px; font-size: 11.5px">
+                  Applied across your entire fleet (Claude Code <code>CLAUDE.md</code>, Antigravity <code>GEMINI.md</code>, Codex <code>AGENTS.md</code>, and MCP <code>agent_rules_*</code>).
+                </p>
+                <textarea
+                  v-model="fleetGlobalRules"
+                  rows="7"
+                  class="ae-input mono kb-rules-textarea"
+                  placeholder="- Always run tests before finishing a task.&#10;- Follow our architecture and security conventions in the attached Knowledge Base.&#10;- Never modify production databases directly."
+                />
+
+                <div class="kb-sync-row">
+                  <div>
+                    <div style="font-size: 12.5px; font-weight: 550">Auto-Sync to Agent Profiles</div>
+                    <div class="muted" style="font-size: 11px">
+                      Writes compiled rules into isolated CLAUDE.md, GEMINI.md, and AGENTS.md on save &amp; session launch.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="toggle-switch"
+                    :class="{ 'toggle-switch--on': fleetAutoSync }"
+                    @click="fleetAutoSync = !fleetAutoSync"
+                  >
+                    <span class="toggle-knob" />
+                  </button>
+                </div>
+
+                <div class="kb-budget-row">
+                  <label class="ae-label" style="margin: 0">Inline KB Context Budget (chars)</label>
+                  <div style="display: flex; align-items: center; gap: 8px">
+                    <span class="mono muted" style="font-size: 11px">
+                      {{ fleetInlineCharsUsed.toLocaleString() }} / {{ Number(fleetMaxInlineChars || 16000).toLocaleString() }} used
+                    </span>
+                    <input
+                      v-model.number="fleetMaxInlineChars"
+                      type="number"
+                      min="1000"
+                      max="120000"
+                      step="1000"
+                      class="ae-input mono"
+                      style="width: 100px; padding: 4px 8px; font-size: 12px"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Knowledge Base & Attached Resources -->
+              <div class="drawer-box">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap">
+                  <div>
+                    <span class="overline">Knowledge Base &amp; Attached Resources ({{ fleetResources.length }})</span>
+                    <div class="muted" style="font-size: 11px; margin-top: 2px">
+                      Attach multiple <code>.md</code> files, inline docs, local file paths, spec notes, or URLs.
+                    </div>
+                  </div>
+                </div>
+
+                <input
+                  ref="fleetMdUploadInput"
+                  type="file"
+                  accept=".md,.markdown,.txt,.yaml,.yml,.json,.toml"
+                  multiple
+                  style="display: none"
+                  @change="handleMdFilesSelected"
+                />
+
+                <div class="kb-action-bar">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--xs"
+                    @click="triggerMdFileUpload"
+                  >
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path d="M8 10.5V3m0 0L5.2 5.8M8 3l2.8 2.8M3 12.5h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    Upload .md Files
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="openAddKbForm('markdown_inline')"
+                  >
+                    + Inline .md Doc
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="openAddKbForm('file_path')"
+                  >
+                    + Local Path
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="openAddKbForm('url')"
+                  >
+                    + URL
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="openAddKbForm('note')"
+                  >
+                    + Spec Note
+                  </button>
+                </div>
+
+                <!-- Inline Add Resource Form -->
+                <div v-if="showAddKbForm" class="kb-add-card">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px">
+                    <span class="ae-pill ae-pill--cyan mono">{{ kbKindLabel(newKbDraft.kind) }}</span>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--xs"
+                      @click="showAddKbForm = false"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+
+                  <div class="ae-field" style="margin-bottom: 8px">
+                    <label class="ae-label">Resource Type</label>
+                    <select v-model="newKbDraft.kind" class="ae-select">
+                      <option value="markdown_inline">Inline Markdown Document (.md)</option>
+                      <option value="file_path">Local Host File Path (.md / .txt / .yaml)</option>
+                      <option value="note">Project Spec Note (.metrodeck/notes/)</option>
+                      <option value="url">External Reference URL (https://...)</option>
+                    </select>
+                  </div>
+
+                  <div class="ae-field" style="margin-bottom: 8px">
+                    <label class="ae-label">Title</label>
+                    <input
+                      v-model="newKbDraft.title"
+                      type="text"
+                      class="ae-input"
+                      placeholder="e.g. Architecture Guidelines or API Standards"
+                    />
+                  </div>
+
+                  <div v-if="newKbDraft.kind !== 'markdown_inline'" class="ae-field" style="margin-bottom: 8px">
+                    <label class="ae-label">
+                      {{
+                        newKbDraft.kind === 'url'
+                          ? 'Reference URL'
+                          : newKbDraft.kind === 'note'
+                            ? 'Spec Note Path (inside .metrodeck/notes/)'
+                            : 'Local File Path on Daemon Host'
+                      }}
+                    </label>
+                    <input
+                      v-model="newKbDraft.source"
+                      type="text"
+                      class="ae-input mono"
+                      :placeholder="
+                        newKbDraft.kind === 'url'
+                          ? 'https://docs.example.com/engineering-standards'
+                          : newKbDraft.kind === 'note'
+                            ? 'Architecture.md'
+                            : '~/docs/fleet-standards.md'
+                      "
+                    />
+                  </div>
+
+                  <div
+                    v-if="newKbDraft.kind === 'markdown_inline' || newKbDraft.kind === 'url'"
+                    class="ae-field"
+                    style="margin-bottom: 8px"
+                  >
+                    <label class="ae-label">
+                      {{ newKbDraft.kind === 'url' ? 'Summary / Notes (Optional)' : 'Markdown Content' }}
+                    </label>
+                    <textarea
+                      v-model="newKbDraft.content"
+                      rows="5"
+                      class="ae-input mono kb-rules-textarea"
+                      :placeholder="
+                        newKbDraft.kind === 'url'
+                          ? 'Key takeaways or when agents should consult this link...'
+                          : '# Knowledge Base Topic\nWrite Markdown instructions, checklists, or architecture specs...'
+                      "
+                    />
+                  </div>
+
+                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px">
+                    <div class="ae-field">
+                      <label class="ae-label">Tags (comma-separated)</label>
+                      <input
+                        v-model="newKbDraft.tags_text"
+                        type="text"
+                        class="ae-input mono"
+                        placeholder="security, rust, ui"
+                      />
+                    </div>
+                    <div v-if="newKbDraft.kind !== 'url'" class="ae-field">
+                      <label class="ae-label">Injection Mode</label>
+                      <select v-model="newKbDraft.inject_mode" class="ae-select">
+                        <option value="inline">Inline (Embed in Rules)</option>
+                        <option value="reference">On-Demand Reference (MCP)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style="display: flex; justify-content: flex-end; gap: 6px">
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--primary ae-btn--xs"
+                      @click="commitNewKbResource"
+                    >
+                      Attach to Knowledge Base
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Attached Resource List -->
+                <div v-if="fleetResources.length === 0 && !showAddKbForm" class="kb-empty">
+                  No knowledge base resources attached yet. Upload one or more <code>.md</code> files or add a doc, file path, note, or URL above.
+                </div>
+
+                <div v-else class="kb-list">
+                  <div
+                    v-for="res in fleetResources"
+                    :key="res.id"
+                    class="kb-item"
+                    :class="{ 'kb-item--disabled': !res.enabled }"
+                  >
+                    <div class="kb-item__head">
+                      <div style="min-width: 0; flex: 1">
+                        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                          <span class="ae-pill mono kb-kind-pill">{{ kbKindLabel(res.kind) }}</span>
+                          <strong class="kb-item__title">{{ res.title }}</strong>
+                        </div>
+                        <div class="kb-item__meta mono">
+                          <span v-if="res.source">{{ res.source }}</span>
+                          <span v-if="res.content">{{ formatCharCount(res.content.length) }}</span>
+                          <span v-for="t in res.tags" :key="t" class="kb-tag">#{{ t }}</span>
+                        </div>
+                      </div>
+
+                      <div class="kb-item__controls">
+                        <button
+                          v-if="res.kind !== 'url'"
+                          type="button"
+                          class="ae-pill mono kb-mode-btn"
+                          :class="res.inject_mode === 'inline' ? 'ae-pill--emerald' : 'ae-pill--indigo'"
+                          :title="
+                            res.inject_mode === 'inline'
+                              ? 'Embedded directly into agent rules — click to switch to On-Demand MCP Reference'
+                              : 'Indexed for on-demand MCP read — click to embed Inline'
+                          "
+                          @click="res.inject_mode = res.inject_mode === 'inline' ? 'reference' : 'inline'"
+                        >
+                          {{ res.inject_mode === 'inline' ? 'Inline' : 'MCP Ref' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="ae-btn ae-btn--ghost ae-btn--xs"
+                          @click="expandedKbId = expandedKbId === res.id ? null : res.id"
+                        >
+                          {{ expandedKbId === res.id ? 'Hide' : 'Edit' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="ae-btn ae-btn--ghost ae-btn--xs"
+                          :title="res.enabled ? 'Disable resource' : 'Enable resource'"
+                          @click="res.enabled = !res.enabled"
+                        >
+                          {{ res.enabled ? 'On' : 'Off' }}
+                        </button>
+                        <button
+                          type="button"
+                          class="ae-btn ae-btn--ghost ae-btn--xs"
+                          style="color: var(--ae-danger)"
+                          title="Remove resource"
+                          @click="removeKbResource(res.id)"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+
+                    <div v-if="expandedKbId === res.id" class="kb-item__editor">
+                      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px">
+                        <div class="ae-field">
+                          <label class="ae-label">Title</label>
+                          <input v-model="res.title" type="text" class="ae-input" />
+                        </div>
+                        <div class="ae-field">
+                          <label class="ae-label">Tags</label>
+                          <input
+                            :value="res.tags.join(', ')"
+                            type="text"
+                            class="ae-input mono"
+                            placeholder="arch, security"
+                            @input="updateKbTags(res, ($event.target as HTMLInputElement).value)"
+                          />
+                        </div>
+                      </div>
+                      <div v-if="res.kind !== 'markdown_inline'" class="ae-field" style="margin-bottom: 8px">
+                        <label class="ae-label">Source (Filename / Path / URL)</label>
+                        <input v-model="res.source" type="text" class="ae-input mono" />
+                      </div>
+                      <div
+                        v-if="res.kind === 'markdown_file' || res.kind === 'markdown_inline' || res.kind === 'url'"
+                        class="ae-field"
+                      >
+                        <label class="ae-label">
+                          {{ res.kind === 'url' ? 'Notes / Summary' : 'Markdown Content' }}
+                        </label>
+                        <textarea
+                          v-model="res.content"
+                          rows="6"
+                          class="ae-input mono kb-rules-textarea"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Live Compiled Fleet Preview -->
+                <div style="margin-top: 10px">
+                  <button
+                    type="button"
+                    class="kb-preview-toggle"
+                    @click="showFleetCompiledPreview = !showFleetCompiledPreview"
+                  >
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                      <path
+                        :d="showFleetCompiledPreview ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4'"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span>
+                      {{ showFleetCompiledPreview ? 'Hide Compiled Fleet Rules Preview' : 'Preview Compiled Fleet Rules Output' }}
+                    </span>
+                  </button>
+                  <pre v-if="showFleetCompiledPreview" class="kb-compiled-pre mono">{{ fleetCompiledPreview }}</pre>
+                </div>
+              </div>
+            </template>
+
             <!-- Configuration Fields -->
-            <div v-if="selectedExt.config_schema.length > 0" class="drawer-box">
+            <div v-if="visibleDrawerConfigFields.length > 0" class="drawer-box">
               <div class="overline" style="margin-bottom: 8px">Configuration</div>
               <div style="display: flex; flex-direction: column; gap: 10px">
-                <div v-for="field in selectedExt.config_schema" :key="field.key" class="ae-field">
+                <div v-for="field in visibleDrawerConfigFields" :key="field.key" class="ae-field">
                   <div
                     v-if="field.field_type === 'boolean'"
                     style="display: flex; align-items: center; justify-content: space-between; gap: 10px"
@@ -2328,26 +3027,109 @@ const simulatedDecision = computed(() => {
               :class="{ 'ae-segmented__btn--active': customBuilderTab === 'import' }"
               @click="customBuilderTab = 'import'"
             >
-              Import URL
+              Git Repo / Manifest
             </button>
           </div>
 
-          <!-- Mode 3: Import Manifest JSON URL -->
+          <!-- Mode 3: Install from External Git Repo, Local Path, or Manifest JSON URL -->
           <form
             v-if="customBuilderTab === 'import'"
             class="custom-modal__form"
             @submit.prevent="submitManifestUrlImport"
           >
             <div class="ae-field">
-              <label class="ae-label">Manifest URL</label>
+              <label class="ae-label">Git Repo URL, Manifest URL, or Local Path</label>
               <input
                 v-model="manifestImportUrl"
-                type="url"
+                type="text"
                 class="ae-input mono"
-                placeholder="https://raw.githubusercontent.com/org/repo/main/metrodeck-extension.json"
+                placeholder="https://github.com/org/my-metrodeck-ext  or  /path/to/ext-repo"
                 required
                 autofocus
+                @input="resetSourcePreview"
               />
+              <span class="custom-modal__hint">
+                Clones the repository into MetroDeck, resolves relative script paths automatically, and previews permissions before installing.
+              </span>
+            </div>
+
+            <div class="ae-grid-2">
+              <div class="ae-field">
+                <label class="ae-label">Branch / Tag (Optional)</label>
+                <input
+                  v-model="repoImportRef"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="main"
+                  @input="resetSourcePreview"
+                />
+              </div>
+              <div class="ae-field">
+                <label class="ae-label">Manifest Path (Optional)</label>
+                <input
+                  v-model="repoImportSubpath"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="metrodeck-extension.json"
+                  @input="resetSourcePreview"
+                />
+              </div>
+            </div>
+
+            <div v-if="sourcePreviewError" class="compat-alert mono">
+              {{ sourcePreviewError }}
+            </div>
+
+            <!-- Trust & Manifest Preview Card -->
+            <div v-if="sourcePreview" class="trust-preview-card">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <strong style="font-size: 13.5px">{{ sourcePreview.manifest.name }}</strong>
+                  <span class="ae-pill mono">v{{ sourcePreview.manifest.version }}</span>
+                  <span class="ae-pill ae-pill--cyan mono">{{ runtimeLabel(sourcePreview.manifest.runtime) }}</span>
+                </div>
+                <span
+                  class="ae-pill mono"
+                  :class="sourcePreview.compatibility_report.compatible ? 'ae-pill--emerald' : 'ae-pill--danger'"
+                >
+                  {{ sourcePreview.compatibility_report.compatible ? 'Compatible' : 'Incompatible' }}
+                </span>
+              </div>
+
+              <p v-if="sourcePreview.manifest.description" class="muted" style="margin: 6px 0 8px; font-size: 12px">
+                {{ sourcePreview.manifest.description }}
+              </p>
+
+              <div class="trust-preview-meta mono">
+                <div><strong>ID:</strong> {{ sourcePreview.manifest.id }}</div>
+                <div v-if="sourcePreview.manifest.endpoint">
+                  <strong>Target:</strong> {{ sourcePreview.manifest.endpoint }}
+                  <span v-if="sourcePreview.manifest.args?.length"> {{ sourcePreview.manifest.args.join(' ') }}</span>
+                </div>
+                <div>
+                  <strong>Actions ({{ sourcePreview.manifest.actions?.length ?? 0 }}):</strong>
+                  {{
+                    (sourcePreview.manifest.actions ?? []).length > 0
+                      ? sourcePreview.manifest.actions.map((a) => a.name).join(', ')
+                      : 'Auto-discovered on install'
+                  }}
+                </div>
+              </div>
+
+              <div v-if="sourcePreview.security_warnings.length > 0" class="trust-warnings-box">
+                <div class="overline" style="margin-bottom: 4px; color: #f59e0b">Security &amp; Permissions Review</div>
+                <ul style="margin: 0; padding-left: 16px; font-size: 11.5px; display: flex; flex-direction: column; gap: 3px">
+                  <li v-for="(w, idx) in sourcePreview.security_warnings" :key="idx">{{ w }}</li>
+                </ul>
+              </div>
+
+              <label
+                v-if="sourcePreview.requires_trust_confirmation"
+                class="trust-confirm-check"
+              >
+                <input v-model="sourceTrustAccepted" type="checkbox" />
+                <span>I trust this repository and allow MetroDeck to install &amp; run its command on my host (starts in Ask Approval mode).</span>
+              </label>
             </div>
 
             <div class="custom-modal__foot">
@@ -2359,12 +3141,41 @@ const simulatedDecision = computed(() => {
                 Cancel
               </button>
               <button
-                type="submit"
+                v-if="!sourcePreview"
+                type="button"
                 class="ae-btn ae-btn--primary ae-btn--sm"
-                :disabled="importingManifest"
+                :disabled="previewingSource || !manifestImportUrl.trim()"
+                @click="inspectExternalExtensionSource"
               >
-                {{ importingManifest ? 'Importing…' : 'Import' }}
+                {{ previewingSource ? 'Inspecting…' : 'Inspect Manifest' }}
               </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  :disabled="previewingSource || importingManifest"
+                  @click="inspectExternalExtensionSource"
+                >
+                  Re-inspect
+                </button>
+                <button
+                  type="submit"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  :disabled="
+                    importingManifest ||
+                    !sourcePreview.compatibility_report.compatible ||
+                    (sourcePreview.requires_trust_confirmation && !sourceTrustAccepted)
+                  "
+                >
+                  {{
+                    importingManifest
+                      ? 'Installing…'
+                      : sourcePreview.requires_trust_confirmation
+                        ? 'Trust & Install'
+                        : 'Install Extension'
+                  }}
+                </button>
+              </template>
             </div>
           </form>
 
@@ -3228,6 +4039,207 @@ const simulatedDecision = computed(() => {
   color: #fb7185;
   background: rgba(244, 63, 94, 0.1);
   border: 1px solid rgba(244, 63, 94, 0.28);
+}
+
+.kb-rules-textarea {
+  resize: vertical;
+  min-height: 110px;
+  line-height: 1.5;
+  font-size: 12px;
+}
+
+.kb-sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.kb-budget-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.kb-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.kb-add-card {
+  padding: 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-strong);
+  background: var(--ae-bg-elevated);
+}
+
+.kb-empty {
+  padding: 14px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--ae-border-default);
+  font-size: 12px;
+  color: var(--ae-text-muted);
+  text-align: center;
+}
+
+.kb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kb-item {
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  padding: 10px;
+  transition: border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.kb-item--disabled {
+  opacity: 0.55;
+}
+
+.kb-item__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.kb-item__title {
+  font-size: 12.5px;
+  color: var(--ae-text-primary);
+  word-break: break-word;
+}
+
+.kb-item__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  margin-top: 4px;
+}
+
+.kb-kind-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.kb-tag {
+  color: var(--ae-accent-text);
+}
+
+.kb-item__controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.kb-mode-btn {
+  cursor: pointer;
+  border: none;
+  font-size: 10.5px;
+}
+
+.kb-item__editor {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.kb-preview-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  border: none;
+  background: none;
+  color: var(--ae-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.kb-preview-toggle:hover {
+  color: var(--ae-text-primary);
+}
+
+.kb-compiled-pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-base);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ae-text-secondary);
+}
+
+.trust-preview-card {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-strong);
+  background: var(--ae-bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trust-preview-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--ae-text-secondary);
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--ae-bg-base);
+  border: 1px solid var(--ae-border-subtle);
+  word-break: break-word;
+}
+
+.trust-warnings-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--ae-text-primary);
+}
+
+.trust-confirm-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ae-text-primary);
+  cursor: pointer;
+  padding-top: 4px;
+}
+
+.trust-confirm-check input[type='checkbox'] {
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 
 @media (max-width: 760px) {

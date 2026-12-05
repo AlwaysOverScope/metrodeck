@@ -193,3 +193,109 @@ pub async fn desktop_oauth_loopback_start(
         Err("desktop_oauth_loopback_start is desktop-only".to_string())
     }
 }
+
+static CLI_RELAY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn run_cli_loopback_relay_listener(
+    port: u16,
+    expected_path: String,
+    my_gen: u64,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    if port < 1024 {
+        return Err("Refusing to bind privileged port".to_string());
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| format!("Failed to bind local callback port {port}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed to configure callback listener: {e}"))?;
+
+    let norm_expected = expected_path.trim().trim_end_matches('/').to_string();
+    let deadline = Instant::now() + Duration::from_secs(180);
+
+    while Instant::now() < deadline {
+        if CLI_RELAY_GEN.load(Ordering::SeqCst) != my_gen {
+            return Err("cancelled".to_string());
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path_and_query = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let req_path = path_and_query
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .trim_end_matches('/');
+
+                if !norm_expected.is_empty() && req_path != norm_expected {
+                    let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    continue;
+                }
+
+                let html = concat!(
+                    "<!doctype html><html><head><meta charset=\"utf-8\">",
+                    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+                    "<title>Returning to MetroDeck</title></head>",
+                    "<body style=\"margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;",
+                    "font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#060608;color:#f3f4fa\">",
+                    "<div style=\"max-width:340px;padding:26px 22px;border-radius:16px;background:#101116;border:1px solid #282a36;text-align:center\">",
+                    "<h2 style=\"margin:0 0 8px;font-size:17px;color:#34d399\">Signed in</h2>",
+                    "<p style=\"margin:0 0 14px;color:#a2a6b8;font-size:13px;line-height:1.45\">Returning to MetroDeck…</p>",
+                    "<a href=\"metrodeck://oauth-cli-callback\" style=\"display:inline-block;padding:10px 16px;border-radius:10px;background:#8b7dff;color:#fff;text-decoration:none;font-size:13px;font-weight:600\">Return to MetroDeck</a>",
+                    "<script>try{window.location.replace('metrodeck://oauth-cli-callback');}catch(e){}setTimeout(function(){window.close();},1200);</script>",
+                    "</div></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+
+                return Ok(format!("http://localhost:{port}{path_and_query}"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Err(err) => {
+                return Err(format!("Callback listener error: {err}"));
+            }
+        }
+    }
+
+    Err("Timed out waiting for browser callback".to_string())
+}
+
+#[tauri::command]
+pub async fn cli_oauth_loopback_relay_listen(
+    port: u16,
+    expected_path: String,
+) -> Result<String, String> {
+    let my_gen = CLI_RELAY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // Brief pause so any superseded listener releases the port first
+    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    tokio::task::spawn_blocking(move || run_cli_loopback_relay_listener(port, expected_path, my_gen))
+        .await
+        .map_err(|e| format!("Callback relay task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn cli_oauth_loopback_relay_cancel() {
+    CLI_RELAY_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}

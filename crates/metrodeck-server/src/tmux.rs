@@ -998,6 +998,67 @@ const AE_QNA_POLICY_START: &str = "<!-- AE_QNA_POLICY_START -->";
 const AE_QNA_POLICY_END: &str = "<!-- AE_QNA_POLICY_END -->";
 const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## MetroDeck Interaction Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the MetroDeck MCP `ask_user` tool (Claude: `mcp__metrodeck__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"metrodeck\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use MetroDeck MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n<!-- AE_QNA_POLICY_END -->";
 
+const AE_FLEET_RULES_START: &str = "<!-- AE_FLEET_RULES_START -->";
+const AE_FLEET_RULES_END: &str = "<!-- AE_FLEET_RULES_END -->";
+
+fn upsert_fleet_rules_markdown(path: &Path, body: Option<&str>) {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let trimmed_body = body.map(str::trim).filter(|s| !s.is_empty());
+
+    let next = match trimmed_body {
+        Some(content) => {
+            let block = format!("{AE_FLEET_RULES_START}\n{content}\n{AE_FLEET_RULES_END}");
+            if let (Some(start), Some(end)) = (
+                existing.find(AE_FLEET_RULES_START),
+                existing.find(AE_FLEET_RULES_END),
+            ) {
+                if start <= end {
+                    let end_pos = end + AE_FLEET_RULES_END.len();
+                    format!("{}{}{}", &existing[..start], block, &existing[end_pos..])
+                } else {
+                    format!("{}\n\n{}\n", existing.trim_end(), block)
+                }
+            } else if existing.trim().is_empty() {
+                format!("{block}\n")
+            } else {
+                format!("{}\n\n{}\n", existing.trim_end(), block)
+            }
+        }
+        None => {
+            if let (Some(start), Some(end)) = (
+                existing.find(AE_FLEET_RULES_START),
+                existing.find(AE_FLEET_RULES_END),
+            ) {
+                if start <= end {
+                    let end_pos = end + AE_FLEET_RULES_END.len();
+                    let before = existing[..start].trim_end();
+                    let after = existing[end_pos..].trim_start();
+                    if before.is_empty() && after.is_empty() {
+                        String::new()
+                    } else if before.is_empty() {
+                        format!("{after}\n")
+                    } else if after.is_empty() {
+                        format!("{before}\n")
+                    } else {
+                        format!("{before}\n\n{after}")
+                    }
+                } else {
+                    existing.clone()
+                }
+            } else {
+                existing.clone()
+            }
+        }
+    };
+
+    if next != existing {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, next);
+    }
+}
+
 fn upsert_qna_policy_markdown(path: &Path) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1077,6 +1138,10 @@ fn project_claude_settings_rules(
                     "mcp__metrodeck__submit_suggestion",
                     "mcp__metrodeck__request_access",
                     "mcp__metrodeck__get_stack_topology",
+                    "mcp__metrodeck__agent_rules_get",
+                    "mcp__metrodeck__agent_rules_list_resources",
+                    "mcp__metrodeck__agent_rules_read_resource",
+                    "mcp__metrodeck__agent_rules_search_kb",
                     "Read",
                     "Edit(**/.metrodeck/notes/**)",
                     "Write(**/.metrodeck/notes/**)",
@@ -1224,6 +1289,7 @@ fn project_codex_config_rules(
 /// Claude, AGY, and Codex credential profile directory.
 pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
     let rules = state.store.list_tool_allow_rules().unwrap_or_default();
+    let fleet_rules_md = crate::extensions::render_fleet_rules_markdown(state, None, true);
     let creds_root = state.integrations.credentials_dir();
     let Ok(entries) = std::fs::read_dir(creds_root) else {
         return;
@@ -1241,6 +1307,7 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
         if claude_dir.is_dir() {
             project_claude_settings_rules(&claude_dir, &rules, None);
             upsert_qna_policy_markdown(&claude_dir.join("CLAUDE.md"));
+            upsert_fleet_rules_markdown(&claude_dir.join("CLAUDE.md"), fleet_rules_md.as_deref());
         }
         let agy_dir = root.join("home").join(".gemini").join("antigravity-cli");
         let agy_global_cfg = root.join("home").join(".gemini").join("config");
@@ -1248,10 +1315,13 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
             project_agy_settings_rules(&agy_dir, &rules, None);
             upsert_qna_policy_markdown(&agy_dir.join("GEMINI.md"));
             upsert_qna_policy_markdown(&agy_global_cfg.join("GEMINI.md"));
+            upsert_fleet_rules_markdown(&agy_dir.join("GEMINI.md"), fleet_rules_md.as_deref());
+            upsert_fleet_rules_markdown(&agy_global_cfg.join("GEMINI.md"), fleet_rules_md.as_deref());
         }
         let codex_dir = root.join("codex");
         if codex_dir.is_dir() {
             project_codex_config_rules(&codex_dir, &rules, None);
+            upsert_fleet_rules_markdown(&codex_dir.join("AGENTS.md"), fleet_rules_md.as_deref());
         }
     }
 }
@@ -1269,6 +1339,7 @@ fn seed_runtime_onboarding_defaults(
 ) {
     let rules = state.store.list_tool_allow_rules().unwrap_or_default();
     let project_id = spec.project_id.as_deref();
+    let fleet_rules_md = crate::extensions::render_fleet_rules_markdown(state, project_id, true);
 
     match &spec.runtime {
         AgentRuntime::Agy => {
@@ -1332,6 +1403,11 @@ fn seed_runtime_onboarding_defaults(
             project_agy_settings_rules(&agy_dir, &rules, project_id);
             upsert_qna_policy_markdown(&agy_dir.join("GEMINI.md"));
             upsert_qna_policy_markdown(&Path::new(home).join(".gemini").join("config").join("GEMINI.md"));
+            upsert_fleet_rules_markdown(&agy_dir.join("GEMINI.md"), fleet_rules_md.as_deref());
+            upsert_fleet_rules_markdown(
+                &Path::new(home).join(".gemini").join("config").join("GEMINI.md"),
+                fleet_rules_md.as_deref(),
+            );
         }
         AgentRuntime::Claude => {
             let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") else {
@@ -1412,6 +1488,7 @@ fn seed_runtime_onboarding_defaults(
             // safe SDD notes vault, MetroDeck MCP tools, and user tool allow rules.
             project_claude_settings_rules(dir, &rules, project_id);
             upsert_qna_policy_markdown(&dir.join("CLAUDE.md"));
+            upsert_fleet_rules_markdown(&dir.join("CLAUDE.md"), fleet_rules_md.as_deref());
         }
         AgentRuntime::Codex => {
             if let Some(codex_dir) = env_map
@@ -1420,6 +1497,7 @@ fn seed_runtime_onboarding_defaults(
                 .or_else(|| env_map.get("HOME").map(|h| Path::new(h).join(".codex")))
             {
                 project_codex_config_rules(&codex_dir, &rules, project_id);
+                upsert_fleet_rules_markdown(&codex_dir.join("AGENTS.md"), fleet_rules_md.as_deref());
             }
         }
         _ => {}

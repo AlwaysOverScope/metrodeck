@@ -231,7 +231,9 @@ function openExternal() {
           :src="tab.url"
           class="browser-iframe"
           :title="tab.title || tab.url"
-          allow="clipboard-read; clipboard-write; fullscreen; autoplay"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+          allow="fullscreen; autoplay"
+          referrerpolicy="no-referrer"
           @load="isLoading = false"
         />
       </div>

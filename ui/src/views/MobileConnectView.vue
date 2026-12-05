@@ -7,7 +7,6 @@ import type { SyncIdentityProvider } from '@/types/protocol';
 import AeQrScanner from '@/components/AeQrScanner.vue';
 import AeBrandLogo from '@/components/AeBrandLogo.vue';
 import {
-  getAndroidDeviceInfo,
   isAndroidNativeApp,
   openAuthBrowser,
   triggerHaptic,
@@ -64,9 +63,6 @@ const connecting = ref(false);
 const probeResult = ref<RemoteInfraProbeResult | null>(null);
 const connectError = ref('');
 const savedInfras = ref<SavedInfraProfile[]>(loadSavedInfras());
-
-const deviceInfo = getAndroidDeviceInfo();
-const isNative = isAndroidNativeApp();
 
 const detectedAuthMode = computed<DetectedAuthMode>(
   () => probeResult.value?.authMode ?? (tokenInput.value.trim() ? 'pairing_token' : 'unknown')
@@ -159,8 +155,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
         const { authUrl } = await createBrokerOAuthStartUrl(brokerProvider, {
           targetServerUrl: targetUrl || undefined,
         });
-        signInNotice.value =
-          'Complete sign-in in your browser — MetroDeck will sync automatically on return.';
+        app.beginOAuthFlow(brokerProvider, authUrl);
         openAuthBrowser(authUrl);
         return;
       }
@@ -219,8 +214,7 @@ async function startBrowserOAuth(provider: SignInProvider) {
     }
 
     if (data.oauth_ready && data.auth_url) {
-      signInNotice.value =
-        'Complete sign-in in your browser — you will return to MetroDeck automatically.';
+      app.beginOAuthFlow(provider, data.auth_url);
       openAuthBrowser(data.auth_url);
     } else {
       signInNotice.value =
@@ -455,17 +449,12 @@ function deleteSaved(id: string) {
   <div class="connect-page">
     <header class="connect-hero">
       <div class="connect-brand-badge">
-        <AeBrandLogo :size="30" />
+        <AeBrandLogo :size="32" />
       </div>
-      <div class="connect-hero__copy">
-        <h1 class="connect-title">MetroDeck</h1>
-        <p class="connect-sub">
-          Sign in or pair a Machine over Tailscale, NetBird, or LAN.
-        </p>
-      </div>
+      <h1 class="connect-title">MetroDeck</h1>
     </header>
 
-    <!-- LANDING MODE: Sign In · Scan QR Code · Manual Input -->
+    <!-- LANDING MODE -->
     <section v-show="mode === 'landing'" class="ae-card connect-card">
       <button type="button" class="ae-btn ae-btn--primary primary-cta" @click="openSignInMode">
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
@@ -480,36 +469,18 @@ function deleteSaved(id: string) {
         Sign In
       </button>
 
-      <button type="button" class="ae-btn secondary-cta" @click="openQrMode">
+      <button type="button" class="ae-btn secondary-cta" @click="openManualMode">
         <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
-          <path
-            d="M3 7V4.5A1.5 1.5 0 0 1 4.5 3H7M13 3h2.5A1.5 1.5 0 0 1 17 4.5V7M17 13v2.5a1.5 1.5 0 0 1-1.5 1.5H13M7 17H4.5A1.5 1.5 0 0 1 3 15.5V13"
-            stroke="currentColor"
-            stroke-width="1.7"
-            stroke-linecap="round"
-          />
-          <rect x="6.5" y="6.5" width="3" height="3" rx="0.6" fill="currentColor" />
-          <rect x="10.5" y="6.5" width="3" height="3" rx="0.6" fill="currentColor" opacity="0.6" />
-          <rect x="6.5" y="10.5" width="3" height="3" rx="0.6" fill="currentColor" opacity="0.6" />
-          <rect x="10.5" y="10.5" width="3" height="3" rx="0.6" fill="currentColor" />
+          <rect x="3" y="4" width="14" height="5" rx="1.4" stroke="currentColor" stroke-width="1.6" />
+          <rect x="3" y="11" width="14" height="5" rx="1.4" stroke="currentColor" stroke-width="1.6" />
+          <circle cx="6.2" cy="6.5" r="0.9" fill="currentColor" />
+          <circle cx="6.2" cy="13.5" r="0.9" fill="currentColor" />
         </svg>
-        Scan QR Code
-      </button>
-
-      <button type="button" class="ae-btn subtle-cta" @click="openManualMode">
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
-          <path
-            d="M3.5 14.5 13.8 4.2a1.7 1.7 0 0 1 2.4 2.4L5.9 16.9 2.5 17.5l1-3Z"
-            stroke="currentColor"
-            stroke-width="1.55"
-            stroke-linejoin="round"
-          />
-        </svg>
-        Connect by URL
+        Local
       </button>
     </section>
 
-    <!-- SIGN IN MODE: Standard Browser OAuth Provider Rows (Zero Server URL Required!) -->
+    <!-- SIGN IN MODE -->
     <section v-show="mode === 'signin'" class="ae-card connect-card">
       <div class="mode-header">
         <span class="connect-section-title">Sign In</span>
@@ -518,7 +489,6 @@ function deleteSaved(id: string) {
         </button>
       </div>
 
-      <!-- Vertical Stack of Standard Browser OAuth Provider Rows -->
       <div class="provider-rows">
         <!-- Google -->
         <button
@@ -539,7 +509,6 @@ function deleteSaved(id: string) {
             <span class="provider-row__title">
               {{ launchingProvider === 'google' ? 'Opening Google…' : 'Continue with Google' }}
             </span>
-            <span class="provider-row__sub">Sign in via browser · Unified data storage</span>
           </span>
           <span class="provider-row__chev" aria-hidden="true">↗</span>
         </button>
@@ -560,7 +529,6 @@ function deleteSaved(id: string) {
             <span class="provider-row__title">
               {{ launchingProvider === 'github' ? 'Opening GitHub…' : 'Continue with GitHub' }}
             </span>
-            <span class="provider-row__sub">Sign in via browser · Unified data storage</span>
           </span>
           <span class="provider-row__chev" aria-hidden="true">↗</span>
         </button>
@@ -585,12 +553,11 @@ function deleteSaved(id: string) {
             <span class="provider-row__title">
               {{ launchingProvider === 'gitlab' ? 'Opening GitLab…' : 'Continue with GitLab' }}
             </span>
-            <span class="provider-row__sub">Sign in via browser · Unified data storage</span>
           </span>
           <span class="provider-row__chev" aria-hidden="true">↗</span>
         </button>
 
-        <!-- OIDC / SSO (Custom Setup) -->
+        <!-- OIDC / SSO -->
         <button
           type="button"
           class="provider-row provider-row--oidc"
@@ -606,17 +573,13 @@ function deleteSaved(id: string) {
             </svg>
           </span>
           <span class="provider-row__body">
-            <span class="provider-row__title-row">
-              <span class="provider-row__title">Continue with OIDC / SSO</span>
-              <span class="provider-custom-badge">Custom setup</span>
-            </span>
-            <span class="provider-row__sub">Custom OIDC issuer & storage setup</span>
+            <span class="provider-row__title">SSO / OIDC</span>
           </span>
           <span class="provider-row__chev" aria-hidden="true">{{ oidcSetupOpen ? '⌄' : '›' }}</span>
         </button>
       </div>
 
-      <!-- Custom OIDC Issuer Config (Browser OAuth, no passwords) -->
+      <!-- Custom OIDC Issuer Config -->
       <div v-if="oidcSetupOpen" class="oidc-custom-box">
         <div class="field-group">
           <label class="field-label" for="ae-oidc-host">Machine URL</label>
@@ -629,11 +592,11 @@ function deleteSaved(id: string) {
             autocomplete="off"
             spellcheck="false"
             class="ae-input"
-            placeholder="https://mybox.ts.net or http://192.168.1.50:8420"
+            placeholder="https://mybox.ts.net"
           />
         </div>
         <div class="field-group">
-          <label class="field-label" for="ae-oidc-issuer">OIDC Issuer URL</label>
+          <label class="field-label" for="ae-oidc-issuer">Issuer URL</label>
           <input
             id="ae-oidc-issuer"
             v-model="oidcIssuerUrl"
@@ -646,7 +609,7 @@ function deleteSaved(id: string) {
           />
         </div>
         <div class="field-group">
-          <label class="field-label" for="ae-oidc-client">OIDC Client ID (optional)</label>
+          <label class="field-label" for="ae-oidc-client">Client ID (optional)</label>
           <input
             id="ae-oidc-client"
             v-model="oidcClientId"
@@ -663,7 +626,7 @@ function deleteSaved(id: string) {
           :disabled="launchingProvider !== null"
           @click="startBrowserOAuth('oidc')"
         >
-          {{ launchingProvider === 'oidc' ? 'Opening OIDC Browser…' : 'Open Browser Sign-In' }}
+          {{ launchingProvider === 'oidc' ? 'Opening…' : 'Continue' }}
         </button>
       </div>
 
@@ -674,25 +637,41 @@ function deleteSaved(id: string) {
     <!-- QR SCANNER MODE -->
     <section v-if="mode === 'qr'" class="ae-card connect-card">
       <div class="mode-header">
-        <span class="connect-section-title">Scan Pairing QR Code</span>
+        <span class="connect-section-title">Scan QR</span>
         <button type="button" class="ae-btn ae-btn--sm" @click="openManualMode">
-          Manual Input
+          ← Back
         </button>
       </div>
-      <AeQrScanner @detected="handleQrDetected" @close="backToLanding" />
+      <AeQrScanner @detected="handleQrDetected" @close="openManualMode" />
     </section>
 
-    <!-- MANUAL INPUT MODE -->
+    <!-- LOCAL MODE (Scan QR or Machine URL) -->
     <section v-show="mode === 'manual'" class="ae-card connect-card">
       <div class="mode-header">
-        <span class="connect-section-title">Manual Machine Connection</span>
+        <span class="connect-section-title">Local</span>
         <button type="button" class="ae-btn ae-btn--sm" @click="backToLanding">
           ← Back
         </button>
       </div>
 
+      <button type="button" class="ae-btn secondary-cta" @click="openQrMode">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+          <path
+            d="M3 7V4.5A1.5 1.5 0 0 1 4.5 3H7M13 3h2.5A1.5 1.5 0 0 1 17 4.5V7M17 13v2.5a1.5 1.5 0 0 1-1.5 1.5H13M7 17H4.5A1.5 1.5 0 0 1 3 15.5V13"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+          />
+          <rect x="6.5" y="6.5" width="3" height="3" rx="0.6" fill="currentColor" />
+          <rect x="10.5" y="6.5" width="3" height="3" rx="0.6" fill="currentColor" opacity="0.6" />
+          <rect x="6.5" y="10.5" width="3" height="3" rx="0.6" fill="currentColor" opacity="0.6" />
+          <rect x="10.5" y="10.5" width="3" height="3" rx="0.6" fill="currentColor" />
+        </svg>
+        Scan QR
+      </button>
+
       <div class="field-group">
-        <label class="field-label" for="ae-mobile-url">Machine or PC URL</label>
+        <label class="field-label" for="ae-mobile-url">Machine URL</label>
         <div class="url-row">
           <input
             id="ae-mobile-url"
@@ -703,7 +682,7 @@ function deleteSaved(id: string) {
             autocomplete="off"
             spellcheck="false"
             class="ae-input"
-            placeholder="http://192.168.1.50:8420 or https://mybox.ts.net"
+            placeholder="https://mybox.ts.net"
             @keydown.enter="runProbe"
           />
           <button
@@ -734,7 +713,7 @@ function deleteSaved(id: string) {
           <template v-if="probeResult.reachable">
             <span class="probe-chip">{{ probeResult.kind }}</span>
             <span class="probe-chip">
-              auth: {{ probeResult.authMode === 'disabled' ? 'open LAN' : probeResult.authMode }}
+              {{ probeResult.authMode === 'disabled' ? 'open LAN' : probeResult.authMode }}
             </span>
             <span v-if="probeResult.version" class="probe-chip mono">v{{ probeResult.version }}</span>
           </template>
@@ -749,50 +728,41 @@ function deleteSaved(id: string) {
           @click="manualOptionsOpen = !manualOptionsOpen"
         >
           <span>{{ manualOptionsOpen ? '▾' : '▸' }}</span>
-          <span>Token &amp; nickname</span>
-          <span class="muted" style="font-weight: 400">(optional)</span>
+          <span>Options</span>
         </button>
 
         <div v-if="manualOptionsOpen" class="manual-options-body">
           <div v-if="detectedAuthMode === 'oidc'" class="field-group">
-            <label class="field-label" for="ae-mobile-oidc">
-              OIDC Tenant Access Token
-              <span v-if="probeResult?.oidcIssuer" class="muted">({{ probeResult.oidcIssuer }})</span>
-            </label>
+            <label class="field-label" for="ae-mobile-oidc">Access Token</label>
             <input
               id="ae-mobile-oidc"
               v-model="oidcTokenInput"
               type="password"
               class="ae-input"
-              placeholder="Paste OIDC JWT / Bearer token"
+              placeholder="Bearer token"
             />
           </div>
 
           <div v-else class="field-group">
-            <label class="field-label" for="ae-mobile-token">
-              Pairing Token
-              <span class="muted">
-                {{ detectedAuthMode === 'disabled' ? '(optional — open LAN)' : '(if required)' }}
-              </span>
-            </label>
+            <label class="field-label" for="ae-mobile-token">Token</label>
             <input
               id="ae-mobile-token"
               v-model="tokenInput"
               type="password"
               autocomplete="off"
               class="ae-input"
-              placeholder="aei_..."
+              placeholder="Optional"
             />
           </div>
 
           <div class="field-group">
-            <label class="field-label" for="ae-mobile-label">Nickname</label>
+            <label class="field-label" for="ae-mobile-label">Name</label>
             <input
               id="ae-mobile-label"
               v-model="nameInput"
               type="text"
               class="ae-input"
-              placeholder="Home PC, Homelab, GPU Box…"
+              placeholder="Homelab"
             />
           </div>
         </div>
@@ -806,12 +776,12 @@ function deleteSaved(id: string) {
         :disabled="!canConnect"
         @click="connectNow"
       >
-        {{ connecting ? 'Connecting & Syncing…' : 'Connect & Sync' }}
+        {{ connecting ? 'Connecting…' : 'Connect' }}
       </button>
     </section>
 
-    <!-- Saved Stations Quick Switcher -->
-    <section v-if="savedInfras.length > 0" class="ae-card connect-card">
+    <!-- Saved Machines (Local mode only) -->
+    <section v-if="mode === 'manual' && savedInfras.length > 0" class="ae-card connect-card">
       <div class="connect-section-title">Saved Machines</div>
       <div class="saved-list">
         <div
@@ -838,12 +808,6 @@ function deleteSaved(id: string) {
         </div>
       </div>
     </section>
-
-    <footer v-if="isNative && deviceInfo" class="connect-footer">
-      <div class="device-meta mono">
-        Android {{ deviceInfo.release }} (API {{ deviceInfo.sdkInt }}) · {{ deviceInfo.manufacturer }} {{ deviceInfo.model }}
-      </div>
-    </footer>
   </div>
 </template>
 
@@ -851,10 +815,12 @@ function deleteSaved(id: string) {
 .connect-page {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  max-width: 520px;
+  justify-content: center;
+  min-height: calc(100dvh - 56px);
+  gap: 20px;
+  max-width: 440px;
   margin: 0 auto;
-  padding: 14px 2px 28px;
+  padding: 20px 2px 32px;
 }
 
 .manual-options-wrap {
@@ -976,8 +942,8 @@ function deleteSaved(id: string) {
 
 .provider-row {
   width: 100%;
-  min-height: 62px;
-  padding: 11px 14px;
+  min-height: 52px;
+  padding: 10px 14px;
   border-radius: var(--ae-radius-md);
   border: 1px solid var(--ae-border-default);
   background: var(--ae-bg-elevated);

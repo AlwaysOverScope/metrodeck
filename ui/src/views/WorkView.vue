@@ -1129,6 +1129,9 @@ const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | n
 const dismissedInteractivePromptKey = ref<string | null>(null);
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
+const locallySettledIdleFp = reactive<Record<string, string>>({});
+const suppressNextFinalizingByAgent = new Set<string>();
+const lastFinalizingAtByAgent = new Map<string, number>();
 const isUserNearBottom = ref(true);
 const unseenMessagesCount = ref(0);
 const expandedToolKey = ref<string | null>(null);
@@ -1523,6 +1526,7 @@ async function fetchLiveTranscript(
     const changed = shouldApply && (!prev || prev.fingerprint !== nextFp);
 
     if (changed) {
+      delete locallySettledIdleFp[agentId];
       transcriptCache[agentId] = {
         source: nextSource,
         messages: nextMsgs,
@@ -1563,10 +1567,21 @@ async function fetchLiveTranscript(
       );
 
       if (data.status && data.status !== 'working' && liveAg.status !== data.status) {
+        if (transcriptLooksFinished) {
+          locallySettledIdleFp[agentId] = nextFp;
+          suppressNextFinalizingByAgent.add(agentId);
+        }
         liveAg.status = data.status;
       } else if (transcriptLooksFinished && liveAg.status === 'working') {
+        locallySettledIdleFp[agentId] = nextFp;
+        suppressNextFinalizingByAgent.add(agentId);
         liveAg.status = 'idle';
-      } else if (data.status && !transcriptLooksFinished && liveAg.status !== data.status) {
+      } else if (
+        data.status &&
+        !transcriptLooksFinished &&
+        liveAg.status !== data.status &&
+        !(data.status === 'working' && locallySettledIdleFp[agentId] === nextFp && !hasQueued)
+      ) {
         liveAg.status = data.status;
       }
     }
@@ -1990,6 +2005,24 @@ watch(
       workMode.value === 'chat' &&
       !isClientOffline()
     ) {
+      if (suppressNextFinalizingByAgent.delete(entityId)) {
+        return;
+      }
+      const cached = transcriptCache[entityId];
+      const lastMsg = cached?.messages[cached.messages.length - 1];
+      const stableCount = transcriptStablePolls.get(entityId) ?? 0;
+      if (
+        cached &&
+        (locallySettledIdleFp[entityId] === cached.fingerprint ||
+          (stableCount >= 2 && lastMsg?.role === 'assistant' && Boolean(lastMsg.text?.trim())))
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - (lastFinalizingAtByAgent.get(entityId) ?? 0) < 3500) {
+        return;
+      }
+      lastFinalizingAtByAgent.set(entityId, now);
       isFinalizingResponse.value = true;
       if (finalizingResetTimer) clearTimeout(finalizingResetTimer);
       finalizingResetTimer = setTimeout(() => {
@@ -3606,12 +3639,25 @@ let swipeOrigin: {
   hapticFired: boolean;
 } = { x: 0, y: 0, t: 0, active: false, axis: 'none', hapticFired: false };
 
-const swipeOffsetX = ref(0);
-const swipeOpacity = ref(1);
-const swipeAnimating = ref(false);
+// Direct DOM refs for 60/120fps compositor-only drag transforms (zero Vue re-renders per pixel,
+// zero idle GPU layers allocated when not actively swiping)
+const swipeTrackEl = ref<HTMLElement | null>(null);
+const swipeBarEl = ref<HTMLElement | null>(null);
 const swipePeek = ref<{ dir: 'prev' | 'next'; label: string; ready: boolean } | null>(null);
 let swipeCommitTimer: ReturnType<typeof setTimeout> | null = null;
 let swipeCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+let swipeRafId: number | null = null;
+let pendingSwipeX = 0;
+let pendingSwipeOpacity = 1;
+let swipeHasPendingFrame = false;
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 function clearSwipeTimers() {
   if (swipeCommitTimer) {
@@ -3622,27 +3668,51 @@ function clearSwipeTimers() {
     clearTimeout(swipeCleanupTimer);
     swipeCleanupTimer = null;
   }
+  if (swipeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(swipeRafId);
+    swipeRafId = null;
+  }
+  swipeHasPendingFrame = false;
 }
 
-const sessionSwipeStyle = computed(() => {
-  if (swipeOffsetX.value === 0 && swipeOpacity.value === 1 && !swipeAnimating.value) {
-    return undefined;
+function applySwipeDomTransform(x: number, opacity: number, transitionCss: string | null) {
+  const track = swipeTrackEl.value;
+  if (track) {
+    track.style.willChange = 'transform, opacity';
+    track.style.transition = transitionCss ?? 'none';
+    track.style.transform = `translate3d(${x}px, 0, 0)`;
+    track.style.opacity = String(opacity);
   }
-  return {
-    transform: `translate3d(${swipeOffsetX.value}px, 0, 0)`,
-    opacity: swipeOpacity.value,
-  };
-});
+  const bar = swipeBarEl.value;
+  if (bar) {
+    bar.style.willChange = 'transform, opacity';
+    bar.style.transition = transitionCss ?? 'none';
+    bar.style.transform = `translate3d(${Math.round(x * 0.22)}px, 0, 0)`;
+    bar.style.opacity = String(Math.max(0.5, opacity));
+  }
+}
 
-const sessionBarSwipeStyle = computed(() => {
-  if (swipeOffsetX.value === 0 && swipeOpacity.value === 1 && !swipeAnimating.value) {
-    return undefined;
+function resetSwipeDomStyles() {
+  for (const el of [swipeTrackEl.value, swipeBarEl.value]) {
+    if (!el) continue;
+    el.style.transition = '';
+    el.style.transform = '';
+    el.style.opacity = '';
+    el.style.willChange = '';
   }
-  return {
-    transform: `translate3d(${Math.round(swipeOffsetX.value * 0.24)}px, 0, 0)`,
-    opacity: Math.max(0.45, swipeOpacity.value),
-  };
-});
+}
+
+function scheduleSwipeDomFrame(x: number, opacity: number) {
+  pendingSwipeX = x;
+  pendingSwipeOpacity = opacity;
+  if (swipeHasPendingFrame) return;
+  swipeHasPendingFrame = true;
+  swipeRafId = requestAnimationFrame(() => {
+    swipeRafId = null;
+    swipeHasPendingFrame = false;
+    applySwipeDomTransform(pendingSwipeX, pendingSwipeOpacity, null);
+  });
+}
 
 function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
   if (e.touches.length !== 1 || sessions.value.length <= 1 || hasActiveDomSelection()) {
@@ -3657,10 +3727,8 @@ function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
     }
   }
   clearSwipeTimers();
-  swipeAnimating.value = false;
-  swipeOffsetX.value = 0;
-  swipeOpacity.value = 1;
-  swipePeek.value = null;
+  resetSwipeDomStyles();
+  if (swipePeek.value !== null) swipePeek.value = null;
   const t = e.touches[0];
   swipeOrigin = {
     x: t.clientX,
@@ -3697,42 +3765,56 @@ function onSessionSwipeMove(e: TouchEvent) {
   if (swipeOrigin.axis !== 'x') return;
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-  const maxDrag = Math.min(vw * 0.62, 260);
-  const clamped = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.88));
-  swipeAnimating.value = false;
-  swipeOffsetX.value = clamped;
-  swipeOpacity.value = Math.max(0.55, 1 - Math.abs(clamped) / (vw * 1.35));
+  const maxDrag = Math.min(vw * 0.58, 240);
+  // Subtle edge rubber-band feel without triggering any Vue re-renders
+  const raw = dx * 0.92;
+  const clamped = Math.max(-maxDrag, Math.min(maxDrag, raw));
+  const opacity = Math.max(0.58, 1 - Math.abs(clamped) / (vw * 1.45));
+  scheduleSwipeDomFrame(clamped, opacity);
 
   const curIdx = list.findIndex((s) => s.key === selectedKey.value);
   const baseIdx = curIdx >= 0 ? curIdx : 0;
   const nextIdx =
     dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
-  const ready = Math.abs(dx) >= 62;
+  const dir: 'prev' | 'next' = dx < 0 ? 'next' : 'prev';
+  const label = list[nextIdx].label;
+  const ready = Math.abs(dx) >= 58;
   if (ready && !swipeOrigin.hapticFired) {
     swipeOrigin.hapticFired = true;
     triggerHaptic('tick');
   } else if (!ready && swipeOrigin.hapticFired) {
     swipeOrigin.hapticFired = false;
   }
-  swipePeek.value = {
-    dir: dx < 0 ? 'next' : 'prev',
-    label: list[nextIdx].label,
-    ready,
-  };
+
+  // Only update Vue reactive pill when direction, label, or ready state actually flips
+  const prevPeek = swipePeek.value;
+  if (!prevPeek || prevPeek.dir !== dir || prevPeek.label !== label || prevPeek.ready !== ready) {
+    swipePeek.value = { dir, label, ready };
+  }
 }
 
 function onSessionSwipeCancel() {
-  if (!swipeOrigin.active && swipeOffsetX.value === 0) return;
+  const hadOffset = swipeOrigin.axis === 'x' || pendingSwipeX !== 0;
+  if (!swipeOrigin.active && !hadOffset) return;
   swipeOrigin.active = false;
   swipeOrigin.axis = 'none';
-  swipePeek.value = null;
-  swipeAnimating.value = true;
-  swipeOffsetX.value = 0;
-  swipeOpacity.value = 1;
+  if (swipePeek.value !== null) swipePeek.value = null;
   clearSwipeTimers();
+  pendingSwipeX = 0;
+  pendingSwipeOpacity = 1;
+  if (prefersReducedMotion()) {
+    resetSwipeDomStyles();
+    return;
+  }
+  applySwipeDomTransform(
+    0,
+    1,
+    'transform 185ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out'
+  );
   swipeCleanupTimer = setTimeout(() => {
-    swipeAnimating.value = false;
-  }, 220);
+    swipeCleanupTimer = null;
+    resetSwipeDomStyles();
+  }, 195);
 }
 
 function onSessionSwipeEnd(e: TouchEvent) {
@@ -3743,12 +3825,12 @@ function onSessionSwipeEnd(e: TouchEvent) {
   const startT = swipeOrigin.t;
   swipeOrigin.active = false;
   swipeOrigin.axis = 'none';
-  swipePeek.value = null;
+  if (swipePeek.value !== null) swipePeek.value = null;
 
   const list = sessions.value;
   if (list.length <= 1) {
-    swipeOffsetX.value = 0;
-    swipeOpacity.value = 1;
+    clearSwipeTimers();
+    resetSwipeDomStyles();
     return;
   }
   const t = e.changedTouches[0];
@@ -3757,17 +3839,26 @@ function onSessionSwipeEnd(e: TouchEvent) {
   const dt = Math.max(1, Date.now() - startT);
   const vx = Math.abs(dx) / dt;
   const shouldCommit =
-    (axis === 'x' && (Math.abs(dx) >= 62 || (Math.abs(dx) >= 34 && vx >= 0.42))) ||
+    (axis === 'x' && (Math.abs(dx) >= 58 || (Math.abs(dx) >= 30 && vx >= 0.38))) ||
     (axis === 'none' && Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.8);
 
   if (!shouldCommit) {
-    swipeAnimating.value = true;
-    swipeOffsetX.value = 0;
-    swipeOpacity.value = 1;
     clearSwipeTimers();
-    swipeCleanupTimer = setTimeout(() => {
-      swipeAnimating.value = false;
-    }, 220);
+    pendingSwipeX = 0;
+    pendingSwipeOpacity = 1;
+    if (axis === 'x' && !prefersReducedMotion()) {
+      applySwipeDomTransform(
+        0,
+        1,
+        'transform 185ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out'
+      );
+      swipeCleanupTimer = setTimeout(() => {
+        swipeCleanupTimer = null;
+        resetSwipeDomStyles();
+      }, 195);
+    } else {
+      resetSwipeDomStyles();
+    }
     return;
   }
 
@@ -3776,37 +3867,53 @@ function onSessionSwipeEnd(e: TouchEvent) {
   const nextIdx =
     dx < 0 ? (baseIdx + 1) % list.length : (baseIdx - 1 + list.length) % list.length;
   const targetKey = list[nextIdx].key;
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-  const exitX = dx < 0 ? -Math.min(vw * 0.45, 200) : Math.min(vw * 0.45, 200);
-  const enterX = dx < 0 ? 52 : -52;
 
   if (!swipeOrigin.hapticFired) {
     triggerHaptic('tick');
   }
   clearSwipeTimers();
-  swipeAnimating.value = true;
-  swipeOffsetX.value = exitX;
-  swipeOpacity.value = 0;
+  pendingSwipeX = 0;
+  pendingSwipeOpacity = 1;
+
+  if (prefersReducedMotion()) {
+    resetSwipeDomStyles();
+    selectSession(targetKey);
+    return;
+  }
+
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+  const exitX = dx < 0 ? -Math.min(vw * 0.36, 165) : Math.min(vw * 0.36, 165);
+  const enterX = dx < 0 ? 36 : -36;
+
+  // Phase 1: Snappy GPU-composited exit glide
+  applySwipeDomTransform(
+    exitX,
+    0,
+    'transform 95ms cubic-bezier(0.32, 0, 0.67, 0), opacity 90ms ease-in'
+  );
 
   swipeCommitTimer = setTimeout(() => {
     swipeCommitTimer = null;
+    // Phase 2: Swap session while opacity is 0, then wait for Vue DOM patch before sliding in
     selectSession(targetKey);
-    swipeAnimating.value = false;
-    swipeOffsetX.value = enterX;
-    swipeOpacity.value = 0;
-
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        swipeAnimating.value = true;
-        swipeOffsetX.value = 0;
-        swipeOpacity.value = 1;
+    applySwipeDomTransform(enterX, 0, null);
+    void nextTick(() => {
+      swipeRafId = requestAnimationFrame(() => {
+        swipeRafId = null;
+        // Force style flush once so the off-axis start position commits cleanly before transition
+        void swipeTrackEl.value?.offsetWidth;
+        applySwipeDomTransform(
+          0,
+          1,
+          'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out'
+        );
         swipeCleanupTimer = setTimeout(() => {
           swipeCleanupTimer = null;
-          swipeAnimating.value = false;
-        }, 230);
+          resetSwipeDomStyles();
+        }, 190);
       });
     });
-  }, 115);
+  }, 95);
 }
 
 // --- Queued Prompts (Server Queue + Offline Pending Bubbles) Inline Edit & Revoke ---
@@ -4039,6 +4146,8 @@ async function sendPrompt(immediate = false) {
 
   if (s.entityId) {
     const targetId = s.entityId;
+    delete locallySettledIdleFp[targetId];
+    suppressNextFinalizingByAgent.delete(targetId);
     transcriptStablePolls.set(targetId, 0);
     const isWorking = isSessionActivelyWorking.value;
     const isGoalCmd = /^\s*\/goal(?:\s|$)/i.test(text);
@@ -4117,6 +4226,14 @@ const isSessionActivelyWorking = computed(() => {
   const s = activeSession.value;
   if (!s || s.status !== 'working') return false;
   if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return false;
+  if (
+    s.entityId &&
+    locallySettledIdleFp[s.entityId] &&
+    transcriptCache[s.entityId]?.fingerprint === locallySettledIdleFp[s.entityId] &&
+    (app.agentQueues[s.entityId]?.length ?? 0) === 0
+  ) {
+    return false;
+  }
   return true;
 });
 
@@ -6811,9 +6928,8 @@ async function quickApproveSessionReview(approvalId: string) {
         @touchcancel="onSessionSwipeCancel"
       >
         <div
+          ref="swipeBarEl"
           class="stage-bar__left"
-          :class="{ 'stage-swipe-track--anim': swipeAnimating }"
-          :style="sessionBarSwipeStyle"
         >
           <button
             type="button"
@@ -7510,9 +7626,8 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
 
         <div
+          ref="swipeTrackEl"
           class="stage-swipe-track"
-          :class="{ 'stage-swipe-track--anim': swipeAnimating }"
-          :style="sessionSwipeStyle"
         >
         <AeTmuxTerminal
           class="stage-layer"
@@ -11527,13 +11642,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-swipe-track {
   position: absolute;
   inset: 0;
-  will-change: transform, opacity;
-}
-
-.stage-swipe-track--anim {
-  transition:
-    transform 210ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 170ms ease-out;
+  contain: layout style;
 }
 
 .session-swipe-peek {

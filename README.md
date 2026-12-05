@@ -81,15 +81,13 @@ Open **MetroDeck** — the guided setup walks you through linking your vault, AI
 
 ---
 
-## Build Your Own Tools
+## Build Your Own Tools & Extensions
 
-Want MetroDeck agents to trigger your own scripts, APIs, or homelab workflows? Drop a manifest into a folder (see [`custom-tools/example-custom-tool.json`](custom-tools/example-custom-tool.json)) and register it with `mdt`:
+Want MetroDeck agents to trigger your own scripts, APIs, MCP servers, or homelab workflows? Build your extension in **its own separate repository**—no forking MetroDeck required—and install it directly in the app via **Settings → Tools & Policy → `+ Custom Extension`** (with manifest preview, trust review, and 1-click Git updates).
 
-```bash
-mdt register-dir /path/to/my-tools --core http://127.0.0.1:8420
-```
+Every custom extension and tool starts locked down (`ask_approval` / `deny` by default), keeps secrets strictly in your host Vault, and supports 2-phase phone approvals before executing anything sensitive.
 
-Every custom tool starts locked down (`deny` by default) and can opt into 2-phase phone approvals before executing anything sensitive.
+→ See the [**Custom Tool & Extension Making Guide (`custom-tools/README.md`)**](custom-tools/README.md) for starter templates, example manifests, and step-by-step instructions.
 
 ---
 
