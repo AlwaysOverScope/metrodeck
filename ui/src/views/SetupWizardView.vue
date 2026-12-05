@@ -11,6 +11,7 @@ import {
   isTauriRuntime,
   restartLocalDaemon,
   setDaemonBackend,
+  setDaemonHostMode,
   type DaemonProbeResult,
   type DaemonSupervisorStatus,
 } from '@/services/tauriBridge';
@@ -85,6 +86,7 @@ const supervisorBackend = ref<string>('wsl2');
 const supervisorWslDistro = ref<string>('');
 const supervisorAutoStart = ref<boolean>(true);
 const supervisorAutoUpdate = ref<boolean>(true);
+const supervisorHostMode = ref<boolean>(false);
 
 async function refreshSupervisor() {
   if (!inTauri) return;
@@ -95,6 +97,7 @@ async function refreshSupervisor() {
     supervisorWslDistro.value = st.config.wsl_distro ?? '';
     supervisorAutoStart.value = st.config.auto_start;
     supervisorAutoUpdate.value = st.config.auto_update;
+    supervisorHostMode.value = Boolean(st.config.host_mode);
   }
 }
 
@@ -112,6 +115,26 @@ async function saveSupervisorSettings() {
     app.addToast('success', 'Daemon settings saved');
   } catch (err) {
     app.addToast('danger', 'Failed to update daemon', String(err));
+  } finally {
+    supervisorBusy.value = false;
+  }
+}
+
+async function toggleHostMode() {
+  if (!inTauri) return;
+  const enable = supervisorHostMode.value;
+  supervisorBusy.value = true;
+  try {
+    const st = await setDaemonHostMode(enable);
+    if (st) {
+      supervisorStatus.value = st;
+      supervisorHostMode.value = Boolean(st.config.host_mode);
+      app.addToast('success', enable ? 'Host mode on' : 'Host mode off', st.last_action ?? undefined);
+      if (st.running) await app.refreshAll(true);
+    }
+  } catch (err) {
+    supervisorHostMode.value = !enable;
+    app.addToast('danger', 'Could not change Host mode', String(err));
   } finally {
     supervisorBusy.value = false;
   }
@@ -904,6 +927,19 @@ onMounted(() => {
             <label class="check-inline">
               <input v-model="supervisorAutoUpdate" type="checkbox" @change="saveSupervisorSettings" />
               Auto-update
+            </label>
+            <label
+              v-if="supervisorStatus.host_mode_supported"
+              class="check-inline"
+              title="Keep MetroDeck Core running after you quit the app, and start it when you log in, so this computer stays reachable."
+            >
+              <input
+                v-model="supervisorHostMode"
+                type="checkbox"
+                :disabled="supervisorBusy"
+                @change="toggleHostMode"
+              />
+              Host mode (keep Core running after quit)
             </label>
           </div>
 

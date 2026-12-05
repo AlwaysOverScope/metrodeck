@@ -2,6 +2,8 @@ mod bitwarden_sm;
 mod daemon_supervisor;
 mod desktop_oauth;
 mod native_ssh;
+#[cfg(desktop)]
+mod tray;
 
 use serde::Serialize;
 #[cfg(not(mobile))]
@@ -112,6 +114,8 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|_app| {
             daemon_supervisor::spawn_startup_auto_ensure();
+            #[cfg(desktop)]
+            tray::init(_app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -123,6 +127,10 @@ pub fn run() {
             daemon_supervisor::ensure_local_daemon,
             daemon_supervisor::restart_local_daemon,
             daemon_supervisor::check_daemon_update,
+            daemon_supervisor::install_local_daemon,
+            daemon_supervisor::set_daemon_host_mode,
+            daemon_supervisor::stop_local_daemon,
+            daemon_supervisor::open_daemon_logs,
             desktop_oauth::open_external_url,
             desktop_oauth::desktop_oauth_loopback_start,
             bitwarden_sm::bws_native_status,
@@ -140,6 +148,13 @@ pub fn run() {
             native_ssh::ssh_native_list,
             native_ssh::ssh_native_scrollback,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MetroDeck Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building MetroDeck Tauri application")
+        .run(|_app, event| {
+            // Quitting MetroDeck (window close, Cmd+Q, tray Quit) stops the Core daemon the
+            // app started, unless the user turned on Host mode.
+            if let tauri::RunEvent::Exit = event {
+                daemon_supervisor::shutdown_on_app_exit();
+            }
+        });
 }
