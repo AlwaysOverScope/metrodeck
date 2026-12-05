@@ -1352,6 +1352,10 @@ exit 0
     }
 
     pub fn send_login_input(&self, id: &str, input: String) -> Result<(), String> {
+        let daemon_port = reqwest::Url::parse(&self.daemon_url)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(8420);
         let trimmed = input.trim();
         let relay_target = {
             let guard = self
@@ -1365,7 +1369,7 @@ exit 0
                 .state
                 .auth_url
                 .as_deref()
-                .and_then(extract_loopback_callback_target)
+                .and_then(|u| extract_loopback_callback_target_with_daemon_port(u, daemon_port))
                 .and_then(|(port, path)| parse_matching_loopback_callback(trimmed, port, &path))
         };
 
@@ -2150,10 +2154,12 @@ exit 0
                esac\n\
              done\n\
              HOST_LC=$(printf '%s' \"$HOST\" | tr '[:upper:]' '[:lower:]')\n\
+             HOST_JSON=$(printf '%s' \"$HOST_LC\" | sed 's/:.*$//' | tr -cd 'a-z0-9.-')\n\
              case \"$HOST_LC\" in\n",
         );
 
         for (host, intg) in &by_host {
+            validate_git_credential_host(host)?;
             let profile_root = self.ensure_profile_layout(&intg.id)?;
             let safe_id = sanitize_id(&intg.id);
             let effective_profile_root = if for_sandbox {
@@ -2218,7 +2224,7 @@ exit 0
                              \x20\x20\x20\x20\x20\x20curl -fsS -m 15 -X POST \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"Content-Type: application/json\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"X-AE-Broker-Token: $AE_GIT_BROKER_TOKEN\" \\\n\
-                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_LC\\\"}}\" \\\n\
+                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_JSON\\\"}}\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20\"$AE_DAEMON_URL/api/v1/internal/git-credential\"\n\
                              \x20\x20\x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20fi\n\
@@ -2226,10 +2232,11 @@ exit 0
                         ));
                     } else if vault_secret.is_some() {
                         let tok_file = format!("{effective_profile_root}/git/token");
+                        let tok_file_q = shell_single_quote_strict(&tok_file)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20if [ -r \"{tok_file}\" ]; then\n\
-                             \x20\x20\x20\x20\x20\x20TOK=$(cat \"{tok_file}\")\n\
+                             \x20\x20\x20\x20if [ -r {tok_file_q} ]; then\n\
+                             \x20\x20\x20\x20\x20\x20TOK=$(cat {tok_file_q})\n\
                              \x20\x20\x20\x20\x20\x20printf 'username=x-access-token\\npassword=%s\\n' \"$TOK\"\n\
                              \x20\x20\x20\x20\x20\x20exit 0\n\
                              \x20\x20\x20\x20fi\n\
@@ -2237,10 +2244,12 @@ exit 0
                         ));
                     } else {
                         let gh_dir = format!("{effective_profile_root}/gh");
-                        let gh_bin = intg.cli_binary.as_deref().unwrap_or("gh");
+                        let gh_dir_q = shell_single_quote_strict(&gh_dir)?;
+                        let gh_bin = validate_cli_binary(intg.cli_binary.as_deref().unwrap_or("gh"))?;
+                        let gh_bin_q = shell_single_quote_strict(gh_bin)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GH_CONFIG_DIR=\"{gh_dir}\" {gh_bin} auth git-credential get\n\
+                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GH_CONFIG_DIR={gh_dir_q} {gh_bin_q} auth git-credential get\n\
                              \x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20;;\n"
                         ));
@@ -2266,7 +2275,7 @@ exit 0
                              \x20\x20\x20\x20\x20\x20curl -fsS -m 15 -X POST \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"Content-Type: application/json\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"X-AE-Broker-Token: $AE_GIT_BROKER_TOKEN\" \\\n\
-                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_LC\\\"}}\" \\\n\
+                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_JSON\\\"}}\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20\"$AE_DAEMON_URL/api/v1/internal/git-credential\"\n\
                              \x20\x20\x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20fi\n\
@@ -2274,10 +2283,11 @@ exit 0
                         ));
                     } else if vault_secret.is_some() {
                         let tok_file = format!("{effective_profile_root}/git/token");
+                        let tok_file_q = shell_single_quote_strict(&tok_file)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20if [ -r \"{tok_file}\" ]; then\n\
-                             \x20\x20\x20\x20\x20\x20TOK=$(cat \"{tok_file}\")\n\
+                             \x20\x20\x20\x20if [ -r {tok_file_q} ]; then\n\
+                             \x20\x20\x20\x20\x20\x20TOK=$(cat {tok_file_q})\n\
                              \x20\x20\x20\x20\x20\x20printf 'username=oauth2\\npassword=%s\\n' \"$TOK\"\n\
                              \x20\x20\x20\x20\x20\x20exit 0\n\
                              \x20\x20\x20\x20fi\n\
@@ -2285,10 +2295,12 @@ exit 0
                         ));
                     } else {
                         let glab_dir = format!("{effective_profile_root}/glab");
-                        let glab_bin = intg.cli_binary.as_deref().unwrap_or("glab");
+                        let glab_dir_q = shell_single_quote_strict(&glab_dir)?;
+                        let glab_bin = validate_cli_binary(intg.cli_binary.as_deref().unwrap_or("glab"))?;
+                        let glab_bin_q = shell_single_quote_strict(glab_bin)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GLAB_CONFIG_DIR=\"{glab_dir}\" {glab_bin} auth git-credential get\n\
+                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GLAB_CONFIG_DIR={glab_dir_q} {glab_bin_q} auth git-credential get\n\
                              \x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20;;\n"
                         ));
@@ -4152,9 +4164,97 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn git_credential_validators_and_loopback_callback_ssrf_and_root_path_guards() {
+        assert!(validate_git_credential_host("github.com").is_ok());
+        assert!(validate_git_credential_host("git.corp-1.example.com").is_ok());
+        assert!(validate_git_credential_host("github.com;id").is_err());
+        assert!(validate_git_credential_host("github.com$(id)").is_err());
+        assert!(validate_git_credential_host("-bad.com").is_err());
+
+        assert!(validate_cli_binary("gh").is_ok());
+        assert!(validate_cli_binary("/usr/local/bin/glab").is_ok());
+        assert!(validate_cli_binary("gh;id").is_err());
+        assert!(validate_cli_binary("gh $(id)").is_err());
+        assert!(validate_cli_binary("-bad").is_err());
+
+        // Self-SSRF against daemon port (8420 or custom) is blocked
+        assert!(extract_loopback_callback_target_with_daemon_port(
+            "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8420%2Fapi%2Fv1%2Fprojects",
+            8420
+        )
+        .is_none());
+        assert!(extract_loopback_callback_target_with_daemon_port(
+            "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8429%2Fcb",
+            8429
+        )
+        .is_none());
+        assert_eq!(
+            extract_loopback_callback_target_with_daemon_port(
+                "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2F",
+                8420
+            ),
+            Some((1455, "/".to_string()))
+        );
+
+        // Root "/" expected_path matches only "/", NOT "/api/v1/projects"
+        assert!(parse_matching_loopback_callback("http://localhost:1455/?code=abc", 1455, "/").is_some());
+        assert!(parse_matching_loopback_callback("http://localhost:1455/api/v1/projects", 1455, "/").is_none());
+    }
 }
 
+fn validate_git_credential_host(host: &str) -> Result<(), String> {
+    let h = host.trim();
+    if h.is_empty() || h.len() > 253 {
+        return Err(format!("invalid git credential host '{h}'"));
+    }
+    if h.starts_with('-') || h.ends_with('-') || h.starts_with('.') || h.ends_with('.') {
+        return Err(format!("invalid git credential host '{h}'"));
+    }
+    if !h
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(format!(
+            "invalid git credential host '{h}': contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cli_binary(bin: &str) -> Result<&str, String> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(format!("invalid cli_binary '{trimmed}'"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'))
+    {
+        return Err(format!(
+            "invalid cli_binary '{trimmed}': contains disallowed characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn shell_single_quote_strict(s: &str) -> Result<String, String> {
+    if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+        return Err("path contains disallowed control/newline characters".into());
+    }
+    Ok(format!("'{}'", s.replace('\'', "'\\''")))
+}
+
+#[cfg(test)]
 fn extract_loopback_callback_target(auth_url: &str) -> Option<(u16, String)> {
+    extract_loopback_callback_target_with_daemon_port(auth_url, 8420)
+}
+
+fn extract_loopback_callback_target_with_daemon_port(
+    auth_url: &str,
+    daemon_port: u16,
+) -> Option<(u16, String)> {
     let parsed = reqwest::Url::parse(auth_url).ok()?;
     let redirect = parsed
         .query_pairs()
@@ -4169,7 +4269,7 @@ fn extract_loopback_callback_target(auth_url: &str) -> Option<(u16, String)> {
         return None;
     }
     let port = redir_url.port()?;
-    if port < 1024 {
+    if port < 1024 || port == daemon_port || port == 8420 {
         return None;
     }
     let path = redir_url.path().to_string();
@@ -4195,7 +4295,11 @@ fn parse_matching_loopback_callback(
     let path = parsed.path();
     let norm_expected = expected_path.trim_end_matches('/');
     let norm_actual = path.trim_end_matches('/');
-    if norm_actual != norm_expected && !path.starts_with(&format!("{norm_expected}/")) {
+    if norm_expected.is_empty() {
+        if !norm_actual.is_empty() {
+            return None;
+        }
+    } else if norm_actual != norm_expected && !path.starts_with(&format!("{norm_expected}/")) {
         return None;
     }
     let mut local_url = format!("http://127.0.0.1:{expected_port}{path}");

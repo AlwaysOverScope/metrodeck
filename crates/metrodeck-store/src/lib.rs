@@ -56,8 +56,31 @@ impl Store {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
+        let newly_created = !path_ref.exists();
+        #[cfg(unix)]
+        if newly_created {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path_ref);
+        }
         let conn = Connection::open(path_ref)?;
-        Self::init_connection(conn, Some(path_ref))
+        let store = Self::init_connection(conn, Some(path_ref))?;
+        #[cfg(unix)]
+        if newly_created {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(path_ref, mode.clone());
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path_ref.display()));
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(sidecar, mode.clone());
+                }
+            }
+        }
+        Ok(store)
     }
 
     /// Open an isolated in-memory SQLite database (great for tests and ephemeral sandboxes).
@@ -1956,9 +1979,9 @@ impl Store {
 
     pub fn delete_permission_rules_with_prefix(&self, prefix: &str) -> StoreResult<usize> {
         let conn = self.lock()?;
-        let like_pat = format!("{prefix}%");
+        let like_pat = escape_like_prefix(prefix);
         let affected = conn.execute(
-            "DELETE FROM permission_rules WHERE id LIKE ?1",
+            "DELETE FROM permission_rules WHERE id LIKE ?1 ESCAPE '\\'",
             params![like_pat],
         )?;
         Ok(affected)
@@ -2649,10 +2672,25 @@ fn row_to_infra_lease_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<InfraLe
     })
 }
 
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
 fn parse_dt(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
 fn row_to_entity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
@@ -2886,6 +2924,58 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_dt_fails_closed_on_corrupt_timestamp() {
+        let corrupt = parse_dt("not-a-valid-rfc3339-timestamp");
+        assert_eq!(corrupt, DateTime::<Utc>::UNIX_EPOCH);
+        assert!(corrupt < Utc::now(), "corrupt timestamps must never appear unexpired");
+    }
+
+    #[test]
+    fn delete_permission_rules_with_prefix_escapes_like_wildcards() {
+        use metrodeck_protocol::PolicyEffect;
+
+        let store = Store::open_in_memory().unwrap();
+        for id in ["ext_a_1", "extXaX1", "ext%a_1"] {
+            store
+                .upsert_permission_rule(PermissionRule {
+                    id: id.into(),
+                    subject: "*".into(),
+                    capability: "test.cap".into(),
+                    effect: PolicyEffect::Allow,
+                    expires_at: None,
+                    reason: "test".into(),
+                })
+                .unwrap();
+        }
+
+        let deleted = store.delete_permission_rules_with_prefix("ext_a_").unwrap();
+        assert_eq!(deleted, 1);
+
+        let remaining: Vec<String> = store
+            .list_permission_rules()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert!(remaining.contains(&"extXaX1".to_string()));
+        assert!(remaining.contains(&"ext%a_1".to_string()));
+        assert!(!remaining.contains(&"ext_a_1".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_creates_new_sqlite_db_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("mdt-perm-test-{}", Uuid::now_v7().simple()));
+        let db_path = tmp.join("secure.db");
+        let _store = Store::open(&db_path).unwrap();
+        let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "newly created SQLite DB must be 0600");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

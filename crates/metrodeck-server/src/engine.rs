@@ -3696,6 +3696,65 @@ async fn run_suggestion_git(
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Resolve a suggestion's target file path strictly inside `repo`:
+/// rejects empty paths, NULs, absolute paths, `..`, any `.git` component,
+/// and any symlink component along the path inside the repository.
+pub(crate) fn resolve_safe_suggestion_write_target(
+    repo: &Path,
+    raw_rel_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("invalid empty or NUL suggestion file_path".into());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || Path::new(trimmed).is_absolute() {
+        return Err("absolute paths are not permitted in suggestion file_path".into());
+    }
+    if trimmed.contains('\\') {
+        return Err("backslash path separators are not permitted in suggestion file_path".into());
+    }
+
+    let mut clean_rel = std::path::PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("writing inside '.git' is not permitted".into());
+                }
+                clean_rel.push(seg);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err("path traversal or absolute prefix is not permitted in suggestion file_path".into());
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err("suggestion file_path resolved to repository root".into());
+    }
+
+    let canon_repo = std::fs::canonicalize(repo)
+        .map_err(|e| format!("canonicalize repo root {}: {e}", repo.display()))?;
+    let mut cur = canon_repo.clone();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to traverse or overwrite symlink '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    if !cur.starts_with(&canon_repo) || cur == canon_repo {
+        return Err("suggestion file_path escaped repository root".into());
+    }
+    Ok(cur)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_suggestion_pr(
     state: &AppState,
@@ -3820,18 +3879,14 @@ async fn execute_suggestion_pr(
                     .is_ok()
                 {
                     let applied = if let Some(rel_path) = eff_file_path {
-                        let rel = Path::new(rel_path.trim_start_matches('/'));
-                        let has_parent_escape = rel
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir));
-                        if !has_parent_escape {
-                            let dest = repo.join(rel);
-                            if let Some(parent) = dest.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+                        match resolve_safe_suggestion_write_target(repo, &rel_path) {
+                            Ok(dest) => {
+                                if let Some(parent) = dest.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                std::fs::write(&dest, content).is_ok()
                             }
-                            std::fs::write(&dest, content).is_ok()
-                        } else {
-                            false
+                            Err(_) => false,
                         }
                     } else {
                         // Try applying as a unified diff via `git apply`
@@ -4321,5 +4376,34 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
 ";
         assert!(pane_looks_busy(agy_busy));
         assert!(!pane_looks_idle_prompt(agy_busy));
+    }
+
+    #[test]
+    fn suggestion_write_target_blocks_git_dir_absolute_traversal_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("ae-sugg-sec-{}", Uuid::now_v7()));
+        let repo = tmp.join("repo");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(resolve_safe_suggestion_write_target(&repo, ".git/config").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "sub/.git/hooks/pre-commit").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, ".GIT/config").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "/etc/passwd").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "../outside/pwn.txt").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "").is_err());
+
+        #[cfg(unix)]
+        {
+            let link_dir = repo.join("linked");
+            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+            assert!(resolve_safe_suggestion_write_target(&repo, "linked/pwn.txt").is_err());
+        }
+
+        let ok = resolve_safe_suggestion_write_target(&repo, "src/lib.rs").unwrap();
+        assert!(ok.ends_with("src/lib.rs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

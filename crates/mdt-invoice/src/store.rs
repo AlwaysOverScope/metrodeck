@@ -29,6 +29,9 @@ impl LineItem {
 #[serde(rename_all = "snake_case")]
 pub enum InvoiceStatus {
     Draft,
+    /// Transient atomic claim state while an external webhook send is in flight
+    /// (prevents concurrent double-send / double-billing races).
+    Sending,
     Sent,
 }
 
@@ -36,6 +39,7 @@ impl InvoiceStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "draft",
+            Self::Sending => "sending",
             Self::Sent => "sent",
         }
     }
@@ -43,10 +47,19 @@ impl InvoiceStatus {
     pub fn from_db(raw: &str) -> Result<Self> {
         match raw {
             "draft" => Ok(Self::Draft),
+            "sending" => Ok(Self::Sending),
             "sent" => Ok(Self::Sent),
             other => bail!("unknown invoice status in ledger: {other}"),
         }
     }
+}
+
+/// Outcome error when attempting to atomically claim a draft invoice for sending.
+#[derive(Debug)]
+pub enum ClaimSendError {
+    NotFound,
+    AlreadySentOrSending,
+    Other(anyhow::Error),
 }
 
 /// Persisted invoice record stored in the SQLite WAL ledger.
@@ -82,6 +95,17 @@ impl InvoiceLedger {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create ledger directory {}", parent.display()))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if !path.exists() {
+                let _ = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path);
+            }
         }
         let conn = Connection::open(path)
             .with_context(|| format!("open SQLite ledger at {}", path.display()))?;
@@ -246,10 +270,101 @@ impl InvoiceLedger {
         Ok(out)
     }
 
+    /// Atomically transition an invoice from `draft` -> `sending` using a SQLite CAS update.
+    /// Guarantees that concurrent `invoice.send` calls cannot double-dispatch a billing webhook.
+    pub fn claim_for_sending(&self, draft_id: &str) -> std::result::Result<InvoiceRecord, ClaimSendError> {
+        let conn = self.conn.lock().expect("invoice ledger mutex poisoned");
+        let affected = conn
+            .execute(
+                "UPDATE invoices SET status = 'sending' WHERE draft_id = ?1 AND status = 'draft'",
+                params![draft_id],
+            )
+            .with_context(|| format!("claim invoice {draft_id} for sending"))
+            .map_err(ClaimSendError::Other)?;
+
+        if affected == 0 {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM invoices WHERE draft_id = ?1",
+                    params![draft_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .with_context(|| format!("check invoice {draft_id} status"))
+                .map_err(ClaimSendError::Other)?;
+            return match exists {
+                None => Err(ClaimSendError::NotFound),
+                Some(_) => Err(ClaimSendError::AlreadySentOrSending),
+            };
+        }
+
+        let record = conn
+            .query_row(
+                "SELECT draft_id, client, recipient_email, line_items_json,
+                        subtotal, tax, total, currency, memo,
+                        status, approved_by, created_at, sent_at
+                 FROM invoices WHERE draft_id = ?1",
+                params![draft_id],
+                row_to_record,
+            )
+            .with_context(|| format!("reload claimed invoice {draft_id}"))
+            .map_err(ClaimSendError::Other)?;
+        Ok(record)
+    }
+
+    /// Revert an in-flight `sending` claim back to `draft` when an external webhook dispatch fails.
+    pub fn revert_sending_to_draft(&self, draft_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("invoice ledger mutex poisoned");
+        conn.execute(
+            "UPDATE invoices SET status = 'draft' WHERE draft_id = ?1 AND status = 'sending'",
+            params![draft_id],
+        )
+        .with_context(|| format!("revert sending invoice {draft_id} to draft"))?;
+        Ok(())
+    }
+
+    /// Finalize a claimed `sending` invoice as `sent`, applying any operator-edited `memo` or `recipient_email`.
+    pub fn finalize_sent(
+        &self,
+        draft_id: &str,
+        approved_by: Option<&str>,
+        recipient_email_override: Option<&str>,
+        memo_override: Option<&str>,
+        sent_at: DateTime<Utc>,
+    ) -> Result<InvoiceRecord> {
+        self.transition_to_sent(
+            draft_id,
+            InvoiceStatus::Sending,
+            approved_by,
+            recipient_email_override,
+            memo_override,
+            sent_at,
+        )
+    }
+
     /// Mark an existing draft as `sent`, applying any operator-edited `memo` or `recipient_email`.
     pub fn mark_sent(
         &self,
         draft_id: &str,
+        approved_by: Option<&str>,
+        recipient_email_override: Option<&str>,
+        memo_override: Option<&str>,
+        sent_at: DateTime<Utc>,
+    ) -> Result<InvoiceRecord> {
+        self.transition_to_sent(
+            draft_id,
+            InvoiceStatus::Draft,
+            approved_by,
+            recipient_email_override,
+            memo_override,
+            sent_at,
+        )
+    }
+
+    fn transition_to_sent(
+        &self,
+        draft_id: &str,
+        expected_status: InvoiceStatus,
         approved_by: Option<&str>,
         recipient_email_override: Option<&str>,
         memo_override: Option<&str>,
@@ -272,8 +387,12 @@ impl InvoiceLedger {
             bail!("invoice '{draft_id}' not found");
         };
 
-        if rec.status == InvoiceStatus::Sent {
-            bail!("invoice '{draft_id}' was already sent");
+        if rec.status != expected_status {
+            bail!(
+                "invoice '{draft_id}' is in status '{}' (expected '{}')",
+                rec.status.as_str(),
+                expected_status.as_str()
+            );
         }
 
         if let Some(email) = recipient_email_override.filter(|s| !s.trim().is_empty()) {
@@ -286,24 +405,29 @@ impl InvoiceLedger {
         rec.approved_by = approved_by.map(|s| s.to_string());
         rec.sent_at = Some(sent_at);
 
-        conn.execute(
-            "UPDATE invoices
-             SET status = ?2,
-                 recipient_email = ?3,
-                 memo = ?4,
-                 approved_by = ?5,
-                 sent_at = ?6
-             WHERE draft_id = ?1",
-            params![
-                rec.draft_id,
-                rec.status.as_str(),
-                rec.recipient_email,
-                rec.memo,
-                rec.approved_by,
-                sent_at.to_rfc3339(),
-            ],
-        )
-        .with_context(|| format!("mark invoice {draft_id} as sent"))?;
+        let affected = conn
+            .execute(
+                "UPDATE invoices
+                 SET status = ?2,
+                     recipient_email = ?3,
+                     memo = ?4,
+                     approved_by = ?5,
+                     sent_at = ?6
+                 WHERE draft_id = ?1 AND status = ?7",
+                params![
+                    rec.draft_id,
+                    rec.status.as_str(),
+                    rec.recipient_email,
+                    rec.memo,
+                    rec.approved_by,
+                    sent_at.to_rfc3339(),
+                    expected_status.as_str(),
+                ],
+            )
+            .with_context(|| format!("mark invoice {draft_id} as sent"))?;
+        if affected == 0 {
+            bail!("invoice '{draft_id}' status changed concurrently");
+        }
 
         Ok(rec)
     }

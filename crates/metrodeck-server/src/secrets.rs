@@ -1540,20 +1540,86 @@ pub fn export_encrypted_vault(
     Ok((vault_enc_path, entries.len()))
 }
 
+fn resolve_safe_vault_entry_path(
+    vault_dir: &Path,
+    creds_dir: &Path,
+    rel: &str,
+) -> Result<(PathBuf, bool), String> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.contains("..")
+    {
+        return Err(format!("unsafe vault entry path '{rel}'"));
+    }
+    // Reject Windows drive letters like `C:foo` or `C:/foo`
+    if rel.as_bytes().get(1) == Some(&b':') || rel.contains(':') {
+        return Err(format!("unsafe drive/colon in vault entry path '{rel}'"));
+    }
+
+    let (root, inner_rel, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
+        (creds_dir, cred_rel, true)
+    } else {
+        (vault_dir, rel, false)
+    };
+    if inner_rel.is_empty() || inner_rel.starts_with('/') {
+        return Err(format!("empty or rooted vault entry path '{rel}'"));
+    }
+
+    let mut clean_rel = PathBuf::new();
+    for comp in Path::new(inner_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean_rel.push(seg),
+            _ => return Err(format!("disallowed path component in vault entry '{rel}'")),
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err(format!("empty normalized vault entry path '{rel}'"));
+    }
+
+    // Walk every existing prefix component to ensure no symlink escapes the vault/credentials root.
+    let mut cur = root.to_path_buf();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to traverse or delete symlink in vault path '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        if cur.exists() {
+            let canon_target = std::fs::canonicalize(&cur)
+                .map_err(|e| format!("canonicalize vault target {}: {e}", cur.display()))?;
+            if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+                return Err(format!("vault path '{rel}' escapes root directory"));
+            }
+        } else if let Some(parent) = cur.parent() {
+            if parent.exists() {
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("canonicalize vault parent {}: {e}", parent.display()))?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(format!("vault parent for '{rel}' escapes root directory"));
+                }
+            }
+        }
+    }
+
+    Ok((cur, is_cred))
+}
+
 fn write_restored_vault_entry(
     vault_dir: &Path,
     creds_dir: &Path,
     rel: &str,
     bytes: &[u8],
 ) -> Option<bool> {
-    if rel.contains("..") || rel.starts_with('/') {
-        return None;
-    }
-    let (dst, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
-        (creds_dir.join(cred_rel), true)
-    } else {
-        (vault_dir.join(rel), false)
-    };
+    let (dst, is_cred) = resolve_safe_vault_entry_path(vault_dir, creds_dir, rel).ok()?;
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1593,12 +1659,30 @@ pub fn import_encrypted_vault(
         if !merged.is_empty() {
             for env in &merged {
                 if env.deleted {
-                    let target = if let Some(cred_rel) = env.rel_path.strip_prefix("__credentials__/") {
-                        creds_dir.join(cred_rel)
-                    } else {
-                        vault_dir.join(&env.rel_path)
-                    };
-                    let _ = std::fs::remove_file(target);
+                    if !env.ciphertext_b64.trim().is_empty() {
+                        provider.open_entry(env).map_err(|e| {
+                            format!(
+                                "tombstone AEAD verification failed for '{}': {e}",
+                                env.rel_path
+                            )
+                        })?;
+                    }
+                    match resolve_safe_vault_entry_path(&vault_dir, creds_dir, &env.rel_path) {
+                        Ok((target, _)) => {
+                            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                                if meta.file_type().is_file() {
+                                    let _ = std::fs::remove_file(&target);
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                rel_path = %env.rel_path,
+                                error = %reason,
+                                "Skipping vault tombstone deletion for unsafe rel_path"
+                            );
+                        }
+                    }
                     continue;
                 }
                 let pt = provider.open_entry(env).map_err(|e| e.to_string())?;
@@ -3164,6 +3248,36 @@ mod tests {
         let restored = import_encrypted_vault(&state, "correct-horse-battery", None).unwrap();
         assert_eq!(restored, 2);
         assert!(load_local_secret_value(&state, "sec-vm-ssh").unwrap().contains("TESTKEY"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vault_tombstone_path_validator_blocks_traversal_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("ae-vault-path-sec-{}", Uuid::now_v7()));
+        let vault_dir = tmp.join("vault");
+        let creds_dir = tmp.join("creds");
+        let outside = tmp.join("outside.txt");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::write(&outside, "do-not-delete").unwrap();
+
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "../outside.txt").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "/etc/passwd").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "a\\b").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "C:secret.json").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "__credentials__/../outside.txt").is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = vault_dir.join("escape.json");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "escape.json").is_err());
+        }
+
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "api-keys/demo.json").is_ok());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "__credentials__/intg-1/vault.json").is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
