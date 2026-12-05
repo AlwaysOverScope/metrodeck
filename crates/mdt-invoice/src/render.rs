@@ -5,6 +5,7 @@ pub fn render_preview_text(inv: &InvoiceRecord) -> String {
     let mut lines = Vec::new();
     let header_status = match inv.status {
         InvoiceStatus::Draft => "DRAFT INVOICE",
+        InvoiceStatus::Sending => "SENDING INVOICE",
         InvoiceStatus::Sent => "SENT INVOICE",
     };
     lines.push(format!("{header_status} {}", inv.draft_id));
@@ -38,22 +39,44 @@ pub fn render_preview_text(inv: &InvoiceRecord) -> String {
     lines.join("\n")
 }
 
+/// Escape Markdown special characters and flatten line breaks to prevent Markdown / HTML injection.
+pub fn escape_markdown(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '#' | '!' | '|' | '<' | '>' | '~' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Render a structured Markdown invoice preview / receipt.
 pub fn render_receipt_markdown(inv: &InvoiceRecord) -> String {
     let status_badge = match inv.status {
         InvoiceStatus::Draft => "DRAFT (Awaiting Approval)",
+        InvoiceStatus::Sending => "SENDING",
         InvoiceStatus::Sent => "SENT",
     };
 
+    let currency = escape_markdown(&inv.currency);
     let mut out = String::new();
-    out.push_str(&format!("# Invoice `{}`\n\n", inv.draft_id));
+    out.push_str(&format!("# Invoice `{}`\n\n", escape_markdown(&inv.draft_id)));
     out.push_str(&format!("- **Status:** {status_badge}\n"));
-    out.push_str(&format!("- **Client:** {}\n", inv.client));
+    out.push_str(&format!("- **Client:** {}\n", escape_markdown(&inv.client)));
     if !inv.recipient_email.is_empty() {
-        out.push_str(&format!("- **Recipient:** {}\n", inv.recipient_email));
+        out.push_str(&format!(
+            "- **Recipient:** {}\n",
+            escape_markdown(&inv.recipient_email)
+        ));
     }
     if !inv.memo.is_empty() {
-        out.push_str(&format!("- **Memo:** {}\n", inv.memo));
+        out.push_str(&format!("- **Memo:** {}\n", escape_markdown(&inv.memo)));
     }
     out.push_str(&format!(
         "- **Created:** {}\n",
@@ -63,7 +86,7 @@ pub fn render_receipt_markdown(inv: &InvoiceRecord) -> String {
         out.push_str(&format!("- **Sent:** {}\n", sent_at.to_rfc3339()));
     }
     if let Some(by) = &inv.approved_by {
-        out.push_str(&format!("- **Approved By:** {by}\n"));
+        out.push_str(&format!("- **Approved By:** {}\n", escape_markdown(by)));
     }
 
     out.push_str("\n| Description | Qty | Unit Price | Line Total |\n");
@@ -71,23 +94,23 @@ pub fn render_receipt_markdown(inv: &InvoiceRecord) -> String {
     for item in &inv.line_items {
         out.push_str(&format!(
             "| {} | {} | {:.2} {} | {:.2} {} |\n",
-            item.description.replace('|', "\\|"),
+            escape_markdown(&item.description),
             format_qty(item.quantity),
             item.unit_price,
-            inv.currency,
+            currency,
             item.line_total(),
-            inv.currency,
+            currency,
         ));
     }
 
     out.push_str(&format!(
         "\n- **Subtotal:** {:.2} {}\n",
-        inv.subtotal, inv.currency
+        inv.subtotal, currency
     ));
-    out.push_str(&format!("- **Tax:** {:.2} {}\n", inv.tax, inv.currency));
+    out.push_str(&format!("- **Tax:** {:.2} {}\n", inv.tax, currency));
     out.push_str(&format!(
         "- **Total Due:** **{:.2} {}**\n",
-        inv.total, inv.currency
+        inv.total, currency
     ));
 
     out

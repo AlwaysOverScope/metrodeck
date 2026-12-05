@@ -46,6 +46,20 @@ function looksLikeCoreDaemon(info?: Record<string, unknown>): boolean {
   return false;
 }
 
+export function isSafeBearerEndpoint(url: string): boolean {
+  const raw = url.trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
 async function probeSingleEndpoint(
   cand: InfraEndpointCandidate,
   bearerToken?: string,
@@ -71,16 +85,18 @@ async function probeSingleEndpoint(
     }
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (bearerToken?.trim()) {
-    headers.Authorization = `Bearer ${bearerToken.trim()}`;
+  const publicHeaders: Record<string, string> = { Accept: 'application/json' };
+  const authHeaders: Record<string, string> = { Accept: 'application/json' };
+  if (bearerToken?.trim() && isSafeBearerEndpoint(base)) {
+    authHeaders.Authorization = `Bearer ${bearerToken.trim()}`;
   }
 
   try {
-    // Check /health first — fast on both ae-daemon (service:"metrodeck") and ae-infra (infra_id:...)
+    // Check /health unauthenticated first — /health is public and must never leak Bearer tokens
+    // to unverified plaintext LAN endpoints during parallel endpoint races.
     const healthResp = await fetch(`${base}/health`, {
       method: 'GET',
-      headers,
+      headers: publicHeaders,
       signal: ctrl.signal,
     });
     const latencyMs = Math.round(performance.now() - start);
@@ -97,7 +113,7 @@ async function probeSingleEndpoint(
 
     const resp = await fetch(`${base}/infra/v1/info`, {
       method: 'GET',
-      headers,
+      headers: authHeaders,
       signal: ctrl.signal,
     });
     const infoMs = Math.round(performance.now() - start);
@@ -529,7 +545,8 @@ export async function bootstrapFromGoogleDrive(
   for (const infra of ordered) {
     const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');
     if (candidates.length === 0) continue;
-    const race = await raceInfraEndpoints(candidates, oidcIdToken || googleAccessToken, 2400, {
+    // Never pass googleAccessToken (Drive OAuth token) to MetroDeck daemon/infra endpoints!
+    const race = await raceInfraEndpoints(candidates, oidcIdToken, 2400, {
       preferTailscale,
     });
     if (race.reachable) {

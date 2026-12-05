@@ -100,6 +100,64 @@ fn known_hosts_path(app: &AppHandle) -> Option<PathBuf> {
 
 static KNOWN_HOSTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+fn canonical_host_key_id(host: &str, port: u16) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.contains(':') && !lower.starts_with('[') {
+        format!("[{lower}]:{port}")
+    } else {
+        format!("{lower}:{port}")
+    }
+}
+
+fn verify_or_pin_host_key_at_path(
+    path: &std::path::Path,
+    host_key_id: &str,
+    fingerprint: &str,
+) -> Result<(), String> {
+    let mut map: HashMap<String, String> = if path.exists() {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            format!("Failed to read SSH known_hosts file ({}): {e} — connection blocked (fail-closed)", path.display())
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            format!("Corrupted SSH known_hosts file ({}): {e} — connection blocked (fail-closed)", path.display())
+        })?
+    } else {
+        HashMap::new()
+    };
+    if let Some(pinned) = map.get(host_key_id) {
+        if pinned != fingerprint {
+            return Err(format!(
+                "SSH host key mismatch for {host_key_id} (expected {pinned}, got {fingerprint}) — connection blocked"
+            ));
+        }
+        return Ok(());
+    }
+    // Trust-On-First-Use (TOFU): pin host fingerprint persistently before accepting
+    map.insert(host_key_id.to_string(), fingerprint.to_string());
+    let raw = serde_json::to_string_pretty(&map)
+        .map_err(|e| format!("Failed to serialize SSH known_hosts: {e}"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create SSH known_hosts directory: {e}"))?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &raw)
+        .map_err(|e| format!("Failed to persist SSH known_hosts entry: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("Failed to commit SSH known_hosts entry: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 fn verify_or_pin_host_key(app: &AppHandle, host_key_id: &str, fingerprint: &str) -> Result<(), String> {
     let lock = KNOWN_HOSTS_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().map_err(|_| "known_hosts lock poisoned".to_string())?;
@@ -109,29 +167,7 @@ fn verify_or_pin_host_key(app: &AppHandle, host_key_id: &str, fingerprint: &str)
                 .to_string(),
         );
     };
-    let mut map: HashMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if let Some(pinned) = map.get(host_key_id) {
-        if pinned != fingerprint {
-            return Err(format!(
-                "SSH host key mismatch for {host_key_id} (expected {pinned}, got {fingerprint}) — connection blocked"
-            ));
-        }
-        return Ok(());
-    }
-    // Trust-On-First-Use (TOFU): pin host fingerprint for future verification
-    map.insert(host_key_id.to_string(), fingerprint.to_string());
-    if let Ok(raw) = serde_json::to_string_pretty(&map) {
-        let _ = std::fs::write(&path, raw);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-    Ok(())
+    verify_or_pin_host_key_at_path(&path, host_key_id, fingerprint)
 }
 
 struct ClientHandler {
@@ -307,11 +343,16 @@ pub async fn ssh_native_open(
         }
     }
 
-    let addr = format!("{host}:{port}");
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let host_key_id = canonical_host_key_id(&host, port);
     let host_key_error = Arc::new(Mutex::new(None::<String>));
     let handler = ClientHandler {
         app: app.clone(),
-        host_key_id: addr.clone(),
+        host_key_id,
         host_key_error: host_key_error.clone(),
     };
     let mut handle = match tokio::time::timeout(
@@ -604,4 +645,43 @@ pub fn ssh_native_scrollback(id: String) -> String {
         return String::new();
     };
     B64.encode(&*buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_known_hosts_tofu_pins_verifies_and_rejects_mismatch_and_corruption() {
+        let dir = std::env::temp_dir().join(format!("mdt-ssh-kh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kh_path = dir.join("ssh_known_hosts.json");
+
+        let host_id = canonical_host_key_id("Proxmox.Local", 22);
+        assert_eq!(host_id, "proxmox.local:22");
+        assert_eq!(canonical_host_key_id("::1", 2222), "[::1]:2222");
+
+        // First connection pins via TOFU
+        verify_or_pin_host_key_at_path(&kh_path, &host_id, "SHA256:fp-original")
+            .expect("TOFU pin should succeed");
+        assert!(kh_path.exists());
+
+        // Matching fingerprint passes
+        verify_or_pin_host_key_at_path(&kh_path, &host_id, "SHA256:fp-original")
+            .expect("matching pinned key should succeed");
+
+        // Changed fingerprint MUST be rejected
+        let mismatch = verify_or_pin_host_key_at_path(&kh_path, &host_id, "SHA256:fp-mitm")
+            .expect_err("changed host key must be rejected");
+        assert!(mismatch.contains("mismatch"), "unexpected error: {mismatch}");
+
+        // Corrupted known_hosts file MUST fail closed instead of silently resetting
+        std::fs::write(&kh_path, "{not-valid-json").unwrap();
+        let corrupt = verify_or_pin_host_key_at_path(&kh_path, &host_id, "SHA256:fp-mitm")
+            .expect_err("corrupted known_hosts must fail closed");
+        assert!(corrupt.contains("fail-closed"), "unexpected error: {corrupt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

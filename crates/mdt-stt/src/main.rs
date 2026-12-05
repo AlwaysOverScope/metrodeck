@@ -1,4 +1,4 @@
-use mdt_sdk::{DEFAULT_CORE_URL, register_tools};
+use mdt_sdk::{DEFAULT_CORE_URL, register_tools, require_auth_for_bind};
 use mdt_stt::{
     DEFAULT_BIND, SttAppState, SttBackend, SttConfig, build_router, default_manifests,
 };
@@ -59,6 +59,10 @@ struct Cli {
     #[arg(long, env = "AET_STT_AUTH_TOKEN")]
     auth_token: Option<String>,
 
+    /// Optional explicit directory confining `file_path` reads (disabled when omitted).
+    #[arg(long, env = "AET_STT_ALLOWED_AUDIO_DIR")]
+    allowed_audio_dir: Option<PathBuf>,
+
     /// Hot-register `stt.transcribe` with `metrodeck` (least-privilege `default_effect=deny`).
     #[arg(long)]
     register: bool,
@@ -96,6 +100,9 @@ async fn main() -> Result<()> {
         }
     }
 
+    require_auth_for_bind(&cli.bind, cli.auth_token.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+
     let config = SttConfig {
         backend: cli.backend,
         whisper_bin: cli.whisper_bin,
@@ -104,6 +111,7 @@ async fn main() -> Result<()> {
         openai_model: cli.openai_model,
         openai_api_key: cli.openai_api_key,
         auth_token: cli.auth_token,
+        allowed_audio_dir: cli.allowed_audio_dir,
     };
 
     let backend_name = config.backend.as_str();

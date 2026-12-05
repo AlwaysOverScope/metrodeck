@@ -101,6 +101,127 @@ fn is_allowed_kb_file_extension(path: &std::path::Path) -> bool {
     )
 }
 
+fn is_sensitive_kb_filename(path: &std::path::Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname == ".env"
+        || fname.starts_with(".env.")
+        || matches!(
+            fname.as_str(),
+            "secrets.json"
+                | "vault.json"
+                | "vault.enc"
+                | "hub-lease.json"
+                | "peer-sync.token"
+                | "credentials.json"
+                | "id_rsa"
+                | "id_ed25519"
+                | "authorized_keys"
+        )
+    {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "key" | "pem" | "p12" | "pfx" | "jks" | "kdbx" | "db" | "sqlite" | "sqlite3"
+    )
+}
+
+fn allowed_kb_base_dirs(state: &AppState, project_id: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_canon = |p: PathBuf| {
+        if let Ok(c) = std::fs::canonicalize(&p) {
+            if c.is_dir() && !dirs.iter().any(|d| d == &c) {
+                dirs.push(c);
+            }
+        }
+    };
+
+    push_canon(state.config.workspaces_dir.clone());
+    push_canon(crate::notes::notes_root_path(state, None));
+    if let Some(pid) = project_id {
+        push_canon(crate::notes::notes_root_path(state, Some(pid)));
+    }
+    if let Some(data_parent) = state.config.workspaces_dir.parent() {
+        push_canon(data_parent.join("portable"));
+        push_canon(data_parent.join("notes"));
+    }
+    if let Ok(projects) = state.store.list_projects() {
+        for prj in projects {
+            if project_id.is_none() || project_id == Some(prj.id.as_str()) {
+                let (_, root_opt) =
+                    crate::project_fs::resolve_project_local_root_for_state(state, &prj);
+                if let Some(root) = root_opt {
+                    push_canon(root);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn resolve_confined_kb_file_path(
+    state: &AppState,
+    raw_src: &str,
+    project_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let src = raw_src.trim();
+    if src.is_empty() {
+        return Err("file_path resource has an empty path".into());
+    }
+    if src.contains('\0') {
+        return Err("file_path contains invalid NUL character".into());
+    }
+    let path = expand_home_path(src);
+    if !is_allowed_kb_file_extension(&path) {
+        return Err(format!(
+            "local knowledge base file '{}' must be a Markdown or text/config document (.md, .txt, .yaml, .json, .toml)",
+            path.display()
+        ));
+    }
+    if is_sensitive_kb_filename(&path) {
+        return Err(format!(
+            "refusing to read sensitive file '{}' as a knowledge base resource",
+            path.display()
+        ));
+    }
+    let canonical_target = std::fs::canonicalize(&path)
+        .map_err(|e| format!("cannot resolve knowledge base file '{}': {e}", path.display()))?;
+    if !is_allowed_kb_file_extension(&canonical_target) || is_sensitive_kb_filename(&canonical_target)
+    {
+        return Err(format!(
+            "refusing to read disallowed or sensitive file '{}'",
+            canonical_target.display()
+        ));
+    }
+
+    // Explicitly deny daemon credentials and vault directories even if nested inside a data dir.
+    let creds_canon = std::fs::canonicalize(state.integrations.credentials_dir())
+        .unwrap_or_else(|_| state.integrations.credentials_dir().to_path_buf());
+    let vault_dir = crate::infra_registry::vault_root_dir(state);
+    let vault_canon = std::fs::canonicalize(&vault_dir).unwrap_or(vault_dir);
+    if canonical_target.starts_with(&creds_canon) || canonical_target.starts_with(&vault_canon) {
+        return Err("knowledge base file_path cannot reside inside credentials or vault directories".into());
+    }
+
+    let allowed_dirs = allowed_kb_base_dirs(state, project_id);
+    if !allowed_dirs.iter().any(|base| canonical_target.starts_with(base)) {
+        return Err(format!(
+            "knowledge base file '{}' is outside allowed workspace/notes directories",
+            canonical_target.display()
+        ));
+    }
+    Ok(canonical_target)
+}
+
 fn resolve_fleet_resource_content(
     state: &AppState,
     res: &FleetRuleResource,
@@ -117,20 +238,7 @@ fn resolve_fleet_resource_content(
             Ok(note.content)
         }
         "file_path" => {
-            let src = res.source.trim();
-            if src.is_empty() {
-                return Err("file_path resource has an empty path".into());
-            }
-            if src.contains('\0') {
-                return Err("file_path contains invalid NUL character".into());
-            }
-            let path = expand_home_path(src);
-            if !is_allowed_kb_file_extension(&path) {
-                return Err(format!(
-                    "local knowledge base file '{}' must be a Markdown or text/config document (.md, .txt, .yaml, .json, .toml)",
-                    path.display()
-                ));
-            }
+            let path = resolve_confined_kb_file_path(state, &res.source, project_id)?;
             let meta = std::fs::metadata(&path)
                 .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
             if !meta.is_file() {

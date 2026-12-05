@@ -4,7 +4,7 @@ use mdt_sdk::{
 };
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -18,7 +18,10 @@ use std::time::Duration;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
-use crate::backends::{SttConfig, TranscribeInput, transcribe};
+use crate::backends::{
+    MAX_AUDIO_BASE64_LEN, MAX_AUDIO_BYTES, SttConfig, TranscribeInput, sanitize_audio_filename,
+    transcribe, validate_language_arg,
+};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7840";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7840";
@@ -45,6 +48,7 @@ impl SttAppState {
 pub fn build_router(state: SttAppState) -> Router {
     Router::new()
         .route("/invoke", post(handle_invoke))
+        .layer(DefaultBodyLimit::max(MAX_AUDIO_BASE64_LEN + 64 * 1024))
         .with_state(state)
         .merge(health_router("mdt-stt", env!("CARGO_PKG_VERSION")))
         .layer(TraceLayer::new_for_http())
@@ -142,6 +146,24 @@ async fn handle_invoke(
         }
     };
 
+    let validated_language = match args
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(lang) => match validate_language_arg(lang) {
+            Ok(valid) => Some(valid.to_string()),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(InvokeResponse::err(format!("invalid 'language': {e}"))),
+                );
+            }
+        },
+        None => None,
+    };
+
     let (audio_bytes, source_path, default_filename) = match (
         args.audio_base64
             .as_deref()
@@ -152,33 +174,109 @@ async fn handle_invoke(
             .map(str::trim)
             .filter(|s| !s.is_empty()),
     ) {
-        (Some(b64), _) => match base64::engine::general_purpose::STANDARD.decode(b64) {
-            Ok(bytes) => (bytes, None, "audio.wav".to_string()),
-            Err(e) => {
+        (Some(b64), _) => {
+            if b64.len() > MAX_AUDIO_BASE64_LEN {
                 return (
-                    StatusCode::BAD_REQUEST,
-                    Json(InvokeResponse::err(format!("invalid 'audio_base64': {e}"))),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(InvokeResponse::err(format!(
+                        "audio_base64 exceeds maximum allowed audio size ({MAX_AUDIO_BYTES} bytes)"
+                    ))),
                 );
             }
-        },
-        (None, Some(path_str)) => {
-            let path = PathBuf::from(path_str);
-            match tokio::fs::read(&path).await {
+            match base64::engine::general_purpose::STANDARD.decode(b64) {
                 Ok(bytes) => {
-                    let fname = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("audio.wav")
-                        .to_string();
-                    (bytes, Some(path), fname)
+                    if bytes.len() > MAX_AUDIO_BYTES {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(InvokeResponse::err(format!(
+                                "decoded audio exceeds maximum allowed size ({MAX_AUDIO_BYTES} bytes)"
+                            ))),
+                        );
+                    }
+                    (bytes, None, "audio.wav".to_string())
                 }
                 Err(e) => {
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(InvokeResponse::err(format!(
-                            "failed to read audio file '{}': {e}",
-                            path.display()
-                        ))),
+                        Json(InvokeResponse::err(format!("invalid 'audio_base64': {e}"))),
+                    );
+                }
+            }
+        }
+        (None, Some(path_str)) => {
+            let Some(allowed_dir) = &state.config.allowed_audio_dir else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(InvokeResponse::err(
+                        "reading host file_path is disabled (no allowed_audio_dir configured)",
+                    )),
+                );
+            };
+            let canon_allowed = match tokio::fs::canonicalize(allowed_dir).await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(InvokeResponse::err(
+                            "configured allowed_audio_dir is unavailable",
+                        )),
+                    );
+                }
+            };
+            let raw_path = PathBuf::from(path_str);
+            let canon_target = match tokio::fs::canonicalize(&raw_path).await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(InvokeResponse::err("audio file_path is inaccessible or disallowed")),
+                    );
+                }
+            };
+            if !canon_target.starts_with(&canon_allowed) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(InvokeResponse::err(
+                        "audio file_path escapes configured allowed_audio_dir",
+                    )),
+                );
+            }
+            let meta = match tokio::fs::metadata(&canon_target).await {
+                Ok(m) => m,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(InvokeResponse::err("failed to inspect audio file metadata")),
+                    );
+                }
+            };
+            if !meta.is_file() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(InvokeResponse::err("audio file_path must be a regular file")),
+                );
+            }
+            if meta.len() > MAX_AUDIO_BYTES as u64 {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(InvokeResponse::err(format!(
+                        "audio file exceeds maximum allowed size ({MAX_AUDIO_BYTES} bytes)"
+                    ))),
+                );
+            }
+            match tokio::fs::read(&canon_target).await {
+                Ok(bytes) => {
+                    let fname = canon_target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(sanitize_audio_filename)
+                        .unwrap_or_else(|| "audio.wav".to_string());
+                    (bytes, Some(canon_target), fname)
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(InvokeResponse::err(format!("failed to read audio file: {e}"))),
                     );
                 }
             }
@@ -196,13 +294,14 @@ async fn handle_invoke(
     let filename = args
         .filename
         .filter(|s| !s.trim().is_empty())
+        .map(|s| sanitize_audio_filename(&s))
         .unwrap_or(default_filename);
 
     let input = TranscribeInput {
         audio_bytes,
         source_path,
         filename,
-        language: args.language,
+        language: validated_language,
         prompt_hint: args.prompt_hint,
     };
 
@@ -367,5 +466,93 @@ mod tests {
         assert_eq!(m.default_effect, PolicyEffect::Deny);
         assert!(!m.expose_to_lockai);
         assert!(m.declared_permissions.requires_operator_opt_in);
+    }
+
+    #[tokio::test]
+    async fn file_path_rejected_without_allowed_dir_and_confined_when_configured() {
+        // 1. Default config (allowed_audio_dir = None) MUST reject file_path with 403
+        let app_no_dir = build_router(SttAppState::new(SttConfig::default()));
+        let (st, resp) = invoke(
+            &app_no_dir,
+            json!({
+                "tool": "stt.transcribe",
+                "args": { "file_path": "/etc/passwd" },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(!resp.ok);
+
+        // 2. Configured allowed_audio_dir allows confined file and rejects escapes
+        let tmp = std::env::temp_dir().join(format!("mdt-stt-dir-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let allowed_file = tmp.join("note.wav");
+        std::fs::write(&allowed_file, b"hello allowed audio").unwrap();
+
+        let cfg = SttConfig {
+            allowed_audio_dir: Some(tmp.clone()),
+            ..SttConfig::default()
+        };
+        let app = build_router(SttAppState::new(cfg));
+
+        let (ok_st, ok_resp) = invoke(
+            &app,
+            json!({
+                "tool": "stt.transcribe",
+                "args": { "file_path": allowed_file.to_str().unwrap() },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK);
+        assert_eq!(ok_resp.result.unwrap()["text"], "hello allowed audio");
+
+        let (esc_st, esc_resp) = invoke(
+            &app,
+            json!({
+                "tool": "stt.transcribe",
+                "args": { "file_path": "/etc/passwd" },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(esc_st, StatusCode::FORBIDDEN);
+        assert!(!esc_resp.ok);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_audio_and_invalid_language_args() {
+        let app = build_router(SttAppState::new(SttConfig::default()));
+
+        // Flag-injected language argument rejected with 400
+        let (bad_lang_st, _) = invoke(
+            &app,
+            json!({
+                "tool": "stt.transcribe",
+                "args": {
+                    "audio_base64": base64::engine::general_purpose::STANDARD.encode("hi"),
+                    "language": "--output-file=/tmp/pwn"
+                },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(bad_lang_st, StatusCode::BAD_REQUEST);
+
+        // Oversized base64 rejected with 413 before decoding
+        let huge_b64 = "A".repeat(MAX_AUDIO_BASE64_LEN + 64);
+        let (big_st, _) = invoke(
+            &app,
+            json!({
+                "tool": "stt.transcribe",
+                "args": { "audio_base64": huge_b64 },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(big_st, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

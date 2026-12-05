@@ -122,3 +122,90 @@ test('renderMarkdown escapes quotes, attribute breakouts, and dangerous link sch
   assert.ok(html.includes('href="https://docs.metrodeck.app/guide"'));
   assert.ok(html.includes('rel="noopener noreferrer"'));
 });
+
+test('renderMarkdown blocks NUL-sentinel injection and backtick-in-link-href attribute breakouts', () => {
+  // Backtick inside link href must never inject <code class="..."> inside href="..."
+  const backtickHref = renderMarkdown(
+    '[click](https://example.com/`"onmouseover=alert(1)`)'
+  );
+  assert.ok(
+    !/<a\b[^>]*<code/i.test(backtickHref),
+    `inline code leaked into <a> tag attribute: ${backtickHref}`
+  );
+  assert.ok(
+    !/onmouseover\s*=\s*alert/i.test(backtickHref) ||
+      !/<a\b[^>]*onmouseover/i.test(backtickHref),
+    `event handler attribute breakout in <a>: ${backtickHref}`
+  );
+
+  // NUL-sentinel spoofing must be stripped before placeholder substitution
+  const nulSpoof = renderMarkdown(
+    '`x` [click](https://example.com/\u0000CODE0\u0000)'
+  );
+  assert.ok(!nulSpoof.includes('\u0000'), `raw NUL byte leaked: ${nulSpoof}`);
+  assert.ok(
+    !/href="[^"]*<code/i.test(nulSpoof),
+    `NUL sentinel broke out of href attribute: ${nulSpoof}`
+  );
+
+  // Inline code inside a link LABEL (outside attributes) still renders cleanly
+  const codeLabel = renderMarkdown('[`metrodeck`](https://docs.metrodeck.app/guide)');
+  assert.ok(
+    codeLabel.includes(
+      '<a class="md-link" href="https://docs.metrodeck.app/guide" target="_blank" rel="noopener noreferrer"><code class="md-inline-code">metrodeck</code></a>'
+    ),
+    `inline code in link label broke: ${codeLabel}`
+  );
+});
+
+test('extractLoopbackRedirectTarget validates outer HTTP(S) protocol, allows [::1], and blocks daemon port 8420', () => {
+  // IPv6 loopback [::1] allowed
+  const ipv6Url =
+    'https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A43210%2Fcallback';
+  assert.deepEqual(extractLoopbackRedirectTarget(ipv6Url), {
+    port: 43210,
+    path: '/callback',
+  });
+
+  // Non-HTTP(S) outer schemes rejected
+  assert.equal(
+    extractLoopbackRedirectTarget(
+      'javascript:alert(1)?redirect_uri=http%3A%2F%2Flocalhost%3A43210%2Fcallback'
+    ),
+    null
+  );
+  assert.equal(
+    extractLoopbackRedirectTarget(
+      'file:///tmp/x?redirect_uri=http%3A%2F%2Flocalhost%3A43210%2Fcallback'
+    ),
+    null
+  );
+
+  // MetroDeck daemon port 8420 rejected
+  assert.equal(
+    extractLoopbackRedirectTarget(
+      'https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8420%2Fcallback'
+    ),
+    null
+  );
+});
+
+test('classifyExternalExtensionSource rejects dangerous URI schemes instead of treating them as local paths', () => {
+  for (const bad of [
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:application/json,{}',
+    'ftp://example.com/manifest.json',
+  ]) {
+    assert.throws(
+      () => classifyExternalExtensionSource(bad),
+      /Unsupported extension source URI scheme/i,
+      `expected scheme rejection for ${bad}`
+    );
+  }
+  // Windows drive path remains accepted as a local path
+  assert.deepEqual(classifyExternalExtensionSource('C:\\Users\\dev\\my-ext'), {
+    local_manifest_path: 'C:\\Users\\dev\\my-ext',
+    manifest_subpath: undefined,
+  });
+});

@@ -692,7 +692,7 @@ impl VmTerminalManager {
                     wsl_cwd,
                 )
             } else if let Some(ref ssh) = explicit_ssh {
-                let cmd = build_ssh_command(ssh, None, brokered_identity.as_deref(), None);
+                let cmd = build_ssh_command(ssh, None, brokered_identity.as_deref(), None)?;
                 (
                     cmd,
                     infra_name_fallback.unwrap_or_else(|| ssh.clone()),
@@ -1020,7 +1020,7 @@ fn build_command_for_host(
     match spec.provider {
         HostProviderKind::Local => {
             if let Some(ssh) = explicit_ssh {
-                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None);
+                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None)?;
                 return Ok((
                     cmd,
                     spec.name.clone(),
@@ -1072,7 +1072,7 @@ fn build_command_for_host(
         }
         HostProviderKind::Proxmox => {
             if let Some(ssh) = explicit_ssh {
-                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None);
+                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None)?;
                 return Ok((
                     cmd,
                     spec.name.clone(),
@@ -1102,7 +1102,7 @@ fn build_command_for_host(
                     ssh_port,
                     ssh_identity.as_deref(),
                     Some(&remote_cmd),
-                );
+                )?;
                 return Ok((
                     cmd,
                     spec.name.clone(),
@@ -1118,7 +1118,7 @@ fn build_command_for_host(
                     spec.name
                 )
             })?;
-            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None);
+            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None)?;
             Ok((
                 cmd,
                 spec.name.clone(),
@@ -1141,7 +1141,7 @@ fn build_command_for_host(
                         spec.name
                     )
                 })?;
-            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None);
+            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None)?;
             Ok((
                 cmd,
                 spec.name.clone(),
@@ -1191,7 +1191,8 @@ fn build_ssh_command(
     port: Option<u64>,
     identity_file: Option<&str>,
     remote_cmd: Option<&str>,
-) -> CommandBuilder {
+) -> Result<CommandBuilder, String> {
+    let target = crate::infra_registry::validate_ssh_target(target)?;
     let mut cmd = CommandBuilder::new("ssh");
     cmd.args([
         "-tt",
@@ -1208,13 +1209,14 @@ fn build_ssh_command(
         cmd.arg("-i");
         cmd.arg(id_file);
     }
+    cmd.arg("--");
     cmd.arg(target);
     if let Some(rc) = remote_cmd.filter(|s| !s.trim().is_empty()) {
         cmd.arg(rc);
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd
+    Ok(cmd)
 }
 
 fn config_str(cfg: &Value, key: &str) -> Option<String> {

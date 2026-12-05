@@ -42,12 +42,13 @@ fi
 
 echo "==> [3/5] Staging smoke test on ephemeral port 18429..."
 SMOKE_DB="$(mktemp /tmp/mdt-smoke-XXXXXX.db)"
-"$NEW_BIN" --bind 127.0.0.1:18429 --db "$SMOKE_DB" >/tmp/mdt-smoke.log 2>&1 &
+SMOKE_LOG="$(mktemp /tmp/mdt-smoke-XXXXXX.log)"
+"$NEW_BIN" --bind 127.0.0.1:18429 --db "$SMOKE_DB" >"$SMOKE_LOG" 2>&1 &
 SMOKE_PID=$!
 cleanup_smoke() {
   kill "$SMOKE_PID" 2>/dev/null || true
   wait "$SMOKE_PID" 2>/dev/null || true
-  rm -f "$SMOKE_DB" "${SMOKE_DB}-wal" "${SMOKE_DB}-shm"
+  rm -f "$SMOKE_DB" "${SMOKE_DB}-wal" "${SMOKE_DB}-shm" "$SMOKE_LOG"
 }
 trap cleanup_smoke EXIT
 
@@ -59,14 +60,16 @@ for _ in $(seq 1 30); do
   fi
   sleep 0.25
 done
-cleanup_smoke
-trap - EXIT
 
 if [[ "$SMOKE_OK" != "1" ]]; then
   echo "ERROR: Staging smoke test failed! Refusing to touch live daemon." >&2
-  tail -n 30 /tmp/mdt-smoke.log >&2 || true
+  tail -n 30 "$SMOKE_LOG" >&2 || true
+  cleanup_smoke
+  trap - EXIT
   exit 1
 fi
+cleanup_smoke
+trap - EXIT
 echo "    Staging smoke test PASSED."
 
 echo "==> [4/5] Atomic swap with automatic rollback protection..."
