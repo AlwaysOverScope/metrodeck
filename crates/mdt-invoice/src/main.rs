@@ -2,7 +2,7 @@ use mdt_invoice::{
     DEFAULT_BIND, InvoiceAppState, InvoiceLedger, InvoiceServiceConfig, build_router,
     default_manifests,
 };
-use mdt_sdk::{DEFAULT_CORE_URL, register_tools};
+use mdt_sdk::{DEFAULT_CORE_URL, register_tools, require_auth_for_bind};
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
@@ -72,6 +72,9 @@ async fn main() -> Result<()> {
             return Ok(());
         }
     }
+
+    require_auth_for_bind(&cli.bind, cli.auth_token.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let ledger = InvoiceLedger::open(&cli.db)?;
     let config = InvoiceServiceConfig::from_env(cli.auth_token);

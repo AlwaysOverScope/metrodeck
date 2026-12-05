@@ -247,10 +247,16 @@ fn oidc_verifier() -> &'static DaemonOidcVerifier {
 }
 
 fn is_loopback_http_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    )
 }
 
 impl DaemonOidcVerifier {
@@ -297,7 +303,7 @@ impl DaemonOidcVerifier {
             .json()
             .await
             .map_err(|e| format!("invalid OIDC discovery JSON: {e}"))?;
-        if !doc.jwks_uri.starts_with("https://") && !is_loopback_http_url(&key) {
+        if !doc.jwks_uri.starts_with("https://") && !is_loopback_http_url(&doc.jwks_uri) {
             return Err("OIDC jwks_uri must use https://".into());
         }
 
@@ -444,17 +450,22 @@ fn validate_jwt_claims(
         return Err((StatusCode::UNAUTHORIZED, "JWT issuer mismatch".into()));
     }
 
-    if !expected_audiences.is_empty() {
-        let aud_ok = claims
-            .aud
-            .as_ref()
-            .is_some_and(|aud| expected_audiences.iter().any(|exp_aud| aud.contains(exp_aud)));
-        if !aud_ok {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "JWT audience ('aud') does not match configured client".into(),
-            ));
-        }
+    if expected_audiences.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "OIDC audience ('aud') is not configured — set METRODECK_OIDC_AUDIENCE or GOOGLE_OAUTH_CLIENT_ID"
+                .into(),
+        ));
+    }
+    let aud_ok = claims
+        .aud
+        .as_ref()
+        .is_some_and(|aud| expected_audiences.iter().any(|exp_aud| aud.contains(exp_aud)));
+    if !aud_ok {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "JWT audience ('aud') does not match configured client".into(),
+        ));
     }
 
     // Fail closed when no allowlist subjects or emails are configured.
@@ -468,12 +479,7 @@ fn validate_jwt_claims(
     }
 
     let sub_ok = allowed_subs.iter().any(|s| s == &claims.sub);
-    let email_verified_ok = if expected_iss.contains("accounts.google.com") {
-        claims.email_verified == Some(true)
-    } else {
-        claims.email_verified != Some(false)
-    };
-    let email_ok = email_verified_ok
+    let email_ok = claims.email_verified == Some(true)
         && claims
             .email
             .as_deref()
@@ -597,7 +603,7 @@ fn allows_query_token(path: &str) -> bool {
     path == "/api/v1/events/stream" || path.ends_with("/ws") || path.ends_with("/stream")
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -677,6 +683,7 @@ fn is_public_path(path: &str) -> bool {
         path,
         "/health"
             | "/api/v1/account/oauth/callback"
+            | "/api/v1/internal/git-credential"
             | "/api/v1/infra-leases/rotate"
             | "/api/v1/infra-leases/whoami"
             | "/api/v1/infra-leases/secrets"
@@ -704,7 +711,7 @@ pub async fn daemon_auth_middleware(
     // 1. Always enforce Origin allowlist (blocks cross-origin browser attacks against localhost
     //    even in Disabled auth mode or on loopback connections).
     let host_header = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+    let origin_allowed = if let Some(origin_val) = req.headers().get(header::ORIGIN) {
         let allowed = origin_val
             .to_str()
             .map(|o| is_allowed_origin(o, host_header))
@@ -715,12 +722,35 @@ pub async fn daemon_auth_middleware(
                 "cross-origin request blocked by daemon origin policy",
             );
         }
+        true
+    } else {
+        false
+    };
+
+    // 1b. Block cross-site browser mutating requests via Sec-Fetch-Site unless the request
+    //     carries an explicitly allowlisted Origin (e.g. Tauri Desktop WebView2 at
+    //     `http://tauri.localhost` or a Tailscale web UI talking to a loopback/LAN daemon).
+    if !origin_allowed && !matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS) {
+        if let Some(sfs) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            if sfs.trim().eq_ignore_ascii_case("cross-site") {
+                return auth_error_response(
+                    StatusCode::FORBIDDEN,
+                    "cross-site mutating request blocked by Sec-Fetch-Site policy",
+                );
+            }
+        }
     }
 
     // 2. Always enforce DNS-rebinding Host guard on direct loopback requests.
     let has_forwarded = req.headers().contains_key("x-forwarded-for")
         || req.headers().contains_key("x-forwarded-host")
-        || req.headers().contains_key("forwarded");
+        || req.headers().contains_key("forwarded")
+        || req.headers().contains_key("x-real-ip")
+        || req.headers().contains_key("cf-connecting-ip");
     let is_direct_loopback = !has_forwarded
         && req
             .extensions()
@@ -1004,7 +1034,7 @@ mod tests {
                 "https://accounts.google.com",
                 &["user-123".into()],
                 &[],
-                &[],
+                &["test-aud".to_string()],
             )
             .unwrap_err()
             .0,
@@ -1232,6 +1262,148 @@ mod tests {
         assert!(is_allowed_origin("https://deck.myhomelab.ts.net", Some("deck.myhomelab.ts.net")));
         assert!(!is_allowed_origin("https://evil.example", Some("deck.myhomelab.ts.net")));
         assert!(!is_allowed_origin("null", Some("127.0.0.1:8420")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn security_hardening_checks_loopback_url_oidc_fail_closed_sec_fetch_and_forwarded_headers() {
+        // 1. is_loopback_http_url exact host check blocks prefix spoofing
+        assert!(is_loopback_http_url("http://localhost:8080/jwks"));
+        assert!(is_loopback_http_url("http://127.0.0.1:8080/jwks"));
+        assert!(is_loopback_http_url("http://[::1]:8080/jwks"));
+        assert!(!is_loopback_http_url("http://localhost.evil.com/jwks"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com/jwks"));
+        assert!(!is_loopback_http_url("https://localhost:8080/jwks"));
+
+        // 2. OIDC fails closed on empty expected_audiences and requires email_verified=true for ALL issuers
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 600;
+        let non_google_unverified = JwtClaims {
+            sub: "user-999".into(),
+            iss: Some("https://idp.corp.example".into()),
+            aud: Some(JwtAudience::Single("corp-client".into())),
+            exp: Some(future_exp),
+            nbf: None,
+            email: Some("owner@corp.example".into()),
+            email_verified: None,
+        };
+        assert_eq!(
+            validate_jwt_claims(
+                &non_google_unverified,
+                "https://idp.corp.example",
+                &["user-999".into()],
+                &[],
+                &[],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Email match fails when email_verified is None even for non-Google issuer
+        assert_eq!(
+            validate_jwt_claims(
+                &non_google_unverified,
+                "https://idp.corp.example",
+                &[],
+                &["owner@corp.example".into()],
+                &["corp-client".into()],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // sub-matched account still succeeds when email_verified is absent
+        assert!(validate_jwt_claims(
+            &non_google_unverified,
+            "https://idp.corp.example",
+            &["user-999".into()],
+            &[],
+            &["corp-client".into()],
+        )
+        .is_ok());
+
+        // 3. Sec-Fetch-Site, x-real-ip, cf-connecting-ip, and /api/v1/internal/git-credential
+        let tmp = std::env::temp_dir().join(format!("ae-auth-sec-{}", uuid::Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::PairingToken,
+            pairing_token: Some("tok-sec-123".into()),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        let app = build_router(state);
+
+        // Sec-Fetch-Site: cross-site without allowlisted Origin blocks mutating POST
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/projects")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Sec-Fetch-Site: cross-site WITH explicitly allowlisted Tauri Origin passes origin/CSRF check
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/sync")
+                    .header(header::ORIGIN, "http://tauri.localhost")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::from(r#"{"client_id":"desktop","after_seq":0,"limit":10,"commands":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Sec-Fetch-Site: cross-site does not block GET
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/projects")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // x-real-ip and cf-connecting-ip disable direct loopback bypass -> 401
+        for hdr in ["x-real-ip", "cf-connecting-ip"] {
+            let mut req = Request::builder()
+                .uri("/api/v1/projects")
+                .header(hdr, "203.0.113.10")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {hdr} must block loopback bypass");
+        }
+
+        assert!(is_public_path("/api/v1/internal/git-credential"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

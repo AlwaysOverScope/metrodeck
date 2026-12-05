@@ -229,10 +229,22 @@ mod desktop {
         addrs: &[SocketAddr],
         host_header: &str,
     ) -> (bool, Option<String>, String) {
+        if host_header.is_empty()
+            || host_header
+                .chars()
+                .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return (
+                false,
+                None,
+                "Invalid host header (control characters rejected)".to_string(),
+            );
+        }
         if addrs.is_empty() {
             return (false, None, format!("Could not resolve {host_header}"));
         }
 
+        const MAX_HEALTH_RESPONSE_BYTES: u64 = 64 * 1024;
         let mut last_err = format!("Daemon not listening on {host_header}");
         for sock in addrs {
             let Ok(mut stream) = TcpStream::connect_timeout(sock, Duration::from_millis(800)) else {
@@ -250,7 +262,9 @@ mod desktop {
             }
 
             let mut buf = Vec::new();
-            let _ = stream.read_to_end(&mut buf);
+            let _ = stream
+                .take(MAX_HEALTH_RESPONSE_BYTES)
+                .read_to_end(&mut buf);
             let text = String::from_utf8_lossy(&buf);
             let Some((headers, body)) = text.split_once("\r\n\r\n") else {
                 last_err = format!("Incomplete HTTP response from {host_header}");
@@ -310,6 +324,17 @@ mod desktop {
             .trim_start_matches("http://")
             .trim_start_matches("https://")
             .trim_end_matches('/');
+        if addr_clean.is_empty()
+            || addr_clean
+                .chars()
+                .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return (
+                false,
+                None,
+                "Invalid bind_addr (control characters rejected)".to_string(),
+            );
+        }
         let addrs: Vec<SocketAddr> = addr_clean
             .to_socket_addrs()
             .map(|iter| iter.collect())
@@ -1172,8 +1197,10 @@ mod desktop {
     fn detect_native_binary(cfg: &DaemonSupervisorConfig) -> Option<String> {
         if let Some(custom) = cfg.custom_binary_path.as_deref() {
             let trimmed = custom.trim();
-            if !trimmed.is_empty() && PathBuf::from(trimmed).exists() {
-                return Some(trimmed.to_string());
+            if !trimmed.is_empty() {
+                if let Ok(validated) = validate_custom_binary_path(trimmed) {
+                    return Some(validated);
+                }
             }
         }
         // Prefer the app-managed install, then the bundled sidecar, then legacy locations.
@@ -1276,8 +1303,8 @@ mod desktop {
     #[cfg(target_os = "windows")]
     fn read_wsl_log_tail(cfg: &DaemonSupervisorConfig, max_lines: usize) -> Option<String> {
         let mut cmd = Command::new("wsl.exe");
-        if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.args(["-d", distro]);
+        if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+            cmd.args(["-d", &distro]);
         }
         let script = format!(
             r#"tail -n {max_lines} "$HOME/.local/share/metrodeck/logs/daemon.log" 2>/dev/null || true"#
@@ -1308,8 +1335,8 @@ mod desktop {
             }
             let script = wsl_binary_discovery_script();
             let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+                cmd.args(["-d", &distro]);
             }
             cmd.args(["--", "bash", "-lc", script]);
             apply_no_window(&mut cmd);
@@ -1341,8 +1368,8 @@ mod desktop {
     fn read_binary_version(cfg: &DaemonSupervisorConfig, bin_path: &str) -> Option<String> {
         let out = if cfg.backend == "wsl2" && cfg!(target_os = "windows") && !bin_path.contains('\\') {
             let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+                cmd.args(["-d", &distro]);
             }
             let script = format!("{} --version 2>/dev/null || true", shell_single_quote(bin_path));
             cmd.args(["--", "bash", "-lc", &script]);
@@ -1384,8 +1411,8 @@ mod desktop {
     ) -> Result<SpawnedDaemon, String> {
         let script = build_wsl_spawn_script(bind, bin, cfg.db_path.as_deref());
         let mut cmd = Command::new("wsl.exe");
-        if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.args(["-d", distro]);
+        if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+            cmd.args(["-d", &distro]);
         }
         cmd.args(["--", "bash", "-lc", &script]);
         cmd.stdin(Stdio::null())
@@ -1493,8 +1520,8 @@ mod desktop {
     fn stop_daemon(cfg: &DaemonSupervisorConfig) {
         if cfg.backend == "wsl2" && cfg!(target_os = "windows") {
             let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+                cmd.args(["-d", &distro]);
             }
             cmd.args(["--", "bash", "-lc", "pkill -f '[m]etrodeck-daemon' 2>/dev/null || true"]);
             apply_no_window(&mut cmd);
@@ -1595,12 +1622,101 @@ mod desktop {
         Ok(trimmed.to_string())
     }
 
-    fn validate_custom_binary_path(raw: &str) -> Result<String, String> {
+    pub fn validate_wsl_distro(raw: &str) -> Result<String, String> {
         let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err("wsl_distro must be between 1 and 64 characters".to_string());
+        }
+        let mut chars = trimmed.chars();
+        let first = chars.next().unwrap();
+        if !first.is_ascii_alphanumeric()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "Invalid wsl_distro '{trimmed}' (only A-Z, a-z, 0-9, '.', '_', '-' allowed, must start with alphanumeric)"
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let installed = list_wsl_distros();
+            if !installed.is_empty()
+                && !installed
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(trimmed))
+            {
+                return Err(format!(
+                    "Unknown WSL distro '{trimmed}' (not in installed WSL distributions)"
+                ));
+            }
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn validated_wsl_distro_from_cfg(cfg: &DaemonSupervisorConfig) -> Option<String> {
+        cfg.wsl_distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|d| validate_wsl_distro(d).ok())
+    }
+
+    fn is_untrusted_binary_dir(canonical: &std::path::Path) -> bool {
+        let norm = canonical.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let norm_stripped = norm.strip_prefix("//?/").unwrap_or(&norm);
+        for prefix in [
+            "/tmp/",
+            "/var/tmp/",
+            "/dev/shm/",
+            "/private/tmp/",
+            "/private/var/tmp/",
+        ] {
+            if norm_stripped.starts_with(prefix) || norm_stripped == prefix.trim_end_matches('/') {
+                return true;
+            }
+        }
+        if let Ok(temp_canon) = fs::canonicalize(std::env::temp_dir()) {
+            if canonical.starts_with(&temp_canon) {
+                return true;
+            }
+        }
+        for comp in canonical.components() {
+            if let std::path::Component::Normal(os) = comp {
+                let seg = os.to_string_lossy().to_ascii_lowercase();
+                if matches!(seg.as_str(), "downloads" | "temp" | "tmp") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn validate_custom_binary_path(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("custom_binary_path must not be empty".to_string());
+        }
         if trimmed.chars().any(|c| c.is_control() || c == '\0') {
             return Err("custom_binary_path contains invalid control characters".to_string());
         }
-        let file_name = std::path::Path::new(trimmed)
+        let path = std::path::Path::new(trimmed);
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("custom_binary_path is not accessible: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("custom_binary_path must not be a symbolic link".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("custom_binary_path must point to a regular file".to_string());
+        }
+        let canonical = fs::canonicalize(path)
+            .map_err(|e| format!("Failed to canonicalize custom_binary_path: {e}"))?;
+        if is_untrusted_binary_dir(&canonical) {
+            return Err(
+                "custom_binary_path cannot reside in temporary or Downloads directories".to_string(),
+            );
+        }
+        let file_name = canonical
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
@@ -1612,7 +1728,7 @@ mod desktop {
                 "custom_binary_path must point to a metrodeck-daemon or ae-daemon executable (got '{file_name}')"
             ));
         }
-        Ok(trimmed.to_string())
+        Ok(canonical.to_string_lossy().into_owned())
     }
 
     pub fn update_config(args: SetDaemonBackendArgs) -> Result<DaemonSupervisorStatus, String> {
@@ -1626,8 +1742,12 @@ mod desktop {
             }
         }
         if let Some(d) = args.wsl_distro {
-            let trimmed = d.trim().to_string();
-            cfg.wsl_distro = if trimmed.is_empty() { None } else { Some(trimmed) };
+            let trimmed = d.trim();
+            cfg.wsl_distro = if trimmed.is_empty() {
+                None
+            } else {
+                Some(validate_wsl_distro(trimmed)?)
+            };
         }
         if let Some(addr) = args.bind_addr {
             let trimmed = addr.trim();
@@ -2322,5 +2442,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_wsl_distro_rejects_flags_and_shell_metachars() {
+        use super::desktop::validate_wsl_distro;
+        assert_eq!(validate_wsl_distro("Ubuntu-24.04").unwrap(), "Ubuntu-24.04");
+        assert_eq!(validate_wsl_distro("Debian_12").unwrap(), "Debian_12");
+        assert!(validate_wsl_distro("").is_err());
+        assert!(validate_wsl_distro("-e").is_err());
+        assert!(validate_wsl_distro("--exec").is_err());
+        assert!(validate_wsl_distro("Ubuntu; rm -rf /").is_err());
+        assert!(validate_wsl_distro("Ubuntu\nEvil").is_err());
+        assert!(validate_wsl_distro(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn validate_custom_binary_path_rejects_temp_downloads_and_symlinks() {
+        use super::desktop::validate_custom_binary_path;
+        let tmp_dir = std::env::temp_dir().join(format!("mdt-sec-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_bin = tmp_dir.join("metrodeck-daemon");
+        std::fs::write(&tmp_bin, b"#!/bin/sh\n").unwrap();
+
+        // Regular file in temp dir must be rejected
+        assert!(validate_custom_binary_path(&tmp_bin.to_string_lossy()).is_err());
+
+        // Directory (non-regular file) must be rejected
+        assert!(validate_custom_binary_path(&tmp_dir.to_string_lossy()).is_err());
+
+        // Symlink must be rejected
+        #[cfg(unix)]
+        {
+            let link_path = tmp_dir.join("metrodeck-daemon-link");
+            std::os::unix::fs::symlink(&tmp_bin, &link_path).unwrap();
+            assert!(validate_custom_binary_path(&link_path.to_string_lossy()).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn probe_health_rejects_crlf_and_caps_response_size() {
+        use super::desktop::probe_health_addrs;
+        use std::net::SocketAddr;
+
+        let sock: SocketAddr = "127.0.0.1:8420".parse().unwrap();
+        let (ok, _, detail) = probe_health_addrs(&[sock], "localhost:8420\r\nX-Injected: 1");
+        assert!(!ok);
+        assert!(detail.contains("control characters"), "got: {detail}");
+
+        // Server sending > 64 KiB must be capped and not OOM or hang
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+                let _ = stream.write_all(header);
+                let junk = vec![b' '; 128 * 1024];
+                let _ = stream.write_all(&junk);
+                let _ = stream.write_all(b"{\"ok\":true}");
+                let _ = stream.flush();
+            }
+        });
+        let (ok_big, _, _) = probe_health_addrs(&[addr], "127.0.0.1:8420");
+        assert!(!ok_big, "oversized response past 64 KiB cap must not parse trailing JSON");
     }
 }

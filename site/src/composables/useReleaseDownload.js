@@ -5,6 +5,34 @@ const RELEASES_FALLBACK_PAGE = `https://github.com/${REPO}/releases/latest`;
 const RELEASES_LIST_API = `https://api.github.com/repos/${REPO}/releases?per_page=25`;
 const RELEASES_LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
+export function isTrustedReleaseDownloadUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "github.com" &&
+      parsed.pathname.startsWith(`/${REPO}/releases/download/`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isTrustedReleasePageUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "github.com" &&
+      parsed.pathname.startsWith(`/${REPO}/releases/`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 let cachedReleasesPromise = null;
 
 function fetchReleases() {
@@ -104,7 +132,7 @@ export function pickInstallerAsset(assets, { os, arch }) {
     (a) =>
       a &&
       typeof a.name === "string" &&
-      a.browser_download_url &&
+      isTrustedReleaseDownloadUrl(a.browser_download_url) &&
       !a.name.endsWith(".sha256") &&
       a.name !== "SHA256SUMS.txt"
   );
@@ -197,14 +225,14 @@ export function useReleaseDownload() {
     const latestCoreRelease = pickLatestByPredicate(releases, (r) => /^v\d/i.test(r.tag_name || ""));
 
     const primaryRelease = latestAppRelease || latestCoreRelease || releases[0];
-    if (primaryRelease?.html_url) {
+    if (isTrustedReleasePageUrl(primaryRelease?.html_url)) {
       releasesPage.value = primaryRelease.html_url;
     }
 
     const candidates = [latestAppRelease, latestCoreRelease].filter(Boolean);
     for (const rel of candidates) {
       const asset = pickInstallerAsset(rel.assets || [], detected);
-      if (asset) {
+      if (asset && isTrustedReleaseDownloadUrl(asset.browser_download_url)) {
         href.value = asset.browser_download_url;
         assetName.value = asset.name;
         rawTag.value = rel.tag_name || "";
@@ -217,7 +245,7 @@ export function useReleaseDownload() {
     if (primaryRelease) {
       rawTag.value = primaryRelease.tag_name || "";
       releaseTag.value = normalizeDisplayTag(primaryRelease.tag_name || "");
-      if (primaryRelease.html_url) {
+      if (isTrustedReleasePageUrl(primaryRelease.html_url)) {
         href.value = primaryRelease.html_url;
       }
     }
@@ -263,7 +291,9 @@ export function usePlatformDownloads() {
     const latestCoreRelease = pickLatestByPredicate(releases, (r) => /^v\d/i.test(r.tag_name || ""));
     const primaryRelease = latestAppRelease || latestCoreRelease || releases[0];
     const candidates = [latestAppRelease, latestCoreRelease].filter(Boolean);
-    const fallbackUrl = primaryRelease?.html_url || RELEASES_FALLBACK_PAGE;
+    const fallbackUrl = isTrustedReleasePageUrl(primaryRelease?.html_url)
+      ? primaryRelease.html_url
+      : RELEASES_FALLBACK_PAGE;
     const fallbackTag = primaryRelease ? normalizeDisplayTag(primaryRelease.tag_name || "") : "";
 
     const next = {};
@@ -280,7 +310,7 @@ export function usePlatformDownloads() {
           os: platId,
           arch: platId === "mac" || platId === "android" ? "aarch64" : "x86_64",
         });
-        if (asset?.browser_download_url) {
+        if (asset && isTrustedReleaseDownloadUrl(asset.browser_download_url)) {
           resolved = {
             href: asset.browser_download_url,
             assetName: asset.name,

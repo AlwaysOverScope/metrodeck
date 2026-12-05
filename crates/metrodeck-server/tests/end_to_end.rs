@@ -21,7 +21,20 @@ async fn json_req(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    json_req_with_bearer(app, method, uri, None, body).await
+}
+
+async fn json_req_with_bearer(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
     let body = if let Some(v) = body {
         builder = builder.header("content-type", "application/json");
         Body::from(serde_json::to_vec(&v).unwrap())
@@ -35,6 +48,120 @@ async fn json_req(
         .unwrap();
     let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, parsed)
+}
+
+/// Serve a local bare Git repository over loopback Smart HTTP (`http://127.0.0.1:<port>/repo.git`)
+/// so E2E tests exercise real HTTP git transport while production `protocol.file.allow=never` stays enforced.
+async fn spawn_test_git_http_server(bare_repo: std::path::PathBuf) -> String {
+    use axum::{
+        body::Bytes,
+        extract::Query,
+        http::header,
+        response::Response,
+        routing::{get, post},
+        Router,
+    };
+    use std::collections::HashMap;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let repo_refs = bare_repo.clone();
+    let repo_upload = bare_repo.clone();
+    let repo_receive = bare_repo;
+
+    let router = Router::new()
+        .route(
+            "/repo.git/info/refs",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let repo = repo_refs.clone();
+                async move {
+                    let svc = q.get("service").map(|s| s.as_str()).unwrap_or("");
+                    let (subcmd, pkt_hdr) = match svc {
+                        "git-upload-pack" => ("upload-pack", "001e# service=git-upload-pack\n0000"),
+                        "git-receive-pack" => ("receive-pack", "001f# service=git-receive-pack\n0000"),
+                        _ => {
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                    };
+                    let out = tokio::process::Command::new("git")
+                        .arg(subcmd)
+                        .arg("--stateless-rpc")
+                        .arg("--advertise-refs")
+                        .arg(&repo)
+                        .output()
+                        .await
+                        .unwrap();
+                    let mut payload = pkt_hdr.as_bytes().to_vec();
+                    payload.extend_from_slice(&out.stdout);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            header::CONTENT_TYPE,
+                            format!("application/x-{svc}-advertisement"),
+                        )
+                        .body(Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/repo.git/git-upload-pack",
+            post(move |body: Bytes| {
+                let repo = repo_upload.clone();
+                async move {
+                    let mut child = tokio::process::Command::new("git")
+                        .args(["upload-pack", "--stateless-rpc"])
+                        .arg(&repo)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&body).await;
+                    }
+                    let out = child.wait_with_output().await.unwrap();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
+                        .body(Body::from(out.stdout))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/repo.git/git-receive-pack",
+            post(move |body: Bytes| {
+                let repo = repo_receive.clone();
+                async move {
+                    let mut child = tokio::process::Command::new("git")
+                        .args(["receive-pack", "--stateless-rpc"])
+                        .arg(&repo)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&body).await;
+                    }
+                    let out = child.wait_with_output().await.unwrap();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/x-git-receive-pack-result")
+                        .body(Body::from(out.stdout))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}/repo.git")
 }
 
 #[tokio::test]
@@ -244,6 +371,7 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
+    cfg.spi_auth_token = "test-spi-token".into();
     let app = build_router(AppState::new(cfg, store));
 
     // Register invoice.create_draft (2-phase review workflow) and invoice.send (host-only)
@@ -337,13 +465,25 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
         args: json!({"client": "Acme Corp", "amount": 2500.0, "currency": "USD", "memo": "Sprint 4"}),
         metadata: Default::default(),
     };
-    let (_, denied_v) = json_req(
+    // 0. Unauthenticated SPI invoke MUST fail closed with 401
+    let (st_unauth, _) = json_req(
         &app,
         "POST",
         "/spi/lockai/invoke",
         Some(serde_json::to_value(&spi_req).unwrap()),
     )
     .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_denied, denied_v) = json_req_with_bearer(
+        &app,
+        "POST",
+        "/spi/lockai/invoke",
+        Some("test-spi-token"),
+        Some(serde_json::to_value(&spi_req).unwrap()),
+    )
+    .await;
+    assert_eq!(st_denied, StatusCode::OK);
     let denied: LockAiInvokeResponse = serde_json::from_value(denied_v).unwrap();
     assert!(!denied.ok, "least-permissible default must deny unapproved tool");
 
@@ -369,10 +509,11 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     );
 
     // 3. Agent invokes invoice.create_draft via lock-ai SPI -> draft created + phone pinged!
-    let (st_inv, inv_v) = json_req(
+    let (st_inv, inv_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_req).unwrap()),
     )
     .await;
@@ -444,6 +585,7 @@ async fn lockai_permission_request_and_infra_ups_dashboard_overview() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
+    cfg.spi_auth_token = "test-spi-token".into();
     let app = build_router(AppState::new(cfg, store));
 
     // 1. Sandboxed agent submits a permission request via lock-ai SPI -> deferred to human phone
@@ -466,10 +608,11 @@ async fn lockai_permission_request_and_infra_ups_dashboard_overview() {
             created_at: Some(Utc::now()),
         },
     };
-    let (st_r, dec_v) = json_req(
+    let (st_r, dec_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/request",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&req_ev).unwrap()),
     )
     .await;
@@ -926,7 +1069,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         .output()
         .unwrap();
     assert!(init_bare.status.success());
-    let bare_gh_url = format!("file://{}", bare_gh_repo.display());
+    let bare_gh_url = spawn_test_git_http_server(bare_gh_repo.clone()).await;
 
     // Mock GitHub & GitLab REST APIs + mock lock-ai server
     let gh_clone_url = bare_gh_url.clone();
@@ -1073,6 +1216,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
 
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
+    cfg.spi_auth_token = "test-spi-token".into();
     cfg.credentials_dir = tmp_creds.clone();
     cfg.workspaces_dir = tmp_ws.clone();
     let app = build_router(AppState::new(cfg, Store::open_in_memory().unwrap()));
@@ -1399,10 +1543,11 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         args: json!({ "project_id": mirror_id }),
         metadata: Default::default(),
     };
-    let (st_sf, sf_v) = json_req(
+    let (st_sf, sf_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_fetch).unwrap()),
     )
     .await;
@@ -1417,10 +1562,11 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         args: json!({ "project_id": mirror_id }),
         metadata: Default::default(),
     };
-    let (st_spull, spull_v) = json_req(
+    let (st_spull, spull_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_pull).unwrap()),
     )
     .await;
@@ -1440,6 +1586,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         .status()
         .unwrap()
         .success());
+    let empty_bare_url = spawn_test_git_http_server(empty_bare_repo.clone()).await;
     let (st_empty_clone, empty_pv) = json_req(
         &app,
         "POST",
@@ -1449,7 +1596,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
             "category": "side_project",
             "git": {
                 "mode": "clone",
-                "remote_url": format!("file://{}", empty_bare_repo.display())
+                "remote_url": empty_bare_url
             }
         })),
     )
@@ -1984,22 +2131,24 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         .status()
         .unwrap()
         .success());
-    let bare_extra_url = format!("file://{}", bare_extra.display());
+    let bare_extra_url = spawn_test_git_http_server(bare_extra.clone()).await;
     assert!(std::process::Command::new("git")
         .args(["remote", "add", "origin", &bare_extra_url])
         .current_dir(&seed_repo)
         .status()
         .unwrap()
         .success());
-    assert!(std::process::Command::new("git")
+    assert!(tokio::process::Command::new("git")
         .args(["push", "-u", "origin", "main"])
         .current_dir(&seed_repo)
         .status()
+        .await
         .unwrap()
         .success());
 
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
+    cfg.spi_auth_token = "test-spi-token".into();
     cfg.credentials_dir = tmp_creds;
     cfg.workspaces_dir = tmp_ws;
     let app = build_router(AppState::new(cfg, Store::open_in_memory().unwrap()));
@@ -2072,10 +2221,11 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         }),
         metadata: Default::default(),
     };
-    let (st_add, add_v) = json_req(
+    let (st_add, add_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_add).unwrap()),
     )
     .await;
@@ -2167,7 +2317,7 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         .status()
         .unwrap()
         .success());
-    let bare_second_url = format!("file://{}", bare_second.display());
+    let bare_second_url = spawn_test_git_http_server(bare_second.clone()).await;
     let (st_multi, multi_v) = json_req(
         &app,
         "POST",

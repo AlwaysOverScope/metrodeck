@@ -232,6 +232,32 @@ fn build_core_extension_context(state: &AppState, ext: &ExtensionPackage) -> Val
 // MCP JSON-RPC 2.0 Helpers (stdio & HTTP)
 // ============================================================================
 
+fn apply_scrubbed_extension_env(cmd: &mut Command) {
+    cmd.env_clear();
+    const SAFE_VARS: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        #[cfg(windows)]
+        "SYSTEMROOT",
+        #[cfg(windows)]
+        "COMSPEC",
+        #[cfg(windows)]
+        "PATHEXT",
+    ];
+    for key in SAFE_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    if std::env::var_os("PATH").is_none() {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+}
+
 pub(super) async fn mcp_stdio_call(
     command: &str,
     args: &[String],
@@ -243,6 +269,7 @@ pub(super) async fn mcp_stdio_call(
         return Err("MCP stdio command is empty".into());
     }
     let mut cmd = Command::new(command);
+    apply_scrubbed_extension_env(&mut cmd);
     cmd.args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -484,6 +511,7 @@ pub async fn execute_extension_action(
                 ));
             }
             let mut cmd = Command::new(ext.endpoint.trim());
+            apply_scrubbed_extension_env(&mut cmd);
             cmd.args(&ext.args)
                 .env("METRODECK_EXTENSION_ID", &ext.id)
                 .env("METRODECK_TOOL", &req.tool_name)

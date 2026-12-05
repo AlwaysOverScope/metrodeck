@@ -3,6 +3,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tokio::process::Command;
 
+use crate::validate::{
+    validate_docker_image, validate_docker_name, validate_docker_publish_port,
+    validate_docker_runtime,
+};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 /// Optional Docker / Podman container provider for homelabs that prefer container-managed `lock-ai`.
@@ -38,25 +42,28 @@ impl HostProvider for DockerProvider {
     }
 
     async fn spin_up(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        let bin = spec
-            .config
-            .get("runtime")
-            .and_then(|v| v.as_str())
-            .unwrap_or("docker");
-        let name = spec
+        let bin = validate_docker_runtime(
+            spec.config
+                .get("runtime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("docker"),
+        )?;
+        let raw_name = spec
             .config
             .get("container_name")
             .and_then(|v| v.as_str())
             .map(String::from)
             .unwrap_or_else(|| format!("lockai-{}", spec.id));
-        let image = spec
-            .config
-            .get("image")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| HostError::Config("docker provider requires config.image".into()))?;
+        let name = validate_docker_name(&raw_name)?.to_string();
+        let image = validate_docker_image(
+            spec.config
+                .get("image")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| HostError::Config("docker provider requires config.image".into()))?,
+        )?;
 
         // First try starting an existing container; if absent, run a fresh one.
-        let start = Command::new(bin).args(["start", &name]).output().await;
+        let start = Command::new(bin).args(["start", "--", &name]).output().await;
         let started_existing = start.map(|o| o.status.success()).unwrap_or(false);
 
         if !started_existing {
@@ -67,8 +74,9 @@ impl HostProvider for DockerProvider {
                 name.clone(),
             ];
             if let Some(port) = spec.config.get("publish_port").and_then(|v| v.as_str()) {
+                let valid_port = validate_docker_publish_port(port)?;
                 args.push("-p".into());
-                args.push(port.into());
+                args.push(valid_port.into());
             }
             if spec
                 .config
@@ -81,6 +89,7 @@ impl HostProvider for DockerProvider {
                 args.push("--device".into());
                 args.push("/dev/vhost-vsock".into());
             }
+            args.push("--".into());
             args.push(image.into());
 
             let out = Command::new(bin)
@@ -99,20 +108,22 @@ impl HostProvider for DockerProvider {
     }
 
     async fn spin_down(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        let bin = spec
-            .config
-            .get("runtime")
-            .and_then(|v| v.as_str())
-            .unwrap_or("docker");
-        let name = spec
+        let bin = validate_docker_runtime(
+            spec.config
+                .get("runtime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("docker"),
+        )?;
+        let raw_name = spec
             .config
             .get("container_name")
             .and_then(|v| v.as_str())
             .map(String::from)
             .unwrap_or_else(|| format!("lockai-{}", spec.id));
+        let name = validate_docker_name(&raw_name)?.to_string();
 
         let out = Command::new(bin)
-            .args(["stop", &name])
+            .args(["stop", "--", &name])
             .output()
             .await
             .map_err(|e| HostError::Command(format!("{bin} stop {name}: {e}")))?;
