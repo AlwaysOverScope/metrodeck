@@ -11,6 +11,8 @@ import AeMobileBottomNav from '@/components/AeMobileBottomNav.vue';
 import AeMobileQuickFab from '@/components/AeMobileQuickFab.vue';
 import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
 import AeBootScreen from '@/components/AeBootScreen.vue';
+import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
+import { isTauriRuntime as isTauriShell, onCoreStatusChanged } from '@/services/tauriBridge';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
   isAndroidNativeApp,
@@ -235,12 +237,37 @@ const firstRunDismissed = ref<boolean>(
   typeof sessionStorage !== 'undefined' && sessionStorage.getItem('ae_first_run_dismissed') === '1'
 );
 
+// Desktop first launch: install, start and connect to the bundled local Core daemon
+// before anything else renders (including the sign-in picker). Remembered per machine.
+const CORE_SETUP_KEY = 'md_desktop_core_setup_done_v1';
+const coreSetupDone = ref<boolean>(
+  typeof localStorage !== 'undefined' && localStorage.getItem(CORE_SETUP_KEY) === '1'
+);
+const showCoreSetup = computed(
+  () =>
+    !coreSetupDone.value &&
+    isTauriShell() &&
+    !isAndroidNativeApp() &&
+    !app.platform?.is_mobile &&
+    isLocalhostUrl(settings.serverUrl)
+);
+function finishCoreSetup() {
+  coreSetupDone.value = true;
+  if (typeof localStorage !== 'undefined') localStorage.setItem(CORE_SETUP_KEY, '1');
+}
+function useRemoteInsteadOfCore() {
+  finishCoreSetup();
+  manualLoginModalOpen.value = false;
+  void router.push('/setup');
+}
+
 const showBootScreen = computed(
-  () => !app.initialSyncDone && route.path !== '/connect'
+  () => !showCoreSetup.value && !app.initialSyncDone && route.path !== '/connect'
 );
 
 const showFirstRunModal = computed(
   () =>
+    !showCoreSetup.value &&
     app.initialSyncDone &&
     !isMobileShell.value &&
     !firstRunDismissed.value &&
@@ -273,6 +300,17 @@ function dismissFirstRunModal() {
     sessionStorage.setItem('ae_first_run_dismissed', '1');
   }
 }
+
+// Menu bar / tray changed Core (start, stop, Host mode): resync the window.
+let unlistenCoreStatus: (() => void) | null = null;
+onMounted(() => {
+  void onCoreStatusChanged((error) => {
+    if (error) app.addToast('danger', 'MetroDeck Core', error);
+    void app.refreshAll(true);
+  }).then((un) => {
+    unlistenCoreStatus = un;
+  });
+});
 
 onMounted(async () => {
   window.addEventListener('resize', handleResize);
@@ -688,6 +726,7 @@ watch(needsMobileLogin, (needs, prev) => {
 });
 
 onBeforeUnmount(() => {
+  unlistenCoreStatus?.();
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('keydown', handleGlobalZoomKeydown, true);
   window.removeEventListener('online', handleVisibilityOrOnlineSync);
@@ -1104,6 +1143,13 @@ const hasLowBatteryEmergency = computed(() =>
     </div>
 
     <div class="app-viewport">
+      <!-- Desktop first launch: install & start the bundled Core before showing the app -->
+      <AeDesktopCoreSetup
+        v-if="showCoreSetup"
+        @done="finishCoreSetup"
+        @use-remote="useRemoteInsteadOfCore"
+      />
+
       <!-- Quick Boot / Initial Sync Screen (prevents empty-state flash while hydrating) -->
       <Transition name="boot-fade">
         <AeBootScreen
@@ -1117,7 +1163,7 @@ const hasLowBatteryEmergency = computed(() =>
         />
       </Transition>
 
-      <template v-if="!showBootScreen">
+      <template v-if="!showBootScreen && !showCoreSetup">
         <!-- DASHBOARD MODE: Standalone full-width IoT Wall-Panel Dashboard -->
         <main v-if="activeArea === 'dashboard'" class="ae-content ae-content--flush dashboard-shell">
           <div class="flush-inner">
