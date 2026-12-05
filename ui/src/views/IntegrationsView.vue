@@ -1834,7 +1834,7 @@ const defaultVaultIsConnected = computed(() => {
       </div>
       <ul class="linked-banner__list">
         <li v-for="acc in linkedElsewhere" :key="acc.id" class="linked-banner__item">
-          <AeProviderLogo :provider="acc.provider" :name="acc.name" size="sm" />
+          <AeProviderLogo :provider="formatKind(acc.provider)" :name="acc.name" size="sm" />
           <span class="linked-banner__name">
             {{ acc.name }}
             <span v-if="acc.account_label" class="muted">· {{ acc.account_label }}</span>
