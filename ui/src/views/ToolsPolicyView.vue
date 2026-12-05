@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp } from '@/services/androidBridge';
+import { classifyExternalExtensionSource } from '@/utils/extensionSource';
 import type {
   ExtensionActionSpec,
   ExtensionCatalogItem,
@@ -998,31 +999,10 @@ const sourcePreviewError = ref<string | null>(null);
 const sourceTrustAccepted = ref(false);
 
 function classifyExternalExtensionInput(raw: string): import('@/types/protocol').PreviewExtensionSourceRequest {
-  const clean = raw.trim();
-  const gitRef = repoImportRef.value.trim() || undefined;
-  const manifestSubpath = repoImportSubpath.value.trim() || undefined;
-  const lower = clean.toLowerCase();
-  const isHttp = lower.startsWith('http://') || lower.startsWith('https://');
-  const isRawJsonUrl = isHttp && (lower.endsWith('.json') || lower.includes('/raw/') || lower.includes('raw.githubusercontent.com'));
-  const isGitUrl =
-    lower.startsWith('ssh://') ||
-    lower.startsWith('git@') ||
-    (isHttp && !isRawJsonUrl);
-
-  if (isRawJsonUrl) {
-    return { manifest_url: clean };
-  }
-  if (isGitUrl) {
-    return {
-      git_repo_url: clean,
-      git_ref: gitRef,
-      manifest_subpath: manifestSubpath,
-    };
-  }
-  return {
-    local_manifest_path: clean,
-    manifest_subpath: manifestSubpath,
-  };
+  return classifyExternalExtensionSource(raw, {
+    gitRef: repoImportRef.value,
+    manifestSubpath: repoImportSubpath.value,
+  });
 }
 
 function resetSourcePreview() {

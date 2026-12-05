@@ -1375,6 +1375,7 @@ exit 0
             tokio::spawn(async move {
                 let msg = match reqwest::Client::builder()
                     .no_proxy()
+                    .connect_timeout(std::time::Duration::from_secs(2))
                     .timeout(std::time::Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
@@ -1384,8 +1385,18 @@ exit 0
                             let code = resp.status().as_u16();
                             format!("Relayed OAuth callback to localhost:{port} (HTTP {code})")
                         }
-                        Err(e) => {
-                            format!("Failed to relay OAuth callback to localhost:{port}: {e}")
+                        Err(e_v4) => {
+                            // Fall back to IPv6 loopback `[::1]` in case the CLI bound IPv6-only localhost.
+                            let v6_url = local_url.replacen("http://127.0.0.1:", "http://[::1]:", 1);
+                            match client.get(&v6_url).send().await {
+                                Ok(resp) => {
+                                    let code = resp.status().as_u16();
+                                    format!("Relayed OAuth callback to [::1]:{port} (HTTP {code})")
+                                }
+                                Err(_) => {
+                                    format!("Failed to relay OAuth callback to localhost:{port}: {e_v4}")
+                                }
+                            }
                         }
                     },
                     Err(e) => format!("Failed to build callback relay HTTP client: {e}"),
@@ -3935,6 +3946,211 @@ mod tests {
             &target.1,
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn send_login_input_relays_oauth_callback_to_real_ipv4_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let store = Store::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("ae-oauth-v4-{}", Uuid::new_v4()));
+        let mgr = IntegrationManager::new(store, dir.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = req_tx.send(req);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+        {
+            let mut guard = mgr.active_logins.lock().unwrap();
+            guard.insert(
+                "intg-claude-v4".to_string(),
+                ActiveLoginHandle {
+                    state: ProviderLoginSession {
+                        session_id: "sess-v4".to_string(),
+                        integration_id: "intg-claude-v4".to_string(),
+                        provider: AiProviderKind::Anthropic,
+                        status: LoginFlowStatus::AwaitingUser,
+                        command: vec!["claude".to_string(), "auth".to_string(), "login".to_string()],
+                        auth_url: Some(format!(
+                            "https://claude.ai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback&state=st1"
+                        )),
+                        user_code: None,
+                        output_lines: vec![],
+                        started_at: Utc::now(),
+                        finished_at: None,
+                        error: None,
+                    },
+                    stdin_tx: Some(stdin_tx),
+                    cancel_tx: None,
+                },
+            );
+        }
+
+        mgr.send_login_input(
+            "intg-claude-v4",
+            format!("http://localhost:{port}/callback?code=CLAUDE_V4&state=st1"),
+        )
+        .expect("loopback relay should succeed");
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), req_rx)
+            .await
+            .expect("listener should receive relayed HTTP callback")
+            .unwrap();
+        assert!(
+            received.starts_with("GET /callback?code=CLAUDE_V4&state=st1 HTTP/"),
+            "unexpected relayed request: {received}"
+        );
+        server_task.await.unwrap();
+
+        // Wait briefly for the spawned relay task to record output_lines.
+        let mut logged = false;
+        for _ in 0..40 {
+            let lines = mgr
+                .active_logins
+                .lock()
+                .unwrap()
+                .get("intg-claude-v4")
+                .unwrap()
+                .state
+                .output_lines
+                .clone();
+            if lines
+                .iter()
+                .any(|l| l.contains(&format!("Relayed OAuth callback to localhost:{port} (HTTP 200)")))
+            {
+                logged = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(logged, "expected relay success line in session output_lines");
+
+        // Non-matching plain input (e.g. paste code) should still go to stdin, not relay.
+        mgr.send_login_input("intg-claude-v4", "manual-code-999\n".to_string())
+            .unwrap();
+        assert_eq!(stdin_rx.try_recv().unwrap(), "manual-code-999\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_login_input_falls_back_to_ipv6_loopback_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (listener, port) = {
+            let mut chosen = None;
+            for _ in 0..16 {
+                let l = match tokio::net::TcpListener::bind("[::1]:0").await {
+                    Ok(l) => l,
+                    Err(_) => return, // Skip cleanly on environments without IPv6 loopback
+                };
+                let p = l.local_addr().unwrap().port();
+                // Ensure no parallel test happens to hold 127.0.0.1:p so IPv4->IPv6 fallback is deterministic.
+                if let Ok(v4_probe) = std::net::TcpListener::bind(("127.0.0.1", p)) {
+                    drop(v4_probe);
+                    chosen = Some((l, p));
+                    break;
+                }
+            }
+            match chosen {
+                Some(pair) => pair,
+                None => return,
+            }
+        };
+
+        let store = Store::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("ae-oauth-v6-{}", Uuid::new_v4()));
+        let mgr = IntegrationManager::new(store, dir.clone());
+
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = req_tx.send(req);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        {
+            let mut guard = mgr.active_logins.lock().unwrap();
+            guard.insert(
+                "intg-claude-v6".to_string(),
+                ActiveLoginHandle {
+                    state: ProviderLoginSession {
+                        session_id: "sess-v6".to_string(),
+                        integration_id: "intg-claude-v6".to_string(),
+                        provider: AiProviderKind::Anthropic,
+                        status: LoginFlowStatus::AwaitingUser,
+                        command: vec!["claude".to_string(), "auth".to_string(), "login".to_string()],
+                        auth_url: Some(format!(
+                            "https://claude.ai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback&state=st2"
+                        )),
+                        user_code: None,
+                        output_lines: vec![],
+                        started_at: Utc::now(),
+                        finished_at: None,
+                        error: None,
+                    },
+                    stdin_tx: None,
+                    cancel_tx: None,
+                },
+            );
+        }
+
+        mgr.send_login_input(
+            "intg-claude-v6",
+            format!("http://localhost:{port}/callback?code=CLAUDE_V6&state=st2"),
+        )
+        .expect("loopback IPv6 fallback relay should succeed");
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), req_rx)
+            .await
+            .expect("IPv6 listener should receive relayed HTTP callback")
+            .unwrap();
+        assert!(
+            received.starts_with("GET /callback?code=CLAUDE_V6&state=st2 HTTP/"),
+            "unexpected IPv6 relayed request: {received}"
+        );
+        server_task.await.unwrap();
+
+        let mut logged = false;
+        for _ in 0..40 {
+            let lines = mgr
+                .active_logins
+                .lock()
+                .unwrap()
+                .get("intg-claude-v6")
+                .unwrap()
+                .state
+                .output_lines
+                .clone();
+            if lines
+                .iter()
+                .any(|l| l.contains(&format!("Relayed OAuth callback to [::1]:{port} (HTTP 200)")))
+            {
+                logged = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(logged, "expected IPv6 relay success line in session output_lines");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

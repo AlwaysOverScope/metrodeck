@@ -21,6 +21,10 @@ import {
   listenCliOAuthLoopbackRelay,
   openExternalUrl,
 } from '@/services/tauriBridge';
+import {
+  extractLoopbackRedirectTarget,
+  shouldRequestRemoteOAuthClient,
+} from '@/utils/oauthHelpers';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 
@@ -234,24 +238,6 @@ const isDeviceCodeFlow = computed(() => {
     u.includes('/oauth/device')
   );
 });
-
-function extractLoopbackRedirectTarget(authUrl: string): { port: number; path: string } | null {
-  try {
-    const outer = new URL(authUrl);
-    const redir =
-      outer.searchParams.get('redirect_uri') || outer.searchParams.get('redirect_to');
-    if (!redir) return null;
-    const inner = new URL(redir);
-    if (inner.protocol !== 'http:') return null;
-    const host = inner.hostname.toLowerCase();
-    if (host !== 'localhost' && host !== '127.0.0.1') return null;
-    const port = Number(inner.port);
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
-    return { port, path: inner.pathname || '/' };
-  } catch {
-    return null;
-  }
-}
 
 let activeRelayKey: string | null = null;
 
@@ -549,7 +535,7 @@ async function addAndLoginAccount(group: IntegrationGroup) {
     await app.startIntegrationLogin(slot.id, {
       mode: loginMode.value || null,
       hostname: loginHostname.value.trim() || null,
-      remote_client: isRemoteClient.value || isTauriRuntime(),
+      remote_client: shouldRequestRemoteOAuthClient(isRemoteClient.value, isTauriRuntime()),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -589,7 +575,7 @@ async function reloginAccount(acc: ProviderIntegration) {
     await app.startIntegrationLogin(acc.id, {
       mode: loginMode.value || null,
       hostname: loginHostname.value.trim() || null,
-      remote_client: isRemoteClient.value || isTauriRuntime(),
+      remote_client: shouldRequestRemoteOAuthClient(isRemoteClient.value, isTauriRuntime()),
     });
   } catch (err) {
     loginStartError.value = err instanceof Error ? err.message : String(err);
@@ -608,7 +594,7 @@ async function restartActiveLogin() {
     await app.startIntegrationLogin(item.id, {
       mode: loginMode.value || null,
       hostname: loginHostname.value.trim() || null,
-      remote_client: isRemoteClient.value || isTauriRuntime(),
+      remote_client: shouldRequestRemoteOAuthClient(isRemoteClient.value, isTauriRuntime()),
     });
   } catch (err) {
     loginStartError.value = err instanceof Error ? err.message : String(err);
