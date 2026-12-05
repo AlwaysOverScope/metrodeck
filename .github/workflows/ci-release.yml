@@ -20,7 +20,7 @@ on:
           - ui
           - site
       build_desktop_ui:
-        description: "Build native Tauri v2 desktop installers (Linux/macOS/Windows) when UI runs"
+        description: "Build native Tauri v2 desktop installers (Linux/macOS/Windows) when UI runs (never published: only v* tags publish)"
         required: false
         default: true
         type: boolean
@@ -76,6 +76,13 @@ jobs:
             ui:
               - 'ui/**'
               - '.github/workflows/ci-release.yml'
+            desktop:
+              - 'ui/src-tauri/**'
+              - 'ui/win-installer/**'
+              - 'ui/scripts/**'
+              - 'crates/metrodeck-server/**'
+              - 'Cargo.lock'
+              - '.github/workflows/ci-release.yml'
             site:
               - 'site/**'
               - '.github/workflows/ci-release.yml'
@@ -91,8 +98,10 @@ jobs:
           SITE="false"
           DEPLOY="false"
 
+          # Releases are published ONLY from a pushed version tag (v1.2.3). Pushes to main,
+          # pull requests and manual runs test and build but never publish, so a main merge
+          # can't silently replace the installers of an already released version.
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            DEPLOY="true"
             COMP="${{ inputs.component }}"
             [[ "$COMP" == "all" || "$COMP" == "core" ]] && CORE="true"
             [[ "$COMP" == "all" || "$COMP" == "tools" ]] && TOOLS="true"
@@ -101,21 +110,27 @@ jobs:
               [[ "${{ inputs.build_desktop_ui }}" == "true" ]] && UI_DESKTOP="true"
             fi
             [[ "$COMP" == "all" || "$COMP" == "site" ]] && SITE="true"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]] || [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             CORE="true"
             TOOLS="true"
             UI="true"
             UI_DESKTOP="true"
             SITE="true"
             DEPLOY="true"
+          elif [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+            CORE="true"
+            TOOLS="true"
+            UI="true"
+            SITE="true"
           else
             CORE="${{ steps.filter.outputs.core || 'false' }}"
             TOOLS="${{ steps.filter.outputs.tools || 'false' }}"
             UI="${{ steps.filter.outputs.ui || 'false' }}"
             SITE="${{ steps.filter.outputs.site || 'false' }}"
-            if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
-              DEPLOY="true"
-              [[ "$UI" == "true" ]] && UI_DESKTOP="true"
+            # Changes to the desktop app, installer or bundled daemon build and verify all
+            # three installers (on PRs and main; nothing is published).
+            if [[ "${{ steps.filter.outputs.desktop }}" == "true" ]]; then
+              UI_DESKTOP="true"
             fi
           fi
 
@@ -126,6 +141,62 @@ jobs:
           echo "site=${SITE}" >> "$GITHUB_OUTPUT"
           echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
           echo "Resolved matrix: core=${CORE} tools=${TOOLS} ui=${UI} ui_desktop=${UI_DESKTOP} site=${SITE} deploy=${DEPLOY}"
+
+      # A version tag publishes only when it is a NEW version: every manifest must carry the
+      # tag's version, the commit must be on main, and no release of that version may exist
+      # for a different commit (re-running the same tag's workflow is allowed).
+      - name: Release guard
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          VER="${TAG#v}"
+          [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Tag ${TAG} is not vMAJOR.MINOR.PATCH"; exit 1; }
+          ws_ver() { awk -F'"' '/^\[(workspace\.)?package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' "$1"; }
+          js_ver() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$1"; }
+          FAIL=0
+          # The release sets every manifest to the tag's version itself (no manual bump needed),
+          # but the manifests on main must agree with each other first.
+          CUR="$(ws_ver Cargo.toml)"
+          for pair in \
+            "ui/src-tauri/Cargo.toml=$(ws_ver ui/src-tauri/Cargo.toml)" \
+            "ui/win-installer/Cargo.toml=$(ws_ver ui/win-installer/Cargo.toml)" \
+            "ui/package.json=$(js_ver ui/package.json)" \
+            "ui/src-tauri/tauri.conf.json=$(js_ver ui/src-tauri/tauri.conf.json)"; do
+            f="${pair%%=*}"; v="${pair#*=}"
+            if [[ "${v}" != "${CUR}" ]]; then
+              echo "::error file=${f}::version ${v} disagrees with Cargo.toml ${CUR}. Fix the manifests on main (scripts/bump-version.sh ${CUR}) before tagging."
+              FAIL=1
+            fi
+          done
+          newest() { printf '%s\n' "$@" | sort -V | tail -n1; }
+          if [[ "${VER}" != "${CUR}" && "$(newest "${VER}" "${CUR}")" != "${VER}" ]]; then
+            echo "::error::${TAG} is older than the version on main (${CUR}). Tag a newer version."
+            FAIL=1
+          fi
+          LAST="$(git tag -l 'v[0-9]*' | grep -vx "${TAG}" | sed 's/^v//' | sort -V | tail -n1 || true)"
+          if [[ -n "${LAST}" && "$(newest "${VER}" "${LAST}")" != "${VER}" ]]; then
+            echo "::error::${TAG} is not newer than the latest version tag v${LAST}."
+            FAIL=1
+          fi
+          git fetch -q origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${TAG} points at a commit that is not on main"
+            FAIL=1
+          fi
+          for RTAG in "${TAG}" "app-${TAG}" "tools-${TAG}" "site-${TAG}"; do
+            if gh release view "${RTAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              AT="$(git rev-list -n1 "refs/tags/${RTAG}" 2>/dev/null || true)"
+              if [[ "${AT}" != "${GITHUB_SHA}" ]]; then
+                echo "::error::Release ${RTAG} already exists (commit ${AT:-unknown}). Versions are immutable: bump the version and tag again."
+                FAIL=1
+              fi
+            fi
+          done
+          exit "${FAIL}"
 
   # ---------------------------------------------------------------------------
   # 2. Test & Verification Suite (runs on PRs, main pushes, tags, and dispatch)
@@ -241,6 +312,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -293,6 +369,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -338,6 +419,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -360,20 +446,28 @@ jobs:
   build-ui-desktop:
     name: Build UI Desktop (${{ matrix.suffix }})
     needs: [changes, test-ui]
-    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui_desktop == 'true'
+    if: needs.changes.outputs.ui_desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             suffix: linux-x86_64
+            triple: x86_64-unknown-linux-gnu
           - os: macos-15
             suffix: darwin-aarch64
+            triple: aarch64-apple-darwin
           - os: windows-latest
             suffix: windows-x86_64
+            triple: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -407,12 +501,12 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      # The macOS app ships its own Core daemon (tauri.macos.conf.json externalBin), which
-      # the app installs to ~/.local/share/metrodeck/bin and starts on first launch.
-      - name: Build bundled Core daemon (macOS sidecar)
-        if: runner.os == 'macOS'
+      # Every desktop installer ships its own Core daemon: a Tauri sidecar on macOS/Linux
+      # (tauri.<os>.conf.json externalBin) and an embedded payload in the Windows installer.
+      # The app copies it to its data folder's bin/ and starts it on first launch.
+      - name: Build bundled Core daemon
         shell: bash
-        run: bash ui/scripts/prepare-daemon-sidecar.sh aarch64-apple-darwin
+        run: bash ui/scripts/prepare-daemon-sidecar.sh ${{ matrix.triple }}
 
       - name: Build Tauri v2 desktop bundle
         working-directory: ui
@@ -454,6 +548,12 @@ jobs:
           fi
         shell: bash
 
+      # Daemon lifecycle design invariants (daemon_supervisor_design_tests.rs) on every OS.
+      # Runs after the bundle build so ui/dist and the sidecar exist for tauri-build.
+      - name: Test desktop app (Core lifecycle invariants)
+        shell: bash
+        run: cargo test --manifest-path ui/src-tauri/Cargo.toml
+
       - name: Verify macOS app signature
         if: runner.os == 'macOS'
         shell: bash
@@ -487,9 +587,9 @@ jobs:
           VER="$(python3 -c 'import json; print(json.load(open("ui/package.json"))["version"])')"
           APP_EXE="ui/src-tauri/target/release/metrodeck-app.exe"
           test -f "${APP_EXE}"
-          # Build and bundle metrodeck-daemon.exe alongside MetroDeck.exe so local Core starts out-of-the-box on Windows
-          cargo build --release --manifest-path Cargo.toml -p metrodeck-server --bin metrodeck-daemon
-          DAEMON_EXE="target/release/metrodeck-daemon.exe"
+          # Bundle metrodeck-daemon.exe (built by the sidecar step) alongside MetroDeck.exe so
+          # local Core starts out-of-the-box on Windows.
+          DAEMON_EXE="ui/src-tauri/binaries/metrodeck-daemon-x86_64-pc-windows-msvc.exe"
           test -f "${DAEMON_EXE}"
           "${DAEMON_EXE}" --version
           PAYLOAD_GZ="$(pwd)/ui/win-installer/payload.exe.gz"
@@ -510,6 +610,52 @@ jobs:
           cp ui/win-installer/target/release/metrodeck-setup.exe "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
           rm -f "${PAYLOAD_GZ}" "${DAEMON_GZ}"
           ls -lh "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
+
+      - name: Verify Linux packages ship Core
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Finds the bundled Core in an unpacked package and runs it.
+          check_core() {
+            local root="$1" label="$2" bin
+            bin="$(find "${root}" -type f -name 'metrodeck-daemon*' | head -n1)"
+            if [[ -z "${bin}" ]]; then
+              echo "::error::${label} does not contain metrodeck-daemon. Package contents:"
+              find "${root}" -path '*/bin/*' -o -name '*.desktop' | head -50
+              return 1
+            fi
+            echo "${label}: ${bin#"${root}"}"
+            "${bin}" --version
+          }
+          DEB="$(realpath "$(ls ui/src-tauri/target/release/bundle/deb/*.deb | head -n1)")"
+          X="$(mktemp -d)"
+          dpkg-deb -x "${DEB}" "${X}"
+          check_core "${X}" ".deb"
+          APPIMAGE="$(realpath "$(ls ui/src-tauri/target/release/bundle/appimage/*.AppImage | head -n1)")"
+          chmod +x "${APPIMAGE}"
+          Y="$(mktemp -d)"
+          (cd "${Y}" && "${APPIMAGE}" --appimage-extract >/dev/null)
+          check_core "${Y}/squashfs-root" "AppImage"
+
+      - name: Verify Windows installer ships Core
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/package.json"))["version"])')"
+          SETUP="dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
+          DEST="${RUNNER_TEMP}/md-install"
+          WIN_DEST="$(cygpath -w "${DEST}")"
+          "./${SETUP}" /S "/D=${WIN_DEST}"
+          test -f "${DEST}/MetroDeck.exe"
+          test -f "${DEST}/metrodeck-daemon.exe"
+          "${DEST}/metrodeck-daemon.exe" --version
+          "${DEST}/uninstall.exe" --uninstall /S "/D=${WIN_DEST}"
+          test ! -f "${DEST}/metrodeck-daemon.exe"
+          test ! -f "${DEST}/MetroDeck.exe"
 
       - name: Collect desktop installers
         shell: bash
@@ -539,6 +685,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -853,6 +1004,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -890,6 +1042,7 @@ jobs:
                 NOTES_ARGS=(--notes-file "${NOTES_FILE}")
               fi
               gh release create "${RTAG}" "${FILES[@]}" \
+                --target "${GIT_SHA}" \
                 --title "${TITLE}" \
                 "${NOTES_ARGS[@]}" \
                 --latest="${IS_LATEST}" \
@@ -920,3 +1073,35 @@ jobs:
               [ -n "${asset}" ] && gh release delete-asset "${TAG}" "${asset}" --yes || true
             done <<< "${STALE_CORE}"
           fi
+
+  # After a tag release, record the released version on main (the build already used it).
+  sync-release-version:
+    name: Commit release version to main
+    needs: [changes, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Bump manifests on main to the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          CUR="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' Cargo.toml)"
+          if [[ "${CUR}" == "${VER}" ]]; then
+            echo "main already at ${VER}"
+            exit 0
+          fi
+          if [[ "$(printf '%s\n' "${VER}" "${CUR}" | sort -V | tail -n1)" != "${VER}" ]]; then
+            echo "::warning::main is already at ${CUR} (newer than ${VER}); leaving it alone"
+            exit 0
+          fi
+          bash scripts/bump-version.sh "${VER}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(release): v${VER} [skip ci]"
+          git push origin HEAD:main
