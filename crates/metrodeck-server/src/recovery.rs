@@ -76,6 +76,15 @@ pub struct RecoveryEntry {
     pub reaped_at: Option<u64>,
     #[serde(default)]
     pub explicitly_closed: bool,
+    /// Number of automatic crash recoveries performed for this session.
+    #[serde(default)]
+    pub crash_count: u32,
+    /// Last time automatic crash recovery rebuilt this session (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recovered_at: Option<u64>,
+    /// Reason recorded for the most recent automatic crash recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_crash_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +291,9 @@ pub fn record_session_state(
                 last_active_at: now,
                 reaped_at,
                 explicitly_closed: false,
+                crash_count: 0,
+                last_recovered_at: None,
+                last_crash_reason: None,
             });
         }
     });
@@ -289,6 +301,7 @@ pub fn record_session_state(
 
 /// Remove an explicitly shut-down agent from the recovery manifest (never deletes transcripts!).
 pub fn forget_session(state: &AppState, agent_id: &str) {
+    reset_crash_tracker(agent_id);
     update_manifest(state, |m| {
         m.entries.retain(|e| e.agent_id != agent_id);
     });
@@ -946,22 +959,375 @@ pub fn resolve_resume_plan(
 }
 
 // -----------------------------------------------------------------------------
-// Background Supervisor: Live Metadata Harvester + Idle Tmux Reaper
+// Crash Detection, Exponential Backoff & Circuit Breaker (Pure, TDD-tested)
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct LiveTmuxInfo {
-    attached: u32,
-    activity_secs: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePaneSnapshot {
+    pub attached: u32,
+    pub activity_secs: u64,
+    pub pane_dead: bool,
+    pub pane_pid: u32,
+    pub current_command: String,
+    pub is_unauth_shell: bool,
 }
 
-async fn list_live_tmux_sessions() -> HashMap<String, LiveTmuxInfo> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneHealth {
+    /// Tmux session and expected agent CLI process are healthy.
+    Healthy,
+    /// Tmux session does not exist (OOM, `tmux kill-server`, reboot, or CLI exit without `remain-on-exit`).
+    SessionMissing,
+    /// Tmux pane exists, but `pane_dead == 1` (`Pane is dead`).
+    PaneDead,
+    /// Tmux pane exists for an AI runtime (`claude`/`agy`/`codex`), but the CLI crashed/exited
+    /// back to a bare interactive shell (`bash`/`sh`/`zsh`/`fish`) with no live agent child process.
+    AgentProcessExitedToShell,
+}
+
+impl PaneHealth {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PaneHealth::Healthy => "healthy",
+            PaneHealth::SessionMissing => "session_missing",
+            PaneHealth::PaneDead => "pane_dead",
+            PaneHealth::AgentProcessExitedToShell => "agent_exited_to_shell",
+        }
+    }
+
+    pub fn is_crashed(&self) -> bool {
+        !matches!(self, PaneHealth::Healthy)
+    }
+}
+
+pub fn is_bare_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bin = trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    matches!(
+        bin.as_str(),
+        "bash" | "sh" | "zsh" | "dash" | "fish" | "ash" | "ksh" | "pwsh" | "powershell" | "powershell.exe" | "cmd.exe"
+    )
+}
+
+/// Pure classifier determining whether a managed agent's tmux pane is healthy, missing, dead,
+/// or fell back to a bare shell after its internal agent CLI crashed.
+pub fn classify_pane_health(
+    runtime: &AgentRuntime,
+    live: Option<&LivePaneSnapshot>,
+    has_agent_descendant: bool,
+) -> PaneHealth {
+    let Some(pane) = live else {
+        return PaneHealth::SessionMissing;
+    };
+    if pane.pane_dead {
+        return PaneHealth::PaneDead;
+    }
+    if pane.is_unauth_shell {
+        return PaneHealth::Healthy;
+    }
+    if matches!(
+        runtime,
+        AgentRuntime::Claude | AgentRuntime::Agy | AgentRuntime::Codex
+    ) && is_bare_shell_command(&pane.current_command)
+        && !has_agent_descendant
+    {
+        return PaneHealth::AgentProcessExitedToShell;
+    }
+    PaneHealth::Healthy
+}
+
+/// Inspect `/proc/<pid>/cmdline` descendants of `pane_pid` to confirm whether an expected AI CLI
+/// (`claude`, `agy`, `codex`) is still running underneath a wrapper shell.
+pub fn has_live_agent_descendant(pane_pid: u32, runtime: &AgentRuntime) -> bool {
+    if pane_pid == 0 {
+        return false;
+    }
+    let mut pids = Vec::new();
+    let mut visited = HashSet::new();
+    collect_descendant_pids(pane_pid, 6, &mut visited, &mut pids);
+    for pid in pids {
+        if pid == pane_pid {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let cmdline = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cmdline.is_empty() {
+            continue;
+        }
+        let matched = match runtime {
+            AgentRuntime::Claude => {
+                cmdline.contains("claude")
+                    || cmdline.contains("@anthropic-ai/claude-code")
+            }
+            AgentRuntime::Agy => {
+                cmdline.contains("antigravity")
+                    || cmdline.split_whitespace().any(|tok| {
+                        tok == "agy" || tok.ends_with("/agy") || tok.ends_with("\\agy.exe")
+                    })
+            }
+            AgentRuntime::Codex => {
+                cmdline.contains("codex") || cmdline.contains("@openai/codex")
+            }
+            AgentRuntime::Custom(_) => true,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrashRecoveryPolicy {
+    /// Sliding window in seconds for counting consecutive crash-recovery attempts.
+    pub window_secs: u64,
+    /// Maximum automatic recoveries allowed inside `window_secs` before tripping the circuit breaker.
+    pub max_attempts_in_window: u32,
+    /// Continuous healthy duration (seconds) after which crash history resets to zero.
+    pub healthy_reset_secs: u64,
+}
+
+impl Default for CrashRecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            window_secs: 300,
+            max_attempts_in_window: 5,
+            healthy_reset_secs: 120,
+        }
+    }
+}
+
+impl CrashRecoveryPolicy {
+    pub fn backoff_secs_for_attempt(&self, attempt: u32) -> u64 {
+        match attempt {
+            0 | 1 => 0,
+            2 => 10,
+            3 => 30,
+            4 => 60,
+            _ => 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentCrashState {
+    pub attempt_timestamps: Vec<u64>,
+    pub last_attempt_at: Option<u64>,
+    pub healthy_since: Option<u64>,
+    pub circuit_open: bool,
+    pub circuit_event_emitted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CrashTracker {
+    entries: HashMap<String, AgentCrashState>,
+}
+
+impl CrashTracker {
+    pub fn reset(&mut self, agent_id: &str) {
+        self.entries.remove(agent_id);
+    }
+
+    pub fn is_circuit_open(&self, agent_id: &str) -> bool {
+        self.entries
+            .get(agent_id)
+            .map(|e| e.circuit_open)
+            .unwrap_or(false)
+    }
+
+    pub fn record_healthy(
+        &mut self,
+        agent_id: &str,
+        now: u64,
+        policy: &CrashRecoveryPolicy,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(agent_id) else {
+            return false;
+        };
+        let since = *entry.healthy_since.get_or_insert(now);
+        if now.saturating_sub(since) >= policy.healthy_reset_secs {
+            self.entries.remove(agent_id);
+            return true;
+        }
+        false
+    }
+
+    pub fn record_attempt(&mut self, agent_id: &str, now: u64, policy: &CrashRecoveryPolicy) -> u32 {
+        let entry = self.entries.entry(agent_id.to_string()).or_default();
+        entry.healthy_since = None;
+        entry
+            .attempt_timestamps
+            .retain(|&ts| now.saturating_sub(ts) <= policy.window_secs);
+        entry.attempt_timestamps.push(now);
+        entry.last_attempt_at = Some(now);
+        entry.attempt_timestamps.len() as u32
+    }
+
+    pub fn mark_circuit_open(&mut self, agent_id: &str) -> bool {
+        let entry = self.entries.entry(agent_id.to_string()).or_default();
+        entry.circuit_open = true;
+        let first_time = !entry.circuit_event_emitted;
+        entry.circuit_event_emitted = true;
+        first_time
+    }
+
+    pub fn evaluate_crash(
+        &mut self,
+        agent_id: &str,
+        health: PaneHealth,
+        now: u64,
+        policy: &CrashRecoveryPolicy,
+    ) -> RecoveryDecision {
+        if !health.is_crashed() {
+            return RecoveryDecision::Healthy;
+        }
+        let entry = self.entries.entry(agent_id.to_string()).or_default();
+        entry.healthy_since = None;
+        entry
+            .attempt_timestamps
+            .retain(|&ts| now.saturating_sub(ts) <= policy.window_secs);
+
+        let recent_attempts = entry.attempt_timestamps.len() as u32;
+        if recent_attempts >= policy.max_attempts_in_window {
+            entry.circuit_open = true;
+            return RecoveryDecision::CircuitOpen {
+                attempts: recent_attempts,
+                window_secs: policy.window_secs,
+            };
+        }
+
+        let next_attempt = recent_attempts + 1;
+        let required_backoff = policy.backoff_secs_for_attempt(next_attempt);
+        if let Some(last_at) = entry.last_attempt_at {
+            let elapsed = now.saturating_sub(last_at);
+            if elapsed < required_backoff {
+                return RecoveryDecision::BackoffWait {
+                    retry_after_secs: required_backoff - elapsed,
+                    attempt: next_attempt,
+                };
+            }
+        }
+
+        RecoveryDecision::RecoverNow {
+            reason: health.as_str(),
+            attempt: next_attempt,
+            kill_existing_pane: matches!(
+                health,
+                PaneHealth::PaneDead | PaneHealth::AgentProcessExitedToShell
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    Healthy,
+    Skip(&'static str),
+    BackoffWait {
+        retry_after_secs: u64,
+        attempt: u32,
+    },
+    RecoverNow {
+        reason: &'static str,
+        attempt: u32,
+        kill_existing_pane: bool,
+    },
+    CircuitOpen {
+        attempts: u32,
+        window_secs: u64,
+    },
+}
+
+/// Pure end-to-end decision function for whether a session should be automatically recovered.
+pub fn evaluate_recovery_action(
+    spec: &AgentSessionSpec,
+    manifest_entry: Option<&RecoveryEntry>,
+    health: PaneHealth,
+    integration_authenticated: bool,
+    auto_recover_enabled: bool,
+    tracker: &mut CrashTracker,
+    now: u64,
+    policy: &CrashRecoveryPolicy,
+) -> RecoveryDecision {
+    if !health.is_crashed() {
+        return RecoveryDecision::Healthy;
+    }
+    if !auto_recover_enabled {
+        return RecoveryDecision::Skip("auto_recover_disabled");
+    }
+    if spec.status == EntityStatus::Stopped {
+        return RecoveryDecision::Skip("stopped");
+    }
+    if manifest_entry.map(|e| e.explicitly_closed).unwrap_or(false) {
+        return RecoveryDecision::Skip("explicitly_closed");
+    }
+    if health == PaneHealth::SessionMissing
+        && manifest_entry.and_then(|e| e.reaped_at).is_some()
+    {
+        return RecoveryDecision::Skip("intentionally_dormant");
+    }
+    // Never auto-boot a freshly registered session that has never had a tmux launch or conversation yet.
+    if health == PaneHealth::SessionMissing
+        && manifest_entry.is_none()
+        && spec.conversation_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && spec.status == EntityStatus::Idle
+    {
+        return RecoveryDecision::Skip("never_started");
+    }
+    if !integration_authenticated {
+        return RecoveryDecision::Skip("unauthenticated");
+    }
+    tracker.evaluate_crash(&spec.entity_id, health, now, policy)
+}
+
+fn global_crash_tracker() -> &'static Mutex<CrashTracker> {
+    static TRACKER: OnceLock<Mutex<CrashTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(CrashTracker::default()))
+}
+
+pub fn reset_crash_tracker(agent_id: &str) {
+    if let Ok(mut t) = global_crash_tracker().lock() {
+        t.reset(agent_id);
+    }
+}
+
+fn auto_recover_enabled() -> bool {
+    match std::env::var("AE_TMUX_AUTO_RECOVER") {
+        Ok(v) => {
+            let low = v.trim().to_ascii_lowercase();
+            !(low == "0" || low == "false" || low == "off" || low == "no")
+        }
+        Err(_) => true,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Background Supervisor: Live Metadata Harvester + Auto-Recovery + Idle Reaper
+// -----------------------------------------------------------------------------
+
+async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
     let mut map = HashMap::new();
     let Ok(out) = Command::new("tmux")
         .args([
-            "list-sessions",
+            "list-panes",
+            "-a",
             "-F",
-            "#{session_name}\t#{session_attached}\t#{session_activity}",
+            "#{session_name}\t#{session_attached}\t#{session_activity}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
         ])
         .output()
         .await
@@ -976,6 +1342,10 @@ async fn list_live_tmux_sessions() -> HashMap<String, LiveTmuxInfo> {
         let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
+        // Keep the primary (first) pane per session so extra background panes never mask it.
+        if map.contains_key(name) {
+            continue;
+        }
         let attached = parts
             .next()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -984,15 +1354,34 @@ async fn list_live_tmux_sessions() -> HashMap<String, LiveTmuxInfo> {
             .next()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
+        let pane_dead = parts.next().map(str::trim) == Some("1");
+        let pane_pid = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let current_command = parts.next().map(str::trim).unwrap_or("").to_string();
         map.insert(
             name.to_string(),
-            LiveTmuxInfo {
+            LivePaneSnapshot {
                 attached,
                 activity_secs,
+                pane_dead,
+                pane_pid,
+                current_command,
+                is_unauth_shell: false,
             },
         );
     }
     map
+}
+
+async fn tmux_session_is_unauth_shell(sess_name: &str) -> bool {
+    Command::new("tmux")
+        .args(["show-environment", "-t", &format!("={sess_name}"), "AE_TMUX_UNAUTH"])
+        .output()
+        .await
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
+        .unwrap_or(false)
 }
 
 fn idle_reap_timeout_secs() -> u64 {
@@ -1114,22 +1503,210 @@ async fn run_supervisor_pass(state: &AppState) {
         return;
     };
 
+    let manifest = load_manifest(state);
     let reap_secs = idle_reap_timeout_secs();
+    let auto_recover = auto_recover_enabled();
+    let policy = CrashRecoveryPolicy::default();
     let now = now_secs();
 
     for mut spec in sessions {
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-        let live_opt = live_map.get(&sess_name);
+        let mut live_snap = live_map.get(&sess_name).cloned();
+        let manifest_entry = manifest
+            .entries
+            .iter()
+            .find(|e| e.agent_id == spec.entity_id);
 
-        if live_opt.is_some() {
-            // Always harvest latest conversation ID & mode while tmux is alive.
-            harvest_live_session(state, &spec, &sess_name).await;
+        // If a live AI pane is running a bare shell, verify whether it's an intentional
+        // unauthenticated login shell (`AE_TMUX_UNAUTH=1`) or a crashed CLI that exited to shell.
+        let mut has_descendant = false;
+        if let Some(ref mut snap) = live_snap {
+            if !snap.pane_dead && is_bare_shell_command(&snap.current_command) {
+                snap.is_unauth_shell = tmux_session_is_unauth_shell(&sess_name).await;
+                if !snap.is_unauth_shell {
+                    has_descendant = has_live_agent_descendant(snap.pane_pid, &spec.runtime);
+                }
+            }
         }
 
-        // Reconcile live tmux sessions (including `Idle` sessions that woke up reactively or
-        // survived a daemon restart) and self-heal stale `Working` / `WaitingOnSubagents` /
+        let health = classify_pane_health(&spec.runtime, live_snap.as_ref(), has_descendant);
+
+        if health == PaneHealth::Healthy {
+            // Reset crash streak after sustained healthy runtime; heal Degraded back to Idle.
+            let streak_cleared = global_crash_tracker()
+                .lock()
+                .map(|mut t| t.record_healthy(&spec.entity_id, now, &policy))
+                .unwrap_or(false);
+            if streak_cleared && spec.status == EntityStatus::Degraded {
+                spec.status = EntityStatus::Idle;
+                spec.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(spec.clone());
+                let _ = state.store.update_entity_status(&spec.entity_id, EntityStatus::Idle);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::Idle, "reason": "crash_streak_cleared" }),
+                );
+            }
+            // Always harvest latest conversation ID & mode while tmux is healthy.
+            harvest_live_session(state, &spec, &sess_name).await;
+        } else {
+            // Inspect whether this crashed / missing / exited-to-shell session should auto-recover.
+            let is_local_target = !crate::interop::is_cross_to_windows(spec.execution_target)
+                && !crate::interop::is_cross_to_wsl(spec.execution_target);
+            let is_authenticated = state
+                .integrations
+                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                .is_ok();
+            let decision = if is_local_target {
+                global_crash_tracker()
+                    .lock()
+                    .map(|mut t| {
+                        evaluate_recovery_action(
+                            &spec,
+                            manifest_entry,
+                            health,
+                            is_authenticated,
+                            auto_recover,
+                            &mut t,
+                            now,
+                            &policy,
+                        )
+                    })
+                    .unwrap_or(RecoveryDecision::Skip("tracker_lock"))
+            } else {
+                RecoveryDecision::Skip("non_local_target")
+            };
+
+            match decision {
+                RecoveryDecision::RecoverNow {
+                    reason,
+                    attempt,
+                    kill_existing_pane,
+                } => {
+                    if let Ok(mut t) = global_crash_tracker().lock() {
+                        t.record_attempt(&spec.entity_id, now, &policy);
+                    }
+                    tracing::warn!(
+                        agent_id = %spec.entity_id,
+                        tmux_session = %sess_name,
+                        reason = reason,
+                        attempt = attempt,
+                        "detected crashed agent session; automatically resuming from durable recovery manifest"
+                    );
+                    if kill_existing_pane {
+                        let _ = Command::new("tmux")
+                            .args(["kill-session", "-t", &format!("={sess_name}")])
+                            .output()
+                            .await;
+                    }
+                    match crate::tmux::ensure_tmux_session_detailed(state, &spec.entity_id).await {
+                        Ok(res) => {
+                            update_manifest(state, |m| {
+                                if let Some(e) =
+                                    m.entries.iter_mut().find(|e| e.agent_id == spec.entity_id)
+                                {
+                                    e.crash_count = e.crash_count.saturating_add(1);
+                                    e.last_recovered_at = Some(now);
+                                    e.last_crash_reason = Some(reason.to_string());
+                                    e.reaped_at = None;
+                                }
+                            });
+                            if spec.status == EntityStatus::Degraded
+                                || spec.status == EntityStatus::Error
+                            {
+                                spec.status = EntityStatus::Idle;
+                                spec.updated_at = Utc::now();
+                                let _ = state.store.upsert_agent_session(spec.clone());
+                                let _ = state
+                                    .store
+                                    .update_entity_status(&spec.entity_id, EntityStatus::Idle);
+                            }
+                            let _ = state.store.append_event(
+                                "agent.auto_recovered",
+                                Some(spec.entity_id.clone()),
+                                spec.project_id.clone(),
+                                json!({
+                                    "agent_id": spec.entity_id,
+                                    "tmux_session": res.session_name,
+                                    "reason": reason,
+                                    "attempt": attempt,
+                                    "recovered": res.recovered,
+                                    "conversation_id": res.conversation_id,
+                                    "resume_source": res.resume_source,
+                                    "mode": res.mode,
+                                }),
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                agent_id = %spec.entity_id,
+                                error = %err,
+                                reason = reason,
+                                attempt = attempt,
+                                "automatic session crash recovery failed"
+                            );
+                        }
+                    }
+                }
+                RecoveryDecision::CircuitOpen {
+                    attempts,
+                    window_secs,
+                } => {
+                    let should_emit = global_crash_tracker()
+                        .lock()
+                        .map(|mut t| t.mark_circuit_open(&spec.entity_id))
+                        .unwrap_or(false);
+                    if should_emit {
+                        tracing::error!(
+                            agent_id = %spec.entity_id,
+                            attempts = attempts,
+                            window_secs = window_secs,
+                            "crash-recovery circuit breaker tripped; pausing auto-restart"
+                        );
+                        if spec.status != EntityStatus::Degraded {
+                            spec.status = EntityStatus::Degraded;
+                            spec.updated_at = Utc::now();
+                            let _ = state.store.upsert_agent_session(spec.clone());
+                            let _ = state
+                                .store
+                                .update_entity_status(&spec.entity_id, EntityStatus::Degraded);
+                        }
+                        let _ = state.store.append_event(
+                            "agent.crash_loop",
+                            Some(spec.entity_id.clone()),
+                            spec.project_id.clone(),
+                            json!({
+                                "agent_id": spec.entity_id,
+                                "tmux_session": sess_name,
+                                "reason": health.as_str(),
+                                "attempts": attempts,
+                                "window_secs": window_secs,
+                            }),
+                        );
+                    }
+                }
+                RecoveryDecision::BackoffWait {
+                    retry_after_secs,
+                    attempt,
+                } => {
+                    tracing::debug!(
+                        agent_id = %spec.entity_id,
+                        retry_after_secs = retry_after_secs,
+                        attempt = attempt,
+                        "waiting for crash-recovery backoff window"
+                    );
+                }
+                RecoveryDecision::Healthy | RecoveryDecision::Skip(_) => {}
+            }
+        }
+
+        // Reconcile live healthy tmux sessions (including `Idle` sessions that woke up reactively
+        // or survived a daemon restart) and self-heal stale `Working` / `WaitingOnSubagents` /
         // `NeedsInput` sessions even if their tmux session already exited/became dormant.
-        if live_opt.is_some()
+        if health == PaneHealth::Healthy
             || matches!(
                 spec.status,
                 EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
@@ -1138,7 +1715,7 @@ async fn run_supervisor_pass(state: &AppState) {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
         }
 
-        let Some(live) = live_opt else {
+        let Some(live) = live_snap.filter(|_| health == PaneHealth::Healthy) else {
             continue;
         };
 
@@ -1205,6 +1782,7 @@ pub struct SessionRecoveryStatus {
     pub project_id: Option<String>,
     pub tmux_session: String,
     pub tmux_alive: bool,
+    pub pane_health: String,
     pub attached_clients: u32,
     pub dormant: bool,
     pub recoverable: bool,
@@ -1215,6 +1793,12 @@ pub struct SessionRecoveryStatus {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reaped_at: Option<DateTime<Utc>>,
+    pub crash_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recovered_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_crash_reason: Option<String>,
+    pub circuit_open: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1244,7 +1828,6 @@ pub async fn api_tmux_recovery_status(
             }
         }
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-        let live = live_map.get(&sess_name);
         let entry = manifest.entries.iter().find(|e| e.agent_id == spec.entity_id);
         let cwd = spec
             .project_id
@@ -1268,10 +1851,28 @@ pub async fn api_tmux_recovery_status(
             Err(_) => ("unauthenticated".into(), None, spec.conversation_id.clone()),
         };
 
-        let tmux_alive = live.is_some();
+        let mut live_snap = live_map.get(&sess_name).cloned();
+        let mut has_desc = false;
+        if let Some(ref mut snap) = live_snap {
+            if !snap.pane_dead && is_bare_shell_command(&snap.current_command) {
+                snap.is_unauth_shell = tmux_session_is_unauth_shell(&sess_name).await;
+                if !snap.is_unauth_shell {
+                    has_desc = has_live_agent_descendant(snap.pane_pid, &spec.runtime);
+                }
+            }
+        }
+        let health = classify_pane_health(&spec.runtime, live_snap.as_ref(), has_desc);
+        let tmux_alive = health == PaneHealth::Healthy;
         let reaped_at = entry
             .and_then(|e| e.reaped_at)
             .and_then(|ts| DateTime::<Utc>::from_timestamp(ts as i64, 0));
+        let last_recovered_at = entry
+            .and_then(|e| e.last_recovered_at)
+            .and_then(|ts| DateTime::<Utc>::from_timestamp(ts as i64, 0));
+        let circuit_open = global_crash_tracker()
+            .lock()
+            .map(|t| t.is_circuit_open(&spec.entity_id))
+            .unwrap_or(false);
 
         rows.push(SessionRecoveryStatus {
             agent_id: spec.entity_id,
@@ -1280,19 +1881,25 @@ pub async fn api_tmux_recovery_status(
             project_id: spec.project_id,
             tmux_session: sess_name,
             tmux_alive,
-            attached_clients: live.map(|l| l.attached).unwrap_or(0),
-            dormant: !tmux_alive && reaped_at.is_some(),
-            recoverable: !tmux_alive,
+            pane_health: health.as_str().to_string(),
+            attached_clients: live_snap.as_ref().map(|l| l.attached).unwrap_or(0),
+            dormant: health == PaneHealth::SessionMissing && reaped_at.is_some(),
+            recoverable: health.is_crashed(),
             conversation_id: conv_id,
             resume_source,
             mode,
             reaped_at,
+            crash_count: entry.map(|e| e.crash_count).unwrap_or(0),
+            last_recovered_at,
+            last_crash_reason: entry.and_then(|e| e.last_crash_reason.clone()),
+            circuit_open,
         });
     }
 
     let dead_count = rows.iter().filter(|r| !r.tmux_alive).count();
     Ok(Json(json!({
         "ok": true,
+        "auto_recover": auto_recover_enabled(),
         "idle_reap_secs": idle_reap_timeout_secs(),
         "total": rows.len(),
         "dead_or_dormant": dead_count,
@@ -1320,6 +1927,8 @@ pub async fn api_tmux_recover_one(
         .get_agent_session(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+    // Explicit manual recovery resets any tripped crash-loop circuit breaker.
+    reset_crash_tracker(&id);
 
     if force {
         // Harvest latest conversation_id & mode BEFORE killing so rebuild preserves everything.
@@ -1379,9 +1988,27 @@ pub async fn api_tmux_recover_all(
             }
         }
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-        if live_map.contains_key(&sess_name) {
+        let mut live_snap = live_map.get(&sess_name).cloned();
+        let mut has_desc = false;
+        if let Some(ref mut snap) = live_snap {
+            if !snap.pane_dead && is_bare_shell_command(&snap.current_command) {
+                snap.is_unauth_shell = tmux_session_is_unauth_shell(&sess_name).await;
+                if !snap.is_unauth_shell {
+                    has_desc = has_live_agent_descendant(snap.pane_pid, &spec.runtime);
+                }
+            }
+        }
+        let health = classify_pane_health(&spec.runtime, live_snap.as_ref(), has_desc);
+        if health == PaneHealth::Healthy {
             skipped_live += 1;
             continue;
+        }
+        reset_crash_tracker(&spec.entity_id);
+        if matches!(health, PaneHealth::PaneDead | PaneHealth::AgentProcessExitedToShell) {
+            let _ = Command::new("tmux")
+                .args(["kill-session", "-t", &format!("={sess_name}")])
+                .output()
+                .await;
         }
         match crate::tmux::ensure_tmux_session_detailed(&state, &spec.entity_id).await {
             Ok(res) => recovered.push(json!({
@@ -1474,6 +2101,9 @@ mod tests {
             last_active_at: 200,
             reaped_at: Some(250),
             explicitly_closed: false,
+            crash_count: 2,
+            last_recovered_at: Some(240),
+            last_crash_reason: Some("pane_dead".into()),
         });
         save_manifest_atomic(&path, &m).unwrap();
         let loaded = load_manifest_from(&path);
@@ -1484,6 +2114,606 @@ mod tests {
         );
         assert_eq!(loaded.entries[0].permission_mode.as_deref(), Some("acceptEdits"));
         assert_eq!(loaded.entries[0].reaped_at, Some(250));
+        assert_eq!(loaded.entries[0].crash_count, 2);
+        assert_eq!(loaded.entries[0].last_recovered_at, Some(240));
+        assert_eq!(loaded.entries[0].last_crash_reason.as_deref(), Some("pane_dead"));
+
+        // Verify legacy manifest JSON without crash_* fields still deserializes cleanly.
+        let legacy_json = r#"{
+            "version": 1,
+            "updated_at": 300,
+            "entries": [{
+                "agent_id": "legacy-1",
+                "tmux_name": "ae-legacy-1",
+                "runtime": "agy",
+                "conversation_id": "conv-legacy",
+                "created_at": 100,
+                "last_active_at": 200
+            }]
+        }"#;
+        std::fs::write(&path, legacy_json).unwrap();
+        let legacy = load_manifest_from(&path);
+        assert_eq!(legacy.entries.len(), 1);
+        assert_eq!(legacy.entries[0].crash_count, 0);
+        assert_eq!(legacy.entries[0].last_recovered_at, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_spec(id: &str, runtime: AgentRuntime, status: EntityStatus) -> AgentSessionSpec {
+        AgentSessionSpec {
+            entity_id: id.into(),
+            name: id.into(),
+            runtime,
+            role: "coder".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: Some(format!("conv-{id}")),
+            project_id: Some("proj-1".into()),
+            integration_id: None,
+            clawtree_session: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status,
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn dummy_entry(id: &str) -> RecoveryEntry {
+        RecoveryEntry {
+            agent_id: id.into(),
+            tmux_name: format!("ae-{id}"),
+            project_id: Some("proj-1".into()),
+            runtime: "agy".into(),
+            integration_id: None,
+            cwd: Some("/tmp/repo".into()),
+            conversation_id: Some(format!("conv-{id}")),
+            permission_mode: None,
+            agent_mode: Some("auto".into()),
+            skip_permissions: false,
+            created_at: 100,
+            last_active_at: 200,
+            reaped_at: None,
+            explicitly_closed: false,
+            crash_count: 0,
+            last_recovered_at: None,
+            last_crash_reason: None,
+        }
+    }
+
+    #[test]
+    fn classify_pane_health_detects_missing_dead_and_crashed_to_shell() {
+        // Missing tmux session
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Agy, None, false),
+            PaneHealth::SessionMissing
+        );
+
+        // Pane marked dead (`pane_dead == 1`)
+        let dead_snap = LivePaneSnapshot {
+            attached: 0,
+            activity_secs: 100,
+            pane_dead: true,
+            pane_pid: 1234,
+            current_command: "agy".into(),
+            is_unauth_shell: false,
+        };
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Agy, Some(&dead_snap), false),
+            PaneHealth::PaneDead
+        );
+
+        // AI runtime exited back to bare bash with NO agent child process -> crash!
+        let shell_snap = LivePaneSnapshot {
+            attached: 0,
+            activity_secs: 100,
+            pane_dead: false,
+            pane_pid: 1234,
+            current_command: "bash".into(),
+            is_unauth_shell: false,
+        };
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Claude, Some(&shell_snap), false),
+            PaneHealth::AgentProcessExitedToShell
+        );
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Agy, Some(&shell_snap), false),
+            PaneHealth::AgentProcessExitedToShell
+        );
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Codex, Some(&shell_snap), false),
+            PaneHealth::AgentProcessExitedToShell
+        );
+
+        // Wrapper bash WITH a live agent child process -> Healthy!
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Claude, Some(&shell_snap), true),
+            PaneHealth::Healthy
+        );
+
+        // Unauthenticated login-waiting shell (`AE_TMUX_UNAUTH=1`) -> Healthy (not a crash)!
+        let unauth_snap = LivePaneSnapshot {
+            is_unauth_shell: true,
+            ..shell_snap.clone()
+        };
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Agy, Some(&unauth_snap), false),
+            PaneHealth::Healthy
+        );
+
+        // Custom shell runtime running bash -> Healthy!
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Custom("shell".into()), Some(&shell_snap), false),
+            PaneHealth::Healthy
+        );
+
+        // Live agy / claude process directly -> Healthy!
+        let live_agy = LivePaneSnapshot {
+            current_command: "agy".into(),
+            ..shell_snap
+        };
+        assert_eq!(
+            classify_pane_health(&AgentRuntime::Agy, Some(&live_agy), false),
+            PaneHealth::Healthy
+        );
+    }
+
+    #[test]
+    fn auto_recovery_skips_stopped_closed_dormant_unstarted_and_unauthenticated() {
+        let policy = CrashRecoveryPolicy::default();
+        let mut tracker = CrashTracker::default();
+
+        // Disabled via env toggle
+        let spec = dummy_spec("a1", AgentRuntime::Agy, EntityStatus::Idle);
+        let entry = dummy_entry("a1");
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                false,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::Skip("auto_recover_disabled")
+        );
+
+        // Stopped session must never auto-restart
+        let stopped = dummy_spec("a2", AgentRuntime::Claude, EntityStatus::Stopped);
+        assert_eq!(
+            evaluate_recovery_action(
+                &stopped,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::Skip("stopped")
+        );
+
+        // Explicitly closed manifest entry must never auto-restart
+        let mut closed_entry = dummy_entry("a1");
+        closed_entry.explicitly_closed = true;
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&closed_entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::Skip("explicitly_closed")
+        );
+
+        // Intentionally reaped (dormant) session stays dormant when SessionMissing
+        let mut dormant_entry = dummy_entry("a1");
+        dormant_entry.reaped_at = Some(900);
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&dormant_entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::Skip("intentionally_dormant")
+        );
+
+        // Freshly registered Idle session with no manifest entry & no conversation_id yet
+        let mut unstarted = dummy_spec("a3", AgentRuntime::Agy, EntityStatus::Idle);
+        unstarted.conversation_id = None;
+        assert_eq!(
+            evaluate_recovery_action(
+                &unstarted,
+                None,
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::Skip("never_started")
+        );
+
+        // Unauthenticated provider must not crash-loop auto-recover
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::PaneDead,
+                false,
+                true,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::Skip("unauthenticated")
+        );
+    }
+
+    #[test]
+    fn auto_recovery_enforces_exponential_backoff_and_circuit_breaker() {
+        let policy = CrashRecoveryPolicy::default();
+        let mut tracker = CrashTracker::default();
+        let spec = dummy_spec("crashy", AgentRuntime::Agy, EntityStatus::Working);
+        let entry = dummy_entry("crashy");
+
+        // Attempt 1 at t=1000 -> immediate recovery (0s backoff), kills broken pane
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::AgentProcessExitedToShell,
+                true,
+                true,
+                &mut tracker,
+                1000,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow {
+                reason: "agent_exited_to_shell",
+                attempt: 1,
+                kill_existing_pane: true,
+            }
+        );
+        tracker.record_attempt("crashy", 1000, &policy);
+
+        // At t=1005 (5s later): Attempt 2 requires 10s backoff -> BackoffWait(5s)
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1005,
+                &policy,
+            ),
+            RecoveryDecision::BackoffWait {
+                retry_after_secs: 5,
+                attempt: 2,
+            }
+        );
+
+        // At t=1010: Attempt 2 allowed (SessionMissing -> kill_existing_pane = false)
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1010,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow {
+                reason: "session_missing",
+                attempt: 2,
+                kill_existing_pane: false,
+            }
+        );
+        tracker.record_attempt("crashy", 1010, &policy);
+
+        // Attempt 3 requires 30s -> allowed at t=1040
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::PaneDead,
+                true,
+                true,
+                &mut tracker,
+                1025,
+                &policy,
+            ),
+            RecoveryDecision::BackoffWait {
+                retry_after_secs: 15,
+                attempt: 3,
+            }
+        );
+        assert!(matches!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::PaneDead,
+                true,
+                true,
+                &mut tracker,
+                1040,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow { attempt: 3, kill_existing_pane: true, .. }
+        ));
+        tracker.record_attempt("crashy", 1040, &policy);
+
+        // Attempt 4 requires 60s -> allowed at t=1100
+        assert!(matches!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::PaneDead,
+                true,
+                true,
+                &mut tracker,
+                1100,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow { attempt: 4, .. }
+        ));
+        tracker.record_attempt("crashy", 1100, &policy);
+
+        // Attempt 5 requires 120s -> allowed at t=1220
+        assert!(matches!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::PaneDead,
+                true,
+                true,
+                &mut tracker,
+                1220,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow { attempt: 5, .. }
+        ));
+        tracker.record_attempt("crashy", 1220, &policy);
+
+        // 5 attempts inside 300s window -> 6th crash trips CircuitOpen!
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1240,
+                &policy,
+            ),
+            RecoveryDecision::CircuitOpen {
+                attempts: 5,
+                window_secs: 300,
+            }
+        );
+        assert!(tracker.is_circuit_open("crashy"));
+        // Circuit event emits only once
+        assert!(tracker.mark_circuit_open("crashy"));
+        assert!(!tracker.mark_circuit_open("crashy"));
+
+        // Manual reset clears the circuit breaker immediately
+        tracker.reset("crashy");
+        assert!(!tracker.is_circuit_open("crashy"));
+        assert!(matches!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1241,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow { attempt: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn auto_recovery_resets_streak_after_sustained_health_and_sliding_window_expiry() {
+        let policy = CrashRecoveryPolicy::default();
+        let mut tracker = CrashTracker::default();
+        let spec = dummy_spec("steady", AgentRuntime::Claude, EntityStatus::Idle);
+        let entry = dummy_entry("steady");
+
+        // Record 2 crashes
+        tracker.record_attempt("steady", 1000, &policy);
+        tracker.record_attempt("steady", 1015, &policy);
+
+        // Healthy for 60s -> not reset yet
+        assert!(!tracker.record_healthy("steady", 1020, &policy));
+        assert!(!tracker.record_healthy("steady", 1080, &policy));
+        // Healthy for >= 120s (1020 -> 1140) -> streak resets cleanly!
+        assert!(tracker.record_healthy("steady", 1140, &policy));
+
+        // Next crash starts fresh at attempt 1 (0s backoff)
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::SessionMissing,
+                true,
+                true,
+                &mut tracker,
+                1150,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow {
+                reason: "session_missing",
+                attempt: 1,
+                kill_existing_pane: false,
+            }
+        );
+
+        // Sliding window expiry: old crashes (> 300s ago) drop out automatically
+        tracker.record_attempt("steady", 2000, &policy);
+        tracker.record_attempt("steady", 2010, &policy);
+        assert_eq!(
+            evaluate_recovery_action(
+                &spec,
+                Some(&entry),
+                PaneHealth::PaneDead,
+                true,
+                true,
+                &mut tracker,
+                2500,
+                &policy,
+            ),
+            RecoveryDecision::RecoverNow {
+                reason: "pane_dead",
+                attempt: 1,
+                kill_existing_pane: true,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_resume_plan_recovers_claude_and_agy_without_cross_session_collision() {
+        let tmp = std::env::temp_dir().join(format!("ae-resume-tdd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let work_dir = tmp.join("workspace");
+        let claude_dir = tmp.join("claude_profile");
+        let agy_home = tmp.join("agy_home");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mangled = mangle_claude_project_dir(&work_dir);
+        let claude_proj = claude_dir.join("projects").join(&mangled);
+        std::fs::create_dir_all(&claude_proj).unwrap();
+
+        // Seed two Claude transcripts in the same workspace
+        let cid_a = "aaaaaaaa-1111-4222-8333-444444444444";
+        let cid_b = "bbbbbbbb-1111-4222-8333-444444444444";
+        std::fs::write(
+            claude_proj.join(format!("{cid_a}.jsonl")),
+            "{\"type\":\"user\",\"permissionMode\":\"plan\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            claude_proj.join(format!("{cid_b}.jsonl")),
+            "{\"type\":\"user\",\"permissionMode\":\"acceptEdits\"}\n",
+        )
+        .unwrap();
+
+        // Seed an AGY brain transcript
+        let agy_cid = "cccccccc-1111-4222-8333-444444444444";
+        let agy_logs = agy_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(agy_cid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&agy_logs).unwrap();
+        std::fs::write(agy_logs.join("transcript.jsonl"), "{}\n").unwrap();
+
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path.clone();
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        // Register agent A (claiming cid_a) and agent B (claiming cid_b), plus AGY agent C
+        let mut spec_a = dummy_spec("claude-a", AgentRuntime::Claude, EntityStatus::Idle);
+        spec_a.conversation_id = Some(cid_a.into());
+        let mut spec_b = dummy_spec("claude-b", AgentRuntime::Claude, EntityStatus::Idle);
+        spec_b.conversation_id = Some(cid_b.into());
+        let mut spec_c = dummy_spec("agy-c", AgentRuntime::Agy, EntityStatus::Idle);
+        spec_c.conversation_id = Some(agy_cid.into());
+        state.store.upsert_agent_session(spec_a.clone()).unwrap();
+        state.store.upsert_agent_session(spec_b.clone()).unwrap();
+        state.store.upsert_agent_session(spec_c.clone()).unwrap();
+
+        record_session_state(
+            &state,
+            &spec_c,
+            "ae-agy-c",
+            Some(&work_dir.to_string_lossy()),
+            Some(agy_cid),
+            None,
+            Some("auto"),
+            None,
+        );
+
+        let mut claude_env = BTreeMap::new();
+        claude_env.insert("CLAUDE_CONFIG_DIR".into(), claude_dir.to_string_lossy().into());
+        let plan_a = resolve_resume_plan(&state, &spec_a, &claude_env, Some(&work_dir.to_string_lossy()));
+        assert_eq!(
+            plan_a,
+            ResumeLaunch::Resume {
+                id: cid_a.into(),
+                permission_mode: Some("plan".into()),
+                agent_mode: None,
+                skip_permissions: false,
+                source: "session_id",
+            }
+        );
+
+        let plan_b = resolve_resume_plan(&state, &spec_b, &claude_env, Some(&work_dir.to_string_lossy()));
+        assert_eq!(
+            plan_b,
+            ResumeLaunch::Resume {
+                id: cid_b.into(),
+                permission_mode: Some("acceptEdits".into()),
+                agent_mode: None,
+                skip_permissions: false,
+                source: "session_id",
+            }
+        );
+
+        // A third brand-new Claude session in the same workspace MUST NOT steal cid_a or cid_b!
+        let mut spec_new = dummy_spec("claude-new", AgentRuntime::Claude, EntityStatus::Idle);
+        spec_new.conversation_id = None;
+        let plan_new = resolve_resume_plan(&state, &spec_new, &claude_env, Some(&work_dir.to_string_lossy()));
+        assert!(
+            matches!(plan_new, ResumeLaunch::Fresh { session_id: Some(_) }),
+            "new session must start fresh instead of stealing claimed transcripts: {plan_new:?}"
+        );
+
+        // AGY resumes its exact conversation ID with saved `auto` mode
+        let mut agy_env = BTreeMap::new();
+        agy_env.insert("HOME".into(), agy_home.to_string_lossy().into());
+        let plan_c = resolve_resume_plan(&state, &spec_c, &agy_env, Some(&work_dir.to_string_lossy()));
+        assert_eq!(
+            plan_c,
+            ResumeLaunch::Resume {
+                id: agy_cid.into(),
+                permission_mode: None,
+                agent_mode: Some("auto".into()),
+                skip_permissions: false,
+                source: "session_id",
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1772,33 +1772,84 @@ pub async fn ensure_tmux_session_detailed(
                     .output()
                     .await;
             } else {
-                // Ensure existing sessions always have mouse scrolling & embedded styling enabled
-                configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
-
-                // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
-                if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
-                    let mut updated = spec.clone();
-                    updated.status = EntityStatus::Idle;
-                    updated.updated_at = chrono::Utc::now();
-                    let _ = state.store.upsert_agent_session(updated);
-                    let _ = state.store.update_entity_status(agent_id, EntityStatus::Idle);
-                    let _ = state.store.append_event(
-                        "agent.status_changed",
-                        Some(agent_id.to_string()),
-                        spec.project_id.clone(),
-                        json!({ "status": EntityStatus::Idle }),
-                    );
+                // Also detect internal CLI crash where the tmux pane stayed alive but dropped
+                // back to a bare shell (`bash`/`sh`/`zsh`) with no running agent descendant!
+                let mut crashed_to_shell = false;
+                if matches!(
+                    spec.runtime,
+                    AgentRuntime::Claude | AgentRuntime::Agy | AgentRuntime::Codex
+                ) && !cross_to_windows
+                    && !cross_to_wsl
+                {
+                    if let Ok(info_out) = tmux_command_for(exec_target, exec_distro)
+                        .args([
+                            "display-message",
+                            "-p",
+                            "-t",
+                            &exact_target,
+                            "#{pane_pid}\t#{pane_current_command}",
+                        ])
+                        .output()
+                        .await
+                    {
+                        if info_out.status.success() {
+                            let line = String::from_utf8_lossy(&info_out.stdout);
+                            let mut parts = line.trim().split('\t');
+                            let pane_pid = parts
+                                .next()
+                                .and_then(|s| s.trim().parse::<u32>().ok())
+                                .unwrap_or(0);
+                            let cmd = parts.next().map(str::trim).unwrap_or("");
+                            if crate::recovery::is_bare_shell_command(cmd)
+                                && !crate::recovery::has_live_agent_descendant(
+                                    pane_pid,
+                                    &spec.runtime,
+                                )
+                            {
+                                crashed_to_shell = true;
+                            }
+                        }
+                    }
                 }
-                return Ok(TmuxEnsureResult {
-                    session_name: sess_name,
-                    attach_command,
-                    execution_target: exec_target,
-                    created: false,
-                    recovered: false,
-                    conversation_id: spec.conversation_id.clone(),
-                    resume_source: "live".into(),
-                    mode: None,
-                });
+                if crashed_to_shell {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        tmux_session = %sess_name,
+                        "detected agent CLI exited to bare shell inside live tmux pane; rebuilding to resume conversation"
+                    );
+                    let _ = tmux_command_for(exec_target, exec_distro)
+                        .args(["kill-session", "-t", &exact_target])
+                        .output()
+                        .await;
+                } else {
+                    // Ensure existing sessions always have mouse scrolling & embedded styling enabled
+                    configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
+
+                    // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
+                    if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
+                        let mut updated = spec.clone();
+                        updated.status = EntityStatus::Idle;
+                        updated.updated_at = chrono::Utc::now();
+                        let _ = state.store.upsert_agent_session(updated);
+                        let _ = state.store.update_entity_status(agent_id, EntityStatus::Idle);
+                        let _ = state.store.append_event(
+                            "agent.status_changed",
+                            Some(agent_id.to_string()),
+                            spec.project_id.clone(),
+                            json!({ "status": EntityStatus::Idle }),
+                        );
+                    }
+                    return Ok(TmuxEnsureResult {
+                        session_name: sess_name,
+                        attach_command,
+                        execution_target: exec_target,
+                        created: false,
+                        recovered: false,
+                        conversation_id: spec.conversation_id.clone(),
+                        resume_source: "live".into(),
+                        mode: None,
+                    });
+                }
             }
         } else {
             return Ok(TmuxEnsureResult {

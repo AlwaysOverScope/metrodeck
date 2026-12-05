@@ -3286,3 +3286,40 @@ async fn rename_agent_session_persists_across_agents_entities_and_clawtree() {
         .expect("clawtree session present");
     assert_eq!(found_ct["nickname"], "Auth Refactor Session");
 }
+
+#[tokio::test]
+async fn tmux_recovery_status_reports_pane_health_and_auto_recover_telemetry() {
+    let store = Store::open_in_memory().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.enable_local_agent_exec = false;
+    let app = build_router(AppState::new(cfg, store));
+
+    let (st_spawn, spawn_v) = json_req(
+        &app,
+        "POST",
+        "/api/v1/agents",
+        Some(json!({
+            "name": "Crash Recovery Test",
+            "runtime": "agy",
+            "host_id": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st_spawn, StatusCode::OK, "spawn failed: {spawn_v}");
+    let agent_id = spawn_v["agent"]["entity_id"].as_str().unwrap().to_string();
+
+    let (st_rec, rec_v) = json_req(&app, "GET", "/api/v1/tmux/recovery", None).await;
+    assert_eq!(st_rec, StatusCode::OK, "recovery status failed: {rec_v}");
+    assert_eq!(rec_v["ok"], true);
+    assert_eq!(rec_v["auto_recover"], true);
+    let row = rec_v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent_id"] == agent_id)
+        .expect("agent present in recovery status");
+    assert_eq!(row["pane_health"], "session_missing");
+    assert_eq!(row["recoverable"], true);
+    assert_eq!(row["crash_count"], 0);
+    assert_eq!(row["circuit_open"], false);
+}
