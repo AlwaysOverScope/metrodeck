@@ -378,7 +378,7 @@ mod desktop {
     // App-managed daemon: data dir, bundled sidecar, installed copy, logs
     // ------------------------------------------------------------------------
 
-    const DAEMON_EXE: &str = if cfg!(target_os = "windows") {
+    pub const DAEMON_EXE: &str = if cfg!(target_os = "windows") {
         "metrodeck-daemon.exe"
     } else {
         "metrodeck-daemon"
@@ -397,9 +397,6 @@ mod desktop {
     /// Writable location the app installs the daemon to. The daemon's self-updater
     /// replaces this file in place, which must never happen inside the signed app bundle.
     pub fn installed_binary_path() -> Option<PathBuf> {
-        if cfg!(target_os = "windows") {
-            return None; // Windows installer already places the daemon next to MetroDeck.exe
-        }
         data_dir().map(|d| d.join("bin").join(DAEMON_EXE))
     }
 
@@ -470,6 +467,14 @@ mod desktop {
             });
         };
 
+        install_from(&bundled, &target)
+    }
+
+    /// Installs `bundled` at `target` when missing or older. Never downgrades. Pure apart from
+    /// the filesystem, so it is unit-tested with fake daemons.
+    pub fn install_from(bundled: &std::path::Path, target: &std::path::Path) -> Result<DaemonInstallResult, String> {
+        let bundled = bundled.to_path_buf();
+        let target = target.to_path_buf();
         let bundled_ver = native_version(&bundled);
         let installed_ver = if target.exists() { native_version(&target) } else { None };
         let needs_copy = match (&installed_ver, &bundled_ver) {
@@ -509,9 +514,20 @@ mod desktop {
                 .arg(&staged)
                 .output();
         }
-        // Atomic swap; a running daemon keeps its old inode until restarted.
-        fs::rename(&staged, &target)
-            .map_err(|e| format!("install daemon to {} failed: {e}", target.display()))?;
+        // Atomic swap; a running daemon keeps its old inode until restarted. On Windows a
+        // running exe can't be replaced: keep the current one and upgrade on next start.
+        if let Err(e) = fs::rename(&staged, &target) {
+            let _ = fs::remove_file(&staged);
+            if target.exists() {
+                return Ok(DaemonInstallResult {
+                    action: "upgrade_pending".into(),
+                    binary_path: Some(target.to_string_lossy().into()),
+                    version: installed_ver,
+                    detail: format!("Core is in use; upgrade to {} applies on next start", bundled_ver.unwrap_or_default()),
+                });
+            }
+            return Err(format!("install daemon to {} failed: {e}", target.display()));
+        }
 
         let upgraded = installed_ver.is_some();
         Ok(DaemonInstallResult {
@@ -537,7 +553,7 @@ mod desktop {
     }
 
     /// Daemon arguments shared by app-spawned and Host mode (launchd/systemd) daemons.
-    fn daemon_args(cfg: &DaemonSupervisorConfig, bind: &str) -> Vec<String> {
+    pub fn daemon_args(cfg: &DaemonSupervisorConfig, bind: &str) -> Vec<String> {
         let mut args = vec!["--bind".to_string(), bind.to_string()];
         let db = cfg
             .db_path
@@ -582,7 +598,7 @@ mod desktop {
     /// Stops the daemon the app manages: the PID it spawned, plus any process running the
     /// installed copy (the self-updater restarts the daemon under a new PID). Never touches
     /// unrelated daemons the user started from elsewhere.
-    fn stop_app_managed(_cfg: &DaemonSupervisorConfig) {
+    pub fn stop_app_managed(_cfg: &DaemonSupervisorConfig) {
         let pid = owned_pid().lock().unwrap_or_else(|e| e.into_inner()).take();
         #[cfg(unix)]
         {
@@ -608,6 +624,17 @@ mod desktop {
                 apply_no_window(&mut cmd);
                 let _ = cmd.output();
             }
+            // The self-updater restarts Core under a new PID: also stop by executable path.
+            for path in [installed_binary_path(), bundled_binary_path()].into_iter().flatten() {
+                let script = format!(
+                    "Get-CimInstance Win32_Process -Filter \"ExecutablePath='{}'\" | Invoke-CimMethod -MethodName Terminate | Out-Null",
+                    path.to_string_lossy().replace('\\', "\\\\").replace('\'', "''")
+                );
+                let mut cmd = Command::new("powershell");
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+                apply_no_window(&mut cmd);
+                let _ = cmd.output();
+            }
         }
     }
 
@@ -627,11 +654,15 @@ mod desktop {
     // Host mode: OS-managed daemon that starts at login and survives app quit
     // ------------------------------------------------------------------------
 
-    pub const HOST_MODE_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+    pub const HOST_MODE_SUPPORTED: bool =
+        cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows"));
     #[cfg(target_os = "macos")]
     const LAUNCH_AGENT_LABEL: &str = "dev.metrodeck.daemon";
     #[cfg(target_os = "linux")]
     const SYSTEMD_UNIT: &str = "metrodeck-daemon.service";
+    /// Must match `HOST_MODE_TASK` in ui/win-installer (its uninstaller removes this task).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub const WINDOWS_TASK: &str = "MetroDeck\\Core";
 
     #[cfg(target_os = "macos")]
     fn launch_agent_path() -> Option<PathBuf> {
@@ -654,41 +685,26 @@ mod desktop {
         format!("gui/{uid}")
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn xml_escape(s: &str) -> String {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
     }
 
-    fn install_host_service(cfg: &DaemonSupervisorConfig) -> Result<String, String> {
-        let bin = installed_binary_path()
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| detect_native_binary(cfg))
-            .ok_or("No MetroDeck Core binary installed to run in Host mode")?;
-        let args = daemon_args(cfg, &effective_bind(cfg));
-        let dir = data_dir().ok_or("Cannot resolve MetroDeck data directory")?;
-        let log = log_path().ok_or("Cannot resolve log path")?;
-        if let Some(parent) = log.parent() {
-            let _ = fs::create_dir_all(parent);
+    /// LaunchAgent for macOS Host mode. Invariants (unit-tested): starts at login, is
+    /// restarted by launchd only after a crash (a clean exit, e.g. the self-updater handing
+    /// over to the new binary, is left alone), and the updater's restart helper survives.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn launch_agent_plist(label: &str, bin: &str, args: &[String], wd: &str, log: &str) -> String {
+        let mut prog = format!("    <string>{}</string>\n", xml_escape(bin));
+        for a in args {
+            prog.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
         }
-
-        #[cfg(target_os = "macos")]
-        {
-            let plist = launch_agent_path().ok_or("Cannot resolve ~/Library/LaunchAgents")?;
-            if let Some(parent) = plist.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents failed: {e}"))?;
-            }
-            let mut prog = format!("    <string>{}</string>\n", xml_escape(&bin));
-            for a in &args {
-                prog.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
-            }
-            let body = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>{LAUNCH_AGENT_LABEL}</string>
+  <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
 {prog}  </array>
@@ -710,8 +726,53 @@ mod desktop {
 </dict>
 </plist>
 "#,
-                wd = xml_escape(&dir.to_string_lossy()),
-                log = xml_escape(&log.to_string_lossy()),
+            label = xml_escape(label),
+            wd = xml_escape(wd),
+            log = xml_escape(log),
+        )
+    }
+
+    /// systemd user unit for Linux Host mode (same invariants as the LaunchAgent).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn systemd_unit(bin: &str, args: &[String], wd: &str, log: &str) -> String {
+        let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let exec = std::iter::once(quote(bin))
+            .chain(args.iter().map(|a| quote(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "[Unit]\nDescription=MetroDeck Core (Host mode)\nAfter=network-online.target\n\n\
+             [Service]\nExecStart={exec}\nWorkingDirectory={wd}\nRestart=on-failure\n\
+             KillMode=process\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n\
+             [Install]\nWantedBy=default.target\n"
+        )
+    }
+
+    pub fn install_host_service(cfg: &DaemonSupervisorConfig) -> Result<String, String> {
+        let bin = installed_binary_path()
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| detect_native_binary(cfg))
+            .ok_or("No MetroDeck Core binary installed to run in Host mode")?;
+        let args = daemon_args(cfg, &effective_bind(cfg));
+        let dir = data_dir().ok_or("Cannot resolve MetroDeck data directory")?;
+        let log = log_path().ok_or("Cannot resolve log path")?;
+        if let Some(parent) = log.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let plist = launch_agent_path().ok_or("Cannot resolve ~/Library/LaunchAgents")?;
+            if let Some(parent) = plist.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents failed: {e}"))?;
+            }
+            let body = launch_agent_plist(
+                LAUNCH_AGENT_LABEL,
+                &bin,
+                &args,
+                &dir.to_string_lossy(),
+                &log.to_string_lossy(),
             );
             fs::write(&plist, body).map_err(|e| format!("write LaunchAgent failed: {e}"))?;
             // Hand the daemon over to launchd: stop our child, then (re)load the agent.
@@ -740,20 +801,7 @@ mod desktop {
             let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
             let unit_dir = PathBuf::from(home).join(".config/systemd/user");
             fs::create_dir_all(&unit_dir).map_err(|e| format!("create systemd dir failed: {e}"))?;
-            let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-            let exec = std::iter::once(quote(&bin))
-                .chain(args.iter().map(|a| quote(a)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let body = format!(
-                "[Unit]\nDescription=MetroDeck Core (Host mode)\nAfter=network-online.target\n\n\
-                 [Service]\nExecStart={exec}\nWorkingDirectory={wd}\nRestart=on-failure\n\
-                 KillMode=process\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n\
-                 [Install]\nWantedBy=default.target\n",
-                wd = dir.to_string_lossy(),
-                log = log.to_string_lossy(),
-            );
-            let _ = xml_escape; // shared helper only used on macOS
+            let body = systemd_unit(&bin, &args, &dir.to_string_lossy(), &log.to_string_lossy());
             fs::write(unit_dir.join(SYSTEMD_UNIT), body)
                 .map_err(|e| format!("write systemd unit failed: {e}"))?;
             stop_app_managed(cfg);
@@ -772,6 +820,38 @@ mod desktop {
             return Ok("Host mode on: MetroDeck Core starts at login and keeps running".into());
         }
 
+        #[cfg(target_os = "windows")]
+        {
+            // Per-user Task Scheduler task: starts at logon, restarts on failure, no console.
+            let _ = &log; // Task Scheduler can't redirect stdout; Core keeps its own state in dir.
+            let xml = windows_task_xml(&bin, &args, &dir.to_string_lossy());
+            let xml_path = dir.join("host-mode-task.xml");
+            // schtasks /XML expects UTF-16 LE with a BOM.
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in xml.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            fs::write(&xml_path, bytes).map_err(|e| format!("write task XML failed: {e}"))?;
+            stop_app_managed(cfg);
+            thread::sleep(Duration::from_millis(400));
+            let mut create = Command::new("schtasks");
+            create.args(["/Create", "/TN", WINDOWS_TASK, "/XML"]).arg(&xml_path).arg("/F");
+            apply_no_window(&mut create);
+            let out = create.output().map_err(|e| format!("schtasks failed: {e}"))?;
+            let _ = fs::remove_file(&xml_path);
+            if !out.status.success() {
+                return Err(format!(
+                    "schtasks /Create failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let mut run = Command::new("schtasks");
+            run.args(["/Run", "/TN", WINDOWS_TASK]);
+            apply_no_window(&mut run);
+            let _ = run.output();
+            return Ok("Host mode on: MetroDeck Core starts at login and keeps running".into());
+        }
+
         #[allow(unreachable_code)]
         {
             let _ = (bin, args, dir, log);
@@ -779,7 +859,43 @@ mod desktop {
         }
     }
 
-    fn remove_host_service() {
+    /// Task Scheduler definition for Windows Host mode (pure, unit-tested).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn windows_task_xml(bin: &str, args: &[String], working_dir: &str) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+        }
+        let arguments = args
+            .iter()
+            .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>MetroDeck Core (Host mode)</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Hidden>true</Hidden>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{}</Command><Arguments>{}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec>
+  </Actions>
+</Task>
+"#,
+            esc(bin),
+            esc(&arguments),
+            esc(working_dir)
+        )
+    }
+
+    pub fn remove_host_service() {
         #[cfg(target_os = "macos")]
         {
             let _ = Command::new("launchctl")
@@ -797,6 +913,16 @@ mod desktop {
             if let Ok(home) = std::env::var("HOME") {
                 let _ = fs::remove_file(PathBuf::from(home).join(".config/systemd/user").join(SYSTEMD_UNIT));
             }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for args in [["/End", "/TN", WINDOWS_TASK, ""], ["/Delete", "/TN", WINDOWS_TASK, "/F"]] {
+                let mut cmd = Command::new("schtasks");
+                cmd.args(args.iter().filter(|a| !a.is_empty()));
+                apply_no_window(&mut cmd);
+                let _ = cmd.output();
+            }
+            stop_app_managed(&load_config());
         }
     }
 
@@ -817,6 +943,13 @@ mod desktop {
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = Command::new("schtasks");
+            cmd.args(["/Run", "/TN", WINDOWS_TASK]);
+            apply_no_window(&mut cmd);
+            return cmd.output().map(|o| o.status.success()).unwrap_or(false);
         }
         #[allow(unreachable_code)]
         false
@@ -863,6 +996,14 @@ mod desktop {
             #[cfg(target_os = "linux")]
             {
                 let _ = Command::new("systemctl").args(["--user", "stop", SYSTEMD_UNIT]).output();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let mut cmd = Command::new("schtasks");
+                cmd.args(["/End", "/TN", WINDOWS_TASK]);
+                apply_no_window(&mut cmd);
+                let _ = cmd.output();
+                stop_app_managed(&cfg);
             }
         } else {
             stop_app_managed(&cfg);
@@ -1107,9 +1248,9 @@ mod desktop {
             if let Some(bin) = detect_wsl_binary(cfg) {
                 return spawn_wsl_daemon(cfg, bind, &bin);
             }
-            // First-install fallback: Windows installers bundle `metrodeck-daemon.exe` next to
-            // `MetroDeck.exe`. If WSL2 is enabled on the PC but no Linux daemon is installed inside
-            // WSL2 yet, seamlessly launch the bundled native daemon instead of failing!
+            // First-install fallback: the Windows installer ships `metrodeck-daemon.exe` next to
+            // `MetroDeck.exe`. If WSL2 has no Linux daemon yet, install and launch the native one.
+            let _ = install_or_upgrade(cfg);
             if let Some(native_bin) = detect_native_binary(cfg) {
                 return spawn_native_daemon(cfg, bind, &native_bin);
             }
@@ -1598,6 +1739,12 @@ pub async fn check_daemon_update(apply: Option<bool>) -> Result<DaemonSupervisor
         mobile_stub::check_daemon_update(apply.unwrap_or(false))
     }
 }
+
+/// Design invariants for the app-managed Core daemon. Each test pins a failure we shipped
+/// once; change them only together with a deliberate design change.
+#[cfg(all(test, not(mobile)))]
+#[path = "daemon_supervisor_design_tests.rs"]
+mod design_tests;
 
 #[cfg(all(test, not(mobile)))]
 mod tests {

@@ -16,11 +16,17 @@ use wry::{WebContext, WebViewBuilder};
 
 const INSTALLER_HTML: &str = include_str!("installer.html");
 const EMBEDDED_PAYLOAD_GZ: &[u8] = include_bytes!(env!("METRODECK_EMBED_PAYLOAD"));
+/// MetroDeck Core daemon; the app copies it to %LOCALAPPDATA%\\MetroDeck\\bin on first launch.
+const EMBEDDED_DAEMON_GZ: &[u8] = include_bytes!(env!("METRODECK_EMBED_DAEMON_PAYLOAD"));
 const APP_VERSION: &str = env!("METRODECK_APP_VERSION");
 
 const APP_NAME: &str = "MetroDeck";
 const PUBLISHER: &str = "AlwaysOverScope";
 const MAIN_EXE_NAME: &str = "MetroDeck.exe";
+const DAEMON_EXE_NAME: &str = "metrodeck-daemon.exe";
+/// Task Scheduler task the app creates for Host mode (see daemon_supervisor.rs).
+#[cfg_attr(not(windows), allow(dead_code))]
+const HOST_MODE_TASK: &str = "MetroDeck\\Core";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -145,6 +151,23 @@ fn perform_install(
     fs::rename(&tmp_exe, &main_exe)
         .map_err(|e| format!("Failed activating {}: {e}", main_exe.display()))?;
 
+    if !EMBEDDED_DAEMON_GZ.is_empty() {
+        on_progress(60, "Extracting MetroDeck Core...");
+        let mut daemon_bytes = Vec::with_capacity(32 * 1024 * 1024);
+        GzDecoder::new(EMBEDDED_DAEMON_GZ)
+            .read_to_end(&mut daemon_bytes)
+            .map_err(|e| format!("Failed to decompress MetroDeck Core: {e}"))?;
+        let daemon_exe = install_dir.join(DAEMON_EXE_NAME);
+        let tmp_daemon = install_dir.join(format!("{DAEMON_EXE_NAME}.new"));
+        fs::write(&tmp_daemon, &daemon_bytes)
+            .map_err(|e| format!("Failed writing {}: {e}", tmp_daemon.display()))?;
+        if daemon_exe.exists() {
+            let _ = fs::remove_file(&daemon_exe);
+        }
+        fs::rename(&tmp_daemon, &daemon_exe)
+            .map_err(|e| format!("Failed activating {}: {e}", daemon_exe.display()))?;
+    }
+
     on_progress(72, "Installing uninstaller...");
     let uninstall_exe = install_dir.join("uninstall.exe");
     if let Ok(cur_exe) = env::current_exe() {
@@ -208,8 +231,21 @@ fn perform_uninstall(
         let _ = fs::remove_file(desk);
     }
 
+    on_progress(60, "Removing Host mode task...");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for args in [vec!["/End", "/TN", HOST_MODE_TASK], vec!["/Delete", "/TN", HOST_MODE_TASK, "/F"]] {
+            let _ = Command::new("schtasks").args(args).creation_flags(0x0800_0000).output();
+        }
+    }
+
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
+    let _ = fs::remove_file(install_dir.join(DAEMON_EXE_NAME));
+    // App-managed copy of Core (data, vaults and projects stay untouched).
+    let _ = fs::remove_file(install_dir.join("bin").join(DAEMON_EXE_NAME));
+    let _ = fs::remove_dir(install_dir.join("bin"));
 
     on_progress(90, "Cleaning Windows app registry...");
     #[cfg(windows)]
@@ -494,7 +530,8 @@ mod win_impl {
     }
 
     pub fn terminate_running_instances() {
-        let targets = [MAIN_EXE_NAME.to_ascii_lowercase()];
+        // Close the app and its Core daemon so their files can be replaced or removed.
+        let targets = [MAIN_EXE_NAME.to_ascii_lowercase(), DAEMON_EXE_NAME.to_ascii_lowercase()];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return;
