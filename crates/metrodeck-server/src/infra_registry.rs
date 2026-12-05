@@ -1418,16 +1418,19 @@ pub async fn api_probe_infra(
 }
 
 /// Resolve bearer token for a remote `ManagedInfraSpec`:
-/// 1) Vaulted per-Infra pairing/bearer token (`data/vault/infras/<id>.token`), OR
-/// 2) When `auth_mode == Oidc`, the user's vaulted OIDC `id_token` from Setup Account Sign-In!
+/// - When `auth_mode == Oidc`: ALWAYS prefer the user's live vaulted OIDC `id_token` from
+///   Setup Account Sign-In so an older saved per-Infra token file (e.g. an expired JWT from
+///   initial pairing) never shadows fresh OIDC credentials; fall back to `load_infra_token`
+///   only when no OIDC account token is present.
+/// - Otherwise (`PairingToken` / static bearer): load the vaulted per-Infra token.
 pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> Option<String> {
-    if let Some(tok) = load_infra_token(state, &infra.id) {
-        return Some(tok);
-    }
     if infra.auth_mode == InfraAuthMode::Oidc {
-        return crate::account_sync::load_oidc_id_token(state);
+        if let Some(oidc) = crate::account_sync::load_oidc_id_token(state) {
+            return Some(oidc);
+        }
+        return load_infra_token(state, &infra.id);
     }
-    None
+    load_infra_token(state, &infra.id)
 }
 
 pub(crate) async fn resolve_infra_auth_token_fresh(
@@ -1435,16 +1438,15 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
     infra: &ManagedInfraSpec,
     force_refresh: bool,
 ) -> Option<String> {
-    if let Some(tok) = load_infra_token(state, &infra.id) {
-        return Some(tok);
-    }
     if infra.auth_mode == InfraAuthMode::Oidc {
-        if force_refresh {
-            let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+        // Proactively refresh stale (>50m) OIDC tokens, or force-refresh immediately on 401 retry.
+        let _ = crate::account_sync::load_fresh_google_drive_token(state, force_refresh).await;
+        if let Some(oidc) = crate::account_sync::load_oidc_id_token(state) {
+            return Some(oidc);
         }
-        return crate::account_sync::load_oidc_id_token(state);
+        return load_infra_token(state, &infra.id);
     }
-    None
+    load_infra_token(state, &infra.id)
 }
 
 /// `GET /api/v1/infras/{id}/environments` — List live VMs / compute environments on a Managed Infra
@@ -1521,7 +1523,9 @@ pub async fn api_list_infra_environments(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut token = resolve_infra_auth_token(&state, &infra).or_else(|| caller_bearer.clone());
+    let mut token = resolve_infra_auth_token_fresh(&state, &infra, false)
+        .await
+        .or_else(|| caller_bearer.clone());
     let url = format!("{base}/infra/v1/environments");
     let mut req = client.get(&url);
     if let Some(ref t) = token {
@@ -1544,7 +1548,9 @@ pub async fn api_list_infra_environments(
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && infra.auth_mode == InfraAuthMode::Oidc
     {
-        token = resolve_infra_auth_token_fresh(&state, &infra, true).await;
+        token = resolve_infra_auth_token_fresh(&state, &infra, true)
+            .await
+            .or_else(|| caller_bearer.clone());
         let mut retry = client.get(&url);
         if let Some(ref t) = token {
             retry = retry.bearer_auth(t);
@@ -1600,7 +1606,7 @@ pub async fn remote_infra_provision_session(
     workspace_seed: Option<&str>,
 ) -> Result<(String, Option<String>), String> {
     let base = infra.endpoint.trim_end_matches('/');
-    let mut token = resolve_infra_auth_token(state, infra);
+    let mut token = resolve_infra_auth_token_fresh(state, infra, false).await;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .build()
@@ -5924,6 +5930,112 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(power_err.0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn resolve_infra_auth_token_prefers_oidc_over_stale_saved_infra_token() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-infra-oidc-pref-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Save an old/stale static token file under the infra id (e.g. expired JWT from pairing)
+        save_infra_token(&state, "homelab-oidc", "stale-expired-jwt-token").unwrap();
+
+        // Save a fresh OIDC account token in the linked Google setup profile vault
+        let now = Utc::now();
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.linked_accounts.push(metrodeck_protocol::LinkedIdentityAccount {
+            id: "acct-google-1".into(),
+            provider: metrodeck_protocol::SyncIdentityProvider::Google,
+            subject: "sub-123".into(),
+            email: Some("owner@example.com".into()),
+            display_name: "Owner".into(),
+            avatar_url: None,
+            is_primary: true,
+            integration_id: None,
+            oidc_issuer_url: Some("https://accounts.google.com".into()),
+            oidc_client_id: None,
+            linked_at: now,
+            has_vault_token: true,
+        });
+        state
+            .store
+            .set_system_setting(crate::account_sync::PROFILE_SETTING_KEY, &profile)
+            .unwrap();
+        let acct_dir = vault_root_dir(&state).join("account-sync");
+        std::fs::create_dir_all(&acct_dir).unwrap();
+        std::fs::write(
+            acct_dir.join("acct-google-1.json"),
+            serde_json::to_string(&json!({
+                "access_token": "fresh-access-tok",
+                "id_token": "fresh-oidc-id-jwt",
+                "saved_at": now.to_rfc3339(),
+                "expires_in": 3600,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let oidc_infra = ManagedInfraSpec {
+            id: "homelab-oidc".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::ControlPlane,
+            endpoint: "http://192.168.50.95:8430".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            health: metrodeck_protocol::HealthState::Healthy,
+            has_credentials: true,
+            strict_mode: false,
+            version: None,
+            drivers: vec![],
+            tags: vec![],
+            metadata: Default::default(),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            last_seen_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert_eq!(
+            resolve_infra_auth_token(&state, &oidc_infra).as_deref(),
+            Some("fresh-oidc-id-jwt"),
+            "OIDC infra must prefer live OIDC ID token over stale per-infra token file"
+        );
+        assert_eq!(
+            resolve_infra_auth_token_fresh(&state, &oidc_infra, false)
+                .await
+                .as_deref(),
+            Some("fresh-oidc-id-jwt"),
+            "async OIDC token resolver must prefer live OIDC ID token over stale per-infra token file"
+        );
+
+        // PairingToken infra still uses its per-infra saved token
+        let mut pairing_infra = oidc_infra.clone();
+        pairing_infra.auth_mode = InfraAuthMode::PairingToken;
+        assert_eq!(
+            resolve_infra_auth_token(&state, &pairing_infra).as_deref(),
+            Some("stale-expired-jwt-token")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
