@@ -16,6 +16,7 @@ pub mod local;
 pub mod lockai_client;
 pub mod proxmox;
 pub mod ssh;
+pub(crate) mod validate;
 
 use std::sync::Arc;
 

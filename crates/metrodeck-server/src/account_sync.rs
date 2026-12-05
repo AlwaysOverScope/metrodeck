@@ -1716,16 +1716,41 @@ pub struct OAuthCallbackQuery {
     pub error_description: Option<String>,
 }
 
-fn oauth_html_page(title: &str, subtitle: &str, ok: bool) -> Html<String> {
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn oauth_html_page(title: &str, subtitle: &str, ok: bool) -> Response {
     let color = if ok { "#34d399" } else { "#f87171" };
-    let autoclose = if ok {
-        "<script>setTimeout(() => { try { window.close(); } catch (e) {} }, 1600);</script>"
-    } else {
-        ""
-    };
-    Html(format!(
-        "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head><body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#0b0d12;color:#e5e7eb'><div style='max-width:420px;padding:32px;border-radius:16px;background:#131720;border:1px solid #262c3a;text-align:center'><div style='width:12px;height:12px;border-radius:50%;background:{color};margin:0 auto 14px'></div><h2 style='margin:0 0 8px;font-size:18px'>{title}</h2><p style='margin:0;color:#9ca3af;font-size:13.5px;line-height:1.5'>{subtitle}</p></div>{autoclose}</body></html>"
-    ))
+    let safe_title = html_escape(title);
+    let safe_subtitle = html_escape(subtitle);
+    let html = Html(format!(
+        "<!doctype html><html><head><meta charset='utf-8'><title>{safe_title}</title></head><body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#0b0d12;color:#e5e7eb'><div style='max-width:420px;padding:32px;border-radius:16px;background:#131720;border:1px solid #262c3a;text-align:center'><div style='width:12px;height:12px;border-radius:50%;background:{color};margin:0 auto 14px'></div><h2 style='margin:0 0 8px;font-size:18px'>{safe_title}</h2><p style='margin:0;color:#9ca3af;font-size:13.5px;line-height:1.5'>{safe_subtitle}</p></div></body></html>"
+    ));
+    (
+        [
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/account/oauth/callback` — Real OAuth2 + PKCE token exchange, verified UserInfo lookup,
@@ -2074,5 +2099,45 @@ mod tests {
         assert!(!bundle_json.contains("ya29.secret-google-token"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn oauth_html_page_escapes_html_and_sets_security_headers() {
+        let resp = oauth_html_page(
+            "Err <script>alert(1)</script>",
+            "Detail \"'><img src=x onerror=alert(2)>",
+            true,
+        );
+        let headers = resp.headers().clone();
+        assert_eq!(
+            headers
+                .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let body = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(!body.contains("<script>"));
+        assert!(!body.contains("<img "));
+        assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(body.contains("&lt;img src=x onerror=alert(2)&gt;"));
     }
 }

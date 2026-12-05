@@ -23,6 +23,7 @@ pub struct DigitalOceanProvider {
 impl DigitalOceanProvider {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -45,8 +46,9 @@ impl DigitalOceanProvider {
     fn droplet_id(spec: &HostSpec) -> Option<String> {
         spec.config.get("droplet_id").and_then(|v| {
             v.as_str()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
                 .map(String::from)
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().filter(|n| *n > 0).map(|n| n.to_string()))
         })
     }
 

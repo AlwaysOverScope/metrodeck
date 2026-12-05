@@ -213,19 +213,10 @@ fn decrypt_enc_string(enc: &str, key_64: &[u8; 64]) -> Result<Vec<u8>, String> {
                 .map_err(|_| "AES-256-CBC padding decryption failed".to_string())?;
             Ok(pt.to_vec())
         }
-        "0" => {
-            if parts.len() < 2 {
-                return Err("Invalid EncString type 0 (expected iv|ct)".into());
-            }
-            let iv = decode_b64_flexible(parts[0])?;
-            let mut buf = decode_b64_flexible(parts[1])?;
-            let dec = Aes256CbcDec::new_from_slices(enc_key, &iv)
-                .map_err(|e| format!("aes init failed: {e}"))?;
-            let pt = dec
-                .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                .map_err(|_| "AES-256-CBC decryption failed".to_string())?;
-            Ok(pt.to_vec())
-        }
+        "0" => Err(
+            "Unauthenticated Bitwarden EncString type '0' (AesCbc256_B64 without HMAC) is rejected"
+                .to_string(),
+        ),
         other => Err(format!("Unsupported Bitwarden EncString type '{other}'")),
     }
 }
@@ -255,6 +246,91 @@ fn encrypt_enc_string(plaintext: &[u8], key_64: &[u8; 64]) -> Result<String, Str
         STANDARD.encode(&ct),
         STANDARD.encode(mac_bytes)
     ))
+}
+
+fn validate_bws_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SERVER_URL.to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Bitwarden server_url contains invalid whitespace or control characters".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid Bitwarden server_url '{trimmed}': {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Bitwarden server_url must not contain embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Bitwarden server_url must not contain query parameters or fragments".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("Bitwarden server_url '{trimmed}' is missing a host"))?;
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_string()),
+        "http" => {
+            let is_local_test = host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]";
+            if is_local_test {
+                Ok(trimmed.to_string())
+            } else {
+                Err(format!(
+                    "Bitwarden server_url must use https:// (plaintext http:// is only allowed for localhost/127.0.0.1 testing, got '{trimmed}')"
+                ))
+            }
+        }
+        other => Err(format!(
+            "Unsupported Bitwarden server_url scheme '{other}' (expected https://)"
+        )),
+    }
+}
+
+fn resolve_bws_configure_inputs(
+    existing: Option<&StoredBwsConfig>,
+    access_token: Option<String>,
+    server_url: Option<String>,
+) -> Result<(String, String), String> {
+    let candidate_server = server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| existing.map(|c| c.server_url.clone()))
+        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+    let final_server = validate_bws_server_url(&candidate_server)?;
+
+    let server_changed = existing
+        .map(|c| {
+            !c.server_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&final_server)
+        })
+        .unwrap_or(false);
+
+    let explicit_token = access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let final_token = match explicit_token {
+        Some(tok) => tok,
+        None if server_changed => {
+            return Err(
+                "A fresh Machine Account Access Token must be explicitly provided when changing server_url"
+                    .to_string(),
+            );
+        }
+        None => existing
+            .map(|c| c.access_token.clone())
+            .ok_or_else(|| "Machine Account Access Token is required".to_string())?,
+    };
+
+    Ok((final_server, final_token))
 }
 
 fn resolve_bitwarden_endpoints(server_url: &str) -> (String, String) {
@@ -308,8 +384,9 @@ async fn authenticate_bws(
     client: &reqwest::Client,
     cfg: &StoredBwsConfig,
 ) -> Result<AuthenticatedBwsSession, String> {
+    let validated_server = validate_bws_server_url(&cfg.server_url)?;
     let parsed = parse_access_token(&cfg.access_token)?;
-    let (identity_url, api_url) = resolve_bitwarden_endpoints(&cfg.server_url);
+    let (identity_url, api_url) = resolve_bitwarden_endpoints(&validated_server);
 
     let resp = client
         .post(format!("{identity_url}/connect/token"))
@@ -653,20 +730,8 @@ pub async fn bws_native_configure(
     server_url: Option<String>,
 ) -> Result<BwsNativeStatus, String> {
     let existing = load_stored_config(&app);
-    let final_token = access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| existing.as_ref().map(|c| c.access_token.clone()))
-        .ok_or_else(|| "Machine Account Access Token is required".to_string())?;
-    let final_server = server_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .or_else(|| existing.as_ref().map(|c| c.server_url.clone()))
-        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+    let (final_server, final_token) =
+        resolve_bws_configure_inputs(existing.as_ref(), access_token, server_url)?;
 
     let candidate = StoredBwsConfig {
         server_url: final_server.clone(),
@@ -986,5 +1051,66 @@ mod tests {
         assert!(cipher.starts_with("2."));
         let plain = String::from_utf8(decrypt_enc_string(&cipher, &org_key_64).unwrap()).unwrap();
         assert_eq!(plain, ssh_sample);
+    }
+
+    #[test]
+    fn rejects_unauthenticated_enc_string_type_zero() {
+        let key_64 = [0x42u8; 64];
+        let err = decrypt_enc_string("0.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==", &key_64)
+            .expect_err("type 0 unauthenticated EncString must be rejected");
+        assert!(err.contains("rejected"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn validates_server_url_and_prevents_token_reuse_on_server_change() {
+        assert_eq!(
+            validate_bws_server_url("https://vault.bitwarden.com/").unwrap(),
+            "https://vault.bitwarden.com"
+        );
+        assert_eq!(
+            validate_bws_server_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_bws_server_url("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert!(validate_bws_server_url("http://evil.example.com").is_err());
+        assert!(validate_bws_server_url("http://192.168.1.50:8080").is_err());
+        assert!(validate_bws_server_url("file:///etc/passwd").is_err());
+        assert!(validate_bws_server_url("https://user:pass@vault.bitwarden.com").is_err());
+
+        let existing = StoredBwsConfig {
+            server_url: "https://vault.bitwarden.com".to_string(),
+            access_token: "0.id.secret:AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+        };
+        // Changing server_url without supplying a fresh access_token must fail closed.
+        let err = resolve_bws_configure_inputs(
+            Some(&existing),
+            None,
+            Some("https://attacker.example.com".to_string()),
+        )
+        .expect_err("reusing stored token across server_url change must fail");
+        assert!(err.contains("server_url"));
+
+        // Keeping the same server_url can reuse the stored token.
+        let (srv, tok) = resolve_bws_configure_inputs(
+            Some(&existing),
+            None,
+            Some("https://vault.bitwarden.com/".to_string()),
+        )
+        .expect("same server_url should allow token reuse");
+        assert_eq!(srv, "https://vault.bitwarden.com");
+        assert_eq!(tok, existing.access_token);
+
+        // Changing server_url with an explicit fresh token succeeds.
+        let (srv2, tok2) = resolve_bws_configure_inputs(
+            Some(&existing),
+            Some("0.new.secret:BBBBBBBBBBBBBBBBBBBBBB==".to_string()),
+            Some("https://vault.bitwarden.eu".to_string()),
+        )
+        .expect("new server_url with explicit token should succeed");
+        assert_eq!(srv2, "https://vault.bitwarden.eu");
+        assert_eq!(tok2, "0.new.secret:BBBBBBBBBBBBBBBBBBBBBB==");
     }
 }

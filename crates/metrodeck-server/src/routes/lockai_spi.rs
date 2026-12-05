@@ -21,15 +21,19 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 fn verify_spi_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
-    if state.config.spi_auth_token.is_empty() {
-        return Ok(());
+    let configured = state.config.spi_auth_token.trim();
+    if configured.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "spi auth token is not configured".into(),
+        ));
     }
-    let expected = format!("Bearer {}", state.config.spi_auth_token);
+    let expected = format!("Bearer {configured}");
     let actual = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if actual == expected {
+    if crate::auth::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
         Ok(())
     } else {
         Err((StatusCode::UNAUTHORIZED, "invalid spi bearer token".into()))
@@ -38,11 +42,14 @@ fn verify_spi_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusC
 
 pub async fn spi_manifest(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<Json<LockAiPluginManifest>, (StatusCode, String)> {
-    let manifest = state
+    verify_spi_auth(&state, &headers)?;
+    let mut manifest = state
         .tools
-        .build_lockai_plugin_manifest(&state.config.spi_base_url, &state.config.spi_auth_token)
+        .build_lockai_plugin_manifest(&state.config.spi_base_url, "")
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    manifest.auth_token.clear();
     Ok(Json(manifest))
 }
 
@@ -208,4 +215,65 @@ pub async fn spi_request(
         metadata: [("approval_id".into(), approval_id)].into_iter().collect(),
         register_plugin: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use axum::http::HeaderValue;
+    use metrodeck_store::Store;
+
+    #[tokio::test]
+    async fn spi_auth_fails_closed_when_empty_and_manifest_requires_auth_and_redacts_token() {
+        let tmp = std::env::temp_dir().join(format!("ae-spi-sec-{}", Uuid::now_v7().simple()));
+        let empty_cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test1.db"),
+            spi_auth_token: String::new(),
+            ..AppConfig::default()
+        };
+        let state_empty = AppState::new(empty_cfg, Store::open_in_memory().unwrap());
+        let headers = HeaderMap::new();
+        assert_eq!(
+            spi_manifest(State(state_empty), headers.clone())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials2"),
+            workspaces_dir: tmp.join("workspaces2"),
+            db_path: tmp.join("test2.db"),
+            spi_auth_token: "spi-secret-token-xyz".into(),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        // Missing auth -> 401
+        assert_eq!(
+            spi_manifest(State(state.clone()), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Valid auth -> 200 with redacted auth_token
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer spi-secret-token-xyz"),
+        );
+        let manifest = spi_manifest(State(state), ok_headers).await.unwrap().0;
+        assert!(
+            manifest.auth_token.is_empty(),
+            "spi_manifest must never leak raw spi_auth_token"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
