@@ -70,9 +70,33 @@ fn remove_provider_secret(state: &AppState, provider: &str, name: &str) {
 fn build_http_client(tls_skip_verify: bool) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(tls_skip_verify)
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+fn validate_vault_path_segments(raw: &str, label: &str, allow_slashes: bool) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("Vault {label} must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || matches!(c, '?' | '#' | '%' | '\\')) {
+        return Err(format!(
+            "Vault {label} '{trimmed}' contains disallowed control, query, or escape characters"
+        ));
+    }
+    if !allow_slashes && trimmed.contains('/') {
+        return Err(format!("Vault {label} '{trimmed}' must be a single path segment"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "Vault {label} '{trimmed}' contains disallowed path traversal segment"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 // ============================================================================
@@ -996,6 +1020,8 @@ async fn hv_http_read_field(
     subpath: &str,
     field: &str,
 ) -> Result<String, String> {
+    let mount = validate_vault_path_segments(mount, "mount", false)?;
+    let subpath = validate_vault_path_segments(subpath, "subpath", true)?;
     let base = addr.trim_end_matches('/');
     if kv_version != 1 {
         let url_v2 = format!("{base}/v1/{mount}/data/{subpath}");
@@ -1067,6 +1093,8 @@ async fn hv_http_write_field(
     field: &str,
     value: &str,
 ) -> Result<(), String> {
+    let mount = validate_vault_path_segments(mount, "mount", false)?;
+    let subpath = validate_vault_path_segments(subpath, "subpath", true)?;
     let base = addr.trim_end_matches('/');
     if kv_version != 1 {
         let url_v2 = format!("{base}/v1/{mount}/data/{subpath}");
@@ -1551,5 +1579,24 @@ pub async fn api_hashicorp_vault_list_secrets(State(state): State<AppState>) -> 
     match list_hashicorp_vault_secrets(&state).await {
         Ok(secrets) => Ok(Json(json!({ "ok": true, "secrets": secrets }))),
         Err(e) => Err(api_err(StatusCode::BAD_GATEWAY, e)),
+    }
+}
+
+#[cfg(test)]
+mod round2_security_tests {
+    use super::*;
+
+    #[test]
+    fn vault_path_segments_reject_traversal_and_query_injection() {
+        assert_eq!(validate_vault_path_segments("secret", "mount", false).unwrap(), "secret");
+        assert_eq!(
+            validate_vault_path_segments("app/prod/db", "subpath", true).unwrap(),
+            "app/prod/db"
+        );
+        assert!(validate_vault_path_segments("../sys", "mount", false).is_err());
+        assert!(validate_vault_path_segments("a/b", "mount", false).is_err());
+        assert!(validate_vault_path_segments("app/../sys/raw", "subpath", true).is_err());
+        assert!(validate_vault_path_segments("app/db?list=true", "subpath", true).is_err());
+        assert!(validate_vault_path_segments("app/db\nX-Inject: 1", "subpath", true).is_err());
     }
 }

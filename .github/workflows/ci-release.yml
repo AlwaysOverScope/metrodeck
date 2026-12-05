@@ -368,7 +368,7 @@ jobs:
         run: npm ci
       - name: Install Playwright Chromium
         run: |
-          python3 -m pip install --upgrade playwright
+          python3 -m pip install playwright==1.65.3
           python3 -m playwright install --with-deps chromium
       - name: Build daemon & run Playwright UI E2E flows
         run: |
@@ -644,10 +644,11 @@ jobs:
           open -a Finder || true
           osascript -e 'tell application "Finder" to get name of startup disk'
 
-      - name: Build Tauri v2 desktop bundle
+      - name: Build Tauri v2 desktop bundle (signed release)
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
         working-directory: ui
         # The DMG layout waits on Finder with no timeout of its own; never hang the job.
-        # Release builds (main version bump or v* tag) also wait for Apple notarization (~25 min+).
+        # Release builds (v* tag) also wait for Apple notarization (~25 min+).
         timeout-minutes: ${{ needs.changes.outputs.is_release == 'true' && 120 || 30 }}
         env:
           NO_STRIP: "true"
@@ -655,10 +656,10 @@ jobs:
           # Run Tauri's Finder layout step on CI too (see preflight above);
           # without it the DMG ships with no background or icon positions.
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
-          # macOS Developer ID signing + notarization. Secrets are staged under
-          # MD_* names and only exported to Tauri when set, because Tauri treats
-          # an empty APPLE_CERTIFICATE as "present" and fails the build. Without
-          # them the app falls back to the ad-hoc "-" identity in tauri.conf.json.
+          # macOS Developer ID signing + notarization — strictly gated to v* tag releases
+          # and never mapped into pull_request jobs. Secrets are staged under MD_* names
+          # and only exported to Tauri when set, because Tauri treats an empty
+          # APPLE_CERTIFICATE as "present" and fails the build.
           MD_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           MD_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           MD_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -676,11 +677,7 @@ jobs:
               export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
               export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD}"
               export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
-              # Notarize release builds (new version commit on main OR v* tag).
-              # Non-release PR/main builds are still Developer ID signed without notarization.
-              if [[ "${IS_RELEASE}" != "true" ]]; then
-                echo "Not a release build; skipping notarization (signed only)"
-              elif [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
+              if [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
                 echo "Notarization enabled"
                 export APPLE_ID="${MD_APPLE_ID}"
                 export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
@@ -691,6 +688,24 @@ jobs:
             else
               echo "::warning::Apple signing secrets not set; building ad-hoc signed app (users must use Open Anyway)"
             fi
+            npm run tauri:build -- --bundles dmg
+          fi
+        shell: bash
+
+      - name: Build Tauri v2 desktop bundle (unsigned verification)
+        if: ${{ !(startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request') }}
+        working-directory: ui
+        timeout-minutes: 30
+        env:
+          NO_STRIP: "true"
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+        run: |
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            npm run tauri:build -- --bundles deb,appimage
+          elif [[ "${RUNNER_OS}" == "Windows" ]]; then
+            npm run tauri:build -- --no-bundle
+          else
+            echo "Non-tag / PR build; building ad-hoc signed app without production Apple signing secrets"
             npm run tauri:build -- --bundles dmg
           fi
         shell: bash
@@ -1465,6 +1480,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
           token: ${{ secrets.RELEASE_SYNC_TOKEN || github.token }}
       - name: Bump manifests on main to the tag
         shell: bash
@@ -1487,12 +1503,29 @@ jobs:
           bash scripts/bump-version.sh "${VER}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -- \
+            Cargo.toml \
+            Cargo.lock \
+            CHANGELOG.md \
+            ui/package.json \
+            ui/package-lock.json \
+            ui/src-tauri/Cargo.toml \
+            ui/src-tauri/Cargo.lock \
+            ui/src-tauri/tauri.conf.json \
+            ui/win-installer/Cargo.toml \
+            ui/win-installer/Cargo.lock \
+            site/package.json \
+            site/package-lock.json
+
+          GIT_AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          git_push_authed() {
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${GIT_AUTH_B64}" push "$@"
+          }
 
           # 1. If a bypass token (RELEASE_SYNC_TOKEN) is configured, push directly to main.
           if [[ "${HAS_BYPASS_TOKEN}" == "true" ]]; then
             git commit -m "chore(release): v${VER} [skip ci]"
-            if git push origin HEAD:main; then
+            if git_push_authed origin HEAD:main; then
               echo "Pushed v${VER} version bump directly to main."
               exit 0
             fi
@@ -1504,7 +1537,7 @@ jobs:
           #    status checks run) and open/update a PR to main.
           BRANCH="chore/release-v${VER}"
           git commit -m "chore(release): v${VER}"
-          git push --force origin "HEAD:refs/heads/${BRANCH}"
+          git_push_authed --force origin "HEAD:refs/heads/${BRANCH}"
 
           COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
           EXISTING_PR="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --base main --state open --json url --jq '.[0].url' 2>/dev/null || true)"
