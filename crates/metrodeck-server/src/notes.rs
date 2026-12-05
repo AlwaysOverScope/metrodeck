@@ -282,6 +282,47 @@ fn is_board_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Walk every component of `rel` under `root` and reject any symlink (file or directory) or
+/// non-normal path component so writes/mkdir/move/restore can never escape the notes vault.
+pub(crate) fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, String> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if let Ok(root_meta) = fs::symlink_metadata(root) {
+        if root_meta.file_type().is_symlink() {
+            return Err("notes vault root cannot be a symlink".into());
+        }
+    }
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "symlink component '{}' is not permitted inside notes vault",
+                            seg.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("path traversal outside notes vault is not permitted".into());
+            }
+        }
+    }
+    if let Some(parent) = cur.parent() {
+        if parent.exists() {
+            let canon_parent = fs::canonicalize(parent)
+                .map_err(|e| format!("resolve parent folder: {e}"))?;
+            if !canon_parent.starts_with(&canon_root) {
+                return Err("parent folder escapes notes vault root".into());
+            }
+        }
+    }
+    Ok(cur)
+}
+
 fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() {
@@ -797,22 +838,36 @@ pub fn write_note_with_meta(
     req: &WriteNoteRequest,
 ) -> Result<NoteFileResponse, String> {
     let root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let rel = sanitize_rel_path(&req.path, true)?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let full = root.join(&rel);
+    let full = ensure_no_symlink_components(&canon_root, &rel)?;
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create parent folder: {e}"))?;
+        let canon_parent =
+            fs::canonicalize(parent).map_err(|e| format!("resolve parent folder: {e}"))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err("note parent folder escapes vault root".into());
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to write through symlink in notes vault".into());
+        }
     }
 
     // Preserve any prior external disk edit before applying this write
     if full.is_file() {
         if let Ok(prev_disk) = fs::read_to_string(&full) {
-            sync_external_disk_change(&root, &rel_str, &prev_disk);
+            sync_external_disk_change(&canon_root, &rel_str, &prev_disk);
         }
     }
 
     fs::write(&full, &req.content).map_err(|e| format!("write note: {e}"))?;
     let canonical = fs::canonicalize(&full).unwrap_or(full);
+    if !canonical.starts_with(&canon_root) {
+        return Err("note path escapes vault root".into());
+    }
 
     let author_kind = req.author_kind.as_deref().unwrap_or("user");
     let author_label = req.author_label.as_deref().unwrap_or(if author_kind == "session" {
@@ -963,9 +1018,26 @@ pub fn restore_note_version(
         .ok_or_else(|| format!("version '{}' not found", req.version_id))?
         .clone();
 
-    let full = root.join(&rel);
+    let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let full = ensure_no_symlink_components(&canon_root, &rel)?;
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create parent folder: {e}"))?;
+        let canon_parent =
+            fs::canonicalize(parent).map_err(|e| format!("resolve parent folder: {e}"))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err("note parent folder escapes vault root".into());
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to restore note through symlink".into());
+        }
+    }
     fs::write(&full, &target.content).map_err(|e| format!("restore note: {e}"))?;
     let canonical = fs::canonicalize(&full).unwrap_or(full);
+    if !canonical.starts_with(&canon_root) {
+        return Err("restored note path escapes vault root".into());
+    }
 
     let versions = record_version(
         &root,
@@ -1024,10 +1096,14 @@ pub fn create_folder(
     raw_path: &str,
 ) -> Result<NoteTreeEntry, String> {
     let root = resolve_notes_root(state, project_id)?;
+    let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let rel = sanitize_rel_path(raw_path, false)?;
-    let full = root.join(&rel);
+    let full = ensure_no_symlink_components(&canon_root, &rel)?;
     fs::create_dir_all(&full).map_err(|e| format!("create folder: {e}"))?;
-    let canonical = fs::canonicalize(&full).unwrap_or(full);
+    let canonical = fs::canonicalize(&full).map_err(|e| format!("resolve folder: {e}"))?;
+    if !canonical.starts_with(&canon_root) {
+        return Err("created folder escapes notes vault root".into());
+    }
     let name = canonical
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1067,12 +1143,13 @@ fn move_entry_in_root(
     from_raw: &str,
     to_folder_raw: &str,
 ) -> Result<NoteTreeEntry, String> {
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let from_rel = sanitize_rel_path(from_raw, false)?;
     let from_str = from_rel.to_string_lossy().replace('\\', "/");
-    let from_full = root.join(&from_rel);
+    let from_full = ensure_no_symlink_components(&canon_root, &from_rel)?;
     let from_canon = fs::canonicalize(&from_full)
         .map_err(|_| format!("entry '{}' not found", from_rel.display()))?;
-    if !from_canon.starts_with(root) || from_canon == root {
+    if !from_canon.starts_with(&canon_root) || from_canon == canon_root {
         return Err("cannot move vault root or outside vault".into());
     }
 
@@ -1084,14 +1161,15 @@ fn move_entry_in_root(
 
     let trimmed_folder = to_folder_raw.trim().trim_matches('/');
     let (dest_parent, dest_rel_str) = if trimmed_folder.is_empty() {
-        (root.to_path_buf(), basename.clone())
+        (canon_root.clone(), basename.clone())
     } else {
         let folder_rel = sanitize_rel_path(trimmed_folder, false)?;
-        let folder_full = root.join(&folder_rel);
+        let folder_full = ensure_no_symlink_components(&canon_root, &folder_rel)?;
         fs::create_dir_all(&folder_full)
             .map_err(|e| format!("create destination folder: {e}"))?;
-        let folder_canon = fs::canonicalize(&folder_full).unwrap_or(folder_full);
-        if !folder_canon.starts_with(root) {
+        let folder_canon = fs::canonicalize(&folder_full)
+            .map_err(|e| format!("resolve destination folder: {e}"))?;
+        if !folder_canon.starts_with(&canon_root) {
             return Err("destination folder escapes notes vault".into());
         }
         let f_str = folder_rel.to_string_lossy().replace('\\', "/");
@@ -1934,6 +2012,17 @@ mod tests {
         let back = move_entry_in_root(&root, "archive/specs/Scratchpad.md", "").unwrap();
         assert_eq!(back.rel_path, "Scratchpad.md");
         assert!(root.join("Scratchpad.md").is_file());
+
+        // SRV-R2-H3: Symlink components inside notes vault must be blocked before write/mkdir/move
+        #[cfg(unix)]
+        {
+            let outside_dir = std::env::temp_dir().join(format!("ae_notes_outside_{}", Uuid::now_v7()));
+            fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, root.join("escape_link")).unwrap();
+            assert!(ensure_no_symlink_components(&root, Path::new("escape_link/pwn.md")).is_err());
+            assert!(move_entry_in_root(&root, "Scratchpad.md", "escape_link").is_err());
+            let _ = fs::remove_dir_all(&outside_dir);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

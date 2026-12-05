@@ -1,5 +1,19 @@
 use crate::store::{InvoiceRecord, InvoiceStatus};
 
+/// Sanitize plain text for single-line / notification rendering by replacing CR/LF with spaces
+/// and stripping all remaining control characters (prevents log/header/push-card spoofing).
+pub fn sanitize_plain_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Render a clean human-readable plain-text preview (ideal for Android phone push cards).
 pub fn render_preview_text(inv: &InvoiceRecord) -> String {
     let mut lines = Vec::new();
@@ -8,33 +22,34 @@ pub fn render_preview_text(inv: &InvoiceRecord) -> String {
         InvoiceStatus::Sending => "SENDING INVOICE",
         InvoiceStatus::Sent => "SENT INVOICE",
     };
-    lines.push(format!("{header_status} {}", inv.draft_id));
-    lines.push(format!("Client: {}", inv.client));
+    let currency = sanitize_plain_text(&inv.currency);
+    lines.push(format!("{header_status} {}", sanitize_plain_text(&inv.draft_id)));
+    lines.push(format!("Client: {}", sanitize_plain_text(&inv.client)));
     if !inv.recipient_email.is_empty() {
-        lines.push(format!("To: {}", inv.recipient_email));
+        lines.push(format!("To: {}", sanitize_plain_text(&inv.recipient_email)));
     }
     if !inv.memo.is_empty() {
-        lines.push(format!("Memo: {}", inv.memo));
+        lines.push(format!("Memo: {}", sanitize_plain_text(&inv.memo)));
     }
     lines.push("Items:".to_string());
     for item in &inv.line_items {
         lines.push(format!(
             "  - {} ({} x {:.2} {}) = {:.2} {}",
-            item.description,
+            sanitize_plain_text(&item.description),
             format_qty(item.quantity),
             item.unit_price,
-            inv.currency,
+            currency,
             item.line_total(),
-            inv.currency,
+            currency,
         ));
     }
-    lines.push(format!("Subtotal: {:.2} {}", inv.subtotal, inv.currency));
+    lines.push(format!("Subtotal: {:.2} {}", inv.subtotal, currency));
     if inv.tax > 0.0 {
-        lines.push(format!("Tax: {:.2} {}", inv.tax, inv.currency));
+        lines.push(format!("Tax: {:.2} {}", inv.tax, currency));
     }
-    lines.push(format!("Total: {:.2} {}", inv.total, inv.currency));
+    lines.push(format!("Total: {:.2} {}", inv.total, currency));
     if let Some(by) = &inv.approved_by {
-        lines.push(format!("Approved by: {by}"));
+        lines.push(format!("Approved by: {}", sanitize_plain_text(by)));
     }
     lines.join("\n")
 }

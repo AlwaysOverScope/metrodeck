@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use metrodeck_protocol::{ExtensionPackage, ExtensionScope};
 use serde_json::{json, Value};
 
-use super::validate_outbound_http_url;
+use super::validate_outbound_remote_http_url;
 use crate::state::AppState;
 
 // ============================================================================
@@ -257,7 +257,7 @@ fn resolve_fleet_resource_content(
         "url" => {
             let src = res.source.trim();
             if !src.is_empty() {
-                let _ = validate_outbound_http_url(src, &[])?;
+                let _ = validate_outbound_remote_http_url(src, &[])?;
             }
             if !res.content.trim().is_empty() {
                 Ok(format!("Reference URL: {src}\n\n{}", res.content.trim()))

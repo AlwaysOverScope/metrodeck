@@ -23,9 +23,35 @@ const APP_NAME: &str = "MetroDeck";
 const PUBLISHER: &str = "AlwaysOverScope";
 const MAIN_EXE_NAME: &str = "MetroDeck.exe";
 const DAEMON_EXE_NAME: &str = "metrodeck-daemon.exe";
+const INSTALL_MANIFEST_NAME: &str = ".metrodeck-install-manifest";
 /// Task Scheduler task the app creates for Host mode (see daemon_supervisor.rs).
 #[cfg_attr(not(windows), allow(dead_code))]
 const HOST_MODE_TASK: &str = "MetroDeck\\Core";
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn system32_exe(rel: &str) -> PathBuf {
+    let root = env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(rel)
+}
+
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -81,7 +107,7 @@ fn default_install_dir() -> PathBuf {
     PathBuf::from(r"C:\MetroDeck")
 }
 
-fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String> {
+fn validate_install_dir_path(install_dir: &Path) -> Result<String, String> {
     let raw = install_dir
         .to_str()
         .ok_or_else(|| "Install directory path is not valid UTF-8".to_string())?
@@ -120,7 +146,7 @@ fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String
         .filter(|s| !s.is_empty())
         .collect();
     if segments.is_empty() {
-        return Err("Refusing to clean up a drive root directory".to_string());
+        return Err("Refusing to use a drive root directory".to_string());
     }
     if segments.iter().any(|s| *s == "." || *s == "..") {
         return Err("Path traversal segments are not permitted in install directory".to_string());
@@ -131,20 +157,41 @@ fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String
         "windows" | "system32" | "boot" | "recovery" | "$recycle.bin" | "perflogs"
     ) {
         return Err(format!(
-            "Refusing to clean up protected system directory '{stripped}'"
+            "Refusing to use protected system directory '{stripped}'"
         ));
     }
     if segments.len() == 1 && top != "metrodeck" {
         return Err(format!(
-            "Refusing to clean up top-level directory '{stripped}'"
+            "Refusing to use top-level directory '{stripped}'"
         ));
     }
     if segments.len() == 2 && top == "users" {
         return Err(format!(
-            "Refusing to clean up user profile root '{stripped}'"
+            "Refusing to use user profile root '{stripped}'"
+        ));
+    }
+    if is_reparse_or_symlink(install_dir) {
+        return Err(format!(
+            "Refusing to use reparse point / junction / symlink '{stripped}'"
         ));
     }
     let normalized = format!("{}:\\{}", (bytes[0] as char).to_ascii_uppercase(), segments.join("\\"));
+    Ok(normalized)
+}
+
+fn validate_install_dir_for_cleanup(install_dir: &Path) -> Result<String, String> {
+    let normalized = validate_install_dir_path(install_dir)?;
+    let final_is_metrodeck = normalized
+        .rsplit('\\')
+        .next()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case("metrodeck"));
+    let has_install_marker = install_dir.join(INSTALL_MANIFEST_NAME).is_file()
+        || install_dir.join(MAIN_EXE_NAME).is_file();
+    if !final_is_metrodeck && !has_install_marker {
+        return Err(format!(
+            "Refusing to clean up '{normalized}': directory must be named MetroDeck or contain a MetroDeck install marker"
+        ));
+    }
     Ok(normalized)
 }
 
@@ -177,12 +224,17 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-fn parse_custom_dir(args: &[String]) -> Option<PathBuf> {
+fn parse_custom_dir(args: &[String], uninstall_mode: bool) -> Option<PathBuf> {
     for arg in args {
         if let Some(rest) = arg.strip_prefix("/D=").or_else(|| arg.strip_prefix("/d=")) {
             let trimmed = rest.trim().trim_matches('"');
             if !trimmed.is_empty() {
-                if let Ok(validated) = validate_install_dir_for_cleanup(Path::new(trimmed)) {
+                let res = if uninstall_mode {
+                    validate_install_dir_for_cleanup(Path::new(trimmed))
+                } else {
+                    validate_install_dir_path(Path::new(trimmed))
+                };
+                if let Ok(validated) = res {
                     return Some(PathBuf::from(validated));
                 }
             }
@@ -253,6 +305,11 @@ fn install_payloads(
         let daemon_exe = install_dir.join(DAEMON_EXE_NAME);
         total_bytes += extract_gzip_binary(daemon_gz, &daemon_exe, "MetroDeck Core")? as u64;
     }
+
+    let _ = fs::write(
+        install_dir.join(INSTALL_MANIFEST_NAME),
+        format!("app={APP_NAME}\nversion={APP_VERSION}\n"),
+    );
 
     Ok(total_bytes)
 }
@@ -349,9 +406,17 @@ fn perform_uninstall(
     {
         use std::os::windows::process::CommandExt;
         for args in [vec!["/End", "/TN", HOST_MODE_TASK], vec!["/Delete", "/TN", HOST_MODE_TASK, "/F"]] {
-            let _ = Command::new("schtasks").args(args).creation_flags(0x0800_0000).output();
+            let _ = Command::new(system32_exe("schtasks.exe"))
+                .args(args)
+                .creation_flags(0x0800_0000)
+                .output();
         }
     }
+
+    if is_reparse_or_symlink(install_dir) {
+        return Err("Refusing to uninstall from a symlink or NTFS junction directory".into());
+    }
+    validate_install_dir_for_cleanup(install_dir)?;
 
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
@@ -388,7 +453,7 @@ fn main() {
     let uninstall_mode = args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("--uninstall") || a.eq_ignore_ascii_case("/U"));
-    let install_dir = parse_custom_dir(&args).unwrap_or_else(default_install_dir);
+    let install_dir = parse_custom_dir(&args, uninstall_mode).unwrap_or_else(default_install_dir);
 
     if silent {
         let res = if uninstall_mode {
@@ -438,7 +503,8 @@ fn main() {
 
     let ipc_proxy = proxy.clone();
     let ipc_install_dir = install_dir.clone();
-    let webview_data_dir = env::temp_dir().join("metrodeck-setup-webview");
+    let webview_data_dir =
+        env::temp_dir().join(format!("metrodeck-setup-webview-{}", std::process::id()));
     let _ = fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -808,17 +874,23 @@ mod win_impl {
     }
 
     pub fn schedule_self_cleanup(install_dir: &Path) {
+        if is_reparse_or_symlink(install_dir) {
+            return;
+        }
         let candidate = fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+        if is_reparse_or_symlink(&candidate) {
+            return;
+        }
         let Ok(safe_dir) = validate_install_dir_for_cleanup(&candidate) else {
             return;
         };
         // Avoid cmd.exe string interpolation completely: pass a UTF-16LE base64 -EncodedCommand
-        // to PowerShell after strict path allowlist + non-root/non-system validation.
+        // to PowerShell after strict path allowlist + non-root/non-system + reparse-point validation.
         let ps_script = format!(
-            "Start-Sleep -Seconds 3; Remove-Item -LiteralPath '{safe_dir}' -Recurse -Force -ErrorAction SilentlyContinue"
+            "Start-Sleep -Seconds 3; $it = Get-Item -LiteralPath '{safe_dir}' -Force -ErrorAction SilentlyContinue; if ($it -and -not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ Remove-Item -LiteralPath '{safe_dir}' -Recurse -Force -ErrorAction SilentlyContinue }}"
         );
         let encoded = encode_powershell_utf16le_base64(&ps_script);
-        let _ = Command::new("powershell.exe")
+        let _ = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -886,8 +958,8 @@ mod tests {
             r"C:\Users\alice\AppData\Local\MetroDeck"
         );
         assert_eq!(
-            validate_install_dir_for_cleanup(Path::new(r"D:\a\_temp\md-install")).unwrap(),
-            r"D:\a\_temp\md-install"
+            validate_install_dir_for_cleanup(Path::new(r"D:\a\_temp\MetroDeck")).unwrap(),
+            r"D:\a\_temp\MetroDeck"
         );
         assert_eq!(
             validate_install_dir_for_cleanup(Path::new(r"C:\MetroDeck")).unwrap(),
@@ -898,7 +970,7 @@ mod tests {
             r"C:\Users\alice\AppData\Local\MetroDeck"
         );
 
-        // Shell injection payloads rejected
+        // Shell injection payloads, system dirs, and unrelated user/program folders rejected
         for bad in [
             r#"C:\MetroDeck" & calc.exe"#,
             r"C:\MetroDeck & whoami",
@@ -913,8 +985,11 @@ mod tests {
             r"C:\Windows",
             r"C:\Windows\System32",
             r"C:\Program Files",
+            r"C:\Program Files\Common Files",
             r"C:\Users",
             r"C:\Users\alice",
+            r"C:\Users\alice\Documents",
+            r"D:\a\_temp\md-install",
             r"\\server\share\MetroDeck",
         ] {
             assert!(
@@ -922,6 +997,17 @@ mod tests {
                 "expected rejection for dangerous path: {bad}"
             );
         }
+
+        // Fresh custom install paths (e.g. CI /D=D:\a\_temp\md-install) are accepted by
+        // validate_install_dir_path even before the install manifest is written, while
+        // destructive cleanup still requires a MetroDeck folder name or install marker.
+        assert_eq!(
+            validate_install_dir_path(Path::new(r"D:\a\_temp\md-install")).unwrap(),
+            r"D:\a\_temp\md-install"
+        );
+        assert!(validate_install_dir_path(Path::new(r"C:\Windows\System32")).is_err());
+        assert!(validate_install_dir_path(Path::new(r"C:\Users\alice")).is_err());
+        assert!(validate_install_dir_path(Path::new(r"\\server\share\md-install")).is_err());
 
         // PowerShell UTF-16LE base64 helper produces valid encoding
         assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");

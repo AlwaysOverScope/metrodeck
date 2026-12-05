@@ -866,6 +866,12 @@ fn collect_project_notes_for_bundle(
         dir: &std::path::Path,
         out: &mut std::collections::BTreeMap<String, String>,
     ) {
+        let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -876,9 +882,15 @@ fn collect_project_notes_for_bundle(
             if name_str.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 walk(base, &path, out);
-            } else if name_str.to_lowercase().ends_with(".md") {
+            } else if meta.is_file() && name_str.to_lowercase().ends_with(".md") {
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     // Enforce secret-leak guard before adding any note to a cloud sync bundle.
                     if text.len() <= 256 * 1024

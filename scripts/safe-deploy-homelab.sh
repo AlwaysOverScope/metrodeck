@@ -74,6 +74,10 @@ echo "    Staging smoke test PASSED."
 
 echo "==> [4/5] Atomic swap with automatic rollback protection..."
 mkdir -p "$(dirname "$LIVE_BIN")"
+if [[ -L "$LIVE_BIN" || -L "${LIVE_BIN}.new" || -L "${LIVE_BIN}.prev" ]]; then
+  echo "ERROR: Refusing atomic swap because target or staging path is a symlink ($LIVE_BIN)." >&2
+  exit 1
+fi
 cp -f "$NEW_BIN" "${LIVE_BIN}.new"
 chmod +x "${LIVE_BIN}.new"
 if [[ -f "$LIVE_BIN" ]]; then

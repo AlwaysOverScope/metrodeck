@@ -88,21 +88,48 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn is_loopback_host_header(host: &str) -> bool {
     let trimmed = host.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        trimmed.split(':').next().unwrap_or("")
-    };
-    if host_only == "localhost" {
+    if trimmed == "localhost" {
         return true;
     }
-    host_only
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((inside, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let valid_suffix = suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some();
+        if !valid_suffix {
+            return false;
+        }
+        return inside
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return false;
+    }
+    if let Some((host_only, port_str)) = trimmed.split_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        if host_only == "localhost" {
+            return true;
+        }
+        return host_only
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+    false
 }
 
 /// Verify that a non-loopback bind address has a non-empty bearer auth token configured.
@@ -134,21 +161,22 @@ fn unauthorized() -> (StatusCode, Json<Value>) {
 ///   - A blank/empty token fails closed (`401 Unauthorized`).
 ///   - Otherwise requires exact constant-time match against `Bearer <tok>`.
 /// - When `expected_token` is `None`:
-///   - Allows localhost-only / headerless in-process dev/test requests,
-///   - Fails closed (`401 Unauthorized`) if a non-loopback `Host` header is present.
+///   - Fails closed (`401 Unauthorized`) unless a valid UTF-8 loopback `Host` header
+///     (`localhost`, `127.0.0.0/8`, `[::1]`, with optional `:port`) is present.
 pub fn verify_bearer_token(
     headers: &HeaderMap,
     expected_token: Option<&str>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     let expected = match expected_token {
         None => {
-            if let Some(host) = headers
-                .get(axum::http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-            {
-                if !is_loopback_host_header(host) {
-                    return Err(unauthorized());
-                }
+            let Some(raw_host) = headers.get(axum::http::header::HOST) else {
+                return Err(unauthorized());
+            };
+            let Ok(host) = raw_host.to_str() else {
+                return Err(unauthorized());
+            };
+            if !is_loopback_host_header(host) {
+                return Err(unauthorized());
             }
             return Ok(());
         }
@@ -216,7 +244,8 @@ mod tests {
     #[test]
     fn bearer_token_verification_enforces_token_when_set() {
         let mut headers = HeaderMap::new();
-        assert!(verify_bearer_token(&headers, None).is_ok());
+        // Missing Host header fails closed when expected_token is None
+        assert!(verify_bearer_token(&headers, None).is_err());
         assert!(verify_bearer_token(&headers, Some("secret-123")).is_err());
 
         headers.insert(AUTHORIZATION, "Bearer wrong".parse().unwrap());
@@ -235,10 +264,30 @@ mod tests {
     }
 
     #[test]
-    fn none_token_fails_closed_on_non_loopback_host_and_constant_time_eq_works() {
+    fn none_token_fails_closed_on_missing_malformed_or_non_loopback_host() {
         assert!(constant_time_eq(b"secret-token", b"secret-token"));
         assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
         assert!(!constant_time_eq(b"short", b"longer-token"));
+
+        // Missing Host fails closed
+        assert!(verify_bearer_token(&HeaderMap::new(), None).is_err());
+
+        // Non-UTF-8 Host fails closed
+        let mut bad_utf8 = HeaderMap::new();
+        bad_utf8.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_bytes(b"127.0.0.1\xff").unwrap(),
+        );
+        assert!(verify_bearer_token(&bad_utf8, None).is_err());
+
+        // Spoofed IPv6 bracket suffix `[::1]evil.com` fails closed
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(axum::http::header::HOST, "[::1]evil.com".parse().unwrap());
+        assert!(verify_bearer_token(&spoofed, None).is_err());
+
+        let mut bad_port = HeaderMap::new();
+        bad_port.insert(axum::http::header::HOST, "[::1]:notaport".parse().unwrap());
+        assert!(verify_bearer_token(&bad_port, None).is_err());
 
         let mut remote_headers = HeaderMap::new();
         remote_headers.insert(
@@ -247,12 +296,17 @@ mod tests {
         );
         assert!(verify_bearer_token(&remote_headers, None).is_err());
 
-        let mut local_headers = HeaderMap::new();
-        local_headers.insert(axum::http::header::HOST, "127.0.0.1:7830".parse().unwrap());
-        assert!(verify_bearer_token(&local_headers, None).is_ok());
+        // Valid loopback hosts succeed
+        for valid in ["127.0.0.1:7830", "127.0.0.1", "localhost", "localhost:7830", "[::1]", "[::1]:7830"] {
+            let mut local_headers = HeaderMap::new();
+            local_headers.insert(axum::http::header::HOST, valid.parse().unwrap());
+            assert!(verify_bearer_token(&local_headers, None).is_ok(), "expected '{valid}' to be allowed");
+        }
 
         assert!(require_auth_for_bind("127.0.0.1:7830", None).is_ok());
+        assert!(require_auth_for_bind("[::1]:7830", None).is_ok());
         assert!(require_auth_for_bind("0.0.0.0:7830", None).is_err());
+        assert!(require_auth_for_bind("[::1]evil.com", None).is_err());
         assert!(require_auth_for_bind("0.0.0.0:7830", Some("tok")).is_ok());
     }
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import type { BrowserPreviewTab } from '@/types/protocol';
+import { safeHttpUrl, safePreviewIframeUrl } from '@/utils/urlSafety';
 
 const props = defineProps<{
   tab: BrowserPreviewTab;
@@ -49,17 +50,8 @@ watch(
 );
 
 function safeBrowserUrl(raw: string | undefined | null): string | null {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.href;
-  } catch {
-    return null;
-  }
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+  return safePreviewIframeUrl(raw, currentOrigin);
 }
 
 const safeIframeSrc = computed(() => safeBrowserUrl(props.tab.url) ?? 'about:blank');
@@ -98,7 +90,7 @@ function reloadFrame() {
 }
 
 function openExternal() {
-  const safe = safeBrowserUrl(props.tab.url);
+  const safe = safeHttpUrl(props.tab.url);
   if (!safe) return;
   try {
     window.open(safe, '_blank', 'noopener,noreferrer');

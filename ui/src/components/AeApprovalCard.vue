@@ -11,16 +11,21 @@ import type {
 import { formatKind } from '@/types/protocol';
 import AeStatusBadge from './AeStatusBadge.vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { safeHttpUrl } from '@/utils/urlSafety';
 
 const router = useRouter();
 const app = useAppStore();
 const isAndroid = isAndroidNativeApp();
 
 function openExternalLink(url: string, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -832,20 +837,20 @@ function formatDate(iso: string) {
         </div>
         <div v-if="isCodeReview || isSuggestion" class="cr-head-btns">
           <a
-            v-if="typeof execResultObj?.pr_url === 'string' && execResultObj.pr_url"
-            :href="String(execResultObj.pr_url)"
+            v-if="typeof execResultObj?.pr_url === 'string' && safeHttpUrl(execResultObj.pr_url)"
+            :href="safeHttpUrl(String(execResultObj.pr_url)) ?? undefined"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="ae-btn ae-btn--primary ae-btn--sm"
             @click="openExternalLink(String(execResultObj.pr_url), $event)"
           >
             Open PR ↗
           </a>
           <a
-            v-else-if="typeof execResultObj?.compare_url === 'string' && execResultObj.compare_url"
-            :href="String(execResultObj.compare_url)"
+            v-else-if="typeof execResultObj?.compare_url === 'string' && safeHttpUrl(execResultObj.compare_url)"
+            :href="safeHttpUrl(String(execResultObj.compare_url)) ?? undefined"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="ae-btn ae-btn--sm"
             @click="openExternalLink(String(execResultObj.compare_url), $event)"
           >

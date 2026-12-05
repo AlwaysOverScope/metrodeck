@@ -117,8 +117,10 @@ import {
   type PlatformInfo,
 } from '@/services/tauriBridge';
 import {
+  clearPendingOAuthCallbackState,
   clearPendingPkce,
   createBrokerOAuthStartUrl,
+  createPendingOAuthCallbackState,
   exchangeBrokerOAuthCode,
   loadPendingPkce,
   type BrokerProvider,
@@ -145,7 +147,7 @@ import {
   probeIsDaemonEndpoint,
   raceInfraEndpoints,
 } from '@/services/endpointRace';
-import { loadSavedInfras } from '@/services/pairing';
+import { clearSavedInfraTokens, loadSavedInfras } from '@/services/pairing';
 import { generateUuidV7 } from '@/services/uuid7';
 import {
   getAndroidDeviceInfo,
@@ -605,11 +607,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function tryFailoverSavedEndpoint(): Promise<boolean> {
     if (settings.simulatedOffline || attachingInfra.value) return false;
-    const bearer =
-      cloudSession.value?.idToken ||
-      cloudSession.value?.accessToken ||
-      settings.authToken ||
-      undefined;
+    const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
 
     if (managedInfras.value.length > 0) {
       const attached = await withTimeout(
@@ -1010,11 +1008,7 @@ export const useAppStore = defineStore('app', () => {
     if (settings.simulatedOffline) return;
     if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
       if (managedInfras.value.length > 0 && !attachingInfra.value) {
-        const bearer =
-          cloudSession.value?.idToken ||
-          cloudSession.value?.accessToken ||
-          settings.authToken ||
-          undefined;
+        const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
         void tryAttachReachableInfraFromBundle(managedInfras.value, bearer);
       }
       return;
@@ -1256,11 +1250,7 @@ export const useAppStore = defineStore('app', () => {
         // race cached/synced Infras BEFORE dismissing boot screen so we don't flash empty projects!
         bootStatus.value = 'Connecting to workspace…';
         bootProgress.value = 54;
-        const bearer =
-          cloudSession.value?.idToken ||
-          cloudSession.value?.accessToken ||
-          settings.authToken ||
-          undefined;
+        const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
         let attached = false;
         if (managedInfras.value.length > 0) {
           attached = await withTimeout(
@@ -1281,7 +1271,7 @@ export const useAppStore = defineStore('app', () => {
             attached = await withTimeout(
               tryAttachReachableInfraFromBundle(
                 managedInfras.value,
-                cloudSession.value?.idToken || cloudSession.value?.accessToken || bearer,
+                cloudSession.value?.idToken || bearer,
                 true
               ),
               2400,
@@ -1534,7 +1524,7 @@ export const useAppStore = defineStore('app', () => {
         cloudSession.value = session;
       }
 
-      const bearer = tokens.idToken || tokens.accessToken;
+      const bearer = tokens.idToken || '';
       if (bearer) {
         settings.authToken = bearer;
       }
@@ -2960,8 +2950,7 @@ export const useAppStore = defineStore('app', () => {
       };
       return infraLiveEndpoints.value[infra.id];
     }
-    const bearer =
-      cloudSession.value?.idToken || settings.authToken || cloudSession.value?.accessToken || undefined;
+    const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
     const race = await raceInfraEndpoints(candidates, bearer, 2400, {
       preferTailscale: isAndroidNativeApp(),
     });
@@ -3888,6 +3877,18 @@ export const useAppStore = defineStore('app', () => {
 
   async function startOAuthLink(req: StartOAuthLinkRequest) {
     lastOAuthError.value = null;
+    if (
+      req.mobile_redirect_uri &&
+      /^metrodeck:\/\/auth\/callback/i.test(req.mobile_redirect_uri) &&
+      !req.mobile_redirect_uri.includes('state=')
+    ) {
+      const state = createPendingOAuthCallbackState(settings.serverUrl);
+      const sep = req.mobile_redirect_uri.includes('?') ? '&' : '?';
+      return api.startOAuthLink({
+        ...req,
+        mobile_redirect_uri: `${req.mobile_redirect_uri}${sep}state=${encodeURIComponent(state)}`,
+      });
+    }
     return api.startOAuthLink(req);
   }
 
@@ -4575,10 +4576,13 @@ export const useAppStore = defineStore('app', () => {
 
   function signOutCloudSession() {
     clearCloudSyncSession();
+    clearPendingPkce();
+    clearPendingOAuthCallbackState();
+    clearSavedInfraTokens();
     cloudSession.value = null;
     desktopSetupMissing.value = false;
     settings.setupComplete = false;
-    settings.authToken = '';
+    settings.clearAuthToken();
     settings.setServerUrl('http://127.0.0.1:8420');
     syncEngine.stop();
     addToast('info', 'Signed out', 'Sign in or scan a QR code to reconnect.');
@@ -4719,7 +4723,7 @@ export const useAppStore = defineStore('app', () => {
       if (syncState.value !== 'live_sse' && !attachingInfra.value) {
         void tryAttachReachableInfraFromBundle(
           bundle.managed_infras ?? [],
-          session.idToken || session.accessToken
+          session.idToken || settings.authToken || undefined
         );
       }
       return bundle;

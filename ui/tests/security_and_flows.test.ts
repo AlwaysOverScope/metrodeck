@@ -6,6 +6,12 @@ import {
 } from '../src/utils/oauthHelpers.ts';
 import { classifyExternalExtensionSource } from '../src/utils/extensionSource.ts';
 import { renderMarkdown } from '../src/utils/markdown.ts';
+import {
+  formatServerSwitchConfirmMessage,
+  safeHttpUrl,
+  safePreviewIframeUrl,
+  stripAnsiControlSequences,
+} from '../src/utils/urlSafety.ts';
 
 test('extractLoopbackRedirectTarget parses Claude, Gemini, and Codex loopback redirect URIs', () => {
   const claudeUrl =
@@ -208,4 +214,42 @@ test('classifyExternalExtensionSource rejects dangerous URI schemes instead of t
     local_manifest_path: 'C:\\Users\\dev\\my-ext',
     manifest_subpath: undefined,
   });
+});
+
+test('safeHttpUrl and safePreviewIframeUrl block dangerous schemes and same-origin iframe escapes', () => {
+  assert.equal(safeHttpUrl('https://github.com/AlwaysOverScope/metrodeck'), 'https://github.com/AlwaysOverScope/metrodeck');
+  assert.equal(safeHttpUrl('http://127.0.0.1:5173/app'), 'http://127.0.0.1:5173/app');
+  assert.equal(safeHttpUrl('javascript:alert(1)'), null);
+  assert.equal(safeHttpUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(safeHttpUrl('file:///etc/passwd'), null);
+  assert.equal(safeHttpUrl('https://example.com/\nfoo'), null);
+
+  // Same-origin iframe URL is rejected to prevent allow-same-origin localStorage escape
+  assert.equal(
+    safePreviewIframeUrl('http://localhost:8420/settings', 'http://localhost:8420'),
+    null
+  );
+  assert.equal(
+    safePreviewIframeUrl('http://localhost:5173/preview', 'http://localhost:8420'),
+    'http://localhost:5173/preview'
+  );
+});
+
+test('stripAnsiControlSequences removes CSI, OSC, and C0/C1 control chars from SSH exit reasons', () => {
+  const malicious = '\x1b]52;c;ZXZpbA==\x07\x1b[31mexit:1\x1b[0m\r\n';
+  assert.equal(stripAnsiControlSequences(malicious), 'exit:1');
+});
+
+test('formatServerSwitchConfirmMessage shows target origin and warns on plaintext http://', () => {
+  const httpMsg = formatServerSwitchConfirmMessage('http://192.168.1.50:8420/api', 'Pairing Deep Link', {
+    name: 'Homelab',
+  });
+  assert.ok(httpMsg && httpMsg.includes('http://192.168.1.50:8420'));
+  assert.ok(httpMsg && httpMsg.includes('unencrypted http://'));
+
+  const httpsMsg = formatServerSwitchConfirmMessage('https://deck.example.com', 'OAuth Sign-In');
+  assert.ok(httpsMsg && httpsMsg.includes('https://deck.example.com'));
+  assert.ok(httpsMsg && !httpsMsg.includes('unencrypted http://'));
+
+  assert.equal(formatServerSwitchConfirmMessage('javascript:alert(1)', 'Pairing Deep Link'), null);
 });

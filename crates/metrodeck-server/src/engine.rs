@@ -212,11 +212,66 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
     ack
 }
 
+fn validate_project_resource_paths(
+    state: &AppState,
+    kind: &metrodeck_protocol::ProjectResourceKind,
+    target: &str,
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let is_path_or_repo_kind = match kind {
+        metrodeck_protocol::ProjectResourceKind::GithubRepo
+        | metrodeck_protocol::ProjectResourceKind::GitlabRepo
+        | metrodeck_protocol::ProjectResourceKind::GitRepo => true,
+        metrodeck_protocol::ProjectResourceKind::Custom(k) => matches!(
+            k.to_ascii_lowercase().as_str(),
+            "local_path" | "folder" | "repo" | "bitbucket_repo" | "git_worktree"
+        ),
+        _ => false,
+    };
+    let trimmed_target = target.trim();
+    let lower_target = trimmed_target.to_ascii_lowercase();
+    let looks_like_path_or_proto = trimmed_target.starts_with('/')
+        || trimmed_target == "~"
+        || trimmed_target.starts_with("~/")
+        || lower_target.starts_with("file://")
+        || lower_target.starts_with("ext::")
+        || lower_target.starts_with("fd::");
+    if !trimmed_target.is_empty() && (is_path_or_repo_kind || looks_like_path_or_proto) {
+        crate::routes::api::validate_workspace_seed(state, trimmed_target)?;
+    }
+    for key in ["local_path", "bare_root", "bare_dir"] {
+        if let Some(val) = metadata.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            crate::routes::api::validate_workspace_seed(state, val)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_project(
     state: &AppState,
     mut req: CreateProjectRequest,
 ) -> Result<(Project, i64), String> {
     let now = Utc::now();
+
+    // Validate caller-supplied local paths / remote URLs before persisting or bootstrapping.
+    if let Some(ref seed) = req.workspace_seed {
+        let trimmed = seed.trim();
+        if !trimmed.is_empty() {
+            let validated = crate::routes::api::validate_workspace_seed(state, trimmed)?;
+            req.workspace_seed = Some(validated);
+        }
+    }
+    if let Some(lp) = req
+        .metadata
+        .get("git_local_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        crate::routes::api::validate_workspace_seed(state, &lp)?;
+    }
+    for res in &req.resources {
+        validate_project_resource_paths(state, &res.kind, &res.target, &res.metadata)?;
+    }
 
     // If the caller requested Git bootstrap (clone existing repo, create new GitHub/GitLab remote,
     // or initialize local git repo), execute it now so the project starts already hooked up to Git!
@@ -266,6 +321,7 @@ pub fn link_project_resource(
     project_id: &str,
     req: LinkProjectResourceRequest,
 ) -> Result<(Project, i64), String> {
+    validate_project_resource_paths(state, &req.kind, &req.target, &req.metadata)?;
     let resource = ProjectResource {
         id: metrodeck_protocol::unique_id(&req.label, "resource"),
         kind: req.kind,
@@ -3968,6 +4024,7 @@ pub async fn decide_approval(
                     catalog_id.as_deref(),
                     manifest_url.as_deref(),
                     name.as_deref(),
+                    req.override_args.as_ref(),
                 )
                 .await
                 {
@@ -4111,7 +4168,20 @@ async fn run_suggestion_git(
 ) -> Result<String, String> {
     let real_git = crate::code_review::find_real_git_binary();
     let mut cmd = Command::new(&real_git);
-    cmd.arg("-C").arg(repo).args(args);
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .arg("-C")
+    .arg(repo)
+    .args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(env_map) = git_env {
         for (k, v) in env_map {
             cmd.env(k, v);
@@ -4230,6 +4300,7 @@ async fn execute_suggestion_pr(
             let short = Uuid::now_v7().simple().to_string();
             format!("ae/suggestion-{}", &short[..8.min(short.len())])
         });
+    crate::git::validate_git_ref_or_remote(&eff_branch, "branch")?;
     let eff_file_path = override_args
         .and_then(|v| v.get("file_path"))
         .and_then(Value::as_str)
@@ -4307,6 +4378,7 @@ async fn execute_suggestion_pr(
                         .await
                         .map(|s| s.trim().to_string())
                         .unwrap_or_else(|_| "main".into());
+                crate::git::validate_git_ref_or_remote(&base_branch, "branch")?;
 
                 if run_suggestion_git(repo, &["checkout", "-b", &eff_branch], None)
                     .await
@@ -4329,7 +4401,7 @@ async fn execute_suggestion_pr(
                         let wrote = std::fs::write(&tmp_patch, content).is_ok();
                         let ok = if wrote {
                             let p_str = tmp_patch.to_string_lossy().into_owned();
-                            run_suggestion_git(repo, &["apply", &p_str], None)
+                            run_suggestion_git(repo, &["apply", "--", &p_str], None)
                                 .await
                                 .is_ok()
                         } else {
@@ -4352,7 +4424,7 @@ async fn execute_suggestion_pr(
                         let pushed = if committed && effective_remote_url.is_some() {
                             run_suggestion_git(
                                 repo,
-                                &["push", "-u", "origin", &eff_branch],
+                                &["push", "-u", "--", "origin", &eff_branch],
                                 git_env,
                             )
                             .await
@@ -4410,7 +4482,7 @@ async fn execute_suggestion_pr(
                         }
                     } else {
                         let _ = run_suggestion_git(repo, &["checkout", &base_branch], None).await;
-                        let _ = run_suggestion_git(repo, &["branch", "-D", &eff_branch], None).await;
+                        let _ = run_suggestion_git(repo, &["branch", "-D", "--", &eff_branch], None).await;
                     }
                 }
             }
@@ -4523,6 +4595,7 @@ async fn try_create_github_suggestion_pr_or_issue(
     let api_base = crate::integrations::git_api_base_url(&intg);
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
 
@@ -4610,7 +4683,24 @@ async fn execute_approved_extension_install(
     catalog_id: Option<&str>,
     manifest_url: Option<&str>,
     name: Option<&str>,
+    override_args: Option<&Value>,
 ) -> Result<Value, String> {
+    let trust_local_exec = override_args
+        .and_then(|v| v.get("trust_local_exec"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.preview
+                .get("trust_local_exec")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    let pinned_manifest_sha256 = item
+        .preview
+        .get("manifest_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let catalog = crate::extensions::core_catalog_definitions();
     let matched_catalog = catalog_id
         .map(str::trim)
@@ -4630,23 +4720,51 @@ async fn execute_approved_extension_install(
     let pkg = if let Some(cat_item) = matched_catalog {
         extension_package_from_catalog_item(cat_item)
     } else if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed_url = crate::extensions::validate_outbound_remote_http_url(url, &[])
+            .map_err(|e| format!("invalid extension manifest_url: {e}"))?;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         let resp = client
-            .get(url)
+            .get(parsed_url)
             .send()
             .await
             .map_err(|e| format!("fetch extension manifest failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("extension manifest URL returned HTTP {}", resp.status()));
         }
-        let mut fetched = resp
-            .json::<ExtensionPackage>()
-            .await
+        let body_bytes = crate::extensions::read_bounded_manifest_bytes(resp).await?;
+        if let Some(expected_sha) = pinned_manifest_sha256 {
+            let expected_clean = expected_sha.to_ascii_lowercase();
+            let digest = ring::digest::digest(&ring::digest::SHA256, &body_bytes);
+            let actual_hex: String = digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !crate::auth::constant_time_eq(actual_hex.as_bytes(), expected_clean.as_bytes()) {
+                return Err(format!(
+                    "extension manifest SHA-256 mismatch: expected {expected_clean}, got {actual_hex}"
+                ));
+            }
+        }
+        let mut fetched: ExtensionPackage = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("invalid extension manifest JSON: {e}"))?;
+        crate::extensions::validate_extension_id(&fetched.id)?;
+        if matches!(
+            fetched.runtime,
+            ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+        ) && !trust_local_exec
+        {
+            return Err(
+                "Approved extension manifest registers a local Script or MCP Stdio command and requires explicit operator trust confirmation (trust_local_exec: true)."
+                    .into(),
+            );
+        }
         fetched.kind = ExtensionKind::Custom;
+        fetched.permission_mode = ExtensionPermissionMode::AskApproval;
         fetched.source_url = Some(url.to_string());
         fetched.enabled = true;
         fetched.health = HealthState::Healthy;
@@ -4668,6 +4786,17 @@ async fn execute_approved_extension_install(
             .into_iter()
             .find(|e| e.id.eq_ignore_ascii_case(&ext_name) || e.name.eq_ignore_ascii_case(&ext_name))
         {
+            if matches!(
+                existing.runtime,
+                ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+            ) && !existing.enabled
+                && !trust_local_exec
+            {
+                return Err(
+                    "Enabling a disabled Script or MCP Stdio extension requires explicit operator trust confirmation (trust_local_exec: true)."
+                        .into(),
+                );
+            }
             existing.enabled = true;
             existing.health = HealthState::Healthy;
             existing.health_detail = Some("Ready".into());
@@ -4675,12 +4804,14 @@ async fn execute_approved_extension_install(
             existing
         } else {
             let now = Utc::now();
+            let ext_id = catalog_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| metrodeck_protocol::unique_id(&ext_name, "ext"));
+            crate::extensions::validate_extension_id(&ext_id)?;
             ExtensionPackage {
-                id: catalog_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| metrodeck_protocol::unique_id(&ext_name, "ext")),
+                id: ext_id,
                 name: ext_name,
                 version: "1.0.0".into(),
                 available_version: None,
@@ -4694,7 +4825,7 @@ async fn execute_approved_extension_install(
                 args: Vec::new(),
                 target_infra_id: None,
                 enabled: true,
-                permission_mode: ExtensionPermissionMode::AutoAllow,
+                permission_mode: ExtensionPermissionMode::AskApproval,
                 scope: ExtensionScope::AllProjects,
                 project_ids: Vec::new(),
                 config_schema: Vec::new(),

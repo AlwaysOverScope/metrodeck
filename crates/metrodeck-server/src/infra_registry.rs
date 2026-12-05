@@ -850,7 +850,10 @@ pub async fn api_update_local_infra(
 // Embedded `/infra/v1/*` Protocol Endpoints (same wire contract as `ae-infra`!)
 // -----------------------------------------------------------------------------
 
-fn check_local_infra_auth(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, Json<Value>)> {
+async fn check_local_infra_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, Json<Value>)> {
     let cfg = get_local_infra_config(state);
     if !cfg.enabled {
         return Err((
@@ -874,7 +877,9 @@ fn check_local_infra_auth(state: &AppState, headers: &HeaderMap) -> Result<Strin
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .map(str::trim)
                 .unwrap_or("");
-            if !expected.is_empty() && provided == expected {
+            if !expected.is_empty()
+                && crate::auth::constant_time_eq(provided.as_bytes(), expected.as_bytes())
+            {
                 Ok("owner".into())
             } else {
                 Err((
@@ -896,103 +901,41 @@ fn check_local_infra_auth(state: &AppState, headers: &HeaderMap) -> Result<Strin
                     Json(json!({ "ok": false, "error": "OIDC bearer token required" })),
                 ));
             }
-            let (sub, email, iss) = extract_oidc_claims(provided);
-            if let Some(ref oidc) = cfg.oidc {
-                if !oidc.issuer_url.trim().is_empty() {
-                    if let Some(ref actual_iss) = iss {
-                        if actual_iss.trim_end_matches('/') != oidc.issuer_url.trim_end_matches('/')
-                        {
-                            return Err((
-                                StatusCode::UNAUTHORIZED,
-                                Json(json!({ "ok": false, "error": "OIDC issuer mismatch" })),
-                            ));
-                        }
-                    }
-                }
-                let has_allowlist =
-                    !oidc.allowed_subjects.is_empty() || !oidc.allowed_emails.is_empty();
-                if has_allowlist {
-                    let sub_ok = oidc.allowed_subjects.iter().any(|s| s == &sub);
-                    let email_ok = email.as_deref().is_some_and(|em| {
-                        oidc.allowed_emails
-                            .iter()
-                            .any(|ae| ae.eq_ignore_ascii_case(em))
-                    });
-                    if !sub_ok && !email_ok {
-                        return Err((
-                            StatusCode::FORBIDDEN,
-                            Json(json!({ "ok": false, "error": "OIDC account not authorized for this Local PC Infra" })),
-                        ));
-                    }
-                }
-            }
-            Ok(sub)
+            let Some(ref oidc) = cfg.oidc else {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "ok": false, "error": "OIDC configuration missing for Local PC Infra" })),
+                ));
+            };
+            let extra_audiences = if oidc.client_id.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![oidc.client_id.trim().to_string()]
+            };
+            crate::auth::verify_oidc_bearer_token(
+                provided,
+                &oidc.issuer_url,
+                &oidc.allowed_subjects,
+                &oidc.allowed_emails,
+                &extra_audiences,
+            )
+            .await
+            .map_err(|(status, msg)| (status, Json(json!({ "ok": false, "error": msg }))))
         }
     }
-}
-
-fn extract_oidc_claims(jwt: &str) -> (String, Option<String>, Option<String>) {
-    let parts: Vec<&str> = jwt.split('.').collect();
-    if parts.len() >= 2 {
-        if let Ok(bytes) = decode_b64url(parts[1]) {
-            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                let sub = val
-                    .get("sub")
-                    .and_then(|s| s.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let email = val
-                    .get("email")
-                    .and_then(|s| s.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let iss = val
-                    .get("iss")
-                    .and_then(|s| s.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if let Some(s) = sub {
-                    return (s, email, iss);
-                }
-            }
-        }
-    }
-    ("oidc-user".into(), None, None)
-}
-
-fn decode_b64url(input: &str) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in input.bytes() {
-        if b == b'=' {
-            break;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return Err(()),
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
 }
 
 /// `GET /infra/v1/info` — Public discovery endpoint matching standalone `ae-infra`.
+/// Never exposes private OIDC allowlists (`allowed_subjects`, `allowed_emails`).
 pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
     let cfg = get_local_infra_config(&state);
     let endpoints = detect_local_endpoints(&cfg.bind_addr, cfg.public_url.as_deref());
+    let public_oidc = cfg.oidc.as_ref().map(|o| {
+        json!({
+            "issuer_url": o.issuer_url,
+            "client_id": o.client_id,
+        })
+    });
     Json(json!({
         "ok": true,
         "id": "local-pc",
@@ -1002,7 +945,7 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
         "auth_mode": cfg.auth_mode,
         "connectivity": cfg.connectivity,
         "endpoints": endpoints,
-        "oidc": cfg.oidc,
+        "oidc": public_oidc,
         "oidc_issuer": cfg.oidc.as_ref().map(|o| o.issuer_url.clone()),
         "oidc_client_id": cfg.oidc.as_ref().map(|o| o.client_id.clone()),
         "allocation_mode": "shared_host",
@@ -1017,7 +960,7 @@ pub async fn infra_v1_telemetry(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let tenant = check_local_infra_auth(&state, &headers)?;
+    let tenant = check_local_infra_auth(&state, &headers).await?;
     let compute = collect_local_compute_telemetry();
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     Ok(Json(json!({
@@ -1035,7 +978,7 @@ pub async fn infra_v1_environments(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let tenant = check_local_infra_auth(&state, &headers)?;
+    let tenant = check_local_infra_auth(&state, &headers).await?;
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     let envs: Vec<Value> = sessions
         .into_iter()
@@ -1361,7 +1304,16 @@ pub async fn api_probe_infra(
                 spec.drivers = d;
             }
             if let Some(m) = info.get("auth_mode").and_then(|x| serde_json::from_value::<InfraAuthMode>(x.clone()).ok()) {
-                spec.auth_mode = m;
+                let endpoint_is_https = spec
+                    .endpoint
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("https://");
+                let upgrading_to_oidc =
+                    m == InfraAuthMode::Oidc && spec.auth_mode != InfraAuthMode::Oidc;
+                if !(upgrading_to_oidc && !endpoint_is_https) {
+                    spec.auth_mode = m;
+                }
             }
             if let Some(eps) = info.get("endpoints").and_then(|x| serde_json::from_value::<Vec<InfraEndpointCandidate>>(x.clone()).ok()) {
                 if !eps.is_empty() {
@@ -3887,6 +3839,25 @@ pub async fn api_infra_power_action(
     State(state): State<AppState>,
     AxumPath((id, action)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let clean_action = action.trim().to_ascii_lowercase();
+    const ALLOWED_POWER_ACTIONS: &[&str] = &[
+        "reboot",
+        "shutdown",
+        "poweroff",
+        "suspend",
+        "hibernate",
+        "wake",
+        "wol",
+    ];
+    if !ALLOWED_POWER_ACTIONS.contains(&clean_action.as_str()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("unsupported power action '{action}'")
+            })),
+        ));
+    }
     let spec = state
         .store
         .get_managed_infra(&id)
@@ -3896,9 +3867,10 @@ pub async fn api_infra_power_action(
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let mut req = client.post(format!("{base}/infra/v1/power/{action}"));
+    let mut req = client.post(format!("{base}/infra/v1/power/{clean_action}"));
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -3909,7 +3881,7 @@ pub async fn api_infra_power_action(
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
         if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
             resp = client
-                .post(format!("{base}/infra/v1/power/{action}"))
+                .post(format!("{base}/infra/v1/power/{clean_action}"))
                 .bearer_auth(&fresh_tok)
                 .send()
                 .await
@@ -5889,5 +5861,70 @@ mod tests {
             ..oidc_with_quote
         };
         assert!(format_oidc_cli_args(Some(&oidc_with_nl)).is_err());
+    }
+
+    #[tokio::test]
+    async fn embedded_infra_v1_hides_allowlists_verifies_oidc_and_allowlists_power_actions() {
+        let tmp = std::env::temp_dir().join(format!("ae-infra-r2-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let local_cfg = LocalHostInfraConfig {
+            enabled: true,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: Some(InfraOidcSettings {
+                issuer_url: "https://accounts.google.com".into(),
+                client_id: "public-client-id".into(),
+                audience: None,
+                admin_groups: vec![],
+                admin_subjects: vec!["secret-admin-sub".into()],
+                admin_emails: vec!["admin@private.example".into()],
+                allowed_subjects: vec!["secret-sub-123".into()],
+                allowed_emails: vec!["owner@private.example".into()],
+                trusted_providers: vec![],
+                allow_github_oauth: false,
+            }),
+            ..LocalHostInfraConfig::default()
+        };
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        // SRV-R2-C1: GET /infra/v1/info must NOT leak allowed_subjects or allowed_emails
+        let info = infra_v1_info(State(state.clone())).await;
+        let rendered = info.0.to_string();
+        assert!(!rendered.contains("secret-sub-123"), "leaked allowed_subjects: {rendered}");
+        assert!(!rendered.contains("owner@private.example"), "leaked allowed_emails: {rendered}");
+        assert_eq!(info.0["oidc"]["issuer_url"], "https://accounts.google.com");
+        assert_eq!(info.0["oidc"]["client_id"], "public-client-id");
+
+        // SRV-R2-C1: Forged unsigned JWT (`alg=none`) must be rejected by check_local_infra_auth
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJzZWNyZXQtc3ViLTEyMyIsImlzcyI6Imh0dHBzOi8vYWNjb3VudHMuZ29vZ2xlLmNvbSJ9."
+                .parse()
+                .unwrap(),
+        );
+        let err = check_local_infra_auth(&state, &headers).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // SRV-R2-M1: Unsupported / traversal power action rejected with 400
+        let power_err = api_infra_power_action(
+            State(state.clone()),
+            AxumPath(("infra-1".into(), "../remote-config".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(power_err.0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

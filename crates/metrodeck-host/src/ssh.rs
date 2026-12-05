@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tokio::process::Command;
 
-use crate::validate::{validate_ssh_target, validate_systemd_unit};
+use crate::validate::{validate_local_systemd_unit, validate_ssh_target};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 /// Remote Linux host provider over SSH / WireGuard / Tailscale.
@@ -44,7 +44,7 @@ impl HostProvider for SshProvider {
                     HostError::Config("ssh provider requires config.ssh_target".into())
                 })?,
         )?;
-        let unit = validate_systemd_unit(
+        let unit = validate_local_systemd_unit(
             spec.config
                 .get("systemd_unit")
                 .and_then(|v| v.as_str())
@@ -81,7 +81,7 @@ impl HostProvider for SshProvider {
                     HostError::Config("ssh provider requires config.ssh_target".into())
                 })?,
         )?;
-        let unit = validate_systemd_unit(
+        let unit = validate_local_systemd_unit(
             spec.config
                 .get("systemd_unit")
                 .and_then(|v| v.as_str())
