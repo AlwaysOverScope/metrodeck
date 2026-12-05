@@ -1440,22 +1440,19 @@ const inspectingInfra = computed(
 const isLocalMachineHosted = computed(() => Boolean(app.localInfra?.config.enabled));
 
 const localPcInfra = computed(
-  () =>
-    app.managedInfras.find(
-      (i) => i.id === 'local-pc' || i.mode === 'local_hosted'
-    ) ?? null
+  () => app.managedInfras.find((i) => i.id === 'local-pc') ?? null
 );
 
 /**
  * External/remote machines shown in "Direct Machines" and "VM Orchestrators".
- * On Desktop, "This Machine" (local-pc / local_hosted) is always shown in its own
- * dedicated "This Machine" group so an unhosted PC is never mislabeled as a hosted Machine.
+ * On Desktop, "This Machine" (`local-pc`) is always shown in its own dedicated
+ * "This Machine" group so an unhosted PC is never mislabeled as a hosted Machine,
+ * while explicitly connected peer machines always remain visible even if they
+ * advertise `local_hosted`.
  */
 const remoteManagedInfras = computed(() => {
   if (isAndroid) return app.managedInfras;
-  return app.managedInfras.filter(
-    (i) => i.id !== 'local-pc' && i.mode !== 'local_hosted'
-  );
+  return app.managedInfras.filter((i) => i.id !== 'local-pc');
 });
 
 const VM_ORCHESTRATOR_DRIVERS = new Set([

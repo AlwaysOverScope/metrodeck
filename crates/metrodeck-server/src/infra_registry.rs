@@ -1139,10 +1139,14 @@ pub async fn api_connect_infra(
 
     let (mode, auth_mode, drivers, version, health, last_seen_at, discovered_endpoints, probe_detail) = match probed {
         Ok(info) => {
+            // A machine explicitly registered via `/api/v1/infras/connect` is a remote/peer
+            // target — never misclassify it as *this* machine's `LocalHosted` record even if
+            // the peer advertises `local_hosted` in its `/infra/v1/info`.
             let discovered_mode = info
                 .get("mode")
                 .or_else(|| info.get("kind"))
                 .and_then(|v| serde_json::from_value::<ManagedInfraMode>(v.clone()).ok())
+                .filter(|m| *m != ManagedInfraMode::LocalHosted)
                 .or(req.mode)
                 .unwrap_or(ManagedInfraMode::HostNode);
             let discovered_auth = info
