@@ -132,6 +132,21 @@
   --ae-term-red: #FA7082;
   --ae-term-cyan: #58B4FF;
 
+  /* Markdown Code, File Chips & Blockquotes (High-Readability Calm Contrast — Dark) */
+  --ae-md-code-bg: #1C2030;
+  --ae-md-code-border: rgba(255, 255, 255, 0.14);
+  --ae-md-code-fg: #EBC89F;
+  --ae-md-file-bg: #191E2D;
+  --ae-md-file-border: rgba(186, 206, 245, 0.22);
+  --ae-md-file-fg: #C9DCFF;
+  --ae-md-file-lines: #97A7C7;
+  --ae-md-block-bg: #121520;
+  --ae-md-block-header: #181C2A;
+  --ae-md-block-fg: #E6ECF7;
+  --ae-md-quote-bg: rgba(255, 255, 255, 0.055);
+  --ae-md-quote-border: rgba(167, 158, 255, 0.55);
+  --ae-md-quote-fg: #D6DBE8;
+
   /* Layered Elevation */
   --ae-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.42), inset 0 1px 0 var(--ae-border-specular);
   --ae-shadow-card-hover: 0 8px 24px -10px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -221,6 +236,21 @@
   --ae-term-yellow: #F5BF42;
   --ae-term-red: #FA7082;
   --ae-term-cyan: #58B4FF;
+
+  /* Markdown Code, File Chips & Blockquotes (High-Readability Calm Contrast — Light) */
+  --ae-md-code-bg: #E4E7F1;
+  --ae-md-code-border: rgba(23, 25, 35, 0.14);
+  --ae-md-code-fg: #8B3D16;
+  --ae-md-file-bg: #E5E9F4;
+  --ae-md-file-border: rgba(43, 76, 155, 0.22);
+  --ae-md-file-fg: #24458F;
+  --ae-md-file-lines: #556484;
+  --ae-md-block-bg: #F6F7FB;
+  --ae-md-block-header: #EBEEF6;
+  --ae-md-block-fg: #1A1F2E;
+  --ae-md-quote-bg: rgba(24, 25, 32, 0.045);
+  --ae-md-quote-border: rgba(91, 75, 235, 0.48);
+  --ae-md-quote-fg: #313749;
 
   --ae-shadow-card: 0 1px 2px rgba(24, 25, 32, 0.04), 0 1px 3px rgba(24, 25, 32, 0.03);
   --ae-shadow-card-hover: 0 10px 24px -10px rgba(24, 25, 32, 0.14), 0 2px 6px rgba(24, 25, 32, 0.05);
