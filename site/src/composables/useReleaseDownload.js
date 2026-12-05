@@ -248,7 +248,6 @@ export function usePlatformDownloads() {
     mac: defaultEntry(),
     linux: defaultEntry(),
     android: defaultEntry(),
-    web: defaultEntry(),
   });
 
   onMounted(async () => {
@@ -268,7 +267,7 @@ export function usePlatformDownloads() {
     const fallbackTag = primaryRelease ? normalizeDisplayTag(primaryRelease.tag_name || "") : "";
 
     const next = {};
-    for (const platId of ["win", "mac", "linux", "android", "web"]) {
+    for (const platId of ["win", "mac", "linux", "android"]) {
       let resolved = {
         href: fallbackUrl,
         assetName: "",
@@ -277,17 +276,10 @@ export function usePlatformDownloads() {
       };
 
       for (const rel of candidates) {
-        let asset = null;
-        if (platId === "web") {
-          asset = (rel.assets || []).find(
-            (a) => a && typeof a.name === "string" && a.name.toLowerCase().includes("ui-web")
-          );
-        } else {
-          asset = pickInstallerAsset(rel.assets || [], {
-            os: platId,
-            arch: platId === "mac" || platId === "android" ? "aarch64" : "x86_64",
-          });
-        }
+        const asset = pickInstallerAsset(rel.assets || [], {
+          os: platId,
+          arch: platId === "mac" || platId === "android" ? "aarch64" : "x86_64",
+        });
         if (asset?.browser_download_url) {
           resolved = {
             href: asset.browser_download_url,

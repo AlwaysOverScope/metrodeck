@@ -72,7 +72,9 @@ function navigateTo(targetPath) {
 
 function handlePopState() {
   if (typeof window === "undefined") return;
-  currentPath.value = normalizePath(window.location.pathname);
+  const next = normalizePath(window.location.pathname);
+  if (next === currentPath.value) return;
+  currentPath.value = next;
   syncDocumentTitle();
   if (currentPath.value === "/") {
     nextTick(() => resetBaseCacheAndSnap());
@@ -100,21 +102,37 @@ function snapSectionsToGrid() {
     const blocks = Array.from(main.children).filter(
       (el) => el.tagName === "SECTION" || el.tagName === "FOOTER"
     );
-    for (const el of blocks) {
-      // Cache natural CSS paddingBottom once per viewport width
+    // Batch all DOM reads before writes to avoid interleaved forced synchronous reflows
+    const needsBaseInit = blocks.filter((el) => !el.dataset.basePb);
+    for (const el of needsBaseInit) {
+      el.style.paddingBottom = "";
+    }
+    const scrollY = window.scrollY;
+    const measurements = blocks.map((el) => {
       if (!el.dataset.basePb) {
-        el.style.paddingBottom = "";
         el.dataset.basePb = String(parseFloat(window.getComputedStyle(el).paddingBottom) || 0);
       }
       const basePb = parseFloat(el.dataset.basePb) || 0;
       const curPb = parseFloat(el.style.paddingBottom || el.dataset.basePb) || basePb;
-      const bottom = Math.round(el.getBoundingClientRect().bottom + window.scrollY);
-      const naturalBottom = Math.round(bottom - (curPb - basePb));
+      const bottom = el.getBoundingClientRect().bottom + scrollY;
+      return { el, basePb, curPb, bottom };
+    });
+
+    let cumulativeDelta = 0;
+    const writes = [];
+    for (const m of measurements) {
+      const shiftedBottom = Math.round(m.bottom + cumulativeDelta);
+      const naturalBottom = Math.round(shiftedBottom - (m.curPb - m.basePb));
       const rem = ((naturalBottom % CELL) + CELL) % CELL;
-      const targetPb = rem === 0 ? basePb : basePb + (CELL - rem);
-      if (Math.abs(targetPb - curPb) >= 1) {
-        el.style.paddingBottom = `${targetPb}px`;
+      const targetPb = rem === 0 ? m.basePb : m.basePb + (CELL - rem);
+      const delta = targetPb - m.curPb;
+      if (Math.abs(delta) >= 1) {
+        writes.push([m.el, `${targetPb}px`]);
+        cumulativeDelta += delta;
       }
+    }
+    for (const [el, val] of writes) {
+      el.style.paddingBottom = val;
     }
   } finally {
     // Release lock after browser dispatches any observer notifications from our writes

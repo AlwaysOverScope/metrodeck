@@ -13,7 +13,11 @@ const PALETTE = {
     [88, 180, 255],  // telemetry cyan
     [52, 211, 153],  // semantic emerald
   ],
-  headAlpha: 0.62,
+  headStrings: [
+    "rgba(139, 125, 255, 0.62)",
+    "rgba(88, 180, 255, 0.62)",
+    "rgba(52, 211, 153, 0.62)",
+  ],
   trailAlpha: 0.30,
   pingAlpha: 0.22,
 };
@@ -25,7 +29,9 @@ onMounted(() => {
   if (!ctx) return;
 
   const CELL = 48;
-  const TRAIL_LEN = 128;
+  const TILE = CELL * 2; // 96x96 repeating unit (2x2 cells + micro-cross)
+  const TRAIL_LEN = 120;
+  const FRAME_MS = 1000 / 30; // ~30 FPS cap: identical smoothness for ambient telemetry, 50% lower CPU/GPU load
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   let viewW = 0;
@@ -34,10 +40,12 @@ onMounted(() => {
   let originX = 0;
   let dpr = 1;
   let scrollY = window.scrollY || 0;
-  const palette = PALETTE;
+  let lastDrawnScrollY = -1;
   let particles = [];
   let pings = [];
   let lastTs = 0;
+  let lastRenderTs = 0;
+  let resizeTimer = 0;
 
   const DIRS = [
     { dx: 1, dy: 0 },
@@ -45,6 +53,13 @@ onMounted(() => {
     { dx: 0, dy: 1 },
     { dx: 0, dy: -1 },
   ];
+
+  function syncCssGridOrigin() {
+    const pageEl = document.querySelector(".page");
+    if (pageEl) {
+      pageEl.style.setProperty("--grid-origin-x", `${originX % TILE}px`);
+    }
+  }
 
   function measureOriginX() {
     const el = document.querySelector(".main .container");
@@ -87,18 +102,20 @@ onMounted(() => {
   }
 
   function initParticles() {
-    // Keep visual density calm & consistent across the full scrollable page height
-    const perScreen = Math.min(12, Math.max(6, Math.floor((viewW * viewH) / 155000)));
+    const perScreen = Math.min(10, Math.max(5, Math.floor((viewW * viewH) / 175000)));
     const screens = Math.max(1, docH / Math.max(1, viewH));
-    const targetCount = Math.min(48, Math.round(perScreen * screens));
+    const targetCount = Math.min(36, Math.round(perScreen * screens));
     particles = Array.from({ length: targetCount }, () => spawnParticle(true));
     pings = [];
   }
 
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
     viewW = window.innerWidth;
     viewH = window.innerHeight;
+    if (viewW <= 0 || viewH <= 0) return;
+
+    // Cap DPR at 1.5 to keep canvas GPU VRAM modest on 4K/HiDPI monitors (Opera / Chromium safety)
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     docH = measureDocHeight();
     originX = measureOriginX();
     scrollY = window.scrollY || 0;
@@ -109,47 +126,21 @@ onMounted(() => {
     canvas.style.height = `${viewH}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    syncCssGridOrigin();
     initParticles();
     render();
   }
 
+  function onResizeDebounced() {
+    if (resizeTimer) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = 0;
+      resize();
+    }, 120);
+  }
+
   function drawWorldGrid() {
     ctx.clearRect(0, 0, viewW, viewH);
-
-    const startY = Math.floor(scrollY / CELL) * CELL;
-    const endY = scrollY + viewH + CELL;
-
-    // Orthogonal grid lines locked to container X & document Y (scrolls 1:1 with page)
-    ctx.beginPath();
-    ctx.strokeStyle = palette.grid;
-    ctx.lineWidth = 1;
-    for (let x = originX; x <= viewW; x += CELL) {
-      ctx.moveTo(x + 0.5, 0);
-      ctx.lineTo(x + 0.5, viewH);
-    }
-    for (let wy = startY; wy <= endY; wy += CELL) {
-      const sy = wy - scrollY;
-      ctx.moveTo(0, sy + 0.5);
-      ctx.lineTo(viewW, sy + 0.5);
-    }
-    ctx.stroke();
-
-    // Precision micro-crosses locked to document grid intersections (every 2 cells)
-    const crossStep = CELL * 2;
-    const firstCrossY = Math.floor(scrollY / crossStep) * crossStep + CELL;
-    ctx.beginPath();
-    ctx.strokeStyle = palette.tick;
-    ctx.lineWidth = 1;
-    for (let x = originX; x < viewW; x += crossStep) {
-      for (let wy = firstCrossY; wy <= endY; wy += crossStep) {
-        const sy = wy - scrollY;
-        ctx.moveTo(x - 2.5, sy + 0.5);
-        ctx.lineTo(x + 3.5, sy + 0.5);
-        ctx.moveTo(x + 0.5, sy - 2.5);
-        ctx.lineTo(x + 0.5, sy + 3.5);
-      }
-    }
-    ctx.stroke();
   }
 
   function step(dt) {
@@ -184,41 +175,44 @@ onMounted(() => {
           p.distSinceTurn = 0;
           p.nextTurnDist = CELL * (2 + Math.floor(Math.random() * 5));
 
-          pings.push({
-            x: p.x,
-            y: p.y,
-            r: 1.5,
-            alpha: palette.pingAlpha,
-            colorIdx: p.colorIdx,
-          });
+          if (pings.length < 24) {
+            pings.push({
+              x: p.x,
+              y: p.y,
+              r: 1.5,
+              alpha: PALETTE.pingAlpha,
+              colorIdx: p.colorIdx,
+            });
+          }
         }
       }
 
-      // Respawn when exiting full document bounds
       if (p.x < -CELL || p.x > viewW + CELL || p.y < -CELL || p.y > docH + CELL) {
         particles[i] = spawnParticle(false);
         continue;
       }
 
-      const last = p.history[p.history.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= 2) {
-        p.history.push({ x: p.x, y: p.y });
-      }
-
+      // Trim history smoothly to exact TRAIL_LEN measured back from live (p.x, p.y)
+      // so the tail glides continuously and the trail head stays locked to the dot.
       let acc = 0;
-      let cutIdx = 0;
-      for (let j = p.history.length - 1; j > 0; j--) {
-        acc += Math.hypot(
-          p.history[j].x - p.history[j - 1].x,
-          p.history[j].y - p.history[j - 1].y
-        );
-        if (acc > TRAIL_LEN) {
-          cutIdx = j - 1;
+      let prevX = p.x;
+      let prevY = p.y;
+      for (let j = p.history.length - 1; j >= 0; j--) {
+        const pt = p.history[j];
+        const segLen = Math.abs(prevX - pt.x) + Math.abs(prevY - pt.y);
+        if (acc + segLen >= TRAIL_LEN && segLen > 0) {
+          const rem = TRAIL_LEN - acc;
+          const t = rem / segLen;
+          p.history[j] = {
+            x: prevX + (pt.x - prevX) * t,
+            y: prevY + (pt.y - prevY) * t,
+          };
+          if (j > 0) p.history.splice(0, j);
           break;
         }
-      }
-      if (cutIdx > 0) {
-        p.history.splice(0, cutIdx);
+        acc += segLen;
+        prevX = pt.x;
+        prevY = pt.y;
       }
     }
 
@@ -230,7 +224,9 @@ onMounted(() => {
   }
 
   function render() {
+    if (viewW <= 0 || viewH <= 0) return;
     scrollY = window.scrollY || 0;
+    lastDrawnScrollY = scrollY;
     drawWorldGrid();
 
     if (reducedMotion.matches) return;
@@ -238,40 +234,78 @@ onMounted(() => {
     const minVisY = scrollY - TRAIL_LEN - CELL;
     const maxVisY = scrollY + viewH + TRAIL_LEN + CELL;
 
-    // Draw corner pings in scrolled document space
-    for (const ping of pings) {
+    // Dampen dot/trail alpha slightly behind the center column directly in canvas
+    // instead of using a full-viewport translucent CSS gradient (which causes 8-bit
+    // premultiplied color banding across near-black #060608 columns).
+    function edgeFade(x) {
+      const centerDist = Math.abs(x / viewW - 0.5) * 2;
+      return 0.56 + 0.44 * Math.min(1, centerDist * 1.35);
+    }
+
+    for (let i = 0; i < pings.length; i++) {
+      const ping = pings[i];
       if (ping.y < minVisY || ping.y > maxVisY) continue;
-      const [r, g, b] = palette.colors[ping.colorIdx];
+      const [r, g, b] = PALETTE.colors[ping.colorIdx];
+      const a = ping.alpha * edgeFade(ping.x);
       ctx.beginPath();
       ctx.arc(ping.x + 0.5, ping.y - scrollY + 0.5, ping.r, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${ping.alpha.toFixed(3)})`;
+      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
       ctx.lineWidth = 1;
       ctx.stroke();
     }
 
-    // Draw moving dots & fading trails in scrolled document space
-    for (const p of particles) {
-      if (p.y < minVisY || p.y > maxVisY) continue;
-      const [r, g, b] = palette.colors[p.colorIdx];
-      const pts = p.history;
-      if (pts.length >= 2) {
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        ctx.lineWidth = 1.4;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 1.4;
 
-        for (let i = 1; i < pts.length; i++) {
-          const frac = i / (pts.length - 1);
-          const alpha = (frac * frac * palette.trailAlpha).toFixed(3);
+    // Draw 1-2 straight segments from interpolated tail through corners directly to live (p.x, p.y)
+    for (let k = 0; k < particles.length; k++) {
+      const p = particles[k];
+      if (p.y < minVisY || p.y > maxVisY) continue;
+      const [r, g, b] = PALETTE.colors[p.colorIdx];
+      const fade = edgeFade(p.x);
+      const maxAlpha = PALETTE.trailAlpha * fade;
+
+      const hist = p.history;
+      const count = hist.length + 1;
+      // Compute total trail length for accurate alpha ramp around 90-degree corners
+      let totalLen = 0;
+      for (let i = 0; i < count - 1; i++) {
+        const a = hist[i];
+        const bPt = i + 1 < hist.length ? hist[i + 1] : p;
+        totalLen += Math.abs(bPt.x - a.x) + Math.abs(bPt.y - a.y);
+      }
+
+      if (totalLen > 0.5) {
+        let distSoFar = 0;
+        for (let i = 0; i < count - 1; i++) {
+          const a = hist[i];
+          const bPt = i + 1 < hist.length ? hist[i + 1] : p;
+          const segLen = Math.abs(bPt.x - a.x) + Math.abs(bPt.y - a.y);
+          if (segLen < 0.25) continue;
+          const a0 = maxAlpha * (distSoFar / totalLen);
+          distSoFar += segLen;
+          const a1 = maxAlpha * (distSoFar / totalLen);
+
+          const x0 = a.x + 0.5;
+          const y0 = a.y - scrollY + 0.5;
+          const x1 = bPt.x + 0.5;
+          const y1 = bPt.y - scrollY + 0.5;
+
+          const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+          grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${a0.toFixed(3)})`);
+          grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, ${a1.toFixed(3)})`);
+
           ctx.beginPath();
-          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha})`;
-          ctx.moveTo(pts[i - 1].x + 0.5, pts[i - 1].y - scrollY + 0.5);
-          ctx.lineTo(pts[i].x + 0.5, pts[i].y - scrollY + 0.5);
+          ctx.strokeStyle = grad;
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
           ctx.stroke();
         }
       }
 
       ctx.beginPath();
-      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${palette.headAlpha})`;
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${(0.62 * fade).toFixed(3)})`;
       ctx.arc(p.x + 0.5, p.y - scrollY + 0.5, 2.1, 0, Math.PI * 2);
       ctx.fill();
     }
@@ -280,13 +314,20 @@ onMounted(() => {
   function loop(ts) {
     if (document.visibilityState !== "visible" || reducedMotion.matches) {
       lastTs = 0;
+      lastRenderTs = 0;
       rafId = 0;
       return;
     }
-    const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
-    lastTs = ts;
-    step(dt);
-    render();
+    const curScrollY = window.scrollY || 0;
+    const scrolled = curScrollY !== lastDrawnScrollY;
+    const dueForStep = !lastRenderTs || ts - lastRenderTs >= FRAME_MS;
+    if (dueForStep || scrolled) {
+      const dt = lastTs ? Math.min(0.06, (ts - lastTs) / 1000) : 0.033;
+      lastTs = ts;
+      lastRenderTs = ts;
+      step(dt);
+      render();
+    }
     rafId = requestAnimationFrame(loop);
   }
 
@@ -297,13 +338,9 @@ onMounted(() => {
     }
     if (!rafId && document.visibilityState === "visible") {
       lastTs = 0;
+      lastRenderTs = 0;
       rafId = requestAnimationFrame(loop);
     }
-  }
-
-  function onScroll() {
-    scrollY = window.scrollY || 0;
-    if (!rafId) render();
   }
 
   function onVisibility() {
@@ -314,7 +351,16 @@ onMounted(() => {
     }
   }
 
-  // Keep docH in sync when dynamic content/tabs change page height
+  function onReducedMotionChange() {
+    if (reducedMotion.matches) {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = 0;
+      render();
+    } else {
+      start();
+    }
+  }
+
   const bodyObserver =
     typeof ResizeObserver !== "undefined"
       ? new ResizeObserver(() => {
@@ -332,24 +378,16 @@ onMounted(() => {
     bodyObserver.observe(document.body);
   }
 
-  window.addEventListener("resize", resize, { passive: true });
-  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onResizeDebounced, { passive: true });
   document.addEventListener("visibilitychange", onVisibility);
-  reducedMotion.addEventListener("change", () => {
-    if (reducedMotion.matches) {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = 0;
-      render();
-    } else {
-      start();
-    }
-  });
+  reducedMotion.addEventListener("change", onReducedMotionChange);
 
   stopFn = () => {
     if (rafId) cancelAnimationFrame(rafId);
-    window.removeEventListener("resize", resize);
-    window.removeEventListener("scroll", onScroll);
+    if (resizeTimer) window.clearTimeout(resizeTimer);
+    window.removeEventListener("resize", onResizeDebounced);
     document.removeEventListener("visibilitychange", onVisibility);
+    reducedMotion.removeEventListener("change", onReducedMotionChange);
     bodyObserver?.disconnect();
   };
 });
@@ -362,6 +400,5 @@ onUnmounted(() => {
 <template>
   <div class="telemetry-bg" aria-hidden="true">
     <canvas ref="canvasRef" class="telemetry-canvas"></canvas>
-    <div class="telemetry-vignette"></div>
   </div>
 </template>

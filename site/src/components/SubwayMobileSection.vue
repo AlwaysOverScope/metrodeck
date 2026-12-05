@@ -3,12 +3,15 @@ import { ref, computed, onMounted, onUnmounted } from "vue";
 
 const syncPhase = ref("station"); // station | choppy | tunnel
 
+const sectionRef = ref(null);
 const BAR_COUNT = 54;
 const WHEEL_FRAMES = ["|", "\\", "-", "/"]; // Counter-clockwise spin matching leftward train motion
 const wheelStep = ref(0);
 const wheelSpoke = computed(() => WHEEL_FRAMES[wheelStep.value % WHEEL_FRAMES.length]);
 let tickCounter = 0;
 let intervalId = 0;
+let io = null;
+let isInView = false;
 
 function sampleForPhase(phase, step) {
   if (phase === "tunnel") {
@@ -38,8 +41,21 @@ function setPhase(nextPhase) {
   trackBars.value = [next, ...trackBars.value.slice(0, BAR_COUNT - 1)];
 }
 
-onMounted(() => {
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+let wakeTimer = 0;
+
+function stopLoop() {
+  if (wakeTimer) {
+    window.clearTimeout(wakeTimer);
+    wakeTimer = 0;
+  }
+  if (intervalId) {
+    window.clearInterval(intervalId);
+    intervalId = 0;
+  }
+}
+
+function startInterval() {
+  if (intervalId) return;
   intervalId = window.setInterval(() => {
     tickCounter += 1;
     wheelStep.value = tickCounter;
@@ -47,10 +63,49 @@ onMounted(() => {
     // New samples enter from the LEFT (ahead of the left-facing train) and flow RIGHT underneath the wheels
     trackBars.value = [next, ...trackBars.value.slice(0, BAR_COUNT - 1)];
   }, 105);
+}
+
+function syncLoop() {
+  if (typeof window === "undefined") return;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    stopLoop();
+    return;
+  }
+  const shouldRun = isInView && document.visibilityState === "visible";
+  if (shouldRun && !intervalId && !wakeTimer) {
+    wakeTimer = window.setTimeout(() => {
+      wakeTimer = 0;
+      if (isInView && document.visibilityState === "visible") {
+        startInterval();
+      }
+    }, 180);
+  } else if (!shouldRun) {
+    stopLoop();
+  }
+}
+
+onMounted(() => {
+  document.addEventListener("visibilitychange", syncLoop);
+  if (typeof IntersectionObserver !== "undefined" && sectionRef.value) {
+    io = new IntersectionObserver(
+      (entries) => {
+        isInView = Boolean(entries[0]?.isIntersecting);
+        syncLoop();
+      },
+      { rootMargin: "120px 0px" }
+    );
+    io.observe(sectionRef.value);
+  } else {
+    isInView = true;
+    syncLoop();
+  }
 });
 
 onUnmounted(() => {
-  if (intervalId) window.clearInterval(intervalId);
+  stopLoop();
+  io?.disconnect();
+  io = null;
+  document.removeEventListener("visibilitychange", syncLoop);
 });
 
 const signalLabel = computed(() => {
@@ -83,7 +138,7 @@ const phoneStatus = computed(() => {
 </script>
 
 <template>
-  <section id="subway-mode" class="section">
+  <section id="subway-mode" ref="sectionRef" class="section">
     <div class="container">
       <div class="subway-grid">
         <!-- Interactive ASCII NYC Subway Train with Minimal Status Phone + Live Time-Series Signal Track -->
@@ -212,7 +267,7 @@ const phoneStatus = computed(() => {
           <blockquote class="founder-note">
             <p>
               &ldquo;Commuting around NYC taught me that choppy subway signal breaks almost every dev tool.
-              MetroDeck handles the tunnels cleanly &mdash; and lets you keep shipping half-asleep from bed
+              MetroDeck handles the tunnels cleanly, and lets you keep shipping half-asleep from bed
               (you might have an addiction).&rdquo;
             </p>
           </blockquote>
@@ -222,7 +277,7 @@ const phoneStatus = computed(() => {
               <strong>Built for choppy subway signal</strong>
             </div>
             <div class="subway-step">
-              <strong>Keeps app state intact &mdash; no duplicate sends on retry</strong>
+              <strong>Keeps app state intact with no duplicate sends on retry</strong>
             </div>
             <div class="subway-step">
               <strong>Catches up cleanly the instant signal returns</strong>

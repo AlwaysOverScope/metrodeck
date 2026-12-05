@@ -282,7 +282,7 @@ onBeforeUnmount(() => {
                 <span class="infra-ent-kicker mono">TEAMS</span>
                 <h3>Built for teams shipping together.</h3>
                 <p>
-                  Bring your whole team into one shared workspace &mdash; co-write notes, hand off running agents, and
+                  Bring your whole team into one shared workspace to co-write notes, hand off running agents, and
                   share VM access cleanly without passing around passwords or raw SSH keys.
                 </p>
               </div>
@@ -296,7 +296,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="infra-ent-item">
                 <strong>Share VM Access Cleanly</strong>
-                <span>Give teammates access to the right cloud VMs and dev boxes in one click &mdash; no shared logins or messy key rotation.</span>
+                <span>Give teammates access to the right cloud VMs and dev boxes in one click, without shared logins or messy key rotation.</span>
               </div>
               <div class="infra-ent-item">
                 <strong>Hand Off Live Agent Sessions</strong>
