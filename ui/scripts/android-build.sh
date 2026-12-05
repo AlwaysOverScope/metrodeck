@@ -54,8 +54,6 @@ fi
 if [[ -z "${ANDROID_HOME:-}" ]]; then
   if [[ -d "$HOME/Android/Sdk" ]]; then
     export ANDROID_HOME="$HOME/Android/Sdk"
-  elif [[ -d "$HOME/Android/Sdk" ]]; then
-    export ANDROID_HOME="$HOME/Android/Sdk"
   fi
 fi
 
