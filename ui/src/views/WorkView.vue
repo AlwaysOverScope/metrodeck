@@ -4,6 +4,11 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAppStore, type QueuedPromptItem } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { durableStorage } from '@/services/storage';
+import {
+  formatCompactDuration,
+  formatExactClock,
+  formatRelativeAgeShort,
+} from '@/utils/sessionTiming';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
@@ -1001,6 +1006,41 @@ const activeSessionNeedsAuth = computed(() => {
   return !isRuntimeAuthenticated(s.runtime);
 });
 
+const activeSessionDegraded = computed(() => {
+  const aid = activeSession.value?.entityId;
+  if (!aid) return false;
+  const ag = app.agents.find((a) => a.entity_id === aid);
+  return ag?.status === 'degraded' || ag?.status === 'error';
+});
+
+const recoveringSession = ref(false);
+
+async function recoverDegradedSession() {
+  const aid = activeSession.value?.entityId;
+  if (!aid || recoveringSession.value) return;
+  recoveringSession.value = true;
+  try {
+    const { base, headers } = apiBaseAndHeaders(true);
+    const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(aid)}/tmux/recover`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ force: true }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || `Recovery failed (${resp.status})`);
+    }
+    const ag = app.agents.find((a) => a.entity_id === aid);
+    if (ag) ag.status = 'idle';
+    app.addToast('success', 'Session recovered', activeSession.value?.label || aid);
+    void fetchLiveTranscript(aid, false);
+  } catch (err) {
+    app.addToast('danger', 'Recovery failed', err instanceof Error ? err.message : String(err));
+  } finally {
+    recoveringSession.value = false;
+  }
+}
+
 const streamEl = ref<HTMLElement | null>(null);
 
 interface TranscriptToolCall {
@@ -1264,42 +1304,6 @@ function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string }
 interface SessionResponseTiming {
   hoverShort: string;
   tooltipDetail: string;
-}
-
-function formatRelativeAgeShort(ms: number, nowMs: number): string {
-  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
-  if (diffSec < 45) return 'just now';
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 7) return `${diffDay}d ago`;
-  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-}
-
-function formatExactClock(ms: number, nowMs: number): string {
-  const d = new Date(ms);
-  const now = new Date(nowMs);
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  const timeStr = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  if (sameDay) return timeStr;
-  const dateStr = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  return `${dateStr}, ${timeStr}`;
-}
-
-function formatCompactDuration(secs: number): string {
-  if (!Number.isFinite(secs) || secs <= 0) return '';
-  if (secs < 60) return `${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
-  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMin = mins % 60;
-  return remMin > 0 ? `${hrs}h ${remMin}m` : `${hrs}h`;
 }
 
 function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | null {
@@ -7180,6 +7184,27 @@ async function quickApproveSessionReview(approvalId: string) {
         <span v-if="activeSession.hostId">host: {{ activeSession.hostId }}</span>
         <span v-if="activeSession.sandboxId">sandbox: {{ activeSession.sandboxId }}</span>
         <span v-if="activeSession.integrationId">creds: {{ activeSession.integrationId }}</span>
+      </div>
+
+      <!-- Degraded / Crash-Loop Recovery Strip -->
+      <div v-if="activeSession?.entityId && activeSessionDegraded" class="goal-strip goal-strip--degraded">
+        <div class="goal-strip__left">
+          <span class="sdot sdot--rose" />
+          <span class="goal-strip__badge mono">CRASH RECOVERY PAUSED</span>
+          <span class="goal-strip__obj">
+            This session hit repeated unexpected exits. Reset the circuit breaker and resume its transcript.
+          </span>
+        </div>
+        <div class="goal-strip__actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            :disabled="recoveringSession"
+            @click="recoverDegradedSession"
+          >
+            {{ recoveringSession ? 'Recovering…' : 'Recover Session' }}
+          </button>
+        </div>
       </div>
 
       <!-- Active /goal Status Strip -->
@@ -13286,6 +13311,11 @@ async function quickApproveSessionReview(approvalId: string) {
   border-bottom-color: var(--ae-amber-border);
 }
 
+.goal-strip--degraded {
+  background: color-mix(in srgb, var(--ae-rose-bg) 48%, var(--ae-bg-sunken));
+  border-bottom-color: var(--ae-rose-border);
+}
+
 .goal-strip__left {
   display: flex;
   align-items: center;
@@ -13309,6 +13339,12 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-amber-bg);
   color: var(--ae-amber-fg);
   border-color: var(--ae-amber-border);
+}
+
+.goal-strip--degraded .goal-strip__badge {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+  border-color: var(--ae-rose-border);
 }
 
 .goal-strip__obj {
