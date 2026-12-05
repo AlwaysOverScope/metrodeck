@@ -47,6 +47,23 @@ pub const SUPPORTED_OIDC_ALGS: &[&str] = &[
 
 const CLOCK_SKEW_SECS: i64 = 30;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+const JWKS_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JwtAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl JwtAudience {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            JwtAudience::Single(s) => s == expected,
+            JwtAudience::Multiple(list) => list.iter().any(|s| s == expected),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct JwtHeader {
@@ -61,9 +78,15 @@ struct JwtClaims {
     #[serde(default)]
     iss: Option<String>,
     #[serde(default)]
+    aud: Option<JwtAudience>,
+    #[serde(default)]
     exp: Option<i64>,
     #[serde(default)]
+    nbf: Option<i64>,
+    #[serde(default)]
     email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +229,7 @@ struct CachedJwks {
 struct DaemonOidcVerifier {
     http: reqwest::Client,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
+    last_force_refresh: RwLock<HashMap<String, Instant>>,
 }
 
 static OIDC_VERIFIER: OnceLock<DaemonOidcVerifier> = OnceLock::new();
@@ -214,15 +238,27 @@ fn oidc_verifier() -> &'static DaemonOidcVerifier {
     OIDC_VERIFIER.get_or_init(|| DaemonOidcVerifier {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new()),
         jwks_cache: RwLock::new(HashMap::new()),
+        last_force_refresh: RwLock::new(HashMap::new()),
     })
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
 }
 
 impl DaemonOidcVerifier {
     async fn fetch_jwks(&self, issuer_url: &str, force_refresh: bool) -> Result<Vec<JwkKey>, String> {
         let key = issuer_url.trim_end_matches('/').to_string();
+        if !key.starts_with("https://") && !is_loopback_http_url(&key) {
+            return Err("OIDC issuer_url must use https://".into());
+        }
         if !force_refresh {
             let cache = self.jwks_cache.read().await;
             if let Some(entry) = cache.get(&key) {
@@ -230,6 +266,21 @@ impl DaemonOidcVerifier {
                     return Ok(entry.keys.clone());
                 }
             }
+        } else {
+            // Debounce forced JWKS refreshes so invalid JWT floods cannot amplify outbound traffic.
+            let now = Instant::now();
+            let mut last = self.last_force_refresh.write().await;
+            if let Some(prev) = last.get(&key) {
+                if now.duration_since(*prev) < JWKS_FORCE_REFRESH_COOLDOWN {
+                    drop(last);
+                    let cache = self.jwks_cache.read().await;
+                    if let Some(entry) = cache.get(&key) {
+                        return Ok(entry.keys.clone());
+                    }
+                    return Err("JWKS force-refresh rate-limited".into());
+                }
+            }
+            last.insert(key.clone(), now);
         }
 
         let discovery_url = format!("{key}/.well-known/openid-configuration");
@@ -246,6 +297,9 @@ impl DaemonOidcVerifier {
             .json()
             .await
             .map_err(|e| format!("invalid OIDC discovery JSON: {e}"))?;
+        if !doc.jwks_uri.starts_with("https://") && !is_loopback_http_url(&key) {
+            return Err("OIDC jwks_uri must use https://".into());
+        }
 
         let jwks_resp = self
             .http
@@ -331,41 +385,216 @@ impl DaemonOidcVerifier {
 
         let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
             .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid JWT claims JSON".into()))?;
-        if claims.sub.trim().is_empty() {
-            return Err((StatusCode::UNAUTHORIZED, "JWT missing 'sub' claim".into()));
-        }
+        validate_jwt_claims(
+            &claims,
+            issuer_url,
+            allowed_subs,
+            allowed_emails,
+            &configured_oidc_audiences(),
+        )
+    }
+}
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        if let Some(exp) = claims.exp {
-            if now > exp + CLOCK_SKEW_SECS {
-                return Err((StatusCode::UNAUTHORIZED, "JWT has expired".into()));
+fn configured_oidc_audiences() -> Vec<String> {
+    let mut out = Vec::new();
+    for var in ["METRODECK_OIDC_AUDIENCE", "AE_OIDC_AUDIENCE", "GOOGLE_OAUTH_CLIENT_ID"] {
+        if let Ok(raw) = std::env::var(var) {
+            for part in raw.split(',') {
+                let clean = part.trim();
+                if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                    out.push(clean.to_string());
+                }
             }
         }
+    }
+    out
+}
 
-        let expected_iss = issuer_url.trim_end_matches('/');
-        let actual_iss = claims.iss.as_deref().unwrap_or("").trim_end_matches('/');
-        if !expected_iss.is_empty() && actual_iss != expected_iss {
-            return Err((StatusCode::UNAUTHORIZED, "JWT issuer mismatch".into()));
+fn validate_jwt_claims(
+    claims: &JwtClaims,
+    issuer_url: &str,
+    allowed_subs: &[String],
+    allowed_emails: &[String],
+    expected_audiences: &[String],
+) -> Result<(), (StatusCode, String)> {
+    if claims.sub.trim().is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "JWT missing 'sub' claim".into()));
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    // Require `exp` claim so non-expiring tokens are never accepted.
+    let exp = claims
+        .exp
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "JWT missing required 'exp' claim".into()))?;
+    if now > exp + CLOCK_SKEW_SECS {
+        return Err((StatusCode::UNAUTHORIZED, "JWT has expired".into()));
+    }
+    if let Some(nbf) = claims.nbf {
+        if now + CLOCK_SKEW_SECS < nbf {
+            return Err((StatusCode::UNAUTHORIZED, "JWT not yet valid ('nbf')".into()));
         }
+    }
 
-        let has_allowlist = !allowed_subs.is_empty() || !allowed_emails.is_empty();
-        let sub_ok = allowed_subs.iter().any(|s| s == &claims.sub);
-        let email_ok = claims
+    let expected_iss = issuer_url.trim_end_matches('/');
+    let actual_iss = claims.iss.as_deref().unwrap_or("").trim_end_matches('/');
+    if !expected_iss.is_empty() && actual_iss != expected_iss {
+        return Err((StatusCode::UNAUTHORIZED, "JWT issuer mismatch".into()));
+    }
+
+    if !expected_audiences.is_empty() {
+        let aud_ok = claims
+            .aud
+            .as_ref()
+            .is_some_and(|aud| expected_audiences.iter().any(|exp_aud| aud.contains(exp_aud)));
+        if !aud_ok {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "JWT audience ('aud') does not match configured client".into(),
+            ));
+        }
+    }
+
+    // Fail closed when no allowlist subjects or emails are configured.
+    let has_allowlist = !allowed_subs.is_empty() || !allowed_emails.is_empty();
+    if !has_allowlist {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "OIDC allowlist is empty — configure allowed_subs, allowed_emails, or link an account"
+                .into(),
+        ));
+    }
+
+    let sub_ok = allowed_subs.iter().any(|s| s == &claims.sub);
+    let email_verified_ok = if expected_iss.contains("accounts.google.com") {
+        claims.email_verified == Some(true)
+    } else {
+        claims.email_verified != Some(false)
+    };
+    let email_ok = email_verified_ok
+        && claims
             .email
             .as_deref()
             .is_some_and(|em| allowed_emails.iter().any(|a| a.eq_ignore_ascii_case(em)));
-        if has_allowlist && !sub_ok && !email_ok {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "OIDC account is not authorized for this daemon".into(),
-            ));
-        }
-
-        Ok(())
+    if !sub_ok && !email_ok {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "OIDC account is not authorized for this daemon".into(),
+        ));
     }
+
+    Ok(())
+}
+
+/// Extract bare lowercase hostname from a `Host` header value (stripping optional `:port`).
+fn extract_host_name(host_header: &str) -> String {
+    let trimmed = host_header.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ipv6, _)) = rest.split_once(']') {
+            return ipv6.to_ascii_lowercase();
+        }
+    }
+    trimmed
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_loopback_hostname(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "tauri.localhost"
+    )
+}
+
+/// Strict CORS / Origin allowlist to prevent malicious web pages from calling the local daemon.
+pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+
+    // 1. Tauri desktop / mobile WebView origins
+    if matches!(
+        trimmed,
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "capacitor://localhost"
+    ) {
+        return true;
+    }
+
+    // 2. Explicit operator allowlist via METRODECK_ALLOWED_ORIGINS (comma-separated)
+    if let Ok(extra) = std::env::var("METRODECK_ALLOWED_ORIGINS") {
+        if extra
+            .split(',')
+            .map(str::trim)
+            .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(trimmed))
+        {
+            return true;
+        }
+    }
+
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(origin_host) = parsed.host_str() else {
+        return false;
+    };
+    let origin_host_clean = origin_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+
+    // 3. Loopback development & Tauri local origins
+    if is_loopback_hostname(&origin_host_clean) {
+        return true;
+    }
+
+    // 4. Same-host origin (e.g. Web UI served from homelab LAN IP, Tailscale `*.ts.net`, or custom domain)
+    if let Some(req_host) = host_header {
+        let req_host_clean = extract_host_name(req_host);
+        if !req_host_clean.is_empty() && req_host_clean == origin_host_clean {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Prevent DNS rebinding against direct loopback connections: reject unknown public `Host` headers.
+fn is_allowed_loopback_host(host_header: &str, bind_addr: &str) -> bool {
+    let host = extract_host_name(host_header);
+    if host.is_empty() || is_loopback_hostname(&host) {
+        return true;
+    }
+    let bind_host = extract_host_name(bind_addr);
+    if !bind_host.is_empty() && bind_host != "0.0.0.0" && bind_host != "::" && host == bind_host {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("METRODECK_ALLOWED_HOSTS") {
+        if extra
+            .split(',')
+            .map(str::trim)
+            .any(|h| !h.is_empty() && h.eq_ignore_ascii_case(&host))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Only streaming & WebSocket routes (where browser APIs cannot set custom Authorization headers)
+/// may authenticate via `?token=` query parameters.
+fn allows_query_token(path: &str) -> bool {
+    path == "/api/v1/events/stream" || path.ends_with("/ws") || path.ends_with("/stream")
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -394,12 +623,15 @@ fn extract_bearer_or_query_token(req: &Request) -> Option<String> {
             }
         }
     }
-    // Support `?token=...` for browser WebSocket & EventSource SSE connections
-    if let Some(query) = req.uri().query() {
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "token" && !v.is_empty() {
-                    return Some(percent_decode(v));
+    // Support `?token=...` strictly for browser WebSocket & EventSource SSE endpoints
+    // so credentials never leak in normal REST query strings or logs.
+    if allows_query_token(req.uri().path()) {
+        if let Some(query) = req.uri().query() {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "token" && !v.is_empty() {
+                        return Some(percent_decode(v));
+                    }
                 }
             }
         }
@@ -469,6 +701,42 @@ pub async fn daemon_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // 1. Always enforce Origin allowlist (blocks cross-origin browser attacks against localhost
+    //    even in Disabled auth mode or on loopback connections).
+    let host_header = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let allowed = origin_val
+            .to_str()
+            .map(|o| is_allowed_origin(o, host_header))
+            .unwrap_or(false);
+        if !allowed {
+            return auth_error_response(
+                StatusCode::FORBIDDEN,
+                "cross-origin request blocked by daemon origin policy",
+            );
+        }
+    }
+
+    // 2. Always enforce DNS-rebinding Host guard on direct loopback requests.
+    let has_forwarded = req.headers().contains_key("x-forwarded-for")
+        || req.headers().contains_key("x-forwarded-host")
+        || req.headers().contains_key("forwarded");
+    let is_direct_loopback = !has_forwarded
+        && req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback());
+    if is_direct_loopback {
+        if let Some(h) = host_header {
+            if !is_allowed_loopback_host(h, &state.config.bind_addr) {
+                return auth_error_response(
+                    StatusCode::FORBIDDEN,
+                    "invalid Host header for loopback request",
+                );
+            }
+        }
+    }
+
     if state.config.auth_mode == InfraAuthMode::Disabled {
         return next.run(req).await;
     }
@@ -477,13 +745,8 @@ pub async fn daemon_auth_middleware(
     }
 
     // Allow direct loopback requests (local MCP / CLI / git-credential-helper) unless reverse-proxied.
-    let has_forwarded = req.headers().contains_key("x-forwarded-for");
-    if !has_forwarded {
-        if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            if addr.ip().is_loopback() {
-                return next.run(req).await;
-            }
-        }
+    if is_direct_loopback {
+        return next.run(req).await;
     }
 
     let Some(token) = extract_bearer_or_query_token(&req) else {
@@ -640,8 +903,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // /api/v1/projects with valid ?token= query param (WebSocket/SSE) -> 200
+        // /api/v1/projects with ?token= query param -> 401 (query tokens restricted to SSE/WS)
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/projects?token=secret-test-token-123")
@@ -650,9 +914,168 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // /api/v1/events/stream with valid ?token= query param -> 200
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events/stream?token=secret-test-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Malicious cross-origin request -> 403 Forbidden
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::AUTHORIZATION, "Bearer secret-test-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Tauri desktop WebView origin -> allowed (200)
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::ORIGIN, "http://tauri.localhost")
+                    .header(header::AUTHORIZATION, "Bearer secret-test-token-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jwt_claims_validation_enforces_exp_aud_allowlist_and_email_verified() {
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 600;
+        let base = JwtClaims {
+            sub: "user-123".into(),
+            iss: Some("https://accounts.google.com".into()),
+            aud: Some(JwtAudience::Single("metrodeck-client-id".into())),
+            exp: Some(future_exp),
+            nbf: None,
+            email: Some("owner@example.com".into()),
+            email_verified: Some(true),
+        };
+
+        // Valid claims pass
+        assert!(validate_jwt_claims(
+            &base,
+            "https://accounts.google.com",
+            &[],
+            &["owner@example.com".into()],
+            &["metrodeck-client-id".into()],
+        )
+        .is_ok());
+
+        // Missing exp is rejected
+        let no_exp = JwtClaims { exp: None, ..JwtClaims {
+            sub: base.sub.clone(),
+            iss: base.iss.clone(),
+            aud: Some(JwtAudience::Single("metrodeck-client-id".into())),
+            exp: None,
+            nbf: None,
+            email: base.email.clone(),
+            email_verified: Some(true),
+        }};
+        assert_eq!(
+            validate_jwt_claims(
+                &no_exp,
+                "https://accounts.google.com",
+                &["user-123".into()],
+                &[],
+                &[],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Empty allowlist fails closed (403)
+        assert_eq!(
+            validate_jwt_claims(
+                &base,
+                "https://accounts.google.com",
+                &[],
+                &[],
+                &["metrodeck-client-id".into()],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Wrong audience is rejected (401)
+        assert_eq!(
+            validate_jwt_claims(
+                &base,
+                "https://accounts.google.com",
+                &["user-123".into()],
+                &[],
+                &["other-client-id".into()],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Unverified Google email is rejected when matching by email
+        let unverified = JwtClaims {
+            sub: "other-sub".into(),
+            iss: Some("https://accounts.google.com".into()),
+            aud: Some(JwtAudience::Single("metrodeck-client-id".into())),
+            exp: Some(future_exp),
+            nbf: None,
+            email: Some("owner@example.com".into()),
+            email_verified: Some(false),
+        };
+        assert_eq!(
+            validate_jwt_claims(
+                &unverified,
+                "https://accounts.google.com",
+                &[],
+                &["owner@example.com".into()],
+                &["metrodeck-client-id".into()],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn origin_and_loopback_host_guards_block_untrusted_origins_and_dns_rebinding() {
+        assert!(is_allowed_origin("http://tauri.localhost", None));
+        assert!(is_allowed_origin("https://tauri.localhost", None));
+        assert!(is_allowed_origin("tauri://localhost", None));
+        assert!(is_allowed_origin("http://127.0.0.1:5173", None));
+        assert!(is_allowed_origin("https://homelab.tail123.ts.net", Some("homelab.tail123.ts.net")));
+        assert!(!is_allowed_origin("https://evil.example", Some("127.0.0.1:8420")));
+        assert!(!is_allowed_origin("null", Some("127.0.0.1:8420")));
+
+        assert!(is_allowed_loopback_host("127.0.0.1:8420", "127.0.0.1:8420"));
+        assert!(is_allowed_loopback_host("localhost:8420", "127.0.0.1:8420"));
+        assert!(!is_allowed_loopback_host("rebind.attacker.example:8420", "127.0.0.1:8420"));
     }
 
     #[test]
@@ -668,7 +1091,7 @@ mod tests {
         // 1. ES256 (ECDSA P-256)
         let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
         let ec_kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap();
-        let ec_pub = ec_kp.public_key().as_ref();
+        let ec_pub = ec_kp.public_key().as_ref(); // 0x04 || x(32) || y(32)
         assert_eq!(ec_pub.len(), 65);
         let ec_jwk = JwkKey {
             kid: Some("ec-1".into()),
@@ -721,6 +1144,7 @@ mod tests {
         };
         assert!(verify_jwk_signature("ML-DSA-65", &pq_jwk, signing_input, &pq_sig));
         assert!(!verify_jwk_signature("ML-DSA-65", &pq_jwk, b"tampered", &pq_sig));
+        // Cross-alg confusion blocked
         assert!(!verify_jwk_signature("ML-DSA-87", &pq_jwk, signing_input, &pq_sig));
     }
 }

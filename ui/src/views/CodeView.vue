@@ -618,7 +618,9 @@ function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 const CODE_KEYWORDS = new Set([
@@ -654,11 +656,11 @@ function highlightCodeLine(rawLine: string, lang: string): string {
 
   // Lightweight inline token pass (strings, comments, numbers, keywords, PascalCase types)
   const tokenRe =
-    /(\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    /(\/\/.*$|&quot;(?:\\.|(?!&quot;)[^\\])*&quot;|&#39;(?:\\.|(?!&#39;)[^\\])*&#39;|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
 
   return escaped.replace(tokenRe, (tok) => {
     if (tok.startsWith('//')) return `<span class="tok-comment">${tok}</span>`;
-    if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+    if (tok.startsWith('&quot;') || tok.startsWith('&#39;') || tok.startsWith('`')) {
       return `<span class="tok-string">${tok}</span>`;
     }
     if (/^\d/.test(tok)) return `<span class="tok-number">${tok}</span>`;

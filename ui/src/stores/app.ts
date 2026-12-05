@@ -117,8 +117,10 @@ import {
   type PlatformInfo,
 } from '@/services/tauriBridge';
 import {
+  clearPendingPkce,
   createBrokerOAuthStartUrl,
   exchangeBrokerOAuthCode,
+  loadPendingPkce,
   type BrokerProvider,
 } from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
@@ -152,6 +154,33 @@ import {
   triggerHaptic,
 } from '@/services/androidBridge';
 import { useSettingsStore } from './settings';
+
+export type OAuthFlowPhase =
+  | 'idle'
+  | 'waiting_browser'
+  | 'exchanging'
+  | 'syncing'
+  | 'connecting'
+  | 'error';
+
+export interface OAuthFlowState {
+  phase: OAuthFlowPhase;
+  provider: string;
+  title: string;
+  detail: string;
+  authUrl: string | null;
+  error: string | null;
+  startedAt: number;
+}
+
+function oauthProviderDisplayName(provider: string): string {
+  const p = provider.trim().toLowerCase();
+  if (p === 'google') return 'Google';
+  if (p === 'github') return 'GitHub';
+  if (p === 'gitlab') return 'GitLab';
+  if (p === 'oidc') return 'SSO';
+  return p ? p.charAt(0).toUpperCase() + p.slice(1) : 'Account';
+}
 
 export interface ToastItem {
   id: string;
@@ -271,6 +300,96 @@ export const useAppStore = defineStore('app', () => {
   const syncError = ref<string | null>(null);
   const syncAuthExpired = ref<boolean>(false);
   const autoStartingLocalDaemon = ref<boolean>(false);
+
+  // Unified browser/deep-link OAuth sign-in progress overlay state (Android + Desktop)
+  const initialPendingPkce = isAndroidNativeApp() ? loadPendingPkce() : null;
+  const freshMobilePkce =
+    initialPendingPkce && Date.now() - initialPendingPkce.startedAt < 2 * 60 * 1000
+      ? initialPendingPkce
+      : null;
+  const oauthFlow = ref<OAuthFlowState>(
+    freshMobilePkce
+      ? {
+          phase: 'waiting_browser',
+          provider: freshMobilePkce.provider,
+          title: `Completing ${oauthProviderDisplayName(freshMobilePkce.provider)} sign-in…`,
+          detail: 'Finish signing in in your browser — MetroDeck will continue automatically.',
+          authUrl: null,
+          error: null,
+          startedAt: freshMobilePkce.startedAt,
+        }
+      : {
+          phase: 'idle',
+          provider: '',
+          title: '',
+          detail: '',
+          authUrl: null,
+          error: null,
+          startedAt: 0,
+        }
+  );
+
+  function beginOAuthFlow(
+    provider: string,
+    authUrl?: string | null,
+    detail?: string
+  ) {
+    const label = oauthProviderDisplayName(provider);
+    oauthFlow.value = {
+      phase: 'waiting_browser',
+      provider,
+      title: `Continue with ${label}`,
+      detail: detail || 'Finish signing in in your browser.',
+      authUrl: authUrl ?? null,
+      error: null,
+      startedAt: Date.now(),
+    };
+  }
+
+  function advanceOAuthFlow(
+    phase: Exclude<OAuthFlowPhase, 'idle' | 'error'>,
+    title: string,
+    detail: string,
+    provider?: string
+  ) {
+    oauthFlow.value = {
+      ...oauthFlow.value,
+      phase,
+      provider: provider || oauthFlow.value.provider || 'google',
+      title,
+      detail,
+      error: null,
+      startedAt: oauthFlow.value.startedAt || Date.now(),
+    };
+  }
+
+  function failOAuthFlow(error: string, provider?: string) {
+    const prov = provider || oauthFlow.value.provider || 'account';
+    const label = oauthProviderDisplayName(prov);
+    oauthFlow.value = {
+      ...oauthFlow.value,
+      phase: 'error',
+      provider: prov,
+      title: `${label} sign-in didn't finish`,
+      detail: 'No changes were made. You can try again below.',
+      error,
+    };
+  }
+
+  function clearOAuthFlow(clearPkce = false) {
+    if (clearPkce) {
+      clearPendingPkce();
+    }
+    oauthFlow.value = {
+      phase: 'idle',
+      provider: '',
+      title: '',
+      detail: '',
+      authUrl: null,
+      error: null,
+      startedAt: 0,
+    };
+  }
   const outbox = ref<OutboxEntry[]>([]);
   const recentAcks = ref<CommandAck[]>([]);
   const outboxDrawerOpen = ref<boolean>(false);
@@ -1238,12 +1357,7 @@ export const useAppStore = defineStore('app', () => {
         api.listManagedInfras().catch(() => [] as ManagedInfraSpec[]),
         api.getLocalInfra().catch(() => null),
         api.getStorageStatus().catch(() => null),
-        api.listExtensions().catch(() => ({
-          installed: [] as ExtensionPackage[],
-          catalog: [] as ExtensionCatalogItem[],
-          incompatible_count: 0,
-          daemon_supported_apis: [] as string[],
-        })),
+        api.listExtensions().catch(() => null),
         api.getAccountProfile().catch(() => null),
       ]);
 
@@ -1277,10 +1391,12 @@ export const useAppStore = defineStore('app', () => {
       if (storageRes) {
         storageStatus.value = storageRes;
       }
-      extensions.value = extRes.installed;
-      extensionCatalog.value = extRes.catalog;
-      if (extRes.daemon_supported_apis && extRes.daemon_supported_apis.length > 0) {
-        daemonSupportedApis.value = extRes.daemon_supported_apis;
+      if (extRes) {
+        extensions.value = extRes.installed;
+        extensionCatalog.value = extRes.catalog;
+        if (extRes.daemon_supported_apis && extRes.daemon_supported_apis.length > 0) {
+          daemonSupportedApis.value = extRes.daemon_supported_apis;
+        }
       }
       void refreshBrowserTabs();
       if (acctRes) {
@@ -1329,7 +1445,10 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
-  async function signInWithBroker(provider: BrokerProvider = 'google'): Promise<{
+  async function signInWithBroker(
+    provider: BrokerProvider = 'google',
+    options?: { showOverlay?: boolean }
+  ): Promise<{
     ok: boolean;
     email?: string;
     error?: string;
@@ -1337,16 +1456,37 @@ export const useAppStore = defineStore('app', () => {
     if (!isTauriRuntime() || isAndroidNativeApp()) {
       return { ok: false, error: 'Direct loopback sign-in is only supported on Desktop Tauri.' };
     }
+    const showOverlay = options?.showOverlay !== false;
+    const label = oauthProviderDisplayName(provider);
     try {
       const { authUrl } = await createBrokerOAuthStartUrl(provider, {
         targetServerUrl: settings.serverUrl,
         redirectTo: '{REDIRECT_URI}',
       });
+      if (showOverlay) {
+        beginOAuthFlow(provider, authUrl);
+      }
       const cb = await desktopOAuthLoopback(authUrl);
+      if (showOverlay) {
+        advanceOAuthFlow(
+          'exchanging',
+          `Completing ${label} sign-in…`,
+          'Verifying credentials with MetroDeck Auth.',
+          provider
+        );
+      }
       const tokens = await exchangeBrokerOAuthCode(cb.callback_url);
       let email: string | undefined;
       let displayName: string | undefined;
       if (provider === 'google' && tokens.accessToken) {
+        if (showOverlay) {
+          advanceOAuthFlow(
+            'syncing',
+            'Syncing your workspace…',
+            'Loading account profile and cloud preferences.',
+            provider
+          );
+        }
         const info = await fetchGoogleUserInfo(tokens.accessToken).catch(() => null);
         email = info?.email;
         displayName = info?.name;
@@ -1371,16 +1511,31 @@ export const useAppStore = defineStore('app', () => {
       settings.setSimulatedOffline(false);
       syncAuthExpired.value = false;
 
+      if (showOverlay) {
+        advanceOAuthFlow(
+          'connecting',
+          'Connecting to your Machine…',
+          'Refreshing workspace state.',
+          provider
+        );
+      }
       await forceReconnect();
       await refreshAccountProfile().catch(() => null);
       if (provider === 'google') {
         void syncFromGoogleDrive(true).catch(() => {});
       }
+      if (showOverlay) {
+        clearOAuthFlow();
+      }
       return { ok: true, email };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (showOverlay) {
+        failOAuthFlow(msg, provider);
+      }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       };
     }
   }
@@ -3344,6 +3499,12 @@ export const useAppStore = defineStore('app', () => {
   // Extensions v2 (Core & Custom Extensions, Vault Secrets, MCP, Test Runner)
   // --------------------------------------------------------------------------
 
+  async function previewExtensionSource(
+    req: import('@/types/protocol').PreviewExtensionSourceRequest
+  ) {
+    return api.previewExtensionSource(req);
+  }
+
   async function installExtension(req: InstallExtensionRequest) {
     const res = await api.installExtension(req);
     addToast(
@@ -3484,6 +3645,16 @@ export const useAppStore = defineStore('app', () => {
     );
     await refreshAll(true);
     return res;
+  }
+
+  async function refreshExtensions() {
+    try {
+      const extRes = await api.listExtensions();
+      extensions.value = extRes.installed;
+      extensionCatalog.value = extRes.catalog;
+    } catch {
+      // ignore offline or unsupported daemon
+    }
   }
 
   async function testExtensionAction(id: string, req: TestExtensionActionRequest) {
@@ -4566,6 +4737,11 @@ export const useAppStore = defineStore('app', () => {
     syncNow,
     forceReconnect,
     signInWithBroker,
+    oauthFlow,
+    beginOAuthFlow,
+    advanceOAuthFlow,
+    failOAuthFlow,
+    clearOAuthFlow,
     handleForegroundResume,
     checkDaemonHealth,
     addToast,
@@ -4709,6 +4885,7 @@ export const useAppStore = defineStore('app', () => {
     migrateStorage,
     syncStorageNow,
     restoreStorage,
+    previewExtensionSource,
     installExtension,
     updateExtension,
     upgradeExtension,
@@ -4723,6 +4900,7 @@ export const useAppStore = defineStore('app', () => {
     reconcileExtensions,
     deleteExtension,
     discoverExtension,
+    refreshExtensions,
     testExtensionAction,
     deleteTool,
     deletePermission,

@@ -198,6 +198,25 @@ export async function desktopOAuthLoopback(
   });
 }
 
+export async function listenCliOAuthLoopbackRelay(
+  port: number,
+  expectedPath: string
+): Promise<string> {
+  return await invoke<string>('cli_oauth_loopback_relay_listen', {
+    port,
+    expectedPath,
+  });
+}
+
+export async function cancelCliOAuthLoopbackRelay(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('cli_oauth_loopback_relay_cancel');
+  } catch {
+    // ignore
+  }
+}
+
 export async function restartDesktopApp(): Promise<void> {
   if (isTauriRuntime()) {
     try {

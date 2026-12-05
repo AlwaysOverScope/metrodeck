@@ -1,3 +1,5 @@
+//! `mdt` CLI binary — register built-in or custom tool manifests and check tool service health.
+
 use mdt_cli::{builtin_manifests, load_manifests_from_dir, probe_services};
 use mdt_sdk::{DEFAULT_CORE_URL, register_tools};
 use anyhow::{Result, bail};

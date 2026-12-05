@@ -1,3 +1,8 @@
+//! `mdt-cli` — Unified command-line helper for registering and checking host-side MetroDeck tools.
+//!
+//! Loads JSON/TOML tool manifests from disk (such as `custom-tools/`), validates their schema,
+//! registers them with `metrodeck-daemon`, and probes health of companion tool services.
+
 use mdt_sdk::{ServiceHealthCheck, ToolManifest, check_health};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;

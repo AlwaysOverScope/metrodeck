@@ -561,6 +561,10 @@ pub fn router(state: AppState) -> Router {
                 .post(crate::extensions::api_install_extension),
         )
         .route(
+            "/api/v1/extensions/preview",
+            post(crate::extensions::api_preview_extension_source),
+        )
+        .route(
             "/api/v1/extensions/upgrade-all",
             post(crate::extensions::api_upgrade_all_extensions),
         )

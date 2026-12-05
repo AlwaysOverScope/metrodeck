@@ -104,7 +104,10 @@ fn verify_or_pin_host_key(app: &AppHandle, host_key_id: &str, fingerprint: &str)
     let lock = KNOWN_HOSTS_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().map_err(|_| "known_hosts lock poisoned".to_string())?;
     let Some(path) = known_hosts_path(app) else {
-        return Ok(());
+        return Err(
+            "Unable to resolve app data directory for SSH known_hosts verification — connection blocked (fail-closed)"
+                .to_string(),
+        );
     };
     let mut map: HashMap<String, String> = std::fs::read_to_string(&path)
         .ok()

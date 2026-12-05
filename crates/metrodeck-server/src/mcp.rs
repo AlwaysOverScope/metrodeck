@@ -664,6 +664,60 @@ pub fn mcp_tool_definitions() -> Value {
                     "project_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "agent_rules_get",
+            "description": "Get the compiled global fleet agent rules and active knowledge base summary configured in MetroDeck's Fleet Agent Rules extension.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "agent_rules_list_resources",
+            "description": "List all Markdown (.md) files, spec notes, file paths, and reference URLs attached to the global Fleet Agent Rules knowledge base.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag to filter knowledge base resources."
+                    },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "agent_rules_read_resource",
+            "description": "Read the full Markdown/text contents of an attached resource in the global Fleet Agent Rules knowledge base by id or title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Resource ID, title, or source filename (from agent_rules_list_resources)."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "agent_rules_search_kb",
+            "description": "Search global fleet rules and all attached knowledge base .md documents by keyword.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive keyword or phrase to search for."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["query"]
+            }
         }
     ])
 }
@@ -678,7 +732,7 @@ fn initialize_result() -> Value {
             "name": "metrodeck",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "MetroDeck inter-session, SDD vault, Git resource, Desktop Browser Preview, and Code Review MCP server. Use list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_open/browser_reload/browser_close/browser_list whenever you build or run a web app or dev server so the user can preview it directly inside MetroDeck's built-in desktop browser tab, git_* tools for Git repositories, and submit_code_review/get_review_status to submit branches for operator review & approval."
+        "instructions": "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Git resource, Desktop Browser Preview, and Code Review MCP server. Use agent_rules_get/agent_rules_list_resources/agent_rules_read_resource/agent_rules_search_kb to inspect global fleet rules and attached .md knowledge base docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_open/browser_reload/browser_close/browser_list whenever you build or run a web app or dev server, git_* tools for Git repositories, and submit_code_review/get_review_status to submit branches for operator review & approval."
     })
 }
 
@@ -776,13 +830,28 @@ async fn execute_mcp_tool_direct(
     tool_name: &str,
     args: &Value,
 ) -> Value {
-    let project_id = args
+    let requested_pid = args
         .get("project_id")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| ctx.project_id.clone());
+        .map(String::from);
+
+    // Enforce project isolation: a project-scoped agent session cannot override `project_id`
+    // to read or inject into another project unless it holds a global orchestrator role.
+    let is_global_role = ctx
+        .agent_role
+        .as_deref()
+        .map(|r| r.eq_ignore_ascii_case("global_orchestrator") || r.eq_ignore_ascii_case("admin"))
+        .unwrap_or(false);
+    if let (Some(bound_pid), Some(req_pid)) = (ctx.project_id.as_deref(), requested_pid.as_deref()) {
+        if bound_pid != req_pid && !is_global_role {
+            return mcp_tool_err(format!(
+                "cross-project access denied: session is scoped to project '{bound_pid}' and cannot target '{req_pid}'"
+            ));
+        }
+    }
+    let project_id = ctx.project_id.clone().or(requested_pid);
 
     let sender_label = ctx
         .agent_name
@@ -1722,58 +1791,93 @@ async fn execute_mcp_tool_direct(
                 "browser_close" => "browser.close",
                 _ => "browser.list",
             };
-            let proj_id = args
-                .get("project_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .or_else(|| ctx.project_id.clone());
+            let proj_id = project_id.clone();
 
-            // Respect core.browser extension policy & enabled state when installed.
-            if let Ok(ext) = state.store.get_extension("core.browser") {
-                if !ext.enabled {
-                    return mcp_tool_err(
-                        "Desktop Browser Preview extension ('core.browser') is disabled in Settings → Tools & Policy.",
-                    );
-                }
-                let mut meta = std::collections::BTreeMap::new();
-                meta.insert("source".into(), "mcp".into());
-                if let Some(pid) = &proj_id {
-                    meta.insert("project_id".into(), pid.clone());
-                }
-                return match state
-                    .tools
-                    .invoke(metrodeck_protocol::ToolInvokeRequest {
-                        tool_name: ext_action.to_string(),
-                        requester_entity_id: ctx.agent_id.clone(),
-                        project_id: proj_id,
-                        args: args.clone(),
-                        metadata: meta,
-                    })
-                    .await
-                {
-                    Ok(resp) if resp.ok => mcp_tool_ok(resp.result.unwrap_or_else(|| json!({ "ok": true }))),
-                    Ok(resp) => mcp_tool_ok(json!({
-                        "ok": false,
-                        "error": resp.error,
-                        "approval_id": resp.approval_id,
-                        "awaiting_review": resp.awaiting_review,
-                    })),
-                    Err(e) => mcp_tool_err(format!("{ext_action} failed: {e}")),
-                };
+            // Fail closed: require core.browser extension to be installed and enabled so policy is always enforced.
+            let Ok(ext) = state.store.get_extension("core.browser") else {
+                return mcp_tool_err(
+                    "Desktop Browser Preview extension ('core.browser') is not installed. Enable it in Settings → Tools & Policy.",
+                );
+            };
+            if !ext.enabled {
+                return mcp_tool_err(
+                    "Desktop Browser Preview extension ('core.browser') is disabled in Settings → Tools & Policy.",
+                );
             }
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("source".into(), "mcp".into());
+            if let Some(pid) = &proj_id {
+                meta.insert("project_id".into(), pid.clone());
+            }
+            match state
+                .tools
+                .invoke(metrodeck_protocol::ToolInvokeRequest {
+                    tool_name: ext_action.to_string(),
+                    requester_entity_id: ctx.agent_id.clone(),
+                    project_id: proj_id,
+                    args: args.clone(),
+                    metadata: meta,
+                })
+                .await
+            {
+                Ok(resp) if resp.ok => mcp_tool_ok(resp.result.unwrap_or_else(|| json!({ "ok": true }))),
+                Ok(resp) => mcp_tool_ok(json!({
+                    "ok": false,
+                    "error": resp.error,
+                    "approval_id": resp.approval_id,
+                    "awaiting_review": resp.awaiting_review,
+                })),
+                Err(e) => mcp_tool_err(format!("{ext_action} failed: {e}")),
+            }
+        }
+        "agent_rules_get"
+        | "agent_rules_list_resources"
+        | "agent_rules_read_resource"
+        | "agent_rules_search_kb" => {
+            let ext_action = match tool_name {
+                "agent_rules_get" => "rules.get_effective",
+                "agent_rules_list_resources" => "rules.list_resources",
+                "agent_rules_read_resource" => "rules.read_resource",
+                _ => "rules.search_kb",
+            };
+            let proj_id = project_id.clone();
 
-            match crate::extensions::execute_browser_action(
-                state,
-                ext_action,
-                args,
-                proj_id,
-                ctx.agent_id.clone(),
-                true,
-            ) {
-                Ok(val) => mcp_tool_ok(val),
-                Err(e) => mcp_tool_err(e),
+            let Ok(ext) = state.store.get_extension("core.agent_rules") else {
+                return mcp_tool_err(
+                    "Fleet Agent Rules extension ('core.agent_rules') is not installed. Enable it in Settings → Tools & Policy.",
+                );
+            };
+            if !ext.enabled {
+                return mcp_tool_err(
+                    "Fleet Agent Rules extension ('core.agent_rules') is disabled in Settings → Tools & Policy.",
+                );
+            }
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("source".into(), "mcp".into());
+            if let Some(pid) = &proj_id {
+                meta.insert("project_id".into(), pid.clone());
+            }
+            match state
+                .tools
+                .invoke(metrodeck_protocol::ToolInvokeRequest {
+                    tool_name: ext_action.to_string(),
+                    requester_entity_id: ctx.agent_id.clone(),
+                    project_id: proj_id,
+                    args: args.clone(),
+                    metadata: meta,
+                })
+                .await
+            {
+                Ok(resp) if resp.ok => {
+                    mcp_tool_ok(resp.result.unwrap_or_else(|| json!({ "ok": true })))
+                }
+                Ok(resp) => mcp_tool_ok(json!({
+                    "ok": false,
+                    "error": resp.error,
+                    "approval_id": resp.approval_id,
+                    "awaiting_review": resp.awaiting_review,
+                })),
+                Err(e) => mcp_tool_err(format!("{ext_action} failed: {e}")),
             }
         }
         other => mcp_tool_err(format!("unknown tool: {other}")),
@@ -2023,6 +2127,10 @@ mod tests {
         assert!(names.contains(&"browser_reload"));
         assert!(names.contains(&"browser_close"));
         assert!(names.contains(&"browser_list"));
+        assert!(names.contains(&"agent_rules_get"));
+        assert!(names.contains(&"agent_rules_list_resources"));
+        assert!(names.contains(&"agent_rules_read_resource"));
+        assert!(names.contains(&"agent_rules_search_kb"));
     }
 
     #[test]

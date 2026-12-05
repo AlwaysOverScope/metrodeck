@@ -1,7 +1,7 @@
-//! Shared protocol, domain models, and wire contracts for the `metrodeck` ecosystem.
+//! Shared domain models, extension manifests, policy schemas, and wire contracts for MetroDeck.
 //!
-//! Used by `metrodeck` core, `metrodeck-tools`, `metrodeck`,
-//! mobile (Android) clients, `lock-ai` SPI bridges, and `clawtree` views.
+//! Consumed by `metrodeck-server`, `metrodeck-store`, `metrodeck-policy`, `metrodeck-vault`,
+//! `metrodeck-tools-bridge`, `metrodeck-cli`, `mdt-*` tool providers, and the Tauri/Vue UI.
 
 pub mod account_sync;
 pub mod clawtree;
