@@ -2445,6 +2445,22 @@ export interface UpdateConfig {
   dashboard_repo_dir?: string | null;
 }
 
+export interface CompanionToolStatus {
+  name: string;
+  cargo_package: string;
+  description: string;
+  bundle_group: 'core' | 'tools' | string;
+  installed: boolean;
+  installed_path?: string | null;
+  installed_version?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+  asset_name?: string | null;
+  download_url?: string | null;
+  asset_sha256?: string | null;
+  last_update_result?: string | null;
+}
+
 export interface UpdateCheckResult {
   checked_at: string;
   channel: string;
@@ -2461,6 +2477,7 @@ export interface UpdateCheckResult {
   asset_sha256?: string | null;
   incoming_commits: IncomingCommit[];
   status_message: string;
+  companion_tools?: CompanionToolStatus[];
 }
 
 export interface UpdateJobState {
@@ -2498,6 +2515,7 @@ export interface SystemUpdateStatusResponse {
   check?: UpdateCheckResult | null;
   job: UpdateJobState;
   rollback_backups: RollbackBackupInfo[];
+  companion_tools?: CompanionToolStatus[];
 }
 
 export interface UpdateConfigPatch {
