@@ -8,8 +8,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use russh::client;
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelMsg, Disconnect, Preferred};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,6 +87,9 @@ pub struct NativeSshOpenArgs {
     pub host_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    /// When `true`, restrict SSH key exchange strictly to NIST FIPS 203 hybrid PQ (`mlkem768x25519-sha256`).
+    #[serde(default)]
+    pub require_pq_kex: Option<bool>,
 }
 
 fn known_hosts_path(app: &AppHandle) -> Option<PathBuf> {
@@ -264,7 +268,25 @@ pub async fn ssh_native_open(
         );
     }
 
+    // Explicitly pin NIST FIPS 203 hybrid PQ SSH key exchange (`mlkem768x25519-sha256`) first,
+    // dropping legacy SHA-1 DH groups; when `require_pq_kex` is true, refuse classical fallback.
+    let mut preferred = Preferred::default();
+    preferred.kex = if args.require_pq_kex.unwrap_or(false) {
+        Cow::Borrowed(&[russh::kex::MLKEM768X25519_SHA256])
+    } else {
+        Cow::Borrowed(&[
+            russh::kex::MLKEM768X25519_SHA256,
+            russh::kex::CURVE25519,
+            russh::kex::CURVE25519_PRE_RFC_8731,
+            russh::kex::ECDH_SHA2_NISTP256,
+            russh::kex::ECDH_SHA2_NISTP384,
+            russh::kex::DH_G16_SHA512,
+            russh::kex::DH_G14_SHA256,
+        ])
+    };
+
     let config = Arc::new(client::Config {
+        preferred,
         inactivity_timeout: Some(Duration::from_secs(600)),
         keepalive_interval: Some(Duration::from_secs(60)),
         keepalive_max: 3,

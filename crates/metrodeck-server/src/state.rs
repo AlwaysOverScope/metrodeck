@@ -68,6 +68,12 @@ pub struct AppConfig {
     /// Optional initial bootstrap refresh token (`mdk_irt_...`) for enrolling with the Control Plane Hub.
     #[serde(default)]
     pub hub_refresh_token: Option<String>,
+    /// Optional PEM certificate chain path for native PQ TLS 1.3 (`X25519MLKEM768`) server termination.
+    #[serde(default)]
+    pub tls_cert_path: Option<PathBuf>,
+    /// Optional PEM private key path paired with `tls_cert_path` for native PQ TLS 1.3 server termination.
+    #[serde(default)]
+    pub tls_key_path: Option<PathBuf>,
 }
 
 fn default_enable_local_agent_exec() -> bool {
@@ -113,6 +119,8 @@ impl Default for AppConfig {
             pairing_token: None,
             hub_url: None,
             hub_refresh_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 }
@@ -135,17 +143,22 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: AppConfig, store: Store) -> Self {
         let hosts = HostManager::new();
+        let scheme = if config.tls_cert_path.is_some() && config.tls_key_path.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         let daemon_url = {
             let bind = config.bind_addr.trim();
             if bind.starts_with("http://") || bind.starts_with("https://") {
                 bind.trim_end_matches('/').to_string()
             } else if let Some(rest) = bind.strip_prefix("0.0.0.0:") {
-                format!("http://127.0.0.1:{rest}")
+                format!("{scheme}://127.0.0.1:{rest}")
             } else if bind.starts_with(":::") || bind.starts_with("[::]:") {
                 let port = bind.rsplit(':').next().unwrap_or("8420");
-                format!("http://127.0.0.1:{port}")
+                format!("{scheme}://127.0.0.1:{port}")
             } else {
-                format!("http://{bind}")
+                format!("{scheme}://{bind}")
             }
         };
         let integrations = IntegrationManager::new(store.clone(), config.credentials_dir.clone())
