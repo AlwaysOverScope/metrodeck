@@ -23,6 +23,9 @@ const APP_NAME: &str = "MetroDeck";
 const PUBLISHER: &str = "AlwaysOverScope";
 const MAIN_EXE_NAME: &str = "MetroDeck.exe";
 const DAEMON_EXE_NAME: &str = "metrodeck-daemon.exe";
+/// Task Scheduler task the app creates for Host mode (see daemon_supervisor.rs).
+#[cfg_attr(not(windows), allow(dead_code))]
+const HOST_MODE_TASK: &str = "MetroDeck\\Core";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -243,10 +246,21 @@ fn perform_uninstall(
         let _ = fs::remove_file(desk);
     }
 
+    on_progress(60, "Removing Host mode task...");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for args in [vec!["/End", "/TN", HOST_MODE_TASK], vec!["/Delete", "/TN", HOST_MODE_TASK, "/F"]] {
+            let _ = Command::new("schtasks").args(args).creation_flags(0x0800_0000).output();
+        }
+    }
+
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
     let _ = fs::remove_file(install_dir.join(DAEMON_EXE_NAME));
+    // App-managed copy of Core (data, vaults and projects stay untouched).
     let _ = fs::remove_file(install_dir.join("bin").join(DAEMON_EXE_NAME));
+    let _ = fs::remove_dir(install_dir.join("bin"));
 
     on_progress(90, "Cleaning Windows app registry...");
     #[cfg(windows)]

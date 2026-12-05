@@ -729,6 +729,48 @@ struct CustomManifest {
     assets: HashMap<String, CustomManifestAsset>,
 }
 
+/// Lowercase hex SHA-256 of `bytes` (in-process; no reliance on `sha256sum`, which macOS lacks).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Finds `asset_name`'s hash in a `SHA256SUMS.txt` body (`<hex>  <name>` or `<hex> *<name>`).
+pub fn sha256_from_sums(sums: &str, asset_name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == asset_name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Replaces `exe` with `staged`. Windows can't overwrite a running executable but can
+/// rename it, so the current one is moved aside to `<exe>.old` first.
+fn replace_executable(staged: &Path, exe: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        if exe.exists() {
+            std::fs::rename(exe, &old)?;
+        }
+        if let Err(e) = std::fs::rename(staged, exe) {
+            let _ = std::fs::rename(&old, exe);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(staged, exe)
+    }
+}
+
 fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
     let target = DAEMON_TARGET_TRIPLE.to_ascii_lowercase();
     let arch_hint = if target.contains("aarch64") || target.contains("arm64") {
@@ -825,6 +867,31 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         target_protocol_version: manifest.protocol_version,
         removed_apis: manifest.removed_apis,
     })
+}
+
+/// Downloads the release's `SHA256SUMS.txt` (if published) and returns `asset_name`'s hash.
+async fn fetch_release_sha256(
+    client: &reqwest::Client,
+    assets: &[Value],
+    asset_name: &str,
+) -> Option<String> {
+    let sums_url = assets.iter().find_map(|a| {
+        if a.get("name")?.as_str()? == "SHA256SUMS.txt" {
+            a.get("browser_download_url")?.as_str().map(String::from)
+        } else {
+            None
+        }
+    })?;
+    let body = client
+        .get(&sums_url)
+        .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    sha256_from_sums(&body, asset_name)
 }
 
 async fn check_github_releases(
@@ -937,6 +1004,10 @@ async fn check_github_releases(
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
     let (asset_url, asset_name) = pick_github_asset(assets);
+    let asset_sha256 = match &asset_name {
+        Some(name) => fetch_release_sha256(&client, assets, name).await,
+        None => None,
+    };
 
     Ok(UpdateCheckResult {
         checked_at: Utc::now(),
@@ -957,7 +1028,7 @@ async fn check_github_releases(
             .map(String::from),
         asset_url,
         asset_name,
-        asset_sha256: None,
+        asset_sha256,
         asset_pq_signature: None,
         incoming_commits: Vec::new(),
         status_message: if update_available {
@@ -1517,6 +1588,18 @@ async fn apply_release_binary_update(
         ));
     }
 
+    // Verify before anything touches disk. GitHub releases publish SHA256SUMS.txt; a
+    // custom manifest may carry its own hash.
+    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = sha256_hex(&bytes);
+        if actual != expected.to_ascii_lowercase() {
+            return Err(format!("SHA-256 checksum mismatch: expected {expected}, got {actual}"));
+        }
+        push_job_log("Verified SHA-256 checksum.");
+    } else {
+        push_job_log("No published SHA-256 for this asset.");
+    }
+
     // Hybrid Post-Quantum (`Ed25519 + ML-DSA-65`, FIPS 204) signature verification before binary swap.
     let pq_verified = verify_release_pq_signature(
         &bytes,
@@ -1543,8 +1626,9 @@ async fn apply_release_binary_update(
     let backup_path = dir.join(format!("{exe_name}.bak.{DAEMON_VERSION}"));
     let _ = std::fs::copy(&exe, &backup_path);
 
-    // Atomic rename replaces the directory entry cleanly on Unix even while running!
-    std::fs::rename(&staged_path, &exe)
+    // Atomic rename on Unix (the running process keeps its old inode); on Windows the
+    // running exe is moved aside first.
+    replace_executable(&staged_path, &exe)
         .map_err(|e| format!("failed replacing binary {}: {e}", exe.display()))?;
 
     let target_ver = check.available_version.as_deref().unwrap_or("latest");
@@ -1569,7 +1653,7 @@ pub fn rollback_to_backup() -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
     }
-    std::fs::rename(&staged, &exe)
+    replace_executable(&staged, &exe)
         .map_err(|e| format!("failed restoring binary {}: {e}", exe.display()))?;
 
     if let Ok(mut guard) = runtime_state().lock() {
@@ -1866,6 +1950,30 @@ pub async fn api_system_restart() -> Result<Json<Value>, (StatusCode, Json<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_is_computed_in_process() {
+        // Previously shelled out to `sha256sum`, which macOS lacks: verification was skipped.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn release_sums_lookup_matches_exact_asset_only() {
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        let sums = format!(
+            "{a}  metrodeck-daemon-darwin-aarch64.tar.gz\n{b} *metrodeck-daemon-darwin-aarch64\nnot-a-hash  x\n"
+        );
+        assert_eq!(
+            sha256_from_sums(&sums, "metrodeck-daemon-darwin-aarch64").as_deref(),
+            Some("b".repeat(64).as_str())
+        );
+        assert_eq!(sha256_from_sums(&sums, "metrodeck-daemon-linux-x86_64"), None);
+        assert_eq!(sha256_from_sums(&sums, "x"), None, "malformed hashes are ignored");
+    }
 
     #[test]
     fn semver_ordering_handles_stable_and_prerelease() {
