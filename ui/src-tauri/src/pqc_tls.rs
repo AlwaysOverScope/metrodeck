@@ -254,6 +254,7 @@ static SECP256R1MLKEM768: &dyn SupportedKxGroup = &HybridKxGroup {
 
 /// Install `X25519MLKEM768`-first hybrid PQ TLS 1.3 as the process-wide `rustls` default.
 pub fn install_pqc_rustls_provider() -> bool {
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     let mut kx_groups: Vec<&'static dyn SupportedKxGroup> =
         Vec::with_capacity(provider.kx_groups.len() + 2);
