@@ -561,7 +561,7 @@ onMounted(() => {
 
   term = new Terminal({
     theme: TERM_THEME,
-    fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace",
+    fontFamily: settings.resolvedMonoFontStack,
     fontSize: fontSize.value,
     lineHeight: isMobile.value ? 1.26 : 1.3,
     fontWeight: '500',
@@ -622,6 +622,19 @@ watch(
         fitIfNeeded(true);
         term?.focus();
       });
+    }
+  }
+);
+
+watch(
+  () => settings.resolvedMonoFontStack,
+  (stack) => {
+    if (!term) return;
+    term.options.fontFamily = stack;
+    try {
+      fitAddon?.fit();
+    } catch {
+      // ignore fit errors when hidden
     }
   }
 );

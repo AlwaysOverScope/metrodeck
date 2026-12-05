@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onMounted } from 'vue';
 import {
+  MONO_FONT_OPTIONS,
   THEME_PRESET_OPTIONS,
+  UI_FONT_OPTIONS,
   useSettingsStore,
 } from '@/stores/settings';
 import AeThemePicker from '@/components/AeThemePicker.vue';
@@ -9,19 +11,37 @@ import AeBrandLogo from '@/components/AeBrandLogo.vue';
 
 const settings = useSettingsStore();
 
+onMounted(() => {
+  settings.ensureAllPreviewFontsLoaded();
+});
+
 const activePreset = computed(
   () =>
     THEME_PRESET_OPTIONS.find((p) => p.id === settings.themePreset) ??
     THEME_PRESET_OPTIONS[0]
 );
 
+const activeUiFont = computed(
+  () => UI_FONT_OPTIONS.find((f) => f.id === settings.uiFont) ?? UI_FONT_OPTIONS[0]
+);
+
+const activeMonoFont = computed(
+  () => MONO_FONT_OPTIONS.find((f) => f.id === settings.monoFont) ?? MONO_FONT_OPTIONS[0]
+);
+
 const isDefaultTheme = computed(
-  () => settings.themePreset === 'oled-ink' && settings.themePreference === 'system'
+  () =>
+    settings.themePreset === 'oled-ink' &&
+    settings.themePreference === 'system' &&
+    settings.uiFont === 'inter' &&
+    settings.monoFont === 'jetbrains-mono'
 );
 
 function resetToDefault() {
   settings.setThemePreset('oled-ink');
   settings.setThemePreference('system');
+  settings.setUiFont('inter');
+  settings.setMonoFont('jetbrains-mono');
 }
 </script>
 
@@ -83,6 +103,116 @@ function resetToDefault() {
         <span class="section-hint">Applied instantly across Desktop, Web, and Mobile</span>
       </div>
       <AeThemePicker />
+    </section>
+
+    <!-- Typography & Fonts -->
+    <section class="ae-card picker-section">
+      <div class="section-head">
+        <h2>Typography &amp; Fonts</h2>
+        <span class="section-hint mono">
+          {{ activeUiFont.name }} · {{ activeMonoFont.name }}
+        </span>
+      </div>
+
+      <div class="font-group">
+        <div class="font-group__head">
+          <span class="font-group__title">Interface &amp; Chat Font</span>
+          <span class="font-group__hint">
+            Choose a clean sans, editorial serif, or switch the whole workspace to Terminal Mono
+          </span>
+        </div>
+        <div class="font-grid" role="radiogroup" aria-label="Interface and chat font">
+          <button
+            v-for="font in UI_FONT_OPTIONS"
+            :key="font.id"
+            type="button"
+            role="radio"
+            class="font-card"
+            :class="{ 'font-card--active': settings.uiFont === font.id }"
+            :aria-checked="settings.uiFont === font.id"
+            @click="settings.setUiFont(font.id)"
+          >
+            <div class="font-card__top">
+              <span
+                class="font-card__glyph"
+                :style="{
+                  fontFamily:
+                    font.id === 'terminal-mono' ? settings.resolvedMonoFontStack : font.stack,
+                }"
+              >
+                {{ font.id === 'terminal-mono' ? '>_Aa' : 'Aa' }}
+              </span>
+              <span v-if="font.badge" class="font-card__badge">{{ font.badge }}</span>
+              <span v-if="settings.uiFont === font.id" class="font-card__check" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <path
+                    d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+            </div>
+            <div class="font-card__name">{{ font.name }}</div>
+            <div
+              class="font-card__sample"
+              :style="{
+                fontFamily:
+                  font.id === 'terminal-mono' ? settings.resolvedMonoFontStack : font.stack,
+              }"
+            >
+              Inspecting 5 parallel audit sessions across homelab.
+            </div>
+            <div class="font-card__tagline">{{ font.tagline }}</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="font-group">
+        <div class="font-group__head">
+          <span class="font-group__title">Code &amp; Terminal Font</span>
+          <span class="font-group__hint">
+            Used for inline code, code blocks, Tmux/VM terminals, and Terminal Mono UI mode
+          </span>
+        </div>
+        <div class="font-grid" role="radiogroup" aria-label="Code and terminal monospace font">
+          <button
+            v-for="font in MONO_FONT_OPTIONS"
+            :key="font.id"
+            type="button"
+            role="radio"
+            class="font-card"
+            :class="{ 'font-card--active': settings.monoFont === font.id }"
+            :aria-checked="settings.monoFont === font.id"
+            @click="settings.setMonoFont(font.id)"
+          >
+            <div class="font-card__top">
+              <span class="font-card__glyph font-card__glyph--mono" :style="{ fontFamily: font.stack }">
+                0x2A
+              </span>
+              <span v-if="font.id === 'jetbrains-mono'" class="font-card__badge">Default</span>
+              <span v-if="settings.monoFont === font.id" class="font-card__check" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <path
+                    d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+            </div>
+            <div class="font-card__name">{{ font.name }}</div>
+            <div class="font-card__sample font-card__sample--mono" :style="{ fontFamily: font.stack }">
+              fn sync(id: &amp;str) -&gt; Result&lt;()&gt;
+            </div>
+            <div class="font-card__tagline">{{ font.tagline }}</div>
+          </button>
+        </div>
+      </div>
     </section>
 
     <!-- Navigation & Layout Preferences -->
@@ -369,5 +499,130 @@ function resetToDefault() {
   margin-left: auto;
   color: var(--ae-term-green);
   font-weight: 600;
+}
+
+.font-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.font-group + .font-group {
+  padding-top: 6px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.font-group__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.font-group__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.font-group__hint {
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+}
+
+.font-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.font-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 13px;
+  text-align: left;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.font-card:hover {
+  border-color: var(--ae-border-default);
+  background: var(--ae-bg-surface-hover);
+}
+
+.font-card--active {
+  border-color: var(--ae-accent-primary);
+  background: color-mix(in srgb, var(--ae-accent-primary) 10%, var(--ae-bg-surface));
+}
+
+.font-card__top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.font-card__glyph {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--ae-text-primary);
+}
+
+.font-card__glyph--mono {
+  font-size: 16px;
+}
+
+.font-card__badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--ae-slate-bg);
+  border: 1px solid var(--ae-slate-border);
+  color: var(--ae-text-secondary);
+}
+
+.font-card__check {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--ae-accent-primary);
+  color: var(--ae-text-inverse);
+}
+
+.font-card__name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  margin-top: 2px;
+}
+
+.font-card__sample {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ae-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.font-card__sample--mono {
+  font-size: 11.5px;
+}
+
+.font-card__tagline {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  line-height: 1.35;
 }
 </style>

@@ -575,6 +575,17 @@ watch(renderedHtml, () => {
   word-break: break-word;
 }
 
+:global(:root[data-ui-font='terminal-mono']) .ae-md {
+  font-size: 13.5px;
+  line-height: 1.66;
+  letter-spacing: -0.01em;
+}
+
+:global(:root[data-ui-font='serif']) .ae-md {
+  font-size: 15.5px;
+  line-height: 1.76;
+}
+
 .ae-md :deep(strong),
 .ae-md :deep(b) {
   color: var(--ae-text-primary);
