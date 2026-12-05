@@ -2026,6 +2026,51 @@ export interface VaultAuditSummary {
   split_brained: boolean;
 }
 
+export interface OnePasswordStatusResponse {
+  ok: boolean;
+  connected: boolean;
+  mode: 'connect' | 'service_account' | 'desktop_cli' | string;
+  connect_host: string;
+  default_vault: string;
+  account: string;
+  tls_skip_verify: boolean;
+  op_cli_installed: boolean;
+  has_token: boolean;
+  detail: string;
+  updated_at?: string | null;
+}
+
+export interface OnePasswordVaultSummary {
+  id: string;
+  name: string;
+  items?: number;
+}
+
+export interface HashiCorpVaultStatusResponse {
+  ok: boolean;
+  connected: boolean;
+  cli_fallback_ready: boolean;
+  ready: boolean;
+  address: string;
+  namespace: string;
+  kv_mount: string;
+  kv_version: number;
+  path_prefix: string;
+  auth_method: 'token' | 'approle' | string;
+  approle_mount: string;
+  role_id: string;
+  tls_skip_verify: boolean;
+  has_token: boolean;
+  detail: string;
+  updated_at?: string | null;
+}
+
+export interface HashiCorpVaultSecretEntry {
+  key: string;
+  path: string;
+  ref: string;
+}
+
 export interface DefaultSecretVaultResponse {
   ok: boolean;
   default_secret_vault: string;
@@ -2033,6 +2078,11 @@ export interface DefaultSecretVaultResponse {
   default_vault_target?: string | null;
   bitwarden_connected: boolean;
   bitwarden_mode?: string;
+  onepassword_connected?: boolean;
+  onepassword_mode?: string;
+  hashicorp_vault_connected?: boolean;
+  hashicorp_vault_http_connected?: boolean;
+  hashicorp_vault_address?: string;
   external_clis?: ExternalSecretClis;
   summary: VaultAuditSummary;
 }
