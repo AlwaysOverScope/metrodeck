@@ -612,6 +612,12 @@ function handleStageMoreKeydown(ev: KeyboardEvent) {
   }
 }
 
+watch(railOpen, (open) => {
+  if (open && stageMoreOpen.value && typeof window !== 'undefined' && window.innerWidth <= 820) {
+    stageMoreOpen.value = false;
+  }
+});
+
 watch(stageMoreOpen, (open) => {
   if (typeof window === 'undefined') return;
   if (open) {
@@ -7642,6 +7648,9 @@ async function quickApproveSessionReview(approvalId: string) {
             v-if="activeSession || activeProject"
             ref="stageMoreRef"
             class="stage-more-wrap"
+            @touchstart.stop
+            @touchmove.stop
+            @touchend.stop
           >
             <button
               type="button"
@@ -12108,6 +12117,8 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .stage-bar {
+  position: relative;
+  z-index: 25;
   height: 44px;
   padding: 0 14px;
   border-bottom: 1px solid var(--ae-border-default);
@@ -12213,6 +12224,9 @@ async function quickApproveSessionReview(approvalId: string) {
   top: calc(100% + 6px);
   right: 0;
   min-width: 214px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100dvh - 140px);
+  overflow-y: auto;
   padding: 6px;
   border-radius: var(--ae-radius-md);
   border: 1px solid var(--ae-border-default);
@@ -15040,7 +15054,23 @@ async function quickApproveSessionReview(approvalId: string) {
     height: 46px;
     padding: 0 10px;
     gap: 6px;
-    overflow: hidden;
+    overflow: visible;
+  }
+
+  .stage-more-menu {
+    min-width: min(240px, calc(100vw - 20px));
+    padding: 8px;
+  }
+
+  .stage-more-item {
+    height: 38px;
+    font-size: 13px;
+    padding: 0 10px;
+  }
+
+  .stage-more-select {
+    height: 34px;
+    font-size: 13px;
   }
 
   .stage-stream {
