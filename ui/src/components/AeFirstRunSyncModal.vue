@@ -855,7 +855,7 @@ async function finishStartWorkingLocally() {
                     <span class="option-card__title">{{ busy ? 'Setting up…' : 'Local' }}</span>
                     <span class="step-badge step-badge--muted">No Account</span>
                   </span>
-                  <span class="option-card__desc">This machine, or a NAS / shared folder</span>
+                  <span class="option-card__desc">Store data on this machine</span>
                 </span>
                 <svg class="option-card__chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
                   <path d="M6 4.5 9.8 8 6 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
@@ -869,8 +869,24 @@ async function finishStartWorkingLocally() {
                 :aria-expanded="nasFolderExpanded"
                 @click="nasFolderExpanded = !nasFolderExpanded"
               >
-                <span>Or point to a NAS / synced folder</span>
-                <span class="nas-toggle-row__arrow">{{ nasFolderExpanded ? '▾' : '▸' }}</span>
+                <span>Or use a NAS / shared folder</span>
+                <svg
+                  class="nas-toggle-row__chevron"
+                  :class="{ 'nas-toggle-row__chevron--open': nasFolderExpanded }"
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6 4.5 9.8 8 6 11.5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
               </button>
 
               <form
@@ -1594,11 +1610,11 @@ async function finishStartWorkingLocally() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 13px;
+  padding: 8px 13px;
   border: none;
   border-top: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-muted);
+  background: color-mix(in srgb, var(--ae-bg-elevated) 55%, var(--ae-bg-surface));
+  color: var(--ae-text-secondary);
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
@@ -1611,9 +1627,18 @@ async function finishStartWorkingLocally() {
   background: var(--ae-bg-hover);
 }
 
-.nas-toggle-row__arrow {
-  font-size: 11px;
-  opacity: 0.75;
+.nas-toggle-row__chevron {
+  flex-shrink: 0;
+  color: var(--ae-text-muted);
+  transition: transform 140ms ease, color 120ms ease;
+}
+
+.nas-toggle-row:hover:not(:disabled) .nas-toggle-row__chevron {
+  color: var(--ae-text-primary);
+}
+
+.nas-toggle-row__chevron--open {
+  transform: rotate(90deg);
 }
 
 .datastore-footnote {
