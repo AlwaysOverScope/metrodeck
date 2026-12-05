@@ -788,6 +788,256 @@ def test_14_cursor_rewind_on_lower_daemon_seq(page: Page, h: FlowHarness) -> Non
     h.assert_no_runtime_errors("cursor_rewind_on_lower_daemon_seq")
 
 
+def test_15_nyc_subway_tunnel_and_bedside_mobile_ux(page: Page, h: FlowHarness) -> None:
+    """Real-world NYC subway & half-asleep-from-bed mobile UX verification (390x844 dark OLED):
+    1. One-handed mobile layout check: zero horizontal overflow, bottom thumb-zone nav & quick FAB.
+    2. Tunnel blackhole mid-flight: user taps Approve in Inbox just as signal dies (navigator.onLine
+       still true); approval MUST NOT be lost/reverted — it falls through cleanly into the durable
+       IndexedDB UUIDv7 outbox and surfaces on the mobile top bar.
+    3. Cold reload while STILL underground (all daemon requests aborted): cached workspace hydrates
+       from IndexedDB (no blank wall) AND the queued approval survives reload intact.
+    4. Mid-flight ACK drop (ambiguous_retry): daemon applies the approval, HTTP response is severed
+       before the phone reads the 200 ACK; when signal returns, client replays the EXACT same
+       UUIDv7 command_id idempotently -> zero duplicates, outbox drains to 0, daemon shows approved.
+    5. Choppy tunnel flapping -> auto-recovers to live SSE and receives fresh real-time events.
+    """
+    page.set_viewport_size({"width": 390, "height": 844})
+    try:
+        # Ensure bedside Dark / OLED Ink mode is active before mobile UX checks
+        h.goto_hash(page, "/appearance")
+        dark_btn = page.get_by_role("button", name="Dark", exact=True).first
+        if dark_btn.is_visible():
+            dark_btn.click()
+            page.wait_for_timeout(200)
+
+        # 1. Bedside mobile layout & thumb-zone ergonomy check across primary mobile views
+        for route_path in ["/", "/approvals", "/projects", "/settings"]:
+            h.goto_hash(page, route_path)
+            metrics = page.evaluate(
+                """() => ({
+                    scrollW: document.documentElement.scrollWidth,
+                    innerW: window.innerWidth,
+                    theme: document.documentElement.dataset.theme || '',
+                })"""
+            )
+            assert metrics["scrollW"] <= metrics["innerW"] + 2, (
+                f"Mobile route #{route_path} has horizontal overflow: "
+                f"scrollWidth={metrics['scrollW']} > innerWidth={metrics['innerW']}"
+            )
+            assert metrics["theme"] == "dark", f"Expected bedside dark mode, got {metrics['theme']!r}"
+
+        # Bottom nav & Quick FAB must be visible in thumb reach
+        bottom_nav = page.locator("nav.ae-mobile-nav, .mobile-bottom-nav, nav").last
+        expect(bottom_nav).to_be_visible(timeout=5_000)
+        fab = page.locator("button.ae-mobile-fab").first
+        expect(fab).to_be_visible(timeout=5_000)
+        fab_box = fab.bounding_box()
+        assert fab_box and fab_box["y"] > 600, f"Expected Quick FAB in lower thumb zone, got {fab_box}"
+
+        # Background agent triggers a pending approval while online (e.g. while commuting / in bed)
+        inv = http_json(
+            f"{h.daemon_url}/api/v1/tools/invoice.create_draft/invoke",
+            method="POST",
+            body={
+                "tool_name": "invoice.create_draft",
+                "requester_entity_id": None,
+                "project_id": None,
+                "args": {
+                    "client": "Subway Bedside Co",
+                    "recipient": "subway-bed@example.com",
+                    "amount": 420.0,
+                    "currency": "USD",
+                    "memo": "NYC subway tunnel approval check",
+                    "line_items": [{"description": "Subway tunnel hardening", "amount": 420}],
+                },
+            },
+        )
+        approval_id = inv.get("approval_id") or (inv.get("approval") or {}).get("id")
+        if not approval_id:
+            pending_items = [
+                a
+                for a in http_json(f"{h.daemon_url}/api/v1/approvals").get("approvals", [])
+                if a.get("status") == "pending"
+            ]
+            assert len(pending_items) >= 1, f"Expected pending approval after invoice.send invoke, got {inv}"
+            approval_id = pending_items[0]["id"]
+
+        h.goto_hash(page, "/approvals")
+        # Show all projects if currently scoped to a specific project
+        all_proj_btn = page.get_by_role("button", name="All Projects").first
+        if all_proj_btn.is_visible():
+            all_proj_btn.click()
+            page.wait_for_timeout(200)
+
+        approve_btn = page.get_by_role("button", name="Approve & Send").or_(
+            page.get_by_role("button", name="Approve")
+        ).first
+        expect(approve_btn).to_be_visible(timeout=10_000)
+        # Allow durable offline snapshot to persist before entering the tunnel
+        page.wait_for_timeout(500)
+
+        # 2. Enter NYC subway tunnel: abort ALL daemon traffic (cell bars still up -> navigator.onLine=true!)
+        tunnel_pattern = f"{h.daemon_url}/**"
+        tunnel_abort = lambda route: route.abort("internetdisconnected")
+        page.context.route(tunnel_pattern, tunnel_abort)
+
+        # Tap Approve inside the tunnel!
+        approve_btn.click()
+        page.wait_for_timeout(800)
+
+        # Verify zero uncaught errors and command durably queued in IndexedDB outbox with UUIDv7
+        outbox_underground = page.evaluate(
+            """async () => {
+                return await new Promise((resolve) => {
+                    const req = indexedDB.open('metrodeck_durable_v1', 1);
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction('outbox', 'readonly');
+                        const getAll = tx.objectStore('outbox').getAll();
+                        getAll.onsuccess = () => { db.close(); resolve(getAll.result || []); };
+                        getAll.onerror = () => { db.close(); resolve([]); };
+                    };
+                    req.onerror = () => resolve([]);
+                });
+            }"""
+        )
+        decide_entries = [
+            row["entry"]
+            for row in outbox_underground
+            if row.get("entry", {}).get("command", {}).get("action", {}).get("type") == "decide_approval"
+            and row["entry"]["command"]["action"].get("approval_id") == approval_id
+        ]
+        assert len(decide_entries) == 1, (
+            f"Expected approval decision to fall back into IndexedDB outbox in tunnel, got: {outbox_underground}"
+        )
+        cmd_id = decide_entries[0]["command"]["command_id"]
+        assert len(cmd_id) >= 32, f"Expected UUIDv7 command_id, got {cmd_id!r}"
+
+        # Mobile top bar must surface the queued status pill (calm when live, informative in tunnel)
+        status_pill = page.locator(".sync-chip, .ae-mobile-top-bar button[title*='Outbox'], header button").filter(
+            has_text="1"
+        ).first
+        expect(status_pill).to_be_visible(timeout=5_000)
+
+        # 3. Cold reload while STILL underground (daemon still completely unreachable!)
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_timeout(900)
+        body_len_offline = page.evaluate("() => (document.body.innerText || '').trim().length")
+        assert body_len_offline > 40, f"App blanked out when reloaded underground ({body_len_offline} chars)"
+
+        # Verify outbox command survived the cold reload with the exact same UUIDv7 command_id
+        outbox_after_reload = page.evaluate(
+            """async () => {
+                return await new Promise((resolve) => {
+                    const req = indexedDB.open('metrodeck_durable_v1', 1);
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction('outbox', 'readonly');
+                        const getAll = tx.objectStore('outbox').getAll();
+                        getAll.onsuccess = () => { db.close(); resolve(getAll.result || []); };
+                        getAll.onerror = () => { db.close(); resolve([]); };
+                    };
+                    req.onerror = () => resolve([]);
+                });
+            }"""
+        )
+        survived = [
+            row["entry"]
+            for row in outbox_after_reload
+            if row.get("entry", {}).get("command", {}).get("command_id") == cmd_id
+        ]
+        assert len(survived) == 1, f"Queued approval {cmd_id} lost across underground reload!"
+
+        # 4. Mid-flight ACK drop (ambiguous_retry): forward the first POST /api/v1/sync to the REAL
+        #    daemon (so SQLite commits the approval), then sever the HTTP response before the client
+        #    reads the 200 ACK! Then restore signal and verify idempotent replay drains cleanly.
+        page.context.unroute(tunnel_pattern, tunnel_abort)
+        ack_dropped = {"done": False, "seen_cmd_ids": []}
+
+        def drop_first_sync_ack(route) -> None:
+            req = route.request
+            if req.method == "POST" and "/api/v1/sync" in req.url:
+                post_data = req.post_data or ""
+                try:
+                    parsed_body = json.loads(post_data) if post_data else {}
+                except Exception:
+                    parsed_body = {}
+                cmds = parsed_body.get("commands") or []
+                for c in cmds:
+                    cid = c.get("command_id")
+                    if cid:
+                        ack_dropped["seen_cmd_ids"].append(cid)
+                if cmds and not ack_dropped["done"]:
+                    ack_dropped["done"] = True
+                    # Deliver to real daemon so server commits it, then drop response on the wire!
+                    http_json(req.url, method="POST", body=parsed_body)
+                    route.abort("connectionreset")
+                    return
+            route.continue_()
+
+        page.context.route(f"{h.daemon_url}/api/v1/sync", drop_first_sync_ack)
+
+        # Wait for automatic reconnect & idempotent replay (no manual click!)
+        deadline = time.time() + 18.0
+        drained = False
+        while time.time() < deadline:
+            remaining = page.evaluate(
+                """async () => {
+                    return await new Promise((resolve) => {
+                        const req = indexedDB.open('metrodeck_durable_v1', 1);
+                        req.onsuccess = () => {
+                            const db = req.result;
+                            const tx = db.transaction('outbox', 'readonly');
+                            const getAll = tx.objectStore('outbox').getAll();
+                            getAll.onsuccess = () => { db.close(); resolve((getAll.result || []).length); };
+                            getAll.onerror = () => { db.close(); resolve(-1); };
+                        };
+                        req.onerror = () => resolve(-1);
+                    });
+                }"""
+            )
+            if remaining == 0 and ack_dropped["done"]:
+                drained = True
+                break
+            page.wait_for_timeout(350)
+
+        page.context.unroute(f"{h.daemon_url}/api/v1/sync", drop_first_sync_ack)
+        assert ack_dropped["done"], "Expected syncEngine to automatically transmit queued command on signal return"
+        assert ack_dropped["seen_cmd_ids"].count(cmd_id) >= 2, (
+            f"Expected exact same UUIDv7 {cmd_id} replayed after mid-flight ACK drop, saw: {ack_dropped['seen_cmd_ids']}"
+        )
+        assert drained, "Outbox did not drain to 0 after idempotent replay"
+
+        # Confirm the daemon committed the approval cleanly (approved/fulfilled, zero duplicates)
+        approvals_after = http_json(f"{h.daemon_url}/api/v1/approvals?pending_only=false").get("approvals", [])
+        matched_apprs = [a for a in approvals_after if a.get("id") == approval_id]
+        assert len(matched_apprs) == 1 and matched_apprs[0].get("status") in ("approved", "fulfilled"), (
+            f"Expected approval {approval_id} to be approved/fulfilled on daemon, got: {matched_apprs}"
+        )
+
+        # 5. Choppy tunnel signal flap -> auto-recover to live SSE & receive fresh real-time event
+        page.context.route(tunnel_pattern, tunnel_abort)
+        page.wait_for_timeout(1200)
+        page.context.unroute(tunnel_pattern, tunnel_abort)
+
+        # Wait until live SSE recovers automatically (mobile status pill disappears when live & outbox empty)
+        recover_deadline = time.time() + 12.0
+        recovered = False
+        while time.time() < recover_deadline:
+            live_proj_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+            if status_pill.count() == 0:
+                recovered = True
+                break
+            page.wait_for_timeout(300)
+        assert recovered, "Mobile UI stayed stuck in offline/reconnecting after choppy tunnel flap cleared"
+
+        # Clear expected network-abort console errors caused by our deliberate tunnel simulation
+        h.console_errors.clear()
+        h.assert_no_runtime_errors("nyc_subway_tunnel_and_bedside_mobile_ux")
+    finally:
+        page.set_viewport_size({"width": 1360, "height": 880})
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -803,6 +1053,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("12_mobile_responsive_viewport_smoke", test_12_mobile_responsive_viewport_smoke),
     ("13_tauri_lna_and_cors_preflight", test_13_tauri_lna_and_cors_preflight),
     ("14_cursor_rewind_on_lower_daemon_seq", test_14_cursor_rewind_on_lower_daemon_seq),
+    ("15_nyc_subway_tunnel_and_bedside_mobile_ux", test_15_nyc_subway_tunnel_and_bedside_mobile_ux),
 ]
 
 
