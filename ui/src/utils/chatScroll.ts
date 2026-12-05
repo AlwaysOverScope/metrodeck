@@ -21,8 +21,10 @@ export interface RestoreScrollTarget {
 }
 
 export const NEAR_BOTTOM_PX = 36;
+export const REPIN_BOTTOM_PX = 16;
 export const MAX_SAVED_SESSION_SCROLLS = 80;
 export const USER_SCROLL_UP_COOLDOWN_MS = 1200;
+export const TOUCH_SCROLL_COOLDOWN_MS = 500;
 
 export class ChatScrollStore {
   private readonly snapshots = new Map<string, SessionScrollSnapshot>();
@@ -145,12 +147,54 @@ export function shouldAutoScrollOnUpdate(params: {
   nowMs: number;
   userScrolledUpAtMs: number;
   scrollUpCooldownMs?: number;
+  isTouching?: boolean;
+  lastTouchEndAtMs?: number;
+  touchCooldownMs?: number;
 }): boolean {
   if (params.force) return true;
+  if (params.isTouching) return false;
   if (!params.isUserNearBottom) return false;
   if (params.hasActiveSelection) return false;
   const cooldown = params.scrollUpCooldownMs ?? USER_SCROLL_UP_COOLDOWN_MS;
   if (params.userScrolledUpAtMs > 0 && params.nowMs - params.userScrolledUpAtMs < cooldown) {
+    return false;
+  }
+  const touchCooldown = params.touchCooldownMs ?? TOUCH_SCROLL_COOLDOWN_MS;
+  if (
+    params.lastTouchEndAtMs &&
+    params.lastTouchEndAtMs > 0 &&
+    params.nowMs - params.lastTouchEndAtMs < touchCooldown
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Decides whether a `scroll` event on `.stage-stream` is a synthetic echo of a
+ * programmatic scroll / session restore vs. real user scrolling.
+ *
+ * Crucially, never drops scroll events while a finger is touching the stream or
+ * when `currentScrollTop` moved upward away from the programmatic target (e.g.,
+ * an Android fling starting right after a background poll auto-scrolled).
+ */
+export function shouldIgnoreProgrammaticScrollEvent(params: {
+  nowMonoMs: number;
+  ignoreUntilMonoMs: number;
+  hasPendingRestore: boolean;
+  isTouching: boolean;
+  currentScrollTop: number;
+  lastScrollTop: number;
+  programmaticTargetTop: number | null;
+}): boolean {
+  if (params.isTouching) return false;
+  if (params.hasPendingRestore) return true;
+  if (params.nowMonoMs >= params.ignoreUntilMonoMs) return false;
+  const refTop =
+    params.programmaticTargetTop !== null
+      ? Math.min(params.lastScrollTop, params.programmaticTargetTop)
+      : params.lastScrollTop;
+  if (params.currentScrollTop < refTop - 6) {
     return false;
   }
   return true;

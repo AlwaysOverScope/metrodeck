@@ -11,8 +11,10 @@ import {
 } from '@/utils/sessionTiming';
 import {
   NEAR_BOTTOM_PX,
+  REPIN_BOTTOM_PX,
   sessionScrollStore,
   shouldAutoScrollOnUpdate,
+  shouldIgnoreProgrammaticScrollEvent,
 } from '@/utils/chatScroll';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
@@ -420,7 +422,11 @@ const sessions = computed<UnifiedSession[]>(() => {
     seenEntityIds.add(a.entity_id);
     if (ct) seenClawtreeKeys.add(ct.name);
     if (a.clawtree_session) seenClawtreeKeys.add(a.clawtree_session);
-    const rawStatus = ct?.status ?? mapEntityStatusToClawtree(a.status);
+    const agentStatus = mapEntityStatusToClawtree(a.status);
+    // Prefer authoritative agent status (kept live by SSE `agent.status_changed` + `/transcript`)
+    // over potentially stale `clawtreeSessions` snapshots so `needs_input` permission cards never hide.
+    const rawStatus =
+      agentStatus === 'needs_input' ? 'needs_input' : (agentStatus || ct?.status || 'idle');
     const knownBg = bgActivityByAgent[a.entity_id];
     const effectiveStatus: ClawtreeStatus =
       rawStatus === 'waiting_on_subagents' && knownBg && knownBg.active_count === 0
@@ -633,6 +639,8 @@ const nowClockMs = ref(Date.now());
 let nowClockTimer: number | null = null;
 if (typeof window !== 'undefined') {
   nowClockTimer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!isWorkViewActive.value) return;
     nowClockMs.value = Date.now();
   }, 30000);
 }
@@ -662,9 +670,18 @@ function autoResizeComposer() {
 }
 
 function onComposerFocus() {
-  if (!isUserNearBottom.value) return;
+  if (!isUserNearBottom.value || isStreamTouching) return;
+  const focusedAt = Date.now();
   setTimeout(() => {
-    scrollChatToBottom(true);
+    if (
+      !isUserNearBottom.value ||
+      isStreamTouching ||
+      userScrolledUpAt >= focusedAt ||
+      lastStreamTouchEndAt >= focusedAt
+    ) {
+      return;
+    }
+    scrollChatToBottom(false);
   }, 120);
 }
 
@@ -1626,6 +1643,7 @@ async function fetchLiveTranscript(
   prefetchOnly = false
 ) {
   if (!agentId) return;
+  const fetchStartedAt = Date.now();
   if (isClientOffline()) {
     if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
@@ -1674,6 +1692,16 @@ async function fetchLiveTranscript(
     }
     if (data.interactive_prompt !== undefined) {
       updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
+      if (data.interactive_prompt) {
+        const liveAgPrompt = app.agents.find((a) => a.entity_id === agentId);
+        if (liveAgPrompt && liveAgPrompt.status !== 'needs_input') {
+          liveAgPrompt.status = 'needs_input';
+        }
+        const liveCtPrompt = app.clawtreeSessions.find((c) => c.entity_id === agentId);
+        if (liveCtPrompt && liveCtPrompt.status !== 'needs_input') {
+          liveCtPrompt.status = 'needs_input';
+        }
+      }
     } else if (data.status && data.status !== 'needs_input') {
       updateLiveInteractivePrompt(agentId, null);
     }
@@ -1687,12 +1715,31 @@ async function fetchLiveTranscript(
           .filter((m) => m.role === 'user')
           .map((m) => normalizePromptText(m.text))
       );
+      const pendingOutboxNorms = new Set(
+        app.outbox
+          .filter(
+            (e) =>
+              e.command.action.type === 'prompt_agent' &&
+              e.command.action.agent_id === agentId &&
+              (e.status === 'queued' || e.status === 'in_flight' || e.status === 'ambiguous_retry')
+          )
+          .map((e) =>
+            normalizePromptText(
+              e.command.action.type === 'prompt_agent' ? e.command.action.request.prompt : ''
+            )
+          )
+      );
+      const serverIsWorking = data.status === 'working' || data.status === 'provisioning';
       const retainedOptimistic = (app.agentQueues[agentId] ?? []).filter((q) => {
         if (!q.id.startsWith('opt-q-')) return false;
         const ageMs = nowMs - Date.parse(q.created_at);
         if (Number.isNaN(ageMs) || ageMs > 4000) return false;
         const n = normalizePromptText(q.prompt);
-        return !serverNorms.has(n) && !tailUserNorms.has(n);
+        if (serverNorms.has(n) || tailUserNorms.has(n)) return false;
+        // Only retain an optimistic queue item while its outbox command is still in flight
+        // OR during a brief 1.5s grace window while the server reports working.
+        if (pendingOutboxNorms.has(n)) return true;
+        return serverIsWorking && ageMs <= 1500;
       });
       app.setAgentQueue(agentId, [...serverItems, ...retainedOptimistic]);
     }
@@ -1730,8 +1777,10 @@ async function fetchLiveTranscript(
     markTranscriptFetched(agentId);
     pruneLocalPendingForAgent(agentId, nextMsgs);
 
-    // Keep live agent status in sync so Chat never gets stuck showing "working…" after tmux finishes
+    // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
+    // stuck showing "working…" after tmux finishes or hides live `needs_input` permission cards.
     const liveAg = app.agents.find((a) => a.entity_id === agentId);
+    const liveCt = app.clawtreeSessions.find((c) => c.entity_id === agentId);
     if (liveAg) {
       const lastMsg = nextMsgs[nextMsgs.length - 1];
       const hasQueued = (app.agentQueues[agentId]?.length ?? 0) > 0;
@@ -1741,6 +1790,7 @@ async function fetchLiveTranscript(
           lastMsg.role === 'assistant' &&
           lastMsg.text?.trim() &&
           !hasQueued &&
+          !data.interactive_prompt &&
           stableCount >= 2
       );
 
@@ -1762,6 +1812,12 @@ async function fetchLiveTranscript(
       ) {
         liveAg.status = data.status;
       }
+      if (liveCt) {
+        const mapped = mapEntityStatusToClawtree(liveAg.status);
+        if (liveCt.status !== mapped) {
+          liveCt.status = mapped;
+        }
+      }
     }
 
     if (
@@ -1772,7 +1828,12 @@ async function fetchLiveTranscript(
       if (selectedKey.value && pendingScrollRestoreKey === selectedKey.value) {
         void applyPendingSessionScrollRestore();
       } else if (forceScroll || changed) {
-        scrollChatToBottom(forceScroll);
+        const effectiveForce =
+          forceScroll &&
+          !isStreamTouching &&
+          userScrolledUpAt < fetchStartedAt &&
+          lastStreamTouchEndAt < fetchStartedAt;
+        scrollChatToBottom(effectiveForce);
       }
     }
   } catch {
@@ -1974,8 +2035,17 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
 });
 
 let lastStreamScrollTop = 0;
+let streamPeakScrollTop = 0;
+let programmaticScrollTargetTop: number | null = null;
 let userScrolledUpAt = 0;
 let ignoreProgrammaticScrollUntil = 0;
+let isStreamTouching = false;
+let streamTouchStartX = 0;
+let streamTouchStartY = 0;
+let streamTouchLastX = 0;
+let streamTouchLastY = 0;
+let streamTouchDraggedUp = false;
+let lastStreamTouchEndAt = 0;
 let pendingScrollRestoreKey: string | null = null;
 let scrollRestoreRafId: number | null = null;
 let scrollRestoreSeq = 0;
@@ -2018,9 +2088,11 @@ function applyProgrammaticScroll(
   key: string | null,
   persistSnapshot = false
 ) {
-  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 240;
+  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 120;
   el.scrollTop = targetTop;
+  programmaticScrollTargetTop = el.scrollTop;
   lastStreamScrollTop = el.scrollTop;
+  streamPeakScrollTop = el.scrollTop;
   isUserNearBottom.value = atBottom;
   if (atBottom) {
     unseenMessagesCount.value = 0;
@@ -2049,12 +2121,13 @@ function applyProgrammaticScroll(
 
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
+  ignoreProgrammaticScrollUntil = 0;
+  programmaticScrollTargetTop = null;
   const hasVisibleContent =
     !isSessionTranscriptLoading.value &&
     (feedItems.value.length > 0 || pendingPrompts.value.length > 0);
   if (scrolledUp || hasVisibleContent) {
     pendingScrollRestoreKey = null;
-    ignoreProgrammaticScrollUntil = 0;
   }
   if (scrolledUp) {
     isUserNearBottom.value = false;
@@ -2063,9 +2136,66 @@ function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
 }
 
 function onStreamPointerDown() {
-  if (pendingScrollRestoreKey !== null || scrollRestoreRafId !== null || ignoreProgrammaticScrollUntil > 0) {
-    cancelAutoRestoreOnUserInteraction(false);
+  cancelAutoRestoreOnUserInteraction(false);
+}
+
+function onStreamTouchStart(e: TouchEvent) {
+  isStreamTouching = true;
+  streamTouchDraggedUp = false;
+  if (e.touches.length > 0) {
+    streamTouchStartX = e.touches[0].clientX;
+    streamTouchStartY = e.touches[0].clientY;
+    streamTouchLastX = streamTouchStartX;
+    streamTouchLastY = streamTouchStartY;
   }
+  cancelAutoRestoreOnUserInteraction(false);
+  onSessionSwipeStart(e, true);
+}
+
+function onStreamTouchMove(e: TouchEvent) {
+  if (e.touches.length === 1) {
+    const x = e.touches[0].clientX;
+    const y = e.touches[0].clientY;
+    const dxFromStart = x - streamTouchStartX;
+    const dyFromStart = y - streamTouchStartY;
+    const dxStep = x - streamTouchLastX;
+    const dyStep = y - streamTouchLastY;
+    streamTouchLastX = x;
+    streamTouchLastY = y;
+    // Finger dragging downward (positive dy) scrolls chat UP toward older messages.
+    // Unpin immediately so background polls/SSE updates can never fight an upward drag.
+    if (
+      (dyFromStart > 6 && dyFromStart >= Math.abs(dxFromStart) * 0.75) ||
+      (dyStep > 3 && dyStep >= Math.abs(dxStep))
+    ) {
+      streamTouchDraggedUp = true;
+      cancelAutoRestoreOnUserInteraction(true);
+    } else if (dyFromStart < -6 && Math.abs(dyFromStart) >= Math.abs(dxFromStart) * 0.75) {
+      streamTouchDraggedUp = false;
+      cancelAutoRestoreOnUserInteraction(false);
+    }
+  }
+  onSessionSwipeMove(e);
+}
+
+function onStreamTouchEnd(e: TouchEvent) {
+  if (e.touches.length === 0) {
+    isStreamTouching = false;
+    lastStreamTouchEndAt = Date.now();
+    if (streamTouchDraggedUp) {
+      userScrolledUpAt = Math.max(userScrolledUpAt, lastStreamTouchEndAt);
+      isUserNearBottom.value = false;
+    }
+    streamTouchDraggedUp = false;
+  }
+  onSessionSwipeEnd(e);
+}
+
+function onStreamTouchCancel() {
+  isStreamTouching = false;
+  lastStreamTouchEndAt = Date.now();
+  streamTouchDraggedUp = false;
+  onSessionSwipeCancel();
 }
 
 function onStreamWheel(ev: WheelEvent) {
@@ -2084,15 +2214,33 @@ function onStreamScroll() {
   const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
   const dist = Math.max(0, maxScroll - top);
 
-  // Ignore browser scroll/clamp events caused by programmatic restores, session swaps, or DOM reattachment
-  if (nowMonotonicMs() < ignoreProgrammaticScrollUntil || (key && pendingScrollRestoreKey === key)) {
+  // Ignore synthetic browser scroll echoes from programmatic restores/session swaps,
+  // but NEVER ignore real user touches or upward motion away from the programmatic target.
+  if (
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: nowMonotonicMs(),
+      ignoreUntilMonoMs: ignoreProgrammaticScrollUntil,
+      hasPendingRestore: Boolean(key && pendingScrollRestoreKey === key),
+      isTouching: isStreamTouching,
+      currentScrollTop: top,
+      lastScrollTop: lastStreamScrollTop,
+      programmaticTargetTop: programmaticScrollTargetTop,
+    })
+  ) {
     lastStreamScrollTop = top;
+    streamPeakScrollTop = top;
     return;
   }
 
-  const movedUp = top < lastStreamScrollTop - 2;
+  const movedDown = top > lastStreamScrollTop + 0.5;
+  if (top > streamPeakScrollTop) {
+    streamPeakScrollTop = top;
+  }
+  const movedUp =
+    top < streamPeakScrollTop - 2 || (isStreamTouching && streamTouchDraggedUp);
   lastStreamScrollTop = top;
-  if (movedUp && dist > 8) {
+
+  if (movedUp && dist > 2) {
     isUserNearBottom.value = false;
     userScrolledUpAt = Date.now();
     if (key) {
@@ -2100,11 +2248,26 @@ function onStreamScroll() {
     }
     return;
   }
-  const recentlyScrolledUp = Date.now() - userScrolledUpAt < 250;
-  const near = !recentlyScrolledUp && dist <= NEAR_BOTTOM_PX;
+
+  const recentlyScrolledUp = Date.now() - userScrolledUpAt < 400;
+  let near: boolean;
+  if (isUserNearBottom.value) {
+    near = !recentlyScrolledUp && !streamTouchDraggedUp && dist <= NEAR_BOTTOM_PX;
+  } else {
+    // Once unpinned, require intentionally returning all the way to the bottom edge before re-pinning
+    near =
+      !streamTouchDraggedUp &&
+      ((movedDown && dist <= 8) || (!recentlyScrolledUp && dist <= REPIN_BOTTOM_PX));
+  }
   isUserNearBottom.value = near;
-  if (near && unseenMessagesCount.value > 0) {
-    unseenMessagesCount.value = 0;
+  if (near) {
+    streamPeakScrollTop = top;
+    if (movedDown && dist <= 8) {
+      userScrolledUpAt = 0;
+    }
+    if (unseenMessagesCount.value > 0) {
+      unseenMessagesCount.value = 0;
+    }
   }
   if (key) {
     saveCurrentSessionScroll(key);
@@ -2146,7 +2309,7 @@ async function applyPendingSessionScrollRestore() {
   if (activeVmTerminal.value || activeBrowserTab.value) return;
 
   const el = streamEl.value;
-  if (!isStreamDomLive(el)) return;
+  if (!isStreamDomLive(el) || isStreamTouching) return;
 
   const hasContent = feedItems.value.length > 0 || pendingPrompts.value.length > 0;
   if (isSessionTranscriptLoading.value || !hasContent) {
@@ -2176,7 +2339,7 @@ async function applyPendingSessionScrollRestore() {
       if (!isWorkViewActive.value || workMode.value !== 'chat') return;
       if (activeVmTerminal.value || activeBrowserTab.value) return;
       const liveEl = streamEl.value;
-      if (!isStreamDomLive(liveEl)) return;
+      if (!isStreamDomLive(liveEl) || isStreamTouching) return;
       const refined = sessionScrollStore.computeRestoreTarget(key, {
         scrollTop: liveEl.scrollTop,
         scrollHeight: liveEl.scrollHeight,
@@ -2195,6 +2358,8 @@ function scrollChatToBottom(force = false) {
       hasActiveSelection: hasActiveDomSelection(),
       nowMs: Date.now(),
       userScrolledUpAtMs: userScrolledUpAt,
+      isTouching: isStreamTouching,
+      lastTouchEndAtMs: lastStreamTouchEndAt,
     })
   ) {
     return;
@@ -2203,6 +2368,7 @@ function scrollChatToBottom(force = false) {
     cancelPendingRestoreRaf();
     pendingScrollRestoreKey = null;
     userScrolledUpAt = 0;
+    streamTouchDraggedUp = false;
   }
   void nextTick(() => {
     const el = streamEl.value;
@@ -2214,6 +2380,8 @@ function scrollChatToBottom(force = false) {
         hasActiveSelection: hasActiveDomSelection(),
         nowMs: Date.now(),
         userScrolledUpAtMs: userScrolledUpAt,
+        isTouching: isStreamTouching,
+        lastTouchEndAtMs: lastStreamTouchEndAt,
       })
     ) {
       return;
@@ -2226,14 +2394,19 @@ function jumpToBottomSmooth() {
   cancelPendingRestoreRaf();
   pendingScrollRestoreKey = null;
   userScrolledUpAt = 0;
+  lastStreamTouchEndAt = 0;
+  streamTouchDraggedUp = false;
   unseenMessagesCount.value = 0;
   isUserNearBottom.value = true;
   void nextTick(() => {
     const el = streamEl.value;
     if (!isStreamDomLive(el)) return;
-    ignoreProgrammaticScrollUntil = nowMonotonicMs() + 450;
+    ignoreProgrammaticScrollUntil = nowMonotonicMs() + 350;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    lastStreamScrollTop = el.scrollHeight;
+    const bottomTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    programmaticScrollTargetTop = bottomTop;
+    lastStreamScrollTop = bottomTop;
+    streamPeakScrollTop = bottomTop;
     if (selectedKey.value) {
       sessionScrollStore.markPinnedToBottom(selectedKey.value, {
         scrollTop: el.scrollHeight,
@@ -2496,13 +2669,25 @@ watch(
 );
 
 // React to SSE events for live transcript refresh, interactive prompts, and /goal updates
+let lastProcessedEventSeq = 0;
 watch(
-  () => [app.eventLog.length, activeSession.value?.status] as const,
+  () => [app.eventLog.length, app.eventLog[0]?.seq ?? 0, activeSession.value?.status] as const,
   () => {
     const entityId = activeSession.value?.entityId;
     if (entityId && app.eventLog.length > 0) {
-      const latest = app.eventLog[0];
-      if (latest && latest.entity_id === entityId && latest.payload && typeof latest.payload === 'object') {
+      // Scan recent newest-first events in chronological order so multi-event bursts
+      // (e.g. `agent.interactive_prompt` followed immediately by `agent.status_changed`) never drop the prompt!
+      const recentBatch = app.eventLog
+        .slice(0, 12)
+        .filter((ev) => ev.seq > lastProcessedEventSeq)
+        .reverse();
+      for (const latest of recentBatch) {
+        if (latest.seq > lastProcessedEventSeq) {
+          lastProcessedEventSeq = latest.seq;
+        }
+        if (latest.entity_id !== entityId || !latest.payload || typeof latest.payload !== 'object') {
+          continue;
+        }
         const p = latest.payload as Record<string, unknown>;
         if (latest.event_type === 'agent.goal_updated' && 'goal' in p) {
           activeGoalByAgent[entityId] = (p.goal as AgentGoalState | null) ?? null;
@@ -2514,6 +2699,10 @@ watch(
             tool_name: typeof p.tool_name === 'string' ? p.tool_name : null,
           });
           dismissedInteractivePromptKey.value = null;
+          const liveAg = app.agents.find((a) => a.entity_id === entityId);
+          if (liveAg && liveAg.status !== 'needs_input') liveAg.status = 'needs_input';
+          const liveCt = app.clawtreeSessions.find((c) => c.entity_id === entityId);
+          if (liveCt && liveCt.status !== 'needs_input') liveCt.status = 'needs_input';
         } else if (
           latest.event_type === 'agent.prompted' ||
           latest.event_type === 'agent.approval_responded'
@@ -3185,19 +3374,31 @@ async function controlActiveGoal(action: 'pause' | 'resume' | 'stop') {
   }
 }
 
-// --- Adaptive Fast Polling + Resume Refresh ---
+// --- Adaptive SSE-Aware Polling + Resume Refresh ---
+// When live SSE is connected, push events (`agent.transcript_updated`, `agent.status_changed`,
+// `agent.queue_updated`, `agent.interactive_prompt`) drive real-time updates, so fallback
+// HTTP polling stays gentle to let mobile cellular/Wi-Fi radios drop to low-power sleep.
+let lastBgPollAt = 0;
+
 function desiredPollIntervalMs(): number {
   const st = activeSession.value?.status;
   const hasActiveGoal = activeSessionGoal.value?.status === 'active';
+  const liveSse = app.syncState === 'live_sse';
+  const mobile = isAndroidMobile.value;
   if (
     st === 'working' ||
     st === 'waiting_on_subagents' ||
     hasActiveGoal ||
     isFinalizingResponse.value
   ) {
-    return 750;
+    if (liveSse) return mobile ? 2500 : 1500;
+    return 1500;
   }
-  return 4500;
+  if (st === 'needs_input') {
+    return liveSse ? 6000 : 3500;
+  }
+  if (liveSse) return mobile ? 25000 : 15000;
+  return 8000;
 }
 
 function clearTranscriptPoll() {
@@ -3210,23 +3411,29 @@ function clearTranscriptPoll() {
 function scheduleTranscriptPoll() {
   clearTranscriptPoll();
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (!isWorkViewActive.value) return;
   if (isClientOffline()) return;
   const delay = desiredPollIntervalMs();
   transcriptTimer = setTimeout(async () => {
     transcriptTimer = null;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!isWorkViewActive.value) return;
     if (isClientOffline()) return;
     const entityId = activeSession.value?.entityId;
     if (workMode.value === 'chat' && entityId) {
       await fetchLiveTranscript(entityId, false);
     }
+    const now = Date.now();
+    const bgDue = showBgPanel.value || now - lastBgPollAt >= 8000;
     if (
       entityId &&
+      bgDue &&
       (showBgPanel.value ||
         activeSession.value?.status === 'working' ||
         activeSession.value?.status === 'waiting_on_subagents' ||
         (bgActivityByAgent[entityId]?.active_count ?? 0) > 0)
     ) {
+      lastBgPollAt = now;
       void fetchBackgroundActivity(entityId);
     }
     scheduleTranscriptPoll();
@@ -3241,6 +3448,7 @@ watch(
     workMode.value,
     settings.simulatedOffline,
     isFinalizingResponse.value,
+    app.syncState,
   ],
   () => {
     scheduleTranscriptPoll();
@@ -3317,6 +3525,8 @@ onActivated(() => {
 onDeactivated(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
+  isStreamTouching = false;
+  streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
   if (hotkeyHeld.value || recordingVoice.value) {
     stopVoice(true);
@@ -3329,6 +3539,8 @@ onDeactivated(() => {
 onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
+  isStreamTouching = false;
+  streamTouchDraggedUp = false;
   stopRailResize();
   if (selectedKey.value) {
     flushDraftSync(selectedKey.value, promptText.value);
@@ -4469,6 +4681,18 @@ async function quickSendQueuedPrompt(item: QueuedPromptItem) {
         entityId,
         (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
       );
+      // Cancel any still-queued outbox copy of this optimistic prompt before sending immediately
+      const targetNorm = normalizePromptText(item.prompt);
+      const matchingQueuedOutbox = app.outbox.find(
+        (e) =>
+          e.status === 'queued' &&
+          e.command.action.type === 'prompt_agent' &&
+          e.command.action.agent_id === entityId &&
+          normalizePromptText(e.command.action.request.prompt) === targetNorm
+      );
+      if (matchingQueuedOutbox) {
+        await app.cancelQueuedCommand(matchingQueuedOutbox.command.command_id);
+      }
       await app.promptAgent(entityId, {
         prompt: item.prompt,
         source: 'workspace',
@@ -4477,7 +4701,7 @@ async function quickSendQueuedPrompt(item: QueuedPromptItem) {
     } else {
       await app.sendQueuedPromptNow(entityId, item.id);
     }
-    void fetchLiveTranscript(entityId, true);
+    void fetchLiveTranscript(entityId, false);
     setTimeout(() => {
       if (activeSession.value?.entityId === entityId && workMode.value === 'chat') {
         void fetchLiveTranscript(entityId, false);
@@ -4619,11 +4843,17 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
   return activeQueuedPrompts.value.find((q) => normalizePromptText(q.prompt) === norm) ?? null;
 }
 
+let sendingPrompt = false;
+
 async function sendPrompt(immediate = false) {
   const s = activeSession.value;
   const rawText = promptText.value.trim();
   const imagesToUpload = [...pastedImages.value];
-  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value) return;
+  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt) {
+    return;
+  }
+  sendingPrompt = true;
+  try {
 
   let text = rawText;
   if (imagesToUpload.length > 0 && s.entityId) {
@@ -4670,16 +4900,25 @@ async function sendPrompt(immediate = false) {
     if (isWorking && !immediate && !isGoalCmd) {
       // Optimistically add directly into the docked Queue Tray above the composer (0ms feedback)
       const currentQueue = app.agentQueues[targetId] ?? [];
-      app.setAgentQueue(targetId, [
-        ...currentQueue,
-        {
-          id: `opt-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          agent_id: targetId,
-          prompt: text,
-          source: 'workspace',
-          created_at: new Date().toISOString(),
-        },
-      ]);
+      const normText = normalizePromptText(text);
+      const nowMs = Date.now();
+      const alreadyQueuedRecently = currentQueue.some(
+        (q) =>
+          normalizePromptText(q.prompt) === normText &&
+          Math.abs(nowMs - Date.parse(q.created_at)) < 4000
+      );
+      if (!alreadyQueuedRecently) {
+        app.setAgentQueue(targetId, [
+          ...currentQueue,
+          {
+            id: `opt-q-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+            agent_id: targetId,
+            prompt: text,
+            source: 'workspace',
+            created_at: new Date(nowMs).toISOString(),
+          },
+        ]);
+      }
       await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
       void fetchLiveTranscript(targetId, false);
       setTimeout(() => {
@@ -4709,7 +4948,7 @@ async function sendPrompt(immediate = false) {
       if (isGoalCmd) {
         void app.refreshAll(true);
       }
-      void fetchLiveTranscript(targetId, true);
+      void fetchLiveTranscript(targetId, false);
       setTimeout(() => {
         if (activeSession.value?.entityId === targetId && workMode.value === 'chat') {
           void fetchLiveTranscript(targetId, false);
@@ -4718,6 +4957,9 @@ async function sendPrompt(immediate = false) {
     }
   } else if (s.clawtreeName) {
     await app.clawtreeSend({ to: s.clawtreeName, message: text });
+  }
+  } finally {
+    sendingPrompt = false;
   }
 }
 
@@ -6963,6 +7205,14 @@ const activeSessionPendingReviews = computed(() => {
     });
 });
 
+const totalProjectQueuedCount = computed(() => {
+  let total = 0;
+  for (const s of sessions.value) {
+    total += app.queuedCountForAgent(s.entityId);
+  }
+  return total;
+});
+
 function sessionPendingReviewCount(entityId?: string): number {
   if (!entityId) return 0;
   return app.approvals.filter(
@@ -7073,7 +7323,16 @@ async function quickApproveSessionReview(approvalId: string) {
         <!-- 1. Project Sessions (lock-ai + Clawtree) -->
         <div class="rail-section">
           <div class="rail-section__head">
-            <span class="rail-heading">Sessions</span>
+            <div class="rail-heading-group">
+              <span class="rail-heading">Sessions</span>
+              <span
+                v-if="totalProjectQueuedCount > 0"
+                class="rail-queue-badge mono"
+                :title="`${totalProjectQueuedCount} queued message(s) across project sessions`"
+              >
+                {{ totalProjectQueuedCount }} queued
+              </span>
+            </div>
             <div style="display: flex; align-items: center; gap: 3px">
               <button
                 v-if="!isAndroidMobile && isBrowserExtensionEnabled"
@@ -7230,6 +7489,22 @@ async function quickApproveSessionReview(approvalId: string) {
                       :title="sessionEnvBadge(s)?.title"
                     >
                       {{ sessionEnvBadge(s)?.label }}
+                    </span>
+                    <span
+                      v-if="app.queuedCountForAgent(s.entityId) > 0"
+                      class="queue-pill-mini mono"
+                      :title="`${app.queuedCountForAgent(s.entityId)} queued message(s)`"
+                      :aria-label="`${app.queuedCountForAgent(s.entityId)} queued messages`"
+                    >
+                      <svg viewBox="0 0 12 12" width="9" height="9" fill="none" aria-hidden="true">
+                        <path
+                          d="M2 3.2h8M2 6h6.5M2 8.8h4.5"
+                          stroke="currentColor"
+                          stroke-width="1.35"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                      <span>{{ app.queuedCountForAgent(s.entityId) }}</span>
                     </span>
                     <span
                       v-if="sessionPendingReviewCount(s.entityId) > 0"
@@ -8185,10 +8460,10 @@ async function quickApproveSessionReview(approvalId: string) {
           @scroll="onStreamScroll"
           @wheel.passive="onStreamWheel"
           @pointerdown.passive="onStreamPointerDown"
-          @touchstart.passive="onSessionSwipeStart($event, true)"
-          @touchmove.passive="onSessionSwipeMove"
-          @touchend.passive="onSessionSwipeEnd"
-          @touchcancel="onSessionSwipeCancel"
+          @touchstart.passive="onStreamTouchStart"
+          @touchmove.passive="onStreamTouchMove"
+          @touchend.passive="onStreamTouchEnd"
+          @touchcancel="onStreamTouchCancel"
         >
             <div
               v-if="isSessionTranscriptLoading"
@@ -12453,6 +12728,8 @@ async function quickApproveSessionReview(approvalId: string) {
   overflow-y: auto;
   overflow-x: hidden;
   overflow-anchor: none;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
@@ -15095,6 +15372,23 @@ async function quickApproveSessionReview(approvalId: string) {
     padding: 4px 10px 10px;
   }
 
+  .t3-interactive-card {
+    padding: 10px 12px;
+    gap: 7px;
+    max-height: 46dvh;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  .t3-interactive-actions {
+    gap: 6px;
+  }
+
+  .t3-interactive-actions .ae-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
   .stage-bar__left {
     flex: 1 1 auto;
     min-width: 0;
@@ -16084,6 +16378,43 @@ async function quickApproveSessionReview(approvalId: string) {
   background: rgba(16, 185, 129, 0.14);
   border-color: rgba(16, 185, 129, 0.38);
   color: #34d399;
+}
+
+.rail-heading-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rail-queue-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ae-amber-bg);
+  border: 1px solid var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+}
+
+.queue-pill-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ae-amber-bg);
+  border: 1px solid var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  flex-shrink: 0;
 }
 
 .review-pill-mini {

@@ -22,11 +22,65 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+fn in_flight_command_watchers() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>,
+> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>> =
+        OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Execute a single `ClientCommand` with transactional idempotency deduplication.
 ///
-/// Guarantees that NYC subway retries (ambiguous signal mid-flight) never duplicate
-/// agent prompts, tasks, projects, approvals, or invoice sends.
+/// Guarantees that NYC subway retries (ambiguous signal mid-flight, including concurrent
+/// retries arriving while the first attempt is still executing) never duplicate agent
+/// prompts, tasks, projects, approvals, or invoice sends.
 pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) -> CommandAck {
+    let tx_finish = loop {
+        if let Ok(Some(existing)) = state.store.get_idempotent_ack(&cmd.command_id) {
+            return existing;
+        }
+        let wait_rx = {
+            let mut guard = in_flight_command_watchers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rx) = guard.get(&cmd.command_id) {
+                Some(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                guard.insert(cmd.command_id.clone(), rx);
+                break tx;
+            }
+        };
+        if let Some(mut rx) = wait_rx {
+            let _ = rx.wait_for(|done| *done).await;
+        }
+    };
+
+    struct InFlightCommandGuard {
+        command_id: String,
+        tx: Option<tokio::sync::watch::Sender<bool>>,
+    }
+    impl Drop for InFlightCommandGuard {
+        fn drop(&mut self) {
+            {
+                let mut guard = in_flight_command_watchers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(&self.command_id);
+            }
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    let _in_flight_guard = InFlightCommandGuard {
+        command_id: cmd.command_id.clone(),
+        tx: Some(tx_finish),
+    };
+
     if let Ok(Some(existing)) = state.store.get_idempotent_ack(&cmd.command_id) {
         return existing;
     }
@@ -826,6 +880,79 @@ pub fn clear_prompt_queue(agent_id: &str) {
     }
 }
 
+fn normalize_prompt_for_dedup(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn recent_dispatched_prompts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, chrono::DateTime<Utc>)>>
+{
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static RECENT: OnceLock<Mutex<HashMap<String, (String, chrono::DateTime<Utc>)>>> =
+        OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_recent_dispatched_prompt(agent_id: &str, prompt: &str) {
+    let norm = normalize_prompt_for_dedup(prompt);
+    if norm.is_empty() {
+        return;
+    }
+    let mut guard = recent_dispatched_prompts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(agent_id.to_string(), (norm, Utc::now()));
+}
+
+fn was_recently_dispatched_prompt(agent_id: &str, prompt: &str, window_secs: i64) -> bool {
+    let norm = normalize_prompt_for_dedup(prompt);
+    if norm.is_empty() {
+        return false;
+    }
+    let guard = recent_dispatched_prompts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(agent_id)
+        .map(|(last_norm, at)| {
+            *last_norm == norm && (Utc::now() - *at).num_seconds().abs() <= window_secs
+        })
+        .unwrap_or(false)
+}
+
+fn remove_matching_recent_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+    prompt: &str,
+    window_secs: i64,
+) -> Option<Vec<QueuedPromptItem>> {
+    let norm = normalize_prompt_for_dedup(prompt);
+    if norm.is_empty() {
+        return None;
+    }
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let now = Utc::now();
+    let (removed_id, remaining) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(agent_id)?;
+        let pos = list.iter().rposition(|it| {
+            normalize_prompt_for_dedup(&it.prompt) == norm
+                && (now - it.created_at).num_seconds().abs() <= window_secs
+        })?;
+        let removed = list.remove(pos);
+        let remaining = list.clone();
+        if remaining.is_empty() {
+            guard.remove(agent_id);
+        }
+        (removed.id, remaining)
+    };
+    let _ = state.store.delete_agent_prompt_queue_item(&removed_id);
+    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
+    Some(remaining)
+}
+
 fn push_queued_prompt(
     state: &AppState,
     agent_id: &str,
@@ -835,13 +962,29 @@ fn push_queued_prompt(
 ) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
     bind_prompt_queue_store(&state.store);
     hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let norm = normalize_prompt_for_dedup(&prompt);
+    let now = Utc::now();
+    {
+        let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        if !norm.is_empty() {
+            if let Some(list) = guard.get(agent_id) {
+                if let Some(existing) = list.iter().rev().find(|it| {
+                    normalize_prompt_for_dedup(&it.prompt) == norm
+                        && it.waiting_for_infra == waiting_for_infra
+                        && (now - it.created_at).num_seconds().abs() <= 15
+                }) {
+                    return (existing.clone(), list.clone());
+                }
+            }
+        }
+    }
     let item = QueuedPromptItem {
         id: format!("q_{}", uuid::Uuid::now_v7().simple()),
         agent_id: agent_id.to_string(),
         prompt,
         source,
         waiting_for_infra,
-        created_at: Utc::now(),
+        created_at: now,
     };
     let (position, snapshot) = {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -908,6 +1051,28 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
         }
     }
     drained
+}
+
+fn pop_next_runnable_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<(QueuedPromptItem, Vec<QueuedPromptItem>)> {
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let (next, remaining) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(agent_id)?;
+        let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
+        let next = list.remove(pos);
+        let remaining = list.clone();
+        if remaining.is_empty() {
+            guard.remove(agent_id);
+        }
+        (next, remaining)
+    };
+    let _ = state.store.delete_agent_prompt_queue_item(&next.id);
+    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
+    Some((next, remaining))
 }
 
 fn pop_next_queued_prompt(
@@ -1437,11 +1602,53 @@ pub async fn prompt_agent(
         }
     }
 
-    let is_busy = matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning);
+    let mut is_busy = matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning);
+    if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
+        let trimmed = req.prompt.trim();
+        // If this exact prompt was JUST dispatched to this agent within the last 8s
+        // (e.g. concurrent retry or double-tap right as status flipped Idle -> Working),
+        // deduplicate instead of stranding a duplicate copy in the queue!
+        if was_recently_dispatched_prompt(agent_id, trimmed, 8) {
+            let items = list_queued_prompts(agent_id);
+            let seq = state.store.latest_seq().unwrap_or(0);
+            return Ok((
+                json!({
+                    "agent_id": agent_id,
+                    "queued": false,
+                    "deduplicated": true,
+                    "prompt": trimmed,
+                    "items": items,
+                    "count": items.len(),
+                }),
+                seq,
+            ));
+        }
+        // If no live turn watcher is running (e.g. after daemon restart or tmux status promotion),
+        // verify whether the live tmux pane is actually idle so prompts never deadlock in the queue.
+        if !is_turn_watcher_active(agent_id) {
+            let sess_name =
+                crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+            if let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                &sess_name,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await
+            {
+                if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                    is_busy = false;
+                }
+            }
+        }
+    }
     if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
         let trimmed = req.prompt.trim();
         let (item, items) = push_queued_prompt(state, agent_id, trimmed.to_string(), source, None);
         let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
+        // Ensure a watcher exists to auto-drain this queue once the live tmux turn finishes.
+        if !is_turn_watcher_active(agent_id) {
+            spawn_orphan_queue_drain_watcher(state.clone(), agent_id.to_string());
+        }
         return Ok((
             json!({
                 "agent_id": agent_id,
@@ -1454,11 +1661,23 @@ pub async fn prompt_agent(
         ));
     }
 
+    // If sending immediately (e.g. "Send now" on an optimistic queue item before SSE replaced its ID),
+    // strip any matching recently-queued copy so the same prompt isn't sent now AND left in the queue.
+    if immediate {
+        if let Some(remaining) =
+            remove_matching_recent_queued_prompt(state, agent_id, req.prompt.trim(), 30)
+        {
+            let _ = emit_queue_updated(state, agent_id, spec.project_id.clone(), &remaining);
+        }
+    }
+
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     if interrupt_first {
         cancel_watcher(agent_id);
         let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
     }
+
+    record_recent_dispatched_prompt(agent_id, &req.prompt);
 
     spec.status = EntityStatus::Working;
     spec.updated_at = Utc::now();
@@ -2207,9 +2426,14 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         return (EntityStatus::NeedsInput, Some(prompt_info));
     }
 
-    // Grace window right after a prompt is submitted (or while follow-ups are queued) so tmux
-    // has time to render busy chrome before we ever downgrade `Working` back to `Idle`.
-    if age_secs < 4 || !list_queued_prompts(&spec.entity_id).is_empty() {
+    // Grace window right after a prompt is submitted (or while an active turn watcher is
+    // draining queued follow-ups) so tmux has time to render busy chrome before we ever
+    // downgrade `Working` back to `Idle`.
+    let has_runnable_queued = list_queued_prompts(&spec.entity_id)
+        .iter()
+        .any(|q| q.waiting_for_infra.is_none());
+    let watcher_active = is_turn_watcher_active(&spec.entity_id);
+    if age_secs < 4 || (has_runnable_queued && watcher_active) {
         return (EntityStatus::Working, None);
     }
 
@@ -2220,6 +2444,46 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             Some(ref ct) => (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500) || ct.mtime_age_ms >= 5000,
         };
         if jsonl_quiet {
+            // If runnable queued prompts were stranded without an active watcher (e.g. after a
+            // daemon restart or tmux-promoted Working state), pop and dispatch the next one now!
+            if has_runnable_queued && !watcher_active && state.config.enable_local_agent_exec {
+                if let Some((next_item, remaining)) =
+                    pop_next_runnable_queued_prompt(state, &spec.entity_id)
+                {
+                    let _ = emit_queue_updated(
+                        state,
+                        &spec.entity_id,
+                        spec.project_id.clone(),
+                        &remaining,
+                    );
+                    record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
+                    let mut updated = spec.clone();
+                    updated.status = EntityStatus::Working;
+                    updated.updated_at = Utc::now();
+                    let _ = state.store.upsert_agent_session(updated);
+                    let _ = state.store.append_event(
+                        "agent.prompted",
+                        Some(spec.entity_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": spec.entity_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    );
+                    let state_bg = state.clone();
+                    let aid_bg = spec.entity_id.clone();
+                    let next_prompt = next_item.prompt;
+                    tokio::spawn(async move {
+                        run_unified_agent_turn(state_bg, aid_bg, next_prompt).await;
+                    });
+                    return (EntityStatus::Working, None);
+                }
+            }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
                 && crate::tmux::parse_tui_background_dock(&pane).2 > 0;
             let next_status = if has_dock_bg {
@@ -2295,6 +2559,108 @@ fn normalize_pane_for_stability(pane: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Watch an already-running live tmux turn that has no turn watcher attached (e.g. after
+/// daemon restart or direct terminal input) and automatically drain queued prompts as soon
+/// as the pane returns to its idle prompt.
+fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
+    tokio::spawn(async move {
+        if is_turn_watcher_active(&agent_id) {
+            return;
+        }
+        let _guard = ActiveWatcherGuard::enter(&agent_id);
+        let gen_id = {
+            let mut guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(agent_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+        let mut idle_ticks = 0u32;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            if current_watcher_gen(&agent_id) != gen_id {
+                return;
+            }
+            if !list_queued_prompts(&agent_id)
+                .iter()
+                .any(|q| q.waiting_for_infra.is_none())
+            {
+                return;
+            }
+            let Ok(spec) = state.store.get_agent_session(&agent_id) else {
+                return;
+            };
+            let sess_name =
+                crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+            let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                &sess_name,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await
+            else {
+                return;
+            };
+            if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some()
+                || has_pending_agent_question_or_access(&state, &agent_id)
+            {
+                return;
+            }
+            if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                let runtime_turn = crate::transcript::runtime_jsonl_turn_state(&state, &spec);
+                let jsonl_quiet = match runtime_turn {
+                    None => true,
+                    Some(ref ct) => {
+                        (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500)
+                            || ct.mtime_age_ms >= 5000
+                    }
+                };
+                if jsonl_quiet {
+                    idle_ticks += 1;
+                    if idle_ticks >= 2 {
+                        if let Some((next_item, remaining)) =
+                            pop_next_runnable_queued_prompt(&state, &agent_id)
+                        {
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &remaining,
+                            );
+                            record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                            let mut updated = spec.clone();
+                            updated.status = EntityStatus::Working;
+                            updated.updated_at = Utc::now();
+                            let _ = state.store.upsert_agent_session(updated);
+                            let _ = state.store.append_event(
+                                "agent.prompted",
+                                Some(agent_id.clone()),
+                                spec.project_id.clone(),
+                                json!({
+                                    "agent_id": agent_id,
+                                    "sandbox_id": spec.sandbox_id,
+                                    "prompt": next_item.prompt,
+                                    "source": next_item.source,
+                                    "forwarded_to_lockai": false,
+                                    "local_exec_spawned": true,
+                                    "dequeued_id": next_item.id,
+                                }),
+                            );
+                            drop(_guard);
+                            run_unified_agent_turn(state, agent_id, next_item.prompt).await;
+                        }
+                        return;
+                    }
+                } else {
+                    idle_ticks = 0;
+                }
+            } else {
+                idle_ticks = 0;
+            }
+        }
+    });
 }
 
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
@@ -2608,8 +2974,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         // If the turn completed cleanly (not awaiting permission), automatically pop and run
         // the next user-queued prompt in FIFO order!
         if !needs_input {
-            if let Some((next_item, remaining)) = pop_next_queued_prompt(&state, &agent_id) {
+            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
                 let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
                 let _ = state.store.append_event(
                     "agent.prompted",
                     Some(agent_id.clone()),
@@ -2683,7 +3050,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                 return;
                             }
                             if let Some((next_item, remaining)) =
-                                pop_next_queued_prompt(&state, &agent_id)
+                                pop_next_runnable_queued_prompt(&state, &agent_id)
                             {
                                 let _ = emit_queue_updated(
                                     &state,
@@ -2691,6 +3058,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                     spec.project_id.clone(),
                                     &remaining,
                                 );
+                                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
                                 dequeued_user_prompt = Some(next_item.prompt);
                                 break;
                             }
@@ -4607,6 +4975,131 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
         }
         assert!(!is_turn_watcher_active(&agent_id));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prompt_queue_deduplicates_retries_and_cleans_up_on_immediate_send() {
+        let tmp = std::env::temp_dir().join(format!("ae-queue-dedup-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: true,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let agent_id = format!("agt_qdedup_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "queue-dedup-test".into(),
+                runtime: AgentRuntime::Agy,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                clawtree_session: Some(agent_id.clone()),
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Working,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Keep an active watcher guard so prompt_agent takes the busy queue branch deterministically
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        // 1. Pushing the exact same prompt twice within 15s deduplicates to 1 queue item
+        let (first, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "check the queue please".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.get("queued").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        let (dup, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "  check   the queue please ".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dup.get("queued").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            list_queued_prompts(&agent_id).len(),
+            1,
+            "duplicate queued prompt within 15s must not create a repeated queue entry"
+        );
+
+        // 2. Immediate send removes the matching recently-queued copy so it doesn't stay stranded
+        let mut imm_meta = BTreeMap::new();
+        imm_meta.insert("immediate".into(), "true".into());
+        let _ = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "check the queue please".into(),
+                source: Some("workspace".into()),
+                metadata: imm_meta,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "immediate send must strip matching recently-queued copy"
+        );
+
+        // 3. A duplicate non-immediate prompt arriving right after dispatch is deduplicated (not queued!)
+        let (after_send, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "check the queue please".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_send.get("queued").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            after_send.get("deduplicated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "duplicate retry right after dispatch must not enqueue a second copy"
+        );
+
+        clear_prompt_queue(&agent_id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
