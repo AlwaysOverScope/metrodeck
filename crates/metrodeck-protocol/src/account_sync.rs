@@ -154,10 +154,24 @@ fn default_profile_name() -> String {
     "Personal Setup".into()
 }
 
+/// Current schema version of `SetupSyncBundle` (stored in Google Drive `appDataFolder`,
+/// Private Git / Replicated Dir bundles, and Desktop ↔ Android setup sync).
+pub const SETUP_BUNDLE_SCHEMA_VERSION: u32 = 2;
+
+fn default_legacy_bundle_schema_version() -> u32 {
+    1
+}
+
 /// Complete secret-free setup snapshot synced bidirectionally between Desktop and Android devices
 /// (and stored as `metrodeck-portable-bundle.json` in Google Drive `appDataFolder`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupSyncBundle {
+    /// Forward-migratable bundle schema version (`1` for legacy unversioned bundles, `2` for current).
+    #[serde(default = "default_legacy_bundle_schema_version")]
+    pub schema_version: u32,
+    /// Optional MetroDeck daemon/app SemVer that produced this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
     pub profile: SetupSyncProfile,
     pub projects: Vec<Project>,
     pub managed_infras: Vec<ManagedInfraSpec>,

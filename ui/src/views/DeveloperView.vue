@@ -579,6 +579,17 @@ onMounted(() => {
               <dt>Outbox / Seq</dt>
               <dd>{{ app.outbox.length }} queued · seq #{{ app.lastSeenSeq }}</dd>
             </div>
+            <div v-if="info?.schema_versions">
+              <dt>Data Schemas</dt>
+              <dd>
+                SQLite v{{ info.schema_versions.sqlite_schema_version }} · Portable v{{
+                  info.schema_versions.portable_tree_schema_version
+                }}
+                · Bundle v{{ info.schema_versions.sync_bundle_schema_version }} · Vault v{{
+                  info.schema_versions.vault_archive_version
+                }}
+              </dd>
+            </div>
           </dl>
 
           <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px">

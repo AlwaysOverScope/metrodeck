@@ -6,8 +6,11 @@ const GOOGLE_DRIVE_BUNDLE_NAME = 'metrodeck-portable-bundle.json';
 const CLOUD_SESSION_KEY = 'ae_cloud_sync_session_v1';
 const CACHED_BUNDLE_KEY = 'ae_cached_drive_bundle_v1';
 const SETTINGS_STORAGE_KEY = 'metrodeck_settings_v1';
+export const CLOUD_SESSION_SCHEMA_VERSION = 2;
+export const SETUP_BUNDLE_SCHEMA_VERSION = 2;
 
 export interface CloudSyncSession {
+  schemaVersion?: number;
   provider: 'google';
   accessToken: string;
   refreshToken?: string;
@@ -56,6 +59,7 @@ export function loadCloudSyncSession(): CloudSyncSession | null {
     const parsed = JSON.parse(raw) as Partial<CloudSyncSession>;
     if (!parsed.accessToken && !parsed.refreshToken) return null;
     return {
+      schemaVersion: CLOUD_SESSION_SCHEMA_VERSION,
       provider: 'google',
       accessToken: parsed.accessToken ?? '',
       refreshToken: parsed.refreshToken,
@@ -73,7 +77,10 @@ export function loadCloudSyncSession(): CloudSyncSession | null {
 
 export function saveCloudSyncSession(session: CloudSyncSession): void {
   try {
-    localStorage.setItem(CLOUD_SESSION_KEY, JSON.stringify(session));
+    localStorage.setItem(
+      CLOUD_SESSION_KEY,
+      JSON.stringify({ ...session, schemaVersion: CLOUD_SESSION_SCHEMA_VERSION })
+    );
   } catch {
     // ignore storage failure
   }
@@ -88,11 +95,29 @@ export function clearCloudSyncSession(): void {
   }
 }
 
+/**
+ * Forward-migrates legacy v0/v1 SetupSyncBundle payloads (cached locally or downloaded from
+ * Google Drive appDataFolder) to `SETUP_BUNDLE_SCHEMA_VERSION`.
+ */
+export function migrateSetupSyncBundle(raw: unknown): SetupSyncBundle | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = { ...(raw as Record<string, unknown>) };
+  const origVer = typeof obj.schema_version === 'number' ? obj.schema_version : 1;
+  if (origVer > SETUP_BUNDLE_SCHEMA_VERSION) {
+    return null;
+  }
+  if (!Array.isArray(obj.secrets) && Array.isArray(obj.project_secrets)) {
+    obj.secrets = obj.project_secrets;
+  }
+  obj.schema_version = SETUP_BUNDLE_SCHEMA_VERSION;
+  return obj as unknown as SetupSyncBundle;
+}
+
 export function loadCachedDriveBundle(): SetupSyncBundle | null {
   try {
     const raw = localStorage.getItem(CACHED_BUNDLE_KEY);
     if (!raw) return null;
-    return JSON.parse(raw) as SetupSyncBundle;
+    return migrateSetupSyncBundle(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -100,7 +125,11 @@ export function loadCachedDriveBundle(): SetupSyncBundle | null {
 
 export function saveCachedDriveBundle(bundle: SetupSyncBundle): void {
   try {
-    localStorage.setItem(CACHED_BUNDLE_KEY, JSON.stringify(bundle));
+    const versioned: SetupSyncBundle = {
+      ...bundle,
+      schema_version: SETUP_BUNDLE_SCHEMA_VERSION,
+    };
+    localStorage.setItem(CACHED_BUNDLE_KEY, JSON.stringify(versioned));
   } catch {
     // ignore
   }

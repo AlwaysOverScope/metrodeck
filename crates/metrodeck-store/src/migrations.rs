@@ -1,8 +1,238 @@
-use rusqlite::Connection;
+//! Versioned, transactional SQLite schema migrations with `PRAGMA user_version`,
+//! a durable `schema_migrations` ledger, automatic pre-migration backups, and
+//! future-schema downgrade protection.
 
-use crate::StoreResult;
+use std::path::Path;
 
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+use crate::{StoreError, StoreResult};
+
+/// Current SQLite schema version supported by this binary.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+/// Single applied migration record stored in `schema_migrations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub version: u32,
+    pub name: String,
+    pub applied_at: String,
+    pub app_version: String,
+}
+
+/// Summary of the SQLite database's schema version and applied migration history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreSchemaInfo {
+    pub schema_version: u32,
+    pub latest_version: u32,
+    pub applied_migrations: Vec<AppliedMigration>,
+}
+
+struct MigrationStep {
+    version: u32,
+    name: &'static str,
+    run: fn(&Connection) -> StoreResult<()>,
+}
+
+const MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        version: 1,
+        name: "baseline_control_plane_tables",
+        run: migrate_v1_baseline,
+    },
+    MigrationStep {
+        version: 2,
+        name: "schema_ledger_and_json_normalization",
+        run: migrate_v2_normalize_payloads,
+    },
+];
+
+/// Read SQLite's built-in `PRAGMA user_version`.
+pub fn current_user_version(conn: &Connection) -> StoreResult<u32> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(v.max(0) as u32)
+}
+
+/// Create a safety backup copy of an on-disk SQLite file before running pending schema migrations.
+/// Keeps at most the 3 most recent `.pre-v*.bak` backups alongside the database file.
+pub fn backup_db_before_migration(db_path: &Path, from_version: u32, to_version: u32) {
+    if !db_path.is_file() {
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(db_path) else {
+        return;
+    };
+    if meta.len() == 0 {
+        return;
+    }
+    let Some(parent) = db_path.parent() else {
+        return;
+    };
+    let Some(fname) = db_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let bak_name = format!("{fname}.pre-v{to_version}-from-v{from_version}-{stamp}.bak");
+    let bak_path = parent.join(&bak_name);
+    let _ = std::fs::copy(db_path, &bak_path);
+
+    // Prune older pre-migration backups to keep disk usage tidy (retain newest 3).
+    let prefix = format!("{fname}.pre-v");
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        let mut backups: Vec<_> = rd
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.starts_with(&prefix) && s.ends_with(".bak")
+            })
+            .collect();
+        if backups.len() > 3 {
+            backups.sort_by_key(|e| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            });
+            let remove_count = backups.len().saturating_sub(3);
+            for old in backups.into_iter().take(remove_count) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+    }
+}
+
+fn ensure_ledger_table(conn: &Connection) -> StoreResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version     INTEGER PRIMARY KEY,
+            name        TEXT NOT NULL,
+            applied_at  TEXT NOT NULL,
+            app_version TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> StoreResult<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let col_name: String = row.get(1)?;
+        if col_name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> StoreResult<()> {
+    if !table_has_column(conn, table, column)? {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Run all pending schema migrations in strict version order inside transactions.
+/// Rejects databases created by a newer incompatible schema version so an older
+/// binary can never silently corrupt newer saved data.
 pub fn run_migrations(conn: &Connection) -> StoreResult<()> {
+    run_migrations_with_backup(conn, None)
+}
+
+/// Same as `run_migrations`, plus writes an automatic pre-migration backup snapshot
+/// when `db_path` points to an existing on-disk SQLite file needing an upgrade.
+pub fn run_migrations_with_backup(conn: &Connection, db_path: Option<&Path>) -> StoreResult<()> {
+    let current = current_user_version(conn)?;
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion {
+            found: current,
+            max_supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+
+    // If upgrading an existing on-disk database, take a safety snapshot first.
+    if current < CURRENT_SCHEMA_VERSION {
+        if let Some(path) = db_path {
+            // Check whether DB already has user tables (skip backup for brand-new empty DB).
+            let existing_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if existing_tables > 0 {
+                // Flush WAL checkpoint so the copied main DB file is self-contained.
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                backup_db_before_migration(path, current, CURRENT_SCHEMA_VERSION);
+            }
+        }
+    }
+
+    ensure_ledger_table(conn)?;
+
+    for step in MIGRATIONS {
+        if step.version <= current {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
+        (step.run)(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at, app_version)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                step.version as i64,
+                step.name,
+                Utc::now().to_rfc3339(),
+                env!("CARGO_PKG_VERSION"),
+            ],
+        )?;
+        tx.execute_batch(&format!("PRAGMA user_version = {};", step.version))?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+/// Inspect current schema version and applied migration history.
+pub fn inspect_schema_info(conn: &Connection) -> StoreResult<StoreSchemaInfo> {
+    let schema_version = current_user_version(conn)?;
+    ensure_ledger_table(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT version, name, applied_at, app_version
+         FROM schema_migrations
+         ORDER BY version ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AppliedMigration {
+            version: r.get::<_, i64>(0)?.max(0) as u32,
+            name: r.get(1)?,
+            applied_at: r.get(2)?,
+            app_version: r.get(3)?,
+        })
+    })?;
+    let mut applied_migrations = Vec::new();
+    for row in rows {
+        applied_migrations.push(row?);
+    }
+    Ok(StoreSchemaInfo {
+        schema_version,
+        latest_version: CURRENT_SCHEMA_VERSION,
+        applied_migrations,
+    })
+}
+
+fn migrate_v1_baseline(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS events (
@@ -232,18 +462,70 @@ pub fn run_migrations(conn: &Connection) -> StoreResult<()> {
         CREATE INDEX IF NOT EXISTS idx_infra_lease_audit_time ON infra_lease_audit_log(created_at DESC);
         ",
     )?;
-    // Idempotent additive migrations for existing SQLite databases.
-    let _ = conn.execute(
-        "ALTER TABLE projects ADD COLUMN resources_json TEXT NOT NULL DEFAULT '[]'",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE projects ADD COLUMN default_infra_id TEXT",
-        [],
-    );
-    let _ = conn.execute(
-        "ALTER TABLE projects ADD COLUMN infra_bindings_json TEXT NOT NULL DEFAULT '[]'",
-        [],
-    );
+
+    // Safe additive columns for pre-v1 SQLite databases (inspected via PRAGMA table_info).
+    add_column_if_missing(conn, "projects", "resources_json", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column_if_missing(conn, "projects", "default_infra_id", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "projects",
+        "infra_bindings_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    Ok(())
+}
+
+/// v2: Normalize legacy extension JSON blobs (e.g. migrate legacy `core.stt` `backend = "mock"`
+/// to `"whisper_cli"` and ensure `compatibility` object exists) so persisted JSON stays uniform.
+fn migrate_v2_normalize_payloads(conn: &Connection) -> StoreResult<()> {
+    let mut updates: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, payload_json FROM extensions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, raw) = row?;
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let mut changed = false;
+                if id == "core.stt" {
+                    if val
+                        .pointer("/config_values/backend")
+                        .and_then(|v| v.as_str())
+                        == Some("mock")
+                    {
+                        if let Some(cfg) =
+                            val.get_mut("config_values").and_then(|v| v.as_object_mut())
+                        {
+                            cfg.insert("backend".into(), serde_json::json!("whisper_cli"));
+                            changed = true;
+                        }
+                    }
+                }
+                if val.get("compatibility").is_none() {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "compatibility".into(),
+                            serde_json::json!({
+                                "protocol_version": 1,
+                                "uses_apis": []
+                            }),
+                        );
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Ok(encoded) = serde_json::to_string(&val) {
+                        updates.push((id, encoded));
+                    }
+                }
+            }
+        }
+    }
+    let now = Utc::now().to_rfc3339();
+    for (id, encoded) in updates {
+        conn.execute(
+            "UPDATE extensions SET payload_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encoded, now, id],
+        )?;
+    }
     Ok(())
 }
