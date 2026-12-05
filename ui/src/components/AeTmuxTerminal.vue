@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Terminal, type ILink } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -1308,6 +1308,31 @@ onMounted(() => {
   if (props.agentId) {
     activateSession(props.agentId);
   }
+});
+
+// When <KeepAlive> reactivates WorkView, the browser resets .xterm-viewport.scrollTop to 0.
+// Sync xterm's DOM viewport back to its actual buffer viewportY and reclaim tmux geometry.
+onActivated(() => {
+  if (disposed || !props.visible || !props.agentId) return;
+  const pane = panes.get(props.agentId);
+  if (!pane || pane.disposed) return;
+  void nextTick(() => {
+    requestAnimationFrame(() => {
+      if (disposed || pane.disposed || !props.visible) return;
+      try {
+        const buf = pane.term.buffer.active;
+        if (buf.viewportY >= buf.baseY) {
+          pane.term.scrollToBottom();
+        } else {
+          pane.term.scrollToLine(buf.viewportY);
+        }
+      } catch {
+        // ignore
+      }
+      scheduleActiveResize();
+      reclaimPaneGeometry(pane);
+    });
+  });
 });
 
 watch(
