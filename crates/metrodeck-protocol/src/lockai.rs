@@ -161,6 +161,9 @@ pub struct HostSpec {
     pub provider: HostProviderKind,
     /// Base URL of the `lockai` control API (e.g. `http://127.0.0.1:7700`).
     pub lockai_endpoint: String,
+    /// Optional per-host bearer token authenticating `/api/*` requests to `lockai`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token: Option<String>,
     /// Isolation driver inside `lock-ai`: `"bwrap"`, `"firecracker"`, or `"qemu"`.
     #[serde(default = "default_driver")]
     pub default_driver: String,
@@ -170,6 +173,23 @@ pub struct HostSpec {
     /// Provider-specific settings (Proxmox node/template_vmid/storage, Docker image, SSH target, etc.).
     #[serde(default)]
     pub config: Value,
+}
+
+impl HostSpec {
+    /// Resolve the effective `lock-ai` bearer token from `api_token` or `config["api_token"]`.
+    pub fn resolved_api_token(&self) -> Option<&str> {
+        self.api_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config
+                    .get("api_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 fn default_driver() -> String {

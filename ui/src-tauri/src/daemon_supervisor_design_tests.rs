@@ -185,9 +185,19 @@ fn releases_publish_only_from_new_version_tags() {
         "Versions are immutable",
         "needs.changes.outputs.deploy == 'true' &&",
         "--target \"${GIT_SHA}\"",
+        // Tag releases set every manifest to the tag's version (no manual bump), refuse
+        // versions older than main or the last tag, then record the version on main.
+        "is older than the version on main",
+        "is not newer than the latest version tag",
+        "sync-release-version:",
     ] {
         assert!(CI_WORKFLOW.contains(needle), "release gating lost: {needle}");
     }
+    assert_eq!(
+        CI_WORKFLOW.matches("- name: Apply release version from tag").count(),
+        5,
+        "every build job must build with the tag's version"
+    );
     assert_eq!(
         CI_WORKFLOW.matches("DEPLOY=\"true\"").count(),
         1,

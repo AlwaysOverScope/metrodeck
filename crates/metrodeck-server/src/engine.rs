@@ -525,30 +525,38 @@ pub async fn spawn_agent(
 
     // If a configured `lock-ai` host is reachable, create the sandbox & interactive shell session live.
     if let Ok(host) = state.store.get_host(&host_id) {
-        if state.hosts.lockai().health(&host.lockai_endpoint).await {
+        let host_token = host.resolved_api_token();
+        if state
+            .hosts
+            .lockai()
+            .health_with_token(&host.lockai_endpoint, host_token)
+            .await
+        {
             let _ = state
                 .hosts
                 .lockai()
-                .create_sandbox(
+                .create_sandbox_with_token(
                     &host.lockai_endpoint,
                     &sandbox_id,
                     &host.default_driver,
                     effective_workspace_seed.as_deref(),
                     &lockai_mounts,
                     &lockai_env,
+                    host_token,
                 )
                 .await;
 
             if let Ok(sess_val) = state
                 .hosts
                 .lockai()
-                .create_session(
+                .create_session_with_token(
                     &host.lockai_endpoint,
                     &sandbox_id,
                     &req.name,
                     &req.role,
                     req.runtime.default_command(),
                     &lockai_env,
+                    host_token,
                 )
                 .await
             {
@@ -1379,7 +1387,13 @@ pub async fn prompt_agent(
         if state
             .hosts
             .lockai()
-            .send_session_input(&host.lockai_endpoint, &spec.sandbox_id, sess_id, &req.prompt)
+            .send_session_input_with_token(
+                &host.lockai_endpoint,
+                &spec.sandbox_id,
+                sess_id,
+                &req.prompt,
+                host.resolved_api_token(),
+            )
             .await
             .is_ok()
         {
@@ -3153,21 +3167,43 @@ pub async fn decide_approval(
         match &item.on_approve_action {
             Some(ApprovalContinuation::ApproveLockAiRequest {
                 host_id,
+                sandbox_id,
                 request_id,
                 ..
             }) => {
-                if let Ok(host) = state.store.get_host(host_id) {
-                    let _ = state
-                        .hosts
-                        .lockai()
-                        .decide_request(
-                            &host.lockai_endpoint,
-                            request_id,
-                            false,
-                            req.note.as_deref().unwrap_or("denied by operator"),
-                            None,
-                        )
-                        .await;
+                let effective_sandbox = if !sandbox_id.trim().is_empty() {
+                    sandbox_id.as_str()
+                } else {
+                    item.preview
+                        .get("sandbox_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                };
+                if !effective_sandbox.is_empty() {
+                    if let Ok(host) = state.store.get_host(host_id) {
+                        match state
+                            .hosts
+                            .lockai()
+                            .decide_request(
+                                &host.lockai_endpoint,
+                                effective_sandbox,
+                                request_id,
+                                false,
+                                item.decided_by.as_deref().unwrap_or("operator"),
+                                req.note.as_deref().unwrap_or("denied by operator"),
+                                None,
+                                host.resolved_api_token(),
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                item.execution_result = Some(res);
+                            }
+                            Err(e) => {
+                                item.execution_result = Some(json!({ "error": e.to_string() }));
+                            }
+                        }
+                    }
                 }
             }
             Some(ApprovalContinuation::AnswerUserQuestion { agent_id }) => {
@@ -3238,28 +3274,43 @@ pub async fn decide_approval(
             }
             ApprovalContinuation::ApproveLockAiRequest {
                 host_id,
+                sandbox_id,
                 request_id,
                 ttl_seconds,
             } => {
-                if let Ok(host) = state.store.get_host(&host_id) {
-                    match state
-                        .hosts
-                        .lockai()
-                        .decide_request(
-                            &host.lockai_endpoint,
-                            &request_id,
-                            true,
-                            req.note.as_deref().unwrap_or("approved via metrodeck"),
-                            ttl_seconds,
-                        )
-                        .await
-                    {
-                        Ok(res) => {
-                            item.status = ApprovalStatus::Fulfilled;
-                            item.execution_result = Some(res);
-                        }
-                        Err(e) => {
-                            item.execution_result = Some(json!({ "error": e.to_string() }));
+                let effective_sandbox = if !sandbox_id.trim().is_empty() {
+                    sandbox_id
+                } else {
+                    item.preview
+                        .get("sandbox_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                if !effective_sandbox.is_empty() {
+                    if let Ok(host) = state.store.get_host(&host_id) {
+                        match state
+                            .hosts
+                            .lockai()
+                            .decide_request(
+                                &host.lockai_endpoint,
+                                &effective_sandbox,
+                                &request_id,
+                                true,
+                                item.decided_by.as_deref().unwrap_or("operator"),
+                                req.note.as_deref().unwrap_or("approved via metrodeck"),
+                                ttl_seconds,
+                                host.resolved_api_token(),
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                item.status = ApprovalStatus::Fulfilled;
+                                item.execution_result = Some(res);
+                            }
+                            Err(e) => {
+                                item.execution_result = Some(json!({ "error": e.to_string() }));
+                            }
                         }
                     }
                 }

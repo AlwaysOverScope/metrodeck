@@ -86,7 +86,10 @@ impl HostProvider for CloudVmProvider {
     }
 
     async fn status(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        let healthy = self.lockai.health(&spec.lockai_endpoint).await;
+        let healthy = self
+            .lockai
+            .health_with_token(&spec.lockai_endpoint, spec.resolved_api_token())
+            .await;
         let vendor = spec
             .config
             .get("vendor")

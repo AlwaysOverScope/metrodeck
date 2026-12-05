@@ -67,13 +67,93 @@ struct Args {
     /// Initial single-use bootstrap refresh token (`mdk_irt_...`) for enrolling with the Control Plane Hub.
     #[arg(long, env = "MDT_HUB_REFRESH_TOKEN")]
     hub_refresh_token: Option<String>,
+    /// Optional PEM certificate chain path to enable native PQ TLS 1.3 (`X25519MLKEM768`) HTTPS/WSS.
+    #[arg(long, env = "METRODECK_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// Optional PEM private key path paired with `--tls-cert` for native PQ TLS 1.3 HTTPS/WSS.
+    #[arg(long, env = "METRODECK_TLS_KEY")]
+    tls_key: Option<PathBuf>,
     /// Run as a stdio MCP server (used automatically by managed Claude/AGY/Codex sessions).
     #[arg(long)]
     mcp: bool,
 }
 
+/// Non-blocking `axum::serve::Listener` terminating TLS 1.3 with hybrid PQ (`X25519MLKEM768`)
+/// key exchange while bounding per-connection handshakes so slow clients never stall `accept()`.
+struct PqcTlsListener {
+    local_addr: std::net::SocketAddr,
+    rx: tokio::sync::mpsc::Receiver<(
+        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        std::net::SocketAddr,
+    )>,
+}
+
+impl PqcTlsListener {
+    fn spawn(
+        tcp: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> std::io::Result<Self> {
+        let local_addr = tcp.local_addr()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                match tcp.accept().await {
+                    Ok((stream, peer_addr)) => {
+                        let acceptor = acceptor.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let _ = stream.set_nodelay(true);
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let _ = tx.send((tls_stream, peer_addr)).await;
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(peer = %peer_addr, error = %err, "TLS handshake failed");
+                                }
+                                Err(_) => {
+                                    tracing::debug!(peer = %peer_addr, "TLS handshake timed out");
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "TCP accept error on TLS listener");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+        Ok(Self { local_addr, rx })
+    }
+}
+
+impl axum::serve::Listener for PqcTlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Install MetroDeck's pure-Rust hybrid PQ TLS 1.3 provider (`X25519MLKEM768` first)
+    // before any outbound HTTPS client or TLS server initializes.
+    let pqc_tls_active = metrodeck_vault::install_pqc_rustls_provider();
+
     let args = Args::parse();
     if args.mcp {
         return metrodeck_server::mcp::run_stdio_mcp_server().await;
@@ -156,6 +236,15 @@ async fn main() -> anyhow::Result<()> {
             config.hub_refresh_token = Some(trimmed);
         }
     }
+    if let Some(cert) = args.tls_cert {
+        config.tls_cert_path = Some(cert);
+    }
+    if let Some(key) = args.tls_key {
+        config.tls_key_path = Some(key);
+    }
+    if config.tls_cert_path.is_some() != config.tls_key_path.is_some() {
+        anyhow::bail!("Both --tls-cert and --tls-key must be provided together to enable native PQ TLS 1.3");
+    }
 
     let store = Store::open(&config.db_path)?;
     metrodeck_server::updater::mark_process_started();
@@ -176,6 +265,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let bind_addr = config.bind_addr.clone();
     let auth_mode = config.auth_mode;
+    let tls_pair = match (&config.tls_cert_path, &config.tls_key_path) {
+        (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
+        _ => None,
+    };
     let state = AppState::new(config, store);
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
@@ -213,15 +306,39 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    tracing::info!(
-        addr = %bind_addr,
-        auth_mode = ?auth_mode,
-        "metrodeck daemon listening (least-permissible mode)"
-    );
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
+    if let Some((cert_path, key_path)) = tls_pair {
+        let tls_cfg = metrodeck_vault::load_pqc_tls_server_config(&cert_path, &key_path)?;
+        let tls_listener =
+            PqcTlsListener::spawn(listener, tokio_rustls::TlsAcceptor::from(tls_cfg))?;
+        tracing::info!(
+            addr = %bind_addr,
+            auth_mode = ?auth_mode,
+            pqc_tls_active,
+            tls = "tls13-x25519-mlkem768",
+            "metrodeck daemon listening over native hybrid PQ TLS 1.3 (least-permissible mode)"
+        );
+        let make_svc = tower::service_fn(
+            move |incoming: axum::serve::IncomingStream<'_, PqcTlsListener>| {
+                let addr = *incoming.remote_addr();
+                let svc = app
+                    .clone()
+                    .layer(axum::Extension(axum::extract::ConnectInfo(addr)));
+                async move { Ok::<_, std::convert::Infallible>(svc) }
+            },
+        );
+        axum::serve(tls_listener, make_svc).await?;
+    } else {
+        tracing::info!(
+            addr = %bind_addr,
+            auth_mode = ?auth_mode,
+            pqc_tls_active,
+            "metrodeck daemon listening (least-permissible mode)"
+        );
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+    }
     Ok(())
 }

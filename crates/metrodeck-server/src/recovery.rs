@@ -21,7 +21,6 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::process::Command;
 
 use crate::state::AppState;
 
@@ -520,7 +519,7 @@ pub async fn discover_agy_conversation_id_from_tmux(
     isolated_home: &Path,
     current: Option<&str>,
 ) -> Option<String> {
-    let out = Command::new("tmux")
+    let out = crate::tmux::tmux_command()
         .args(["list-panes", "-t", &format!("={sess_name}"), "-F", "#{pane_pid}"])
         .output()
         .await
@@ -1320,9 +1319,9 @@ fn auto_recover_enabled() -> bool {
 // Background Supervisor: Live Metadata Harvester + Auto-Recovery + Idle Reaper
 // -----------------------------------------------------------------------------
 
-async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
+pub async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
     let mut map = HashMap::new();
-    let Ok(out) = Command::new("tmux")
+    let Ok(out) = crate::tmux::tmux_command()
         .args([
             "list-panes",
             "-a",
@@ -1376,7 +1375,7 @@ async fn list_live_tmux_sessions() -> HashMap<String, LivePaneSnapshot> {
 }
 
 async fn tmux_session_is_unauth_shell(sess_name: &str) -> bool {
-    Command::new("tmux")
+    crate::tmux::tmux_command()
         .args(["show-environment", "-t", &format!("={sess_name}"), "AE_TMUX_UNAUTH"])
         .output()
         .await
@@ -1454,7 +1453,7 @@ pub async fn harvest_live_session(state: &AppState, spec: &AgentSessionSpec, ses
             updated.conversation_id = Some(cid.clone());
             let _ = state.store.upsert_agent_session(updated);
         }
-        let _ = Command::new("tmux")
+        let _ = crate::tmux::tmux_command()
             .args([
                 "set-environment",
                 "-t",
@@ -1485,9 +1484,12 @@ pub async fn harvest_live_session(state: &AppState, spec: &AgentSessionSpec, ses
 ///    (default 30m) into dormant state; they rebuild automatically with full transcripts on next use.
 pub fn spawn_tmux_recovery_supervisor(state: AppState) {
     tokio::spawn(async move {
+        // Short initial grace window so crashed sessions recover quickly after a daemon/host boot.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        run_supervisor_pass(&state).await;
+
         let mut interval = tokio::time::interval(Duration::from_secs(SUPERVISOR_TICK_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Let daemon finish booting before first tick
         interval.tick().await;
 
         loop {
@@ -1497,7 +1499,7 @@ pub fn spawn_tmux_recovery_supervisor(state: AppState) {
     });
 }
 
-async fn run_supervisor_pass(state: &AppState) {
+pub async fn run_supervisor_pass(state: &AppState) {
     let live_map = list_live_tmux_sessions().await;
     let Ok(sessions) = state.store.list_agent_sessions() else {
         return;
@@ -1555,10 +1557,11 @@ async fn run_supervisor_pass(state: &AppState) {
             // Inspect whether this crashed / missing / exited-to-shell session should auto-recover.
             let is_local_target = !crate::interop::is_cross_to_windows(spec.execution_target)
                 && !crate::interop::is_cross_to_wsl(spec.execution_target);
-            let is_authenticated = state
-                .integrations
-                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
-                .is_ok();
+            let is_authenticated = matches!(spec.runtime, AgentRuntime::Custom(_))
+                || state
+                    .integrations
+                    .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                    .is_ok();
             let decision = if is_local_target {
                 global_crash_tracker()
                     .lock()
@@ -1596,7 +1599,7 @@ async fn run_supervisor_pass(state: &AppState) {
                         "detected crashed agent session; automatically resuming from durable recovery manifest"
                     );
                     if kill_existing_pane {
-                        let _ = Command::new("tmux")
+                        let _ = crate::tmux::tmux_command()
                             .args(["kill-session", "-t", &format!("={sess_name}")])
                             .output()
                             .await;
@@ -1734,7 +1737,7 @@ async fn run_supervisor_pass(state: &AppState) {
             let spec_updated = spec.updated_at.timestamp().max(0) as u64;
             let last_seen = live.activity_secs.max(spec_updated);
             if last_seen > 0 && now.saturating_sub(last_seen) >= reap_secs {
-                let kill_ok = Command::new("tmux")
+                let kill_ok = crate::tmux::tmux_command()
                     .args(["kill-session", "-t", &format!("={sess_name}")])
                     .output()
                     .await
@@ -1933,7 +1936,7 @@ pub async fn api_tmux_recover_one(
     if force {
         // Harvest latest conversation_id & mode BEFORE killing so rebuild preserves everything.
         harvest_live_session(&state, &spec, &sess_name).await;
-        let _ = Command::new("tmux")
+        let _ = crate::tmux::tmux_command()
             .args(["kill-session", "-t", &format!("={sess_name}")])
             .output()
             .await;
@@ -2005,7 +2008,7 @@ pub async fn api_tmux_recover_all(
         }
         reset_crash_tracker(&spec.entity_id);
         if matches!(health, PaneHealth::PaneDead | PaneHealth::AgentProcessExitedToShell) {
-            let _ = Command::new("tmux")
+            let _ = crate::tmux::tmux_command()
                 .args(["kill-session", "-t", &format!("={sess_name}")])
                 .output()
                 .await;

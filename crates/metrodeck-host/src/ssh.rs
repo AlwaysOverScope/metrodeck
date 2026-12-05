@@ -95,7 +95,10 @@ impl HostProvider for SshProvider {
     }
 
     async fn status(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        let healthy = self.client.health(&spec.lockai_endpoint).await;
+        let healthy = self
+            .client
+            .health_with_token(&spec.lockai_endpoint, spec.resolved_api_token())
+            .await;
         Ok(HostRuntimeStatus {
             host_id: spec.id.clone(),
             provider: HostProviderKind::Ssh,

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use metrodeck_protocol::{
-    AiProviderKind, CompatibilityRequirements, CompatibilityState, CreateRemoteRepoRequest,
+    AiProviderKind, CompatibilityRequirements, CreateRemoteRepoRequest,
     DeclaredToolPermissions, ExtensionActionSpec, ExtensionCatalogItem, ExtensionConfigField,
     ExtensionKind, ExtensionPackage, ExtensionPermissionMode, ExtensionRuntime, ExtensionScope,
     ExtensionSecretField, HealthState, InstallExtensionRequest, PermissionRule, PolicyEffect,
@@ -46,25 +46,91 @@ fn api_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>
 // Local Vault for Extension Secrets (NEVER exported to portable/ or SQLite)
 // ============================================================================
 
-fn extension_secrets_path(state: &AppState, ext_id: &str) -> PathBuf {
-    let safe = ext_id
+const MAX_STT_AUDIO_BYTES: usize = 15 * 1024 * 1024;
+
+/// Strictly validate an extension ID so path traversal (`..`, `/`, `\`, NUL) is impossible.
+pub fn validate_extension_id(ext_id: &str) -> Result<(), String> {
+    let trimmed = ext_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return Err("extension id must be between 1 and 80 characters".into());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!("invalid extension id '{trimmed}': path traversal segments are not allowed"));
+    }
+    let first = trimmed.chars().next().unwrap_or('_');
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!("invalid extension id '{trimmed}': must start with an ASCII letter or digit"));
+    }
+    if !trimmed
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    vault_root_dir(state)
-        .join("extensions")
-        .join(safe)
-        .join("secrets.json")
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(format!(
+            "invalid extension id '{trimmed}': only ASCII letters, digits, '.', '-', and '_' are allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an outbound HTTP(S) URL against SSRF metadata/link-local targets and optional
+/// `required_domains` allowlists.
+fn validate_outbound_http_url(
+    raw: &str,
+    required_domains: &[String],
+) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http:// and https:// URLs are permitted".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials in URLs are not permitted".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL must include a host".to_string())?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
+        };
+        if blocked {
+            return Err(format!("blocked link-local/metadata IP host '{bare}'"));
+        }
+    }
+    if !required_domains.is_empty() {
+        let allowed = required_domains.iter().any(|dom| {
+            let clean = dom.trim().trim_start_matches("*.").to_ascii_lowercase();
+            !clean.is_empty() && (bare == clean || bare.ends_with(&format!(".{clean}")))
+        });
+        if !allowed {
+            return Err(format!(
+                "target host '{bare}' is not permitted by extension required_domains ({})",
+                required_domains.join(", ")
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+fn extension_secrets_path(state: &AppState, ext_id: &str) -> Result<PathBuf, String> {
+    validate_extension_id(ext_id)?;
+    let ext_root = vault_root_dir(state).join("extensions");
+    let target_dir = ext_root.join(ext_id.trim());
+    if target_dir.parent() != Some(ext_root.as_path()) {
+        return Err("extension secret path escaped vault root".into());
+    }
+    Ok(target_dir.join("secrets.json"))
 }
 
 pub fn load_extension_secrets(state: &AppState, ext_id: &str) -> BTreeMap<String, String> {
-    let path = extension_secrets_path(state, ext_id);
+    let Ok(path) = extension_secrets_path(state, ext_id) else {
+        return BTreeMap::new();
+    };
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
@@ -88,26 +154,52 @@ pub fn save_extension_secrets(
             current.insert(key, v.clone());
         }
     }
-    let path = extension_secrets_path(state, ext_id);
+    let path = extension_secrets_path(state, ext_id)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create extension vault dir failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let body = serde_json::to_string_pretty(&current)
         .map_err(|e| format!("serialize extension secrets failed: {e}"))?;
-    std::fs::write(&path, body).map_err(|e| format!("write extension vault secrets failed: {e}"))?;
+    // Write secret file atomically with restrictive 0600 permissions on Unix (no umask TOCTOU window).
     #[cfg(unix)]
     {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("open extension vault secrets failed: {e}"))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, body)
+            .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
     }
     Ok(())
 }
 
 pub fn delete_extension_secrets(state: &AppState, ext_id: &str) {
-    let path = extension_secrets_path(state, ext_id);
+    let Ok(path) = extension_secrets_path(state, ext_id) else {
+        return;
+    };
+    let ext_root = vault_root_dir(state).join("extensions");
     if let Some(parent) = path.parent() {
-        let _ = std::fs::remove_dir_all(parent);
+        if parent.starts_with(&ext_root) && parent != ext_root.as_path() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }
 
@@ -1146,14 +1238,14 @@ async fn mcp_stdio_call(
 async fn mcp_http_call(
     endpoint: &str,
     secrets: &BTreeMap<String, String>,
+    required_domains: &[String],
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    if endpoint.trim().is_empty() {
-        return Err("MCP HTTP endpoint URL is empty".into());
-    }
+    let parsed_url = validate_outbound_http_url(endpoint, required_domains)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
     let body = json!({
@@ -1163,7 +1255,7 @@ async fn mcp_http_call(
         "params": params
     });
     let mut req = client
-        .post(endpoint.trim())
+        .post(parsed_url)
         .header("Accept", "application/json, text/event-stream")
         .json(&body);
     if let Some(tok) = secrets
@@ -1381,11 +1473,13 @@ pub async fn execute_extension_action(
             } else {
                 format!("{base}/invoke")
             };
+            let parsed_url = validate_outbound_http_url(&url, &ext.required_domains)?;
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| e.to_string())?;
-            let mut builder = client.post(&url).json(&json!({
+            let mut builder = client.post(parsed_url).json(&json!({
                 "extension_id": ext.id,
                 "tool": req.tool_name,
                 "action": req.tool_name,
@@ -1439,6 +1533,7 @@ pub async fn execute_extension_action(
             mcp_http_call(
                 &ext.endpoint,
                 &secrets,
+                &ext.required_domains,
                 "tools/call",
                 json!({ "name": mcp_tool_name, "arguments": req.args }),
             )
@@ -1611,11 +1706,13 @@ async fn execute_core_builtin(
                 .filter(|s| !s.is_empty());
             let mut webhook_dispatched = false;
             if let Some(url) = webhook {
+                let parsed_webhook = validate_outbound_http_url(url, &ext.required_domains)?;
                 let http = reqwest::Client::builder()
                     .timeout(Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| e.to_string())?;
-                let mut b = http.post(url).json(&req.args);
+                let mut b = http.post(parsed_webhook).json(&req.args);
                 if let Some(key) = secrets.get("INVOICE_API_KEY") {
                     b = b.bearer_auth(key);
                 }
@@ -1651,7 +1748,16 @@ async fn execute_core_builtin(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(String::from);
+                .map(|lang| -> Result<String, String> {
+                    if lang.len() > 16
+                        || lang.starts_with('-')
+                        || !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        return Err(format!("invalid STT language code '{lang}'"));
+                    }
+                    Ok(lang.to_string())
+                })
+                .transpose()?;
             let mime_type = req
                 .args
                 .get("mime_type")
@@ -1675,9 +1781,24 @@ async fn execute_core_builtin(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|b64| {
-                    base64::engine::general_purpose::STANDARD
+                    // Reject oversized base64 payloads before allocating decoded buffers.
+                    let max_b64_len = (MAX_STT_AUDIO_BYTES / 3 + 2) * 4;
+                    if b64.len() > max_b64_len {
+                        return Err(format!(
+                            "STT audio payload exceeds maximum allowed size ({} MiB)",
+                            MAX_STT_AUDIO_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    let decoded = base64::engine::general_purpose::STANDARD
                         .decode(b64)
-                        .map_err(|e| format!("invalid audio_base64: {e}"))
+                        .map_err(|e| format!("invalid audio_base64: {e}"))?;
+                    if decoded.len() > MAX_STT_AUDIO_BYTES {
+                        return Err(format!(
+                            "STT audio payload exceeds maximum allowed size ({} MiB)",
+                            MAX_STT_AUDIO_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    Ok(decoded)
                 })
                 .transpose()?;
 
@@ -1692,6 +1813,7 @@ async fn execute_core_builtin(
                         .ok_or_else(|| {
                             "STT openai_url is not configured (set OpenAI-Compatible Endpoint in Voice & Speech settings)".to_string()
                         })?;
+                    let parsed_stt_url = validate_outbound_http_url(url, &ext.required_domains)?;
                     let model = ext
                         .config_values
                         .get("model")
@@ -1713,9 +1835,10 @@ async fn execute_core_builtin(
                     }
                     let client = reqwest::Client::builder()
                         .timeout(std::time::Duration::from_secs(45))
+                        .redirect(reqwest::redirect::Policy::none())
                         .build()
                         .map_err(|e| format!("http client: {e}"))?;
-                    let mut http_req = client.post(url).multipart(form);
+                    let mut http_req = client.post(parsed_stt_url).multipart(form);
                     if let Some(key) = secrets.get("STT_API_KEY").filter(|k| !k.trim().is_empty()) {
                         http_req = http_req.bearer_auth(key.trim());
                     }
@@ -1751,9 +1874,30 @@ async fn execute_core_builtin(
                         "mdt-stt-{}.{file_ext}",
                         Uuid::now_v7().simple()
                     ));
-                    tokio::fs::write(&temp_path, &bytes)
+                    #[cfg(unix)]
+                    {
+                        use std::io::Write as _;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let temp_clone = temp_path.clone();
+                        let bytes_clone = bytes.clone();
+                        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                            let mut f = std::fs::OpenOptions::new()
+                                .create_new(true)
+                                .write(true)
+                                .mode(0o600)
+                                .open(&temp_clone)?;
+                            f.write_all(&bytes_clone)
+                        })
                         .await
+                        .map_err(|e| format!("write temp audio task failed: {e}"))?
                         .map_err(|e| format!("write temp audio: {e}"))?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        tokio::fs::write(&temp_path, &bytes)
+                            .await
+                            .map_err(|e| format!("write temp audio: {e}"))?;
+                    }
                     let mut cmd = tokio::process::Command::new("whisper-cli");
                     if let Some(model) = ext
                         .config_values
@@ -1762,6 +1906,10 @@ async fn execute_core_builtin(
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && *s != "whisper-1")
                     {
+                        if model.starts_with('-') || model.contains('\0') {
+                            let _ = tokio::fs::remove_file(&temp_path).await;
+                            return Err("invalid whisper-cli model path (cannot start with '-')".into());
+                        }
                         cmd.arg("-m").arg(model);
                     }
                     if let Some(ref lang) = language {
@@ -1875,16 +2023,31 @@ fn browser_tabs_store() -> &'static std::sync::Mutex<Vec<BrowserPreviewTab>> {
     TABS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn validate_browser_url(raw: &str) -> Result<String, String> {
+fn validate_browser_url(state: &AppState, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("url is required".into());
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err("Only http:// and https:// URLs are allowed in Desktop Browser Preview".into());
+    let parsed = validate_outbound_http_url(trimmed, &[])?;
+    // Prevent preview iframe from targeting the MetroDeck daemon control plane itself.
+    let daemon_port: u16 = state
+        .config
+        .bind_addr
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8420);
+    if let Some(host) = parsed.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let is_loopback = bare == "localhost" || bare == "127.0.0.1" || bare == "::1";
+        let target_port = parsed.port_or_known_default().unwrap_or(80);
+        if is_loopback && target_port == daemon_port {
+            return Err(format!(
+                "Browser Preview cannot open the MetroDeck control-plane daemon port ({daemon_port})"
+            ));
+        }
     }
-    Ok(trimmed.to_string())
+    Ok(parsed.as_str().to_string())
 }
 
 fn derive_browser_title(url: &str) -> String {
@@ -1916,7 +2079,7 @@ pub fn execute_browser_action(
                 .get("url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "url is required".to_string())?;
-            let url = validate_browser_url(raw_url)?;
+            let url = validate_browser_url(state, raw_url)?;
             let title = args
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -2032,7 +2195,7 @@ pub fn execute_browser_action(
                 };
                 let tab = &mut tabs[idx];
                 if let Some(new_url) = args.get("url").and_then(|v| v.as_str()) {
-                    tab.url = validate_browser_url(new_url)?;
+                    tab.url = validate_browser_url(state, new_url)?;
                 }
                 tab.reload_seq += 1;
                 tab.updated_at = Utc::now().to_rfc3339();
@@ -2254,12 +2417,15 @@ pub async fn api_install_extension(
             .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("Unknown catalog_id '{catalog_id}'")))?;
         catalog_item_to_package(item)
     } else if let Some(url) = req.manifest_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        let parsed_manifest_url = validate_outbound_http_url(url, &[])
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest_url: {e}")))?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let resp = client
-            .get(url.trim())
+            .get(parsed_manifest_url)
             .send()
             .await
             .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("fetch manifest failed: {e}")))?;
@@ -2273,8 +2439,19 @@ pub async fn api_install_extension(
             .json::<ExtensionPackage>()
             .await
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid extension manifest JSON: {e}")))?;
+        validate_extension_id(&fetched.id)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        // Never allow remote untrusted manifests to register local host commands (Script / McpStdio).
+        if matches!(fetched.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio) {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Remote manifest URLs cannot register local Script or MCP Stdio commands; configure local commands explicitly in the Extension Builder.",
+            ));
+        }
         fetched.kind = ExtensionKind::Custom;
         fetched.source_url = Some(url.trim().to_string());
+        // Always start remote manifests in AskApproval mode until explicitly changed by the operator.
+        fetched.permission_mode = ExtensionPermissionMode::AskApproval;
         fetched.installed_at = Utc::now();
         fetched.updated_at = Utc::now();
         fetched
@@ -2293,6 +2470,7 @@ pub async fn api_install_extension(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| metrodeck_protocol::unique_id(&name, "ext"));
+        validate_extension_id(&id).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
         let runtime = req.runtime.unwrap_or(ExtensionRuntime::Script);
         let now = Utc::now();
         ExtensionPackage {
@@ -2393,7 +2571,14 @@ pub async fn api_install_extension(
                 mcp_stdio_call(&pkg.endpoint, &pkg.args, &secrets, "tools/list", json!({})).await
             }
             ExtensionRuntime::McpHttp => {
-                mcp_http_call(&pkg.endpoint, &secrets, "tools/list", json!({})).await
+                mcp_http_call(
+                    &pkg.endpoint,
+                    &secrets,
+                    &pkg.required_domains,
+                    "tools/list",
+                    json!({}),
+                )
+                .await
             }
             _ => Err("unreachable".into()),
         };
@@ -2588,7 +2773,15 @@ pub async fn api_discover_extension(
             }
         }
         ExtensionRuntime::McpHttp => {
-            match mcp_http_call(&ext.endpoint, &secrets, "tools/list", json!({})).await {
+            match mcp_http_call(
+                &ext.endpoint,
+                &secrets,
+                &ext.required_domains,
+                "tools/list",
+                json!({}),
+            )
+            .await
+            {
                 Ok(list_val) => {
                     ext.actions = parse_mcp_discovered_actions(&ext.id, &list_val);
                     ext.health = HealthState::Healthy;
@@ -2603,22 +2796,31 @@ pub async fn api_discover_extension(
         }
         ExtensionRuntime::Http => {
             let url = format!("{}/health", ext.endpoint.trim().trim_end_matches('/'));
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(6))
-                .build()
-                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            match client.get(&url).send().await {
-                Ok(r) if r.status().is_success() => {
-                    ext.health = HealthState::Healthy;
-                    ext.health_detail = Some(format!("HTTP {} OK", r.status().as_u16()));
-                }
-                Ok(r) => {
-                    ext.health = HealthState::Warning;
-                    ext.health_detail = Some(format!("Health endpoint returned HTTP {}", r.status()));
-                }
+            match validate_outbound_http_url(&url, &ext.required_domains) {
                 Err(e) => {
-                    ext.health = HealthState::Warning;
-                    ext.health_detail = Some(format!("Endpoint probe failed: {e}"));
+                    ext.health = HealthState::Critical;
+                    ext.health_detail = Some(format!("Blocked URL: {e}"));
+                }
+                Ok(parsed_url) => {
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(6))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    match client.get(parsed_url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            ext.health = HealthState::Healthy;
+                            ext.health_detail = Some(format!("HTTP {} OK", r.status().as_u16()));
+                        }
+                        Ok(r) => {
+                            ext.health = HealthState::Warning;
+                            ext.health_detail = Some(format!("Health endpoint returned HTTP {}", r.status()));
+                        }
+                        Err(e) => {
+                            ext.health = HealthState::Warning;
+                            ext.health_detail = Some(format!("Endpoint probe failed: {e}"));
+                        }
+                    }
                 }
             }
         }
@@ -2779,12 +2981,15 @@ async fn upgrade_extension_inner(
     }
 
     if let Some(url) = ext.source_url.clone().filter(|u| !u.trim().is_empty()) {
+        let parsed_source_url = validate_outbound_http_url(&url, &[])
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid source_url: {e}")))?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let resp = client
-            .get(url.trim())
+            .get(parsed_source_url)
             .send()
             .await
             .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("fetch manifest failed: {e}")))?;
@@ -3054,5 +3259,33 @@ mod tests {
             .find(|c| c.id == "core.stt")
             .expect("core.stt in catalog");
         assert!(semver_is_newer(&stt.version, "1.0.0"));
+    }
+
+    #[test]
+    fn extension_id_and_outbound_url_validators_block_traversal_and_ssrf() {
+        assert!(validate_extension_id("core.stt").is_ok());
+        assert!(validate_extension_id("ext_my-tool.1").is_ok());
+        assert!(validate_extension_id("..").is_err());
+        assert!(validate_extension_id(".").is_err());
+        assert!(validate_extension_id("a..b").is_err());
+        assert!(validate_extension_id("../vault").is_err());
+        assert!(validate_extension_id("").is_err());
+
+        // Cloud metadata & credentials-in-URL are blocked
+        assert!(validate_outbound_http_url("http://169.254.169.254/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("https://user:pass@example.com/hook", &[]).is_err());
+        assert!(validate_outbound_http_url("file:///etc/passwd", &[]).is_err());
+
+        // required_domains allowlist enforcement
+        assert!(validate_outbound_http_url(
+            "https://api.openai.com/v1/audio/transcriptions",
+            &["openai.com".into()]
+        )
+        .is_ok());
+        assert!(validate_outbound_http_url(
+            "https://evil.example/v1/audio",
+            &["openai.com".into()]
+        )
+        .is_err());
     }
 }

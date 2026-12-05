@@ -137,6 +137,8 @@ pub enum ApprovalContinuation {
     /// Call back into a `lock-ai` daemon to approve a pending sandbox request.
     ApproveLockAiRequest {
         host_id: String,
+        #[serde(default)]
+        sandbox_id: String,
         request_id: String,
         #[serde(default)]
         ttl_seconds: Option<u64>,

@@ -29,15 +29,31 @@ impl LockAiClient {
         Self { http }
     }
 
+    fn apply_bearer(
+        req: reqwest::RequestBuilder,
+        api_token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        if let Some(tok) = api_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req.bearer_auth(tok)
+        } else {
+            req
+        }
+    }
+
     pub async fn health(&self, endpoint: &str) -> bool {
+        self.health_with_token(endpoint, None).await
+    }
+
+    pub async fn health_with_token(&self, endpoint: &str, api_token: Option<&str>) -> bool {
         let url = format!("{}/api/health", endpoint.trim_end_matches('/'));
-        self.http
-            .get(&url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
+        Self::apply_bearer(
+            self.http.get(&url).timeout(Duration::from_secs(3)),
+            api_token,
+        )
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
     }
 
     /// Hot-register `metrodeck` as a host-side plugin inside `lock-ai` (`POST /api/plugins`).
@@ -46,11 +62,17 @@ impl LockAiClient {
         endpoint: &str,
         manifest: &LockAiPluginManifest,
     ) -> HostResult<Value> {
+        self.register_plugin_with_token(endpoint, manifest, None).await
+    }
+
+    pub async fn register_plugin_with_token(
+        &self,
+        endpoint: &str,
+        manifest: &LockAiPluginManifest,
+        api_token: Option<&str>,
+    ) -> HostResult<Value> {
         let url = format!("{}/api/plugins", endpoint.trim_end_matches('/'));
-        let resp = self
-            .http
-            .post(&url)
-            .json(manifest)
+        let resp = Self::apply_bearer(self.http.post(&url).json(manifest), api_token)
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
@@ -75,6 +97,29 @@ impl LockAiClient {
         read_only_mounts: &[LockAiMount],
         extra_env: &BTreeMap<String, String>,
     ) -> HostResult<Value> {
+        self.create_sandbox_with_token(
+            endpoint,
+            sandbox_id,
+            driver,
+            seed_dir,
+            read_only_mounts,
+            extra_env,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_sandbox_with_token(
+        &self,
+        endpoint: &str,
+        sandbox_id: &str,
+        driver: &str,
+        seed_dir: Option<&str>,
+        read_only_mounts: &[LockAiMount],
+        extra_env: &BTreeMap<String, String>,
+        api_token: Option<&str>,
+    ) -> HostResult<Value> {
         let url = format!("{}/api/sandboxes", endpoint.trim_end_matches('/'));
         let mut payload = json!({
             "id": sandbox_id,
@@ -88,10 +133,7 @@ impl LockAiClient {
         if !extra_env.is_empty() {
             payload["extra_env"] = serde_json::to_value(extra_env).unwrap_or(Value::Null);
         }
-        let resp = self
-            .http
-            .post(&url)
-            .json(&payload)
+        let resp = Self::apply_bearer(self.http.post(&url).json(&payload), api_token)
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
@@ -116,6 +158,29 @@ impl LockAiClient {
         command: &str,
         env: &BTreeMap<String, String>,
     ) -> HostResult<Value> {
+        self.create_session_with_token(
+            endpoint,
+            sandbox_id,
+            agent_name,
+            role,
+            command,
+            env,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_with_token(
+        &self,
+        endpoint: &str,
+        sandbox_id: &str,
+        agent_name: &str,
+        role: &str,
+        command: &str,
+        env: &BTreeMap<String, String>,
+        api_token: Option<&str>,
+    ) -> HostResult<Value> {
         let url = format!(
             "{}/api/sandboxes/{sandbox_id}/sessions",
             endpoint.trim_end_matches('/')
@@ -130,10 +195,7 @@ impl LockAiClient {
         if !env.is_empty() {
             payload["env"] = serde_json::to_value(env).unwrap_or(Value::Null);
         }
-        let resp = self
-            .http
-            .post(&url)
-            .json(&payload)
+        let resp = Self::apply_bearer(self.http.post(&url).json(&payload), api_token)
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
@@ -155,17 +217,29 @@ impl LockAiClient {
         session_id: &str,
         input: &str,
     ) -> HostResult<Value> {
+        self.send_session_input_with_token(endpoint, sandbox_id, session_id, input, None)
+            .await
+    }
+
+    pub async fn send_session_input_with_token(
+        &self,
+        endpoint: &str,
+        sandbox_id: &str,
+        session_id: &str,
+        input: &str,
+        api_token: Option<&str>,
+    ) -> HostResult<Value> {
         let url = format!(
             "{}/api/sandboxes/{sandbox_id}/sessions/{session_id}/input",
             endpoint.trim_end_matches('/')
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({ "input": input }))
-            .send()
-            .await
-            .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
+        let resp = Self::apply_bearer(
+            self.http.post(&url).json(&json!({ "input": input })),
+            api_token,
+        )
+        .send()
+        .await
+        .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
@@ -176,27 +250,33 @@ impl LockAiClient {
         Ok(body)
     }
 
-    /// Approve or deny a pending `lock-ai` sandbox agent request (injects live TTL `TempGrant` on approval).
+    /// Approve or deny a pending `lock-ai` sandbox agent request
+    /// (`POST /api/sandboxes/{sandbox_id}/requests/{request_id}/{approve|deny}`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn decide_request(
         &self,
         endpoint: &str,
+        sandbox_id: &str,
         request_id: &str,
         approve: bool,
+        actor: &str,
         note: &str,
         ttl_seconds: Option<u64>,
+        api_token: Option<&str>,
     ) -> HostResult<Value> {
         let action = if approve { "approve" } else { "deny" };
         let url = format!(
-            "{}/api/requests/{request_id}/{action}",
+            "{}/api/sandboxes/{sandbox_id}/requests/{request_id}/{action}",
             endpoint.trim_end_matches('/')
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({
-                "note": note,
-                "ttl_seconds": ttl_seconds,
-            }))
+        let mut payload = json!({
+            "actor": actor,
+            "note": note,
+        });
+        if let Some(ttl) = ttl_seconds {
+            payload["ttl_seconds"] = json!(ttl);
+        }
+        let resp = Self::apply_bearer(self.http.post(&url).json(&payload), api_token)
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
