@@ -203,7 +203,9 @@ pub async fn update_project(
         project.workspace_seed = if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            let validated = validate_workspace_seed(&state, trimmed)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            Some(validated)
         };
     }
 
@@ -1729,14 +1731,183 @@ pub async fn upload_agent_attachment(
     })))
 }
 
+pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("workspace_seed contains invalid control characters".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") || lower.starts_with("file://") {
+        return Err("disallowed protocol in workspace_seed".into());
+    }
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git@")
+        || lower.starts_with("git://")
+    {
+        crate::git::validate_git_remote_url(trimmed)?;
+        return Ok(trimmed.to_string());
+    }
+
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            std::path::PathBuf::from(home).join(rest)
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    } else if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            std::path::PathBuf::from(home)
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("workspace_seed cannot contain '..' path traversal components".into());
+    }
+
+    let resolved = if expanded.exists() {
+        std::fs::canonicalize(&expanded)
+            .map_err(|e| format!("invalid workspace_seed path: {e}"))?
+    } else {
+        expanded
+    };
+
+    let blocked_exact_or_prefix = [
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+        "/run",
+        "/var/run",
+        "/sbin",
+        "/bin",
+        "/usr",
+        "/lib",
+        "/lib64",
+    ];
+    if resolved == std::path::Path::new("/") {
+        return Err("workspace_seed cannot point to filesystem root '/'".into());
+    }
+    for prefix in blocked_exact_or_prefix {
+        let bp = std::path::Path::new(prefix);
+        if resolved == bp || resolved.starts_with(bp) {
+            return Err(format!(
+                "workspace_seed cannot target sensitive system directory '{prefix}'"
+            ));
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = std::fs::canonicalize(&home).unwrap_or_else(|_| std::path::PathBuf::from(&home));
+        for sensitive in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".azure",
+            ".config/gcloud",
+        ] {
+            let sp = home_path.join(sensitive);
+            if resolved == sp || resolved.starts_with(&sp) {
+                return Err(format!(
+                    "workspace_seed cannot target sensitive user directory '~/{sensitive}'"
+                ));
+            }
+        }
+    }
+
+    let creds_dir = std::fs::canonicalize(state.integrations.credentials_dir())
+        .unwrap_or_else(|_| state.integrations.credentials_dir().to_path_buf());
+    if resolved == creds_dir || resolved.starts_with(&creds_dir) {
+        return Err("workspace_seed cannot target the daemon credentials directory".into());
+    }
+    let vault_dir = crate::infra_registry::vault_root_dir(state);
+    let vault_canon = std::fs::canonicalize(&vault_dir).unwrap_or(vault_dir);
+    if resolved == vault_canon || resolved.starts_with(&vault_canon) {
+        return Err("workspace_seed cannot target the daemon vault directory".into());
+    }
+
+    Ok(trimmed.to_string())
+}
+
+fn build_attachment_response(
+    mime: &'static str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderValue};
+    use axum::response::IntoResponse;
+
+    if mime == "image/svg+xml" {
+        let safe_name: String = filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        let disp_name = if safe_name.is_empty() {
+            "attachment.svg"
+        } else {
+            safe_name.as_str()
+        };
+        let disp_val = HeaderValue::from_str(&format!("attachment; filename=\"{disp_name}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+        return (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                (header::CONTENT_DISPOSITION, disp_val),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("sandbox"),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=86400"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// `GET /api/v1/attachments/{agent_id}/{filename}` — Serve a previously uploaded image preview.
 pub async fn get_agent_attachment(
     State(state): State<AppState>,
     Path((agent_id, filename)): Path<(String, String)>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
     let safe_agent = sanitize_path_segment(&agent_id);
     let safe_file = sanitize_path_segment(&filename);
     if safe_agent.is_empty()
@@ -1754,14 +1925,7 @@ pub async fn get_agent_attachment(
         .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
 
     let mime = mime_for_ext(&safe_file);
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(build_attachment_response(mime, &safe_file, bytes))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1776,9 +1940,6 @@ pub async fn get_agent_media(
     Path(_id): Path<String>,
     Query(q): Query<MediaFileQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
     let requested = std::path::PathBuf::from(q.path.trim());
     let canonical = std::fs::canonicalize(&requested)
         .map_err(|_| err(StatusCode::NOT_FOUND, "media file not found"))?;
@@ -1810,14 +1971,7 @@ pub async fn get_agent_media(
         .await
         .map_err(|_| err(StatusCode::NOT_FOUND, "failed to read media file"))?;
 
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(build_attachment_response(mime, fname, bytes))
 }
 
 /// `POST /api/v1/agents/{id}/interrupt` — Gracefully interrupt an in-flight agent turn
@@ -2462,4 +2616,56 @@ pub async fn update_usage_config(
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use metrodeck_store::Store;
+
+    #[test]
+    fn workspace_seed_blocks_sensitive_paths_and_svg_forces_attachment_sandbox() {
+        let tmp = std::env::temp_dir().join(format!("ae-api-sec-{}", uuid::Uuid::now_v7().simple()));
+        let ws = tmp.join("workspaces");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: ws.clone(),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        assert!(validate_workspace_seed(&state, "/").is_err());
+        assert!(validate_workspace_seed(&state, "/etc").is_err());
+        assert!(validate_workspace_seed(&state, "/proc/self").is_err());
+        assert!(validate_workspace_seed(&state, "~/.ssh").is_err());
+        assert!(validate_workspace_seed(&state, "file:///etc/passwd").is_err());
+        assert!(validate_workspace_seed(&state, "../escape").is_err());
+        assert!(validate_workspace_seed(&state, "https://github.com/AlwaysOverScope/metrodeck.git").is_ok());
+        assert!(validate_workspace_seed(&state, &ws.join("my-proj").to_string_lossy()).is_ok());
+
+        // SVG response forces attachment + sandbox CSP + nosniff
+        let resp = build_attachment_response("image/svg+xml", "icon.svg", b"<svg/>".to_vec());
+        let h = resp.headers();
+        assert_eq!(
+            h.get(axum::http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+        assert_eq!(
+            h.get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let disp = h
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(disp.starts_with("attachment;"), "got: {disp}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

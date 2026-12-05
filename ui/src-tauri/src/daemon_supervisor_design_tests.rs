@@ -180,7 +180,7 @@ fn every_desktop_installer_ships_core() {
 fn releases_publish_only_from_new_version_tags() {
     // A main merge once re-published new installers under an already released version.
     for needle in [
-        "elif [[ \"${{ github.ref }}\" == refs/tags/v* ]]; then",
+        "elif [[ \"$GITHUB_REF\" == refs/tags/v* ]]; then",
         "- name: Release guard",
         "Versions are immutable",
         "needs.changes.outputs.deploy == 'true' &&",

@@ -813,13 +813,105 @@ fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+fn validate_github_repo_slug(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "invalid GitHub repo '{trimmed}': expected 'owner/repo'"
+        ));
+    };
+    if name.contains('/') {
+        return Err(format!(
+            "invalid GitHub repo '{trimmed}': expected exactly one '/'"
+        ));
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_part(owner) || !valid_part(name) {
+        return Err(format!(
+            "invalid GitHub repo '{trimmed}': only [A-Za-z0-9._-]+/[A-Za-z0-9._-]+ is permitted"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn is_disallowed_manifest_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+fn validate_custom_manifest_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("invalid custom_manifest_url: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("custom_manifest_url must use https://".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("custom_manifest_url must not contain embedded credentials".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "custom_manifest_url must include a host".to_string())?;
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+    {
+        return Err(format!(
+            "custom_manifest_url host '{bare}' is not permitted"
+        ));
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => is_disallowed_manifest_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_ll = (seg0 & 0xffc0) == 0xfe80;
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ula
+                    || is_ll
+                    || v6.to_ipv4_mapped().is_some_and(is_disallowed_manifest_ipv4)
+            }
+        };
+        if blocked {
+            return Err(format!(
+                "custom_manifest_url IP '{bare}' is a private, loopback, or metadata address"
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
 async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
+    let validated_url = validate_custom_manifest_url(url)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("http client error: {e}"))?;
     let resp = client
-        .get(url)
+        .get(validated_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
@@ -899,6 +991,7 @@ async fn check_github_releases(
     repo: &str,
     channel: &str,
 ) -> Result<UpdateCheckResult, String> {
+    let repo = validate_github_repo_slug(repo)?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(12))
         .build()
@@ -1468,6 +1561,35 @@ async fn apply_git_source_update(
     Ok("Rebuild complete. Restart metrodeck-daemon to activate the new version.".to_string())
 }
 
+/// Pure-Rust in-process SHA-256 verification (fails closed when missing or invalid).
+pub fn verify_release_sha256(
+    binary_bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Release metadata did not supply a SHA-256 checksum — refusing to install unverified binary"
+                .to_string()
+        })?;
+    let expected_clean = expected
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if expected_clean.len() != 64 || !expected_clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("Invalid expected SHA-256 format '{expected}'"));
+    }
+    let actual_sha256 = sha256_hex(binary_bytes);
+    if !crate::auth::constant_time_eq(actual_sha256.as_bytes(), expected_clean.as_bytes()) {
+        return Err(format!(
+            "SHA-256 checksum mismatch: expected {expected_clean}, got {actual_sha256}"
+        ));
+    }
+    Ok(actual_sha256)
+}
+
 /// Verify a downloaded release binary against a hybrid `Ed25519 + ML-DSA-65` (FIPS 204)
 /// signature when configured or required. Returns `Ok(true)` if cryptographically verified,
 /// `Ok(false)` if optional and no key/signature was present, or `Err(...)` (fail-closed)
@@ -1564,41 +1686,9 @@ async fn apply_release_binary_update(
     }
     push_job_log(format!("Downloaded {} bytes.", bytes.len()));
 
-    // Pure-Rust in-process SHA-256 verification (never depends on external `sha256sum`, fails closed).
-    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
-    let actual_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let expected_clean = expected
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if expected_clean.len() != 64 || !expected_clean.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("Invalid expected SHA-256 format '{expected}'"));
-        }
-        if actual_sha256 != expected_clean {
-            return Err(format!(
-                "SHA-256 checksum mismatch: expected {expected_clean}, got {actual_sha256}"
-            ));
-        }
-        push_job_log(format!("Verified SHA-256 checksum ({actual_sha256})."));
-    } else {
-        push_job_log(format!(
-            "Warning: release metadata did not supply a SHA-256 checksum (computed {actual_sha256})."
-        ));
-    }
-
-    // Verify before anything touches disk. GitHub releases publish SHA256SUMS.txt; a
-    // custom manifest may carry its own hash.
-    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let actual = sha256_hex(&bytes);
-        if actual != expected.to_ascii_lowercase() {
-            return Err(format!("SHA-256 checksum mismatch: expected {expected}, got {actual}"));
-        }
-        push_job_log("Verified SHA-256 checksum.");
-    } else {
-        push_job_log("No published SHA-256 for this asset.");
-    }
+    // Pure-Rust in-process SHA-256 verification (fails closed when SHA-256 is missing or mismatched).
+    let actual_sha256 = verify_release_sha256(&bytes, check.asset_sha256.as_deref())?;
+    push_job_log(format!("Verified SHA-256 checksum ({actual_sha256})."));
 
     // Hybrid Post-Quantum (`Ed25519 + ML-DSA-65`, FIPS 204) signature verification before binary swap.
     let pq_verified = verify_release_pq_signature(
@@ -1812,12 +1902,24 @@ pub async fn api_update_config(
     if let Some(repo) = patch.release_repo {
         let trimmed = repo.trim().to_string();
         if !trimmed.is_empty() {
+            validate_github_repo_slug(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             cfg.release_repo = trimmed;
         }
     }
     if let Some(repo) = patch.dashboard_repo {
         let trimmed = repo.trim().to_string();
         if !trimmed.is_empty() {
+            validate_github_repo_slug(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             cfg.dashboard_repo = trimmed;
         }
     }
@@ -1826,12 +1928,33 @@ pub async fn api_update_config(
         cfg.custom_manifest_url = if trimmed.is_empty() {
             None
         } else {
+            validate_custom_manifest_url(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             Some(trimmed)
         };
     }
     if let Some(pk) = patch.signing_public_key {
         let trimmed = pk.trim().to_string();
-        if trimmed.is_empty() {
+        let existing_pk = cfg
+            .signing_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(existing) = existing_pk {
+            if trimmed != existing {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "error": "signing_public_key is already configured and cannot be replaced or cleared via HTTP API; rotate keys in local host config/env"
+                    })),
+                ));
+            }
+        } else if trimmed.is_empty() {
             cfg.signing_public_key = None;
         } else {
             metrodeck_vault::HybridVerifyingKey::from_encoded(&trimmed).map_err(|e| {
@@ -1847,6 +1970,15 @@ pub async fn api_update_config(
         }
     }
     if let Some(req_sig) = patch.require_pq_signature {
+        if cfg.require_pq_signature && !req_sig {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "require_pq_signature cannot be disabled via HTTP API once enabled; edit local host config/env"
+                })),
+            ));
+        }
         cfg.require_pq_signature = req_sig;
     }
 
@@ -2021,5 +2153,102 @@ mod tests {
         assert!(verify_release_pq_signature(bin, None, Some(&pk), true).is_err());
         // Missing signature allowed when optional
         assert_eq!(verify_release_pq_signature(bin, None, Some(&pk), false), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn updater_security_enforces_sha256_fail_closed_repo_slug_https_manifest_and_pq_lock() {
+        // 1. SHA-256 fails closed when missing or mismatched
+        assert!(verify_release_sha256(b"abc", None).is_err());
+        assert!(verify_release_sha256(b"abc", Some("")).is_err());
+        assert!(verify_release_sha256(b"abc", Some(&"0".repeat(64))).is_err());
+        assert!(verify_release_sha256(
+            b"abc",
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        )
+        .is_ok());
+
+        // 2. GitHub repo slug validation
+        assert!(validate_github_repo_slug("AlwaysOverScope/metrodeck").is_ok());
+        assert!(validate_github_repo_slug("owner/repo/extra").is_err());
+        assert!(validate_github_repo_slug("../evil").is_err());
+        assert!(validate_github_repo_slug("owner/repo?foo=1").is_err());
+
+        // 3. custom_manifest_url enforces https:// and blocks loopback/private/metadata IPs
+        assert!(validate_custom_manifest_url("https://releases.example.com/manifest.json").is_ok());
+        assert!(validate_custom_manifest_url("http://releases.example.com/manifest.json").is_err());
+        assert!(validate_custom_manifest_url("https://127.0.0.1/manifest.json").is_err());
+        assert!(validate_custom_manifest_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_custom_manifest_url("https://10.0.0.1/manifest.json").is_err());
+        assert!(validate_custom_manifest_url("https://[::ffff:169.254.169.254]/m.json").is_err());
+        assert!(validate_custom_manifest_url("https://[fd00:ec2::254]/m.json").is_err());
+
+        // 4. api_update_config prevents disabling require_pq_signature or rotating signing_public_key via API
+        let tmp = std::env::temp_dir().join(format!("ae-updater-sec-{}", uuid::Uuid::now_v7().simple()));
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let kp1 = metrodeck_vault::HybridSigningKeypair::generate().unwrap();
+        let kp2 = metrodeck_vault::HybridSigningKeypair::generate().unwrap();
+        let pk1 = kp1.verifying_key().to_encoded();
+        let pk2 = kp2.verifying_key().to_encoded();
+
+        // Initial set succeeds
+        assert!(api_update_config(
+            State(state.clone()),
+            Json(UpdateConfigPatch {
+                channel: None,
+                auto_check: None,
+                auto_apply: None,
+                release_repo: None,
+                dashboard_repo: None,
+                custom_manifest_url: None,
+                signing_public_key: Some(pk1.clone()),
+                require_pq_signature: Some(true),
+            }),
+        )
+        .await
+        .is_ok());
+
+        // Disabling require_pq_signature -> 403
+        let res = api_update_config(
+            State(state.clone()),
+            Json(UpdateConfigPatch {
+                channel: None,
+                auto_check: None,
+                auto_apply: None,
+                release_repo: None,
+                dashboard_repo: None,
+                custom_manifest_url: None,
+                signing_public_key: None,
+                require_pq_signature: Some(false),
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // Replacing signing_public_key -> 403
+        let res = api_update_config(
+            State(state.clone()),
+            Json(UpdateConfigPatch {
+                channel: None,
+                auto_check: None,
+                auto_apply: None,
+                release_repo: None,
+                dashboard_repo: None,
+                custom_manifest_url: None,
+                signing_public_key: Some(pk2),
+                require_pq_signature: None,
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -26,7 +26,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -90,6 +90,17 @@ jobs:
       - name: Resolve component flags
         id: resolve
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMPONENT: ${{ inputs.component }}
+          BUILD_DESKTOP_UI: ${{ inputs.build_desktop_ui }}
+          GITHUB_REF: ${{ github.ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          FILTER_CORE: ${{ steps.filter.outputs.core }}
+          FILTER_TOOLS: ${{ steps.filter.outputs.tools }}
+          FILTER_UI: ${{ steps.filter.outputs.ui }}
+          FILTER_SITE: ${{ steps.filter.outputs.site }}
+          FILTER_DESKTOP: ${{ steps.filter.outputs.desktop }}
         run: |
           CORE="false"
           TOOLS="false"
@@ -101,35 +112,35 @@ jobs:
           # Releases are published ONLY from a pushed version tag (v1.2.3). Pushes to main,
           # pull requests and manual runs test and build but never publish, so a main merge
           # can't silently replace the installers of an already released version.
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            COMP="${{ inputs.component }}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            COMP="$COMPONENT"
             [[ "$COMP" == "all" || "$COMP" == "core" ]] && CORE="true"
             [[ "$COMP" == "all" || "$COMP" == "tools" ]] && TOOLS="true"
             if [[ "$COMP" == "all" || "$COMP" == "ui" ]]; then
               UI="true"
-              [[ "${{ inputs.build_desktop_ui }}" == "true" ]] && UI_DESKTOP="true"
+              [[ "$BUILD_DESKTOP_UI" == "true" ]] && UI_DESKTOP="true"
             fi
             [[ "$COMP" == "all" || "$COMP" == "site" ]] && SITE="true"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             CORE="true"
             TOOLS="true"
             UI="true"
             UI_DESKTOP="true"
             SITE="true"
             DEPLOY="true"
-          elif [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "$EVENT_BEFORE" == "0000000000000000000000000000000000000000" ]]; then
             CORE="true"
             TOOLS="true"
             UI="true"
             SITE="true"
           else
-            CORE="${{ steps.filter.outputs.core || 'false' }}"
-            TOOLS="${{ steps.filter.outputs.tools || 'false' }}"
-            UI="${{ steps.filter.outputs.ui || 'false' }}"
-            SITE="${{ steps.filter.outputs.site || 'false' }}"
+            CORE="${FILTER_CORE:-false}"
+            TOOLS="${FILTER_TOOLS:-false}"
+            UI="${FILTER_UI:-false}"
+            SITE="${FILTER_SITE:-false}"
             # Changes to the desktop app, installer or bundled daemon build and verify all
             # three installers (on PRs and main; nothing is published).
-            if [[ "${{ steps.filter.outputs.desktop }}" == "true" ]]; then
+            if [[ "$FILTER_DESKTOP" == "true" ]]; then
               UI_DESKTOP="true"
             fi
           fi
@@ -810,7 +821,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'metrodeck-site' }}
-        run: npx --yes wrangler pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
+        run: npx --yes wrangler@3.114.17 pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
       - uses: actions/upload-artifact@v4
         with:
           name: site-web
@@ -821,6 +832,8 @@ jobs:
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish Split GitHub Releases & Manifest
+    permissions:
+      contents: write
     needs:
       - changes
       - test-core
@@ -1179,6 +1192,8 @@ jobs:
   # After a tag release, record the released version on main (the build already used it).
   sync-release-version:
     name: Commit release version to main
+    permissions:
+      contents: write
     needs: [changes, publish-release]
     if: startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success'
     runs-on: ubuntu-latest

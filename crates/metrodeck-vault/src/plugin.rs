@@ -125,7 +125,7 @@ mod tests {
         let sealed = prov
             .seal_entry("project-secrets/ssh_prod.secret", b"PRIVATE_KEY_DATA", None, now)
             .unwrap();
-        assert_eq!(sealed.version, 2);
+        assert_eq!(sealed.version, 3);
         assert_eq!(sealed.kdf, "argon2id");
         assert!(!sealed.ciphertext_b64.is_empty());
 

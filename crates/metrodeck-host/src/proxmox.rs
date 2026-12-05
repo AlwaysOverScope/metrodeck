@@ -5,6 +5,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::Value;
 
+use crate::validate::{
+    validate_https_endpoint, validate_pve_node, validate_pve_vm_type, validate_pve_vmid,
+    validate_secret_env_name,
+};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 /// Proxmox VE REST API host provider for spinning up and spinning down `lock-ai` KVM VMs or LXCs.
@@ -34,49 +38,66 @@ impl ProxmoxProvider {
     fn build_pve_client(insecure_tls: bool) -> HostResult<reqwest::Client> {
         reqwest::Client::builder()
             .danger_accept_invalid_certs(insecure_tls)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| HostError::Http(e.to_string()))
     }
 
     fn extract_pve_config(spec: &HostSpec) -> HostResult<PveConfig> {
-        let api_url = spec
+        let raw_api_url = spec
             .config
             .get("api_url")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| HostError::Config("proxmox requires config.api_url".into()))?
-            .trim_end_matches('/')
-            .to_string();
-        let node = spec
-            .config
-            .get("node")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| HostError::Config("proxmox requires config.node".into()))?
-            .to_string();
-        let vmid = spec
+            .ok_or_else(|| HostError::Config("proxmox requires config.api_url".into()))?;
+        let api_url = validate_https_endpoint(raw_api_url)?;
+        let node = validate_pve_node(
+            spec.config
+                .get("node")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| HostError::Config("proxmox requires config.node".into()))?,
+        )?
+        .to_string();
+        let vmid_val = spec
             .config
             .get("vmid")
-            .and_then(|v| v.as_u64())
             .ok_or_else(|| HostError::Config("proxmox requires config.vmid".into()))?;
-        let vm_type = spec
-            .config
-            .get("vm_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("qemu")
-            .to_string();
-        let template_vmid = spec.config.get("template_vmid").and_then(|v| v.as_u64());
+        let vmid = validate_pve_vmid(vmid_val, "vmid")?;
+        let vm_type = validate_pve_vm_type(
+            spec.config
+                .get("vm_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("qemu"),
+        )?
+        .to_string();
+        let template_vmid = match spec.config.get("template_vmid") {
+            Some(v) if !v.is_null() => Some(validate_pve_vmid(v, "template_vmid")?),
+            _ => None,
+        };
         let token_id = spec
             .config
             .get("token_id")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let token_secret = spec
+        if token_id.chars().any(|c| c.is_control()) {
+            return Err(HostError::Config(
+                "invalid proxmox token_id: control characters not allowed".into(),
+            ));
+        }
+        let token_secret = match spec
             .config
             .get("token_secret_env")
             .and_then(|v| v.as_str())
-            .and_then(|env_name| std::env::var(env_name).ok())
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(env_name) => {
+                let valid_env = validate_secret_env_name(env_name)?;
+                std::env::var(valid_env).unwrap_or_default()
+            }
+            None => String::new(),
+        };
         let insecure_tls = spec
             .config
             .get("insecure_tls")

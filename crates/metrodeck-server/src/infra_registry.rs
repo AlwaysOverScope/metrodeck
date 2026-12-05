@@ -552,41 +552,78 @@ pub fn resolve_account_oidc_settings(state: &AppState) -> Option<InfraOidcSettin
     })
 }
 
-fn format_oidc_cli_args(oidc: Option<&InfraOidcSettings>) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> Result<String, String> {
+    if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+        return Err("shell argument contains disallowed control/newline characters".into());
+    }
+    Ok(format!("'{}'", s.replace('\'', "'\\''")))
+}
+
+pub(crate) fn validate_ssh_target(target: &str) -> Result<&str, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("ssh target cannot be empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid ssh target '{trimmed}': must not start with '-'"
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']'))
+    }) {
+        return Err(format!(
+            "invalid ssh target '{trimmed}': contains disallowed whitespace or shell metacharacters"
+        ));
+    }
+    if let Some((user, host)) = trimmed.split_once('@') {
+        if user.is_empty() || host.is_empty() || user.starts_with('-') || host.starts_with('-') {
+            return Err(format!("invalid ssh target '{trimmed}': malformed user@host"));
+        }
+        if host.contains('@') {
+            return Err(format!("invalid ssh target '{trimmed}': multiple '@' characters"));
+        }
+    }
+    Ok(trimmed)
+}
+
+fn format_oidc_cli_args(oidc: Option<&InfraOidcSettings>) -> Result<String, String> {
     let Some(o) = oidc else {
-        return String::new();
+        return Ok(String::new());
     };
     let mut parts = Vec::new();
     if !o.issuer_url.trim().is_empty() {
-        parts.push(format!("--oidc-issuer '{}'", o.issuer_url.trim()));
+        parts.push(format!("--oidc-issuer {}", shell_single_quote(o.issuer_url.trim())?));
     }
     if !o.client_id.trim().is_empty() {
-        parts.push(format!("--oidc-client-id '{}'", o.client_id.trim()));
+        parts.push(format!("--oidc-client-id {}", shell_single_quote(o.client_id.trim())?));
     }
     for sub in &o.admin_subjects {
         if !sub.trim().is_empty() {
-            parts.push(format!("--oidc-admin-sub '{}'", sub.trim()));
+            parts.push(format!("--oidc-admin-sub {}", shell_single_quote(sub.trim())?));
         }
     }
     for em in &o.admin_emails {
         if !em.trim().is_empty() {
-            parts.push(format!("--oidc-admin-email '{}'", em.trim()));
+            parts.push(format!("--oidc-admin-email {}", shell_single_quote(em.trim())?));
         }
     }
     for sub in &o.allowed_subjects {
         if !sub.trim().is_empty() {
-            parts.push(format!("--oidc-allowed-sub '{}'", sub.trim()));
+            parts.push(format!("--oidc-allowed-sub {}", shell_single_quote(sub.trim())?));
         }
     }
     for em in &o.allowed_emails {
         if !em.trim().is_empty() {
-            parts.push(format!("--oidc-allowed-email '{}'", em.trim()));
+            parts.push(format!("--oidc-allowed-email {}", shell_single_quote(em.trim())?));
         }
     }
     if parts.is_empty() {
-        String::new()
+        Ok(String::new())
     } else {
-        format!(" {}", parts.join(" "))
+        Ok(format!(" {}", parts.join(" ")))
     }
 }
 
@@ -1951,13 +1988,14 @@ async fn bootstrap_remote_ssh_key(
     let _ = std::fs::remove_file(&base);
     let _ = std::fs::remove_file(&pub_path);
 
-    let escaped_pub = pub_line.replace('\'', "'\\''");
+    let target = validate_ssh_target(target)?;
+    let escaped_pub = shell_single_quote(&pub_line)?;
     let install_pub_cmd = format!(
-        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '{escaped_pub}' ~/.ssh/authorized_keys || printf '%s\\n' '{escaped_pub}' >> ~/.ssh/authorized_keys)"
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF {escaped_pub} ~/.ssh/authorized_keys || printf '%s\\n' {escaped_pub} >> ~/.ssh/authorized_keys)"
     );
     let mut ssh = Command::new("ssh");
     auth.apply_common(&mut ssh, "-p", port);
-    ssh.arg(target).arg(&install_pub_cmd);
+    ssh.arg("--").arg(target).arg(&install_pub_cmd);
     let out = ssh
         .output()
         .await
@@ -2056,9 +2094,11 @@ async fn provision_remote_rotating_lease(
     let json_bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("serialize hub-lease.json: {e}"))?;
 
+    let ssh_target = validate_ssh_target(ssh_target)?;
     let mut ssh = Command::new("ssh");
     ssh_auth.apply_common(&mut ssh, "-p", ssh_port);
-    ssh.arg(ssh_target)
+    ssh.arg("--")
+        .arg(ssh_target)
         .arg("umask 077 && mkdir -p ~/.config/metrodeck && cat > ~/.config/metrodeck/hub-lease.json && chmod 600 ~/.config/metrodeck/hub-lease.json")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2094,13 +2134,9 @@ async fn run_install_infra_ssh(
     req: InstallInfraSshRequest,
     existing_infra_id: Option<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let target = req.ssh_target.trim().to_string();
-    if target.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "ssh_target (e.g. user@host) is required" })),
-        ));
-    }
+    let target = validate_ssh_target(&req.ssh_target)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+        .to_string();
 
     let existing_spec = existing_infra_id
         .as_deref()
@@ -2148,14 +2184,16 @@ async fn run_install_infra_ssh(
         InfraAuthMode::PairingToken => "pairing-token",
         InfraAuthMode::Oidc => "oidc",
     };
-    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref());
-    let pub_cli_arg = req
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|u| format!(" --public-url '{u}'"))
-        .unwrap_or_default();
+    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    let pub_cli_arg = match req.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => format!(
+            " --public-url {}",
+            shell_single_quote(u)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+        ),
+        None => String::new(),
+    };
     let has_method = |m: &str| {
         req.connectivity_methods
             .iter()
@@ -2540,7 +2578,7 @@ async fn run_install_infra_ssh(
         let remote_cmd = "mkdir -p ~/.local/bin ~/.config/metrodeck-infra && uname -sm && (command -v metrodeck-infra >/dev/null 2>&1 && echo METRODECK_INFRA_PRESENT || echo METRODECK_INFRA_NEEDS_INSTALL)";
         let mut ssh = Command::new("ssh");
         ssh_auth.apply_common(&mut ssh, "-p", req.ssh_port);
-        ssh.arg(&target).arg(remote_cmd);
+        ssh.arg("--").arg(&target).arg(remote_cmd);
 
         match ssh.output().await {
             Ok(out) if out.status.success() => {
@@ -2596,10 +2634,15 @@ async fn run_install_infra_ssh(
                 }
 
                 // Launch/ensure ae-infra in background on target host (with unified OIDC + optional firewall port opening)
-                let token_arg = pairing_token
-                    .as_deref()
-                    .map(|t| format!(" --pairing-token '{t}'"))
-                    .unwrap_or_default();
+                let token_arg = match pairing_token.as_deref() {
+                    Some(t) => format!(
+                        " --pairing-token {}",
+                        shell_single_quote(t).map_err(|e| {
+                            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        })?
+                    ),
+                    None => String::new(),
+                };
                 let fw_cmd = if open_port {
                     format!(
                         "(sudo -n ufw allow {p}/tcp >/dev/null 2>&1 || sudo -n firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true); ",
@@ -2614,7 +2657,7 @@ async fn run_install_infra_ssh(
                 );
                 let mut start_ssh = Command::new("ssh");
                 ssh_auth.apply_common(&mut start_ssh, "-p", req.ssh_port);
-                start_ssh.arg(&target).arg(&start_cmd);
+                start_ssh.arg("--").arg(&target).arg(&start_cmd);
                 if let Ok(so) = start_ssh.output().await {
                     if so.status.success() {
                         steps.push(format!("Started ae-infra on :{port} ({mode_str}, auth={auth_str})", port = req.infra_port));
@@ -3686,17 +3729,19 @@ pub async fn api_install_infra_provider(
         InfraAuthMode::PairingToken => "pairing-token",
         InfraAuthMode::Oidc => "oidc",
     };
-    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref());
+    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
     let use_tailscale = req.enable_tailscale || req.connectivity == InfraConnectivityMode::Tailscale;
     let use_netbird = req.enable_netbird || req.connectivity == InfraConnectivityMode::Netbird;
     let open_port = req.open_firewall_port || req.connectivity == InfraConnectivityMode::PublicPort;
-    let pub_cli_arg = req
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|u| format!(" --public-url '{u}'"))
-        .unwrap_or_default();
+    let pub_cli_arg = match req.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => format!(
+            " --public-url {}",
+            shell_single_quote(u)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+        ),
+        None => String::new(),
+    };
     let conn_flags = format!(
         "{}{}{}",
         if use_tailscale { " --tailscale" } else { "" },
@@ -3716,8 +3761,9 @@ pub async fn api_install_infra_provider(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let clean = murl.replace('\'', "");
-            up_cmd.push_str(&format!(" --management-url '{clean}'"));
+            let quoted = shell_single_quote(murl)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+            up_cmd.push_str(&format!(" --management-url {quoted}"));
         }
         if let Some(skey) = req
             .netbird_setup_key
@@ -3725,8 +3771,9 @@ pub async fn api_install_infra_provider(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let clean = skey.replace('\'', "");
-            up_cmd.push_str(&format!(" --setup-key '{clean}'"));
+            let quoted = shell_single_quote(skey)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+            up_cmd.push_str(&format!(" --setup-key {quoted}"));
         }
         format!(
             "  - curl -fsSL https://pkgs.netbird.io/install.sh | sh\n  - {up_cmd}\n"
@@ -4092,9 +4139,12 @@ pub async fn api_trigger_infra_update(
             }
         }
 
+        let ssh_target = validate_ssh_target(ssh_target)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
         let mut scp = Command::new("scp");
         ssh_auth.apply_common(&mut scp, "-P", ssh_port);
-        scp.arg(&local_bin)
+        scp.arg("--")
+            .arg(&local_bin)
             .arg(format!("{ssh_target}:~/.local/bin/ae-infra.new"));
         if let Ok(scp_out) = scp.output().await {
             if scp_out.status.success() {
@@ -4112,7 +4162,7 @@ pub async fn api_trigger_infra_update(
                 );
                 let mut ssh = Command::new("ssh");
                 ssh_auth.apply_common(&mut ssh, "-p", ssh_port);
-                ssh.arg(ssh_target).arg(swap_cmd);
+                ssh.arg("--").arg(ssh_target).arg(swap_cmd);
                 let swap_res = ssh.output().await;
                 drop(ssh_auth);
                 if let Ok(so) = swap_res {
@@ -4451,11 +4501,30 @@ async fn run_remote_tailscale_setup(
             };
         }
     };
+    let target = match validate_ssh_target(target) {
+        Ok(t) => t,
+        Err(e) => {
+            return SetupTailscaleResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                dns_name: None,
+                auth_url: None,
+                advertised_subnet: None,
+                needs_sudo_password: false,
+                admin_console_url: TAILSCALE_ADMIN_MACHINES_URL.into(),
+                output: e,
+                infra: None,
+            };
+        }
+    };
     let mut cmd = Command::new("ssh");
     ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .arg("--")
         .arg(target)
         .arg(format!("bash -s <<'__AE_TS_EOF__'\n{script}\n__AE_TS_EOF__"));
 
@@ -5136,11 +5205,30 @@ async fn run_remote_netbird_setup(
             };
         }
     };
+    let target = match validate_ssh_target(target) {
+        Ok(t) => t,
+        Err(e) => {
+            return SetupNetbirdResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                fqdn: None,
+                management_url: req.management_url.clone(),
+                auth_url: None,
+                needs_sudo_password: false,
+                admin_console_url: admin_url,
+                output: e,
+                infra: None,
+            };
+        }
+    };
     let mut cmd = Command::new("ssh");
     ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .arg("--")
         .arg(target)
         .arg(format!("bash -s <<'__AE_NB_EOF__'\n{script}\n__AE_NB_EOF__"));
 
@@ -5762,5 +5850,44 @@ mod tests {
         assert!(validate_netbird_management_url(Some("https://api.netbird.io$(whoami)")).is_err());
         assert!(validate_netbird_management_url(Some("https://api.netbird.io\"; id; \"")).is_err());
         assert!(validate_netbird_management_url(Some("javascript:alert(1)")).is_err());
+    }
+
+    #[test]
+    fn ssh_target_validation_and_shell_single_quote_block_command_injection() {
+        assert_eq!(shell_single_quote("abc").unwrap(), "'abc'");
+        assert_eq!(shell_single_quote("a'b").unwrap(), "'a'\\''b'");
+        assert!(shell_single_quote("a\nb").is_err());
+        assert!(shell_single_quote("a\rb").is_err());
+        assert!(shell_single_quote("a\0b").is_err());
+
+        assert!(validate_ssh_target("sorrer@192.168.1.50").is_ok());
+        assert!(validate_ssh_target("root@node01.tail.ts.net").is_ok());
+        assert!(validate_ssh_target("user@[::1]").is_ok());
+        assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_target("user@-host").is_err());
+        assert!(validate_ssh_target("user@host;id").is_err());
+        assert!(validate_ssh_target("user@host $(id)").is_err());
+        assert!(validate_ssh_target("").is_err());
+
+        let oidc_with_quote = InfraOidcSettings {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "id'$(whoami)".into(),
+            audience: None,
+            admin_groups: vec![],
+            admin_subjects: vec![],
+            admin_emails: vec![],
+            allowed_subjects: vec![],
+            allowed_emails: vec![],
+            trusted_providers: vec![],
+            allow_github_oauth: false,
+        };
+        let rendered = format_oidc_cli_args(Some(&oidc_with_quote)).unwrap();
+        assert!(rendered.contains("--oidc-client-id 'id'\\''$(whoami)'"));
+
+        let oidc_with_nl = InfraOidcSettings {
+            issuer_url: "https://accounts.google.com\nid".into(),
+            ..oidc_with_quote
+        };
+        assert!(format_oidc_cli_args(Some(&oidc_with_nl)).is_err());
     }
 }

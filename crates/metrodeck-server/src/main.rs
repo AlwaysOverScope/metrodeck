@@ -153,6 +153,22 @@ impl axum::serve::Listener for PqcTlsListener {
     }
 }
 
+fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Install MetroDeck's pure-Rust hybrid PQ TLS 1.3 provider (`X25519MLKEM768` first)
@@ -249,6 +265,19 @@ async fn main() -> anyhow::Result<()> {
     }
     if config.tls_cert_path.is_some() != config.tls_key_path.is_some() {
         anyhow::bail!("Both --tls-cert and --tls-key must be provided together to enable native PQ TLS 1.3");
+    }
+
+    let allow_insecure_bind = std::env::var("METRODECK_ALLOW_INSECURE_BIND")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if config.auth_mode == metrodeck_protocol::InfraAuthMode::Disabled
+        && !is_loopback_bind_addr(&config.bind_addr)
+        && !allow_insecure_bind
+    {
+        anyhow::bail!(
+            "Refusing to bind non-loopback address '{}' with auth_mode=disabled. Configure --auth-mode pairing_token or --auth-mode oidc, bind to 127.0.0.1, or set METRODECK_ALLOW_INSECURE_BIND=1 to override.",
+            config.bind_addr
+        );
     }
 
     let store = Store::open(&config.db_path)?;

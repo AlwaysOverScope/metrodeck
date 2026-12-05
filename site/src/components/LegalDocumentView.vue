@@ -24,7 +24,7 @@ const otherLabel = computed(() =>
 );
 
 // Tokenize inline https:// URLs and email addresses into safe clickable segments (no v-html!)
-const TOKEN_RE = /(https?:\/\/[^\s)>,;]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+const TOKEN_RE = /(https:\/\/[^\s)>,;]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
 
 function tokenizeText(raw) {
   const parts = [];
@@ -41,7 +41,7 @@ function tokenizeText(raw) {
       trailing = token.slice(-1) + trailing;
       token = token.slice(0, -1);
     }
-    if (token.startsWith("http://") || token.startsWith("https://")) {
+    if (token.startsWith("https://")) {
       const isInternal =
         token === "https://metrodeck.app/privacy" ||
         token === "https://metrodeck.app/terms";
