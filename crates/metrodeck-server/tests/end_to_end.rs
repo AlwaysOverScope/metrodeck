@@ -3204,3 +3204,85 @@ async fn extension_and_tool_compatibility_endpoints_simulate_self_test_and_gate_
     .await;
     assert_eq!(st_patch, StatusCode::CONFLICT, "expected 409: {patch_body}");
 }
+
+#[tokio::test]
+async fn rename_agent_session_persists_across_agents_entities_and_clawtree() {
+    let store = Store::open_in_memory().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.enable_local_agent_exec = false;
+    let app = build_router(AppState::new(cfg, store));
+
+    // Spawn an agent session
+    let (st_spawn, spawn_v) = json_req(
+        &app,
+        "POST",
+        "/api/v1/agents",
+        Some(json!({
+            "name": "Initial Session",
+            "runtime": "claude",
+            "host_id": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st_spawn, StatusCode::OK, "spawn failed: {spawn_v}");
+    let agent_id = spawn_v["agent"]["entity_id"].as_str().unwrap().to_string();
+
+    // Empty name is rejected with 400
+    let (st_empty, _) = json_req(
+        &app,
+        "PATCH",
+        &format!("/api/v1/agents/{agent_id}"),
+        Some(json!({ "name": "   " })),
+    )
+    .await;
+    assert_eq!(st_empty, StatusCode::BAD_REQUEST);
+
+    // Unknown agent returns 404
+    let (st_missing, _) = json_req(
+        &app,
+        "PATCH",
+        "/api/v1/agents/does-not-exist",
+        Some(json!({ "name": "Nope" })),
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::NOT_FOUND);
+
+    // Rename succeeds and returns updated agent
+    let (st_rename, rename_v) = json_req(
+        &app,
+        "PATCH",
+        &format!("/api/v1/agents/{agent_id}"),
+        Some(json!({ "name": "  Auth Refactor Session  " })),
+    )
+    .await;
+    assert_eq!(st_rename, StatusCode::OK, "rename failed: {rename_v}");
+    assert_eq!(rename_v["ok"], true);
+    assert_eq!(rename_v["agent"]["name"], "Auth Refactor Session");
+
+    // Verify persisted in GET /api/v1/agents
+    let (st_list, list_v) = json_req(&app, "GET", "/api/v1/agents", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let found_agent = list_v["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["entity_id"] == agent_id)
+        .expect("agent present");
+    assert_eq!(found_agent["name"], "Auth Refactor Session");
+
+    // Verify persisted in GET /api/v1/entities/{id}
+    let (st_ent, ent_v) = json_req(&app, "GET", &format!("/api/v1/entities/{agent_id}"), None).await;
+    assert_eq!(st_ent, StatusCode::OK);
+    assert_eq!(ent_v["name"], "Auth Refactor Session");
+
+    // Verify persisted in GET /api/v1/clawtree/sessions
+    let (st_ct, ct_v) = json_req(&app, "GET", "/api/v1/clawtree/sessions", None).await;
+    assert_eq!(st_ct, StatusCode::OK);
+    let found_ct = ct_v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["entity_id"] == agent_id)
+        .expect("clawtree session present");
+    assert_eq!(found_ct["nickname"], "Auth Refactor Session");
+}

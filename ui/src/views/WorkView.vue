@@ -109,6 +109,7 @@ const ctxBusyFork = ref(false);
 const showRenameModal = ref(false);
 const renameTargetSession = ref<UnifiedSession | null>(null);
 const renameDraft = ref('');
+const renameInputEl = ref<HTMLInputElement | null>(null);
 const renamingSession = ref(false);
 const spawningOrchestrator = ref(false);
 const interrupting = ref(false);
@@ -240,34 +241,31 @@ function openRenameModal(session?: UnifiedSession) {
   renameTargetSession.value = s;
   renameDraft.value = s.label;
   showRenameModal.value = true;
+  void nextTick(() => {
+    renameInputEl.value?.focus();
+    renameInputEl.value?.select();
+  });
 }
 
 async function submitRenameSession() {
   const s = renameTargetSession.value;
   const nextName = renameDraft.value.trim();
   if (!s || !nextName || renamingSession.value) return;
+  if (!s.entityId) {
+    app.addToast('danger', 'Rename unavailable', 'External sessions cannot be renamed from MetroDeck.');
+    return;
+  }
+  if (settings.simulatedOffline || (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+    app.addToast('danger', 'Rename failed', 'Reconnect to your daemon to save a session rename.');
+    return;
+  }
   renamingSession.value = true;
   try {
-    if (s.entityId && !settings.simulatedOffline && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
-      const base = settings.serverUrl.replace(/\/+$/, '');
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-      const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(s.entityId)}`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify({ name: nextName }),
-      });
-      if (!resp.ok && resp.status !== 404 && resp.status !== 405) {
-        throw new Error(`Rename failed (${resp.status})`);
-      }
-    }
-    if (s.entityId) {
-      const target = app.agents.find((a) => a.entity_id === s.entityId);
-      if (target) target.name = nextName;
-    }
+    const saved = await app.renameAgent(s.entityId, nextName);
+    const displayName = saved?.name || nextName;
     showRenameModal.value = false;
     renameTargetSession.value = null;
-    app.addToast('success', 'Session renamed', nextName);
+    app.addToast('success', 'Session renamed', displayName);
   } catch (err) {
     app.addToast('danger', 'Rename failed', err instanceof Error ? err.message : String(err));
   } finally {
@@ -9539,6 +9537,7 @@ async function quickApproveSessionReview(approvalId: string) {
           <div class="ae-field">
             <label class="ae-label">Session Name</label>
             <input
+              ref="renameInputEl"
               v-model="renameDraft"
               type="text"
               class="ae-input"

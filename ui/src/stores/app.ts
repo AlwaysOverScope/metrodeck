@@ -603,6 +603,32 @@ export const useAppStore = defineStore('app', () => {
           continue;
         }
         if (
+          ev.event_type === 'agent.updated' &&
+          ev.entity_id &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const payload = ev.payload as { name?: string; agent?: AgentSessionSpec };
+          const nextName =
+            typeof payload.name === 'string'
+              ? payload.name
+              : typeof payload.agent?.name === 'string'
+                ? payload.agent.name
+                : null;
+          if (nextName) {
+            const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+            if (ag) ag.name = nextName;
+            const ct = clawtreeSessions.value.find(
+              (c) => c.entity_id === ev.entity_id || c.name === ag?.clawtree_session
+            );
+            if (ct) ct.nickname = nextName;
+            const ent = entities.value.find((e) => e.id === ev.entity_id);
+            if (ent) ent.name = nextName;
+          }
+          needsFullRefresh = true;
+          continue;
+        }
+        if (
           ev.event_type === 'agent.goal_updated' &&
           ev.entity_id &&
           ev.payload &&
@@ -1640,6 +1666,24 @@ export const useAppStore = defineStore('app', () => {
     }
     addToast('success', 'Session forked', resp.agent.name || resp.agent.entity_id);
     void refreshAll(true);
+    return resp.agent;
+  }
+
+  async function renameAgent(agentId: string, name: string): Promise<AgentSessionSpec> {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new Error('Session name cannot be empty');
+    }
+    const resp = await api.renameAgent(agentId, trimmed);
+    const savedName = resp.agent?.name || trimmed;
+    const target = agents.value.find((a) => a.entity_id === agentId);
+    if (target) target.name = savedName;
+    const ct = clawtreeSessions.value.find(
+      (c) => c.entity_id === agentId || c.name === target?.clawtree_session
+    );
+    if (ct) ct.nickname = savedName;
+    const ent = entities.value.find((e) => e.id === agentId);
+    if (ent) ent.name = savedName;
     return resp.agent;
   }
 
@@ -4503,6 +4547,7 @@ export const useAppStore = defineStore('app', () => {
     promptAgent,
     shutdownAgent,
     forkAgent,
+    renameAgent,
     interruptAgent,
     setAgentQueue,
     sendQueuedPromptNow,
