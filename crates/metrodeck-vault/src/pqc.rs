@@ -302,6 +302,7 @@ pub static SECP256R1MLKEM768: &dyn SupportedKxGroup = &HybridKxGroup {
 /// Build a `rustls::crypto::CryptoProvider` backed by `ring` with hybrid PQ key exchange
 /// (`X25519MLKEM768`, `SecP256r1MLKEM768`) prioritized ahead of classical ECDHE groups.
 pub fn pqc_rustls_crypto_provider() -> CryptoProvider {
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     let mut kx_groups: Vec<&'static dyn SupportedKxGroup> =
         Vec::with_capacity(provider.kx_groups.len() + 2);

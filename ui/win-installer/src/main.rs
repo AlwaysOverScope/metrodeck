@@ -16,11 +16,13 @@ use wry::{WebContext, WebViewBuilder};
 
 const INSTALLER_HTML: &str = include_str!("installer.html");
 const EMBEDDED_PAYLOAD_GZ: &[u8] = include_bytes!(env!("METRODECK_EMBED_PAYLOAD"));
+const EMBEDDED_DAEMON_GZ: &[u8] = include_bytes!(env!("METRODECK_EMBED_DAEMON_PAYLOAD"));
 const APP_VERSION: &str = env!("METRODECK_APP_VERSION");
 
 const APP_NAME: &str = "MetroDeck";
 const PUBLISHER: &str = "AlwaysOverScope";
 const MAIN_EXE_NAME: &str = "MetroDeck.exe";
+const DAEMON_EXE_NAME: &str = "metrodeck-daemon.exe";
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -111,6 +113,49 @@ fn desktop_shortcut_path() -> Option<PathBuf> {
     Some(PathBuf::from(profile).join("Desktop").join(format!("{APP_NAME}.lnk")))
 }
 
+fn extract_gzip_binary(gz_bytes: &[u8], dest: &Path, label: &str) -> Result<usize, String> {
+    let mut decoder = GzDecoder::new(gz_bytes);
+    let mut bytes = Vec::with_capacity(18 * 1024 * 1024);
+    decoder
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to decompress {label} binary: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("Decompressed {label} binary was empty"));
+    }
+    let tmp = dest.with_extension("exe.new");
+    fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp, dest).map_err(|e| format!("Failed activating {}: {e}", dest.display()))?;
+    Ok(bytes.len())
+}
+
+fn install_payloads(
+    install_dir: &Path,
+    app_gz: &[u8],
+    daemon_gz: &[u8],
+    mut on_progress: impl FnMut(u8, &str),
+) -> Result<u64, String> {
+    if app_gz.is_empty() {
+        return Err("Installer payload is empty (dev build without METRODECK_PAYLOAD_GZ).".into());
+    }
+    fs::create_dir_all(install_dir)
+        .map_err(|e| format!("Could not create {}: {e}", install_dir.display()))?;
+
+    on_progress(42, "Extracting MetroDeck...");
+    let main_exe = install_dir.join(MAIN_EXE_NAME);
+    let mut total_bytes = extract_gzip_binary(app_gz, &main_exe, "MetroDeck")? as u64;
+
+    if !daemon_gz.is_empty() {
+        on_progress(60, "Extracting MetroDeck Core daemon...");
+        let daemon_exe = install_dir.join(DAEMON_EXE_NAME);
+        total_bytes += extract_gzip_binary(daemon_gz, &daemon_exe, "MetroDeck Core")? as u64;
+    }
+
+    Ok(total_bytes)
+}
+
 fn perform_install(
     install_dir: &Path,
     desktop_shortcut: bool,
@@ -125,25 +170,13 @@ fn perform_install(
     win_impl::terminate_running_instances();
 
     on_progress(25, "Preparing install folder...");
-    fs::create_dir_all(install_dir)
-        .map_err(|e| format!("Could not create {}: {e}", install_dir.display()))?;
-
-    on_progress(45, "Extracting MetroDeck...");
-    let mut decoder = GzDecoder::new(EMBEDDED_PAYLOAD_GZ);
-    let mut exe_bytes = Vec::with_capacity(18 * 1024 * 1024);
-    decoder
-        .read_to_end(&mut exe_bytes)
-        .map_err(|e| format!("Failed to decompress MetroDeck binary: {e}"))?;
-
+    let total_bytes = install_payloads(
+        install_dir,
+        EMBEDDED_PAYLOAD_GZ,
+        EMBEDDED_DAEMON_GZ,
+        &mut on_progress,
+    )?;
     let main_exe = install_dir.join(MAIN_EXE_NAME);
-    let tmp_exe = install_dir.join(format!("{MAIN_EXE_NAME}.new"));
-    fs::write(&tmp_exe, &exe_bytes)
-        .map_err(|e| format!("Failed writing {}: {e}", tmp_exe.display()))?;
-    if main_exe.exists() {
-        let _ = fs::remove_file(&main_exe);
-    }
-    fs::rename(&tmp_exe, &main_exe)
-        .map_err(|e| format!("Failed activating {}: {e}", main_exe.display()))?;
 
     on_progress(72, "Installing uninstaller...");
     let uninstall_exe = install_dir.join("uninstall.exe");
@@ -184,9 +217,11 @@ fn perform_install(
     on_progress(95, "Registering MetroDeck...");
     #[cfg(windows)]
     {
-        let est_kb = ((exe_bytes.len() as u64) / 1024).max(1) as u32;
+        let est_kb = (total_bytes / 1024).max(1) as u32;
         win_impl::write_uninstall_registry(install_dir, &main_exe, &uninstall_exe, est_kb)?;
     }
+    #[cfg(not(windows))]
+    let _ = (total_bytes, main_exe);
 
     on_progress(100, "MetroDeck is ready");
     Ok(())
@@ -210,6 +245,8 @@ fn perform_uninstall(
 
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
+    let _ = fs::remove_file(install_dir.join(DAEMON_EXE_NAME));
+    let _ = fs::remove_file(install_dir.join("bin").join(DAEMON_EXE_NAME));
 
     on_progress(90, "Cleaning Windows app registry...");
     #[cfg(windows)]
@@ -494,7 +531,10 @@ mod win_impl {
     }
 
     pub fn terminate_running_instances() {
-        let targets = [MAIN_EXE_NAME.to_ascii_lowercase()];
+        let targets = [
+            MAIN_EXE_NAME.to_ascii_lowercase(),
+            DAEMON_EXE_NAME.to_ascii_lowercase(),
+        ];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return;
@@ -662,5 +702,52 @@ mod win_impl {
             .raw_arg(&raw)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn install_payloads_extracts_both_app_and_daemon_and_upgrades_cleanly() {
+        let dir = env::temp_dir().join(format!("mdt-win-installer-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let app_v1 = gzip_bytes(b"MZ-metrodeck-app-v1");
+        let daemon_v1 = gzip_bytes(b"MZ-metrodeck-daemon-v1");
+        let total = install_payloads(&dir, &app_v1, &daemon_v1, |_, _| {})
+            .expect("initial install should succeed");
+        assert_eq!(total, (b"MZ-metrodeck-app-v1".len() + b"MZ-metrodeck-daemon-v1".len()) as u64);
+        assert_eq!(fs::read(dir.join(MAIN_EXE_NAME)).unwrap(), b"MZ-metrodeck-app-v1");
+        assert_eq!(fs::read(dir.join(DAEMON_EXE_NAME)).unwrap(), b"MZ-metrodeck-daemon-v1");
+
+        // Upgrade in place overwrites both binaries cleanly
+        let app_v2 = gzip_bytes(b"MZ-metrodeck-app-v2-upgraded");
+        let daemon_v2 = gzip_bytes(b"MZ-metrodeck-daemon-v2-upgraded");
+        install_payloads(&dir, &app_v2, &daemon_v2, |_, _| {})
+            .expect("upgrade install should succeed");
+        assert_eq!(
+            fs::read(dir.join(MAIN_EXE_NAME)).unwrap(),
+            b"MZ-metrodeck-app-v2-upgraded"
+        );
+        assert_eq!(
+            fs::read(dir.join(DAEMON_EXE_NAME)).unwrap(),
+            b"MZ-metrodeck-daemon-v2-upgraded"
+        );
+
+        // Empty app payload fails closed
+        assert!(install_payloads(&dir, b"", &daemon_v2, |_, _| {}).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -203,6 +203,104 @@ mod desktop {
         fs::write(&path, body).map_err(|e| format!("write supervisor config failed: {e}"))
     }
 
+    /// Decode HTTP/1.1 `Transfer-Encoding: chunked` body if present.
+    pub fn decode_chunked_body(raw: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = raw;
+        loop {
+            let (size_line, after_size) = rest.split_once("\r\n")?;
+            let size_hex = size_line.split(';').next()?.trim();
+            let size = usize::from_str_radix(size_hex, 16).ok()?;
+            if size == 0 {
+                return Some(out);
+            }
+            if after_size.len() < size + 2 {
+                return None;
+            }
+            out.push_str(&after_size[..size]);
+            rest = &after_size[size..];
+            rest = rest.strip_prefix("\r\n")?;
+        }
+    }
+
+    /// Probe a slice of resolved `SocketAddr`s in order (so `localhost:8420` tries both `[::1]`
+    /// and `127.0.0.1` instead of failing if the OS resolves IPv6 first while the daemon binds IPv4).
+    pub fn probe_health_addrs(
+        addrs: &[SocketAddr],
+        host_header: &str,
+    ) -> (bool, Option<String>, String) {
+        if addrs.is_empty() {
+            return (false, None, format!("Could not resolve {host_header}"));
+        }
+
+        let mut last_err = format!("Daemon not listening on {host_header}");
+        for sock in addrs {
+            let Ok(mut stream) = TcpStream::connect_timeout(sock, Duration::from_millis(800)) else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_err() {
+                last_err = format!("HTTP write failed while probing {host_header}");
+                continue;
+            }
+
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            let text = String::from_utf8_lossy(&buf);
+            let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+                last_err = format!("Incomplete HTTP response from {host_header}");
+                continue;
+            };
+            let status_line = headers.lines().next().unwrap_or("");
+            let is_http_200 = status_line.contains(" 200 ");
+            if !is_http_200 {
+                last_err = format!("Unexpected health status from {host_header}: {status_line}");
+                continue;
+            }
+            let is_chunked = headers.lines().any(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+            });
+            let decoded_body = if is_chunked {
+                decode_chunked_body(body).unwrap_or_else(|| body.to_string())
+            } else {
+                body.to_string()
+            };
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(decoded_body.trim()) {
+                let ver = json
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let ok = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ok {
+                    return (
+                        true,
+                        ver.clone(),
+                        format!(
+                            "Healthy on {host_header}{}",
+                            ver.as_deref()
+                                .map(|v| format!(" (v{v})"))
+                                .unwrap_or_default()
+                        ),
+                    );
+                }
+                return (
+                    false,
+                    ver,
+                    format!("Health endpoint on {host_header} reported ok=false"),
+                );
+            }
+            last_err = format!("Non-MetroDeck service listening on {host_header}");
+        }
+
+        (false, None, last_err)
+    }
+
     /// Minimal HTTP/1.1 GET `/health` probe using pure `std::net::TcpStream` (no extra crate deps).
     /// Requires an HTTP 200 response with valid MetroDeck JSON (`{"ok": true, ...}`) so unrelated
     /// local listeners or half-dead sockets never produce false-positive "running" states.
@@ -212,79 +310,11 @@ mod desktop {
             .trim_start_matches("http://")
             .trim_start_matches("https://")
             .trim_end_matches('/');
-        let resolved: Option<SocketAddr> = addr_clean
+        let addrs: Vec<SocketAddr> = addr_clean
             .to_socket_addrs()
-            .ok()
-            .and_then(|mut iter| iter.next());
-        let Some(sock) = resolved else {
-            return (false, None, format!("Could not resolve {addr_clean}"));
-        };
-
-        let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(800)) else {
-            return (false, None, format!("Daemon not listening on {addr_clean}"));
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-
-        let req = format!(
-            "GET /health HTTP/1.1\r\nHost: {addr_clean}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
-        );
-        if stream.write_all(req.as_bytes()).is_err() {
-            return (
-                false,
-                None,
-                format!("HTTP write failed while probing {addr_clean}"),
-            );
-        }
-
-        let mut buf = Vec::new();
-        let _ = stream.read_to_end(&mut buf);
-        let text = String::from_utf8_lossy(&buf);
-        let Some((headers, body)) = text.split_once("\r\n\r\n") else {
-            return (
-                false,
-                None,
-                format!("Incomplete HTTP response from {addr_clean}"),
-            );
-        };
-        let status_line = headers.lines().next().unwrap_or("");
-        let is_http_200 = status_line.contains(" 200 ");
-        if !is_http_200 {
-            return (
-                false,
-                None,
-                format!("Unexpected health status from {addr_clean}: {status_line}"),
-            );
-        }
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body.trim()) {
-            let ver = json
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let ok = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            if ok {
-                return (
-                    true,
-                    ver.clone(),
-                    format!(
-                        "Healthy on {addr_clean}{}",
-                        ver.as_deref()
-                            .map(|v| format!(" (v{v})"))
-                            .unwrap_or_default()
-                    ),
-                );
-            }
-            return (
-                false,
-                ver,
-                format!("Health endpoint on {addr_clean} reported ok=false"),
-            );
-        }
-        (
-            false,
-            None,
-            format!("Non-MetroDeck service listening on {addr_clean}"),
-        )
+            .map(|iter| iter.collect())
+            .unwrap_or_default();
+        probe_health_addrs(&addrs, addr_clean)
     }
 
     #[cfg(target_os = "windows")]
@@ -395,19 +425,49 @@ mod desktop {
     }
 
     /// Writable location the app installs the daemon to. The daemon's self-updater
-    /// replaces this file in place, which must never happen inside the signed app bundle.
+    /// replaces this file in place, which must never happen inside a signed app bundle.
     pub fn installed_binary_path() -> Option<PathBuf> {
-        if cfg!(target_os = "windows") {
-            return None; // Windows installer already places the daemon next to MetroDeck.exe
-        }
         data_dir().map(|d| d.join("bin").join(DAEMON_EXE))
     }
 
-    /// Daemon shipped inside the app (Tauri `externalBin` sidecar, next to the app executable).
+    /// Daemon shipped inside the app (Tauri `externalBin` sidecar or Windows installer sibling).
     pub fn bundled_binary_path() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
-        let path = exe.parent()?.join(DAEMON_EXE);
-        path.exists().then_some(path)
+        let dir = exe.parent()?;
+        let direct = dir.join(DAEMON_EXE);
+        if direct.exists() {
+            return Some(direct);
+        }
+        let sidecar_names: &[&str] = if cfg!(target_os = "windows") {
+            &[
+                "metrodeck-daemon.exe",
+                "metrodeck-daemon-x86_64-pc-windows-msvc.exe",
+                "metrodeck-daemon-aarch64-pc-windows-msvc.exe",
+            ]
+        } else if cfg!(target_os = "macos") {
+            &[
+                "metrodeck-daemon",
+                "metrodeck-daemon-aarch64-apple-darwin",
+                "metrodeck-daemon-x86_64-apple-darwin",
+            ]
+        } else {
+            &[
+                "metrodeck-daemon",
+                "metrodeck-daemon-x86_64-unknown-linux-gnu",
+                "metrodeck-daemon-aarch64-unknown-linux-gnu",
+            ]
+        };
+        for name in sidecar_names {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return Some(cand);
+            }
+            let nested = dir.join("binaries").join(name);
+            if nested.exists() {
+                return Some(nested);
+            }
+        }
+        None
     }
 
     /// Parses `metrodeck-daemon 0.2.2 (sha branch …)` into `0.2.2`.
@@ -442,36 +502,33 @@ mod desktop {
         parse_version_output(&String::from_utf8_lossy(&out.stdout))
     }
 
-    /// Copies the bundled daemon to the writable install location when it is missing or
-    /// older than the bundled one (e.g. after the user installs a newer DMG).
-    pub fn install_or_upgrade(cfg: &DaemonSupervisorConfig) -> Result<DaemonInstallResult, String> {
-        if cfg
-            .custom_binary_path
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty())
-        {
-            return Ok(DaemonInstallResult {
-                action: "custom".into(),
-                binary_path: cfg.custom_binary_path.clone(),
-                version: None,
-                detail: "Using custom daemon binary path".into(),
-            });
+    /// Copies a bundled daemon binary to `target` when `target` is missing or older than `bundled`.
+    /// Extracted for direct unit testing across all OSes.
+    pub fn install_or_upgrade_paths(
+        bundled: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<DaemonInstallResult, String> {
+        if let (Ok(cb), Ok(ct)) = (fs::canonicalize(bundled), fs::canonicalize(target)) {
+            if cb == ct {
+                let ver = native_version(&target.to_path_buf());
+                return Ok(DaemonInstallResult {
+                    action: "up_to_date".into(),
+                    binary_path: Some(target.to_string_lossy().into()),
+                    version: ver.clone(),
+                    detail: format!(
+                        "MetroDeck Core {} already installed",
+                        ver.as_deref().unwrap_or("")
+                    ),
+                });
+            }
         }
-        let (Some(bundled), Some(target)) = (bundled_binary_path(), installed_binary_path()) else {
-            let existing = detect_native_binary(cfg);
-            return Ok(DaemonInstallResult {
-                action: "no_bundle".into(),
-                version: existing.as_ref().and_then(|p| native_version(&PathBuf::from(p))),
-                detail: match &existing {
-                    Some(p) => format!("Using existing daemon at {p}"),
-                    None => "No bundled daemon in this build and none installed".into(),
-                },
-                binary_path: existing,
-            });
-        };
 
-        let bundled_ver = native_version(&bundled);
-        let installed_ver = if target.exists() { native_version(&target) } else { None };
+        let bundled_ver = native_version(&bundled.to_path_buf());
+        let installed_ver = if target.exists() {
+            native_version(&target.to_path_buf())
+        } else {
+            None
+        };
         let needs_copy = match (&installed_ver, &bundled_ver) {
             (None, _) => true,
             (Some(inst), Some(bund)) => version_newer(bund, inst),
@@ -492,7 +549,7 @@ mod desktop {
         let dir = target.parent().ok_or("invalid install path")?;
         fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
         let staged = dir.join(format!("{DAEMON_EXE}.installing"));
-        fs::copy(&bundled, &staged)
+        fs::copy(bundled, &staged)
             .map_err(|e| format!("copy bundled daemon to {} failed: {e}", staged.display()))?;
         #[cfg(unix)]
         {
@@ -509,8 +566,14 @@ mod desktop {
                 .arg(&staged)
                 .output();
         }
-        // Atomic swap; a running daemon keeps its old inode until restarted.
-        fs::rename(&staged, &target)
+        // On Windows, `fs::rename` fails if the destination exists; remove or rotate `.prev`.
+        #[cfg(target_os = "windows")]
+        if target.exists() {
+            let prev = dir.join(format!("{DAEMON_EXE}.prev"));
+            let _ = fs::remove_file(&prev);
+            let _ = fs::rename(target, &prev);
+        }
+        fs::rename(&staged, target)
             .map_err(|e| format!("install daemon to {} failed: {e}", target.display()))?;
 
         let upgraded = installed_ver.is_some();
@@ -528,6 +591,54 @@ mod desktop {
                 format!("Installed MetroDeck Core {}", bundled_ver.unwrap_or_default())
             },
         })
+    }
+
+    /// Copies the bundled daemon to the writable install location when it is missing or
+    /// older than the bundled one (e.g. after the user installs a newer installer/DMG).
+    pub fn install_or_upgrade(cfg: &DaemonSupervisorConfig) -> Result<DaemonInstallResult, String> {
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return Ok(DaemonInstallResult {
+                action: "custom".into(),
+                binary_path: cfg.custom_binary_path.clone(),
+                version: None,
+                detail: "Using custom daemon binary path".into(),
+            });
+        }
+        // On Windows with WSL2 backend, honor an already-installed Linux daemon inside WSL2
+        // so the setup gate never fails with "no_bundle" when WSL2 Core is present.
+        if cfg.backend == "wsl2" && cfg!(target_os = "windows") {
+            if let Some(wsl_bin) = detect_wsl_binary(cfg) {
+                let ver = read_binary_version(cfg, &wsl_bin);
+                return Ok(DaemonInstallResult {
+                    action: "up_to_date".into(),
+                    binary_path: Some(wsl_bin.clone()),
+                    version: ver.clone(),
+                    detail: format!(
+                        "Using WSL2 MetroDeck Core{} ({wsl_bin})",
+                        ver.as_deref().map(|v| format!(" v{v}")).unwrap_or_default()
+                    ),
+                });
+            }
+        }
+        let (Some(bundled), Some(target)) = (bundled_binary_path(), installed_binary_path()) else {
+            let existing = detect_binary(cfg);
+            let ver = existing.as_deref().and_then(|p| read_binary_version(cfg, p));
+            return Ok(DaemonInstallResult {
+                action: "no_bundle".into(),
+                version: ver,
+                detail: match &existing {
+                    Some(p) => format!("Using existing daemon at {p}"),
+                    None => "No bundled daemon in this build and none installed".into(),
+                },
+                binary_path: existing,
+            });
+        };
+
+        install_or_upgrade_paths(&bundled, &target)
     }
 
     /// PID of the daemon this app process spawned (stopped again when the app quits).
@@ -842,8 +953,8 @@ mod desktop {
             thread::sleep(Duration::from_millis(400));
             // The app is still open, so keep Core running as an app-owned process.
             let spawned = spawn_daemon(&cfg)?;
-            let _ = wait_for_health(&cfg.bind_addr, 32);
-            format!("Host mode off: Core now stops when MetroDeck quits ({spawned})")
+            let action_desc = wait_for_health_or_exit(&cfg, spawned, 32)?;
+            format!("Host mode off: Core now stops when MetroDeck quits ({action_desc})")
         };
         Ok(build_status(cfg, Some(action), false))
     }
@@ -977,6 +1088,70 @@ mod desktop {
         None
     }
 
+    /// Shell snippet executed inside WSL2 to locate an installed `metrodeck-daemon` binary.
+    pub fn wsl_binary_discovery_script() -> &'static str {
+        r#"for p in "$HOME/.local/bin/metrodeck-daemon" "$HOME/.local/share/metrodeck/bin/metrodeck-daemon" "$HOME/.cargo/bin/metrodeck-daemon" "/usr/local/bin/metrodeck-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v metrodeck-daemon 2>/dev/null || true"#
+    }
+
+    /// Shell snippet executed inside WSL2 to spawn `metrodeck-daemon` detached from the
+    /// transient `wsl.exe` session with explicit data/credentials/workspaces/log paths so
+    /// WSL2 never SIGHUP-kills it on exit and it never writes relative `data/` into `/mnt/c`.
+    pub fn build_wsl_spawn_script(bind: &str, bin: &str, db_path: Option<&str>) -> String {
+        let db_arg = match db_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => format!("--db {}", shell_single_quote(p)),
+            None => r#"--db "$HOME/.local/share/metrodeck/metrodeck.db""#.to_string(),
+        };
+        format!(
+            r#"BASE="$HOME/.local/share/metrodeck"; LOG="$BASE/logs/daemon.log"; mkdir -p "$BASE/logs" "$BASE/credentials" "$BASE/workspaces"; cd "$BASE" && if command -v setsid >/dev/null 2>&1; then setsid {} --bind {} {} --credentials-dir "$BASE/credentials" --workspaces-dir "$BASE/workspaces" >>"$LOG" 2>&1 </dev/null & else nohup {} --bind {} {} --credentials-dir "$BASE/credentials" --workspaces-dir "$BASE/workspaces" >>"$LOG" 2>&1 </dev/null & fi; disown 2>/dev/null || true"#,
+            shell_single_quote(bin),
+            shell_single_quote(bind),
+            db_arg,
+            shell_single_quote(bin),
+            shell_single_quote(bind),
+            db_arg,
+        )
+    }
+
+    /// Read the last `max_lines` non-empty lines from a daemon log file for crash diagnostics.
+    pub fn read_recent_log_tail(path: &std::path::Path, max_lines: usize) -> Option<String> {
+        let raw = fs::read_to_string(path).ok()?;
+        let lines: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let start = lines.len().saturating_sub(max_lines);
+        Some(lines[start..].join(" | "))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn read_wsl_log_tail(cfg: &DaemonSupervisorConfig, max_lines: usize) -> Option<String> {
+        let mut cmd = Command::new("wsl.exe");
+        if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.args(["-d", distro]);
+        }
+        let script = format!(
+            r#"tail -n {max_lines} "$HOME/.local/share/metrodeck/logs/daemon.log" 2>/dev/null || true"#
+        );
+        cmd.args(["--", "bash", "-lc", &script]);
+        apply_no_window(&mut cmd);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join(" | "))
+        }
+    }
+
     fn detect_wsl_binary(cfg: &DaemonSupervisorConfig) -> Option<String> {
         #[cfg(target_os = "windows")]
         {
@@ -985,7 +1160,7 @@ mod desktop {
                     return Some(custom.trim().to_string());
                 }
             }
-            let script = r#"for p in "$HOME/.local/bin/metrodeck-daemon" "/usr/local/bin/metrodeck-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v metrodeck-daemon 2>/dev/null || true"#;
+            let script = wsl_binary_discovery_script();
             let mut cmd = Command::new("wsl.exe");
             if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["-d", distro]);
@@ -1037,17 +1212,31 @@ mod desktop {
         parse_version_output(&String::from_utf8_lossy(&out.stdout))
     }
 
-    fn spawn_wsl_daemon(cfg: &DaemonSupervisorConfig, bind: &str, bin: &str) -> Result<String, String> {
-        let db_setup_and_arg = match cfg.db_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(p) => format!("--db {}", shell_single_quote(p)),
-            None => r#"--db "$HOME/.local/share/metrodeck/metrodeck.db""#.to_string(),
-        };
-        let script = format!(
-            r#"mkdir -p "$HOME/.local/share/metrodeck" && nohup {} --bind {} {} >>"$HOME/.local/share/metrodeck/daemon.log" 2>&1 </dev/null &"#,
-            shell_single_quote(bin),
-            shell_single_quote(bind),
-            db_setup_and_arg
-        );
+    pub enum SpawnedDaemon {
+        Native {
+            child: std::process::Child,
+            action: String,
+            log_file: Option<PathBuf>,
+        },
+        Wsl {
+            action: String,
+        },
+    }
+
+    impl SpawnedDaemon {
+        pub fn action(&self) -> &str {
+            match self {
+                SpawnedDaemon::Native { action, .. } | SpawnedDaemon::Wsl { action } => action,
+            }
+        }
+    }
+
+    fn spawn_wsl_daemon(
+        cfg: &DaemonSupervisorConfig,
+        bind: &str,
+        bin: &str,
+    ) -> Result<SpawnedDaemon, String> {
+        let script = build_wsl_spawn_script(bind, bin, cfg.db_path.as_deref());
         let mut cmd = Command::new("wsl.exe");
         if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
             cmd.args(["-d", distro]);
@@ -1057,16 +1246,23 @@ mod desktop {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         apply_no_window(&mut cmd);
-        cmd.spawn()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Failed to spawn WSL2 metrodeck-daemon: {e}"))?;
-        Ok(format!("Spawned WSL2 daemon ({bin}) on {bind}"))
+        // Reap the short-lived `wsl.exe` launcher process in the background.
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(SpawnedDaemon::Wsl {
+            action: format!("Spawned WSL2 daemon ({bin}) on {bind}"),
+        })
     }
 
     fn spawn_native_daemon(
         cfg: &DaemonSupervisorConfig,
         bind: &str,
         bin: &str,
-    ) -> Result<String, String> {
+    ) -> Result<SpawnedDaemon, String> {
         let mut cmd = Command::new(bin);
         cmd.args(daemon_args(cfg, bind));
         if let Some(dir) = data_dir() {
@@ -1074,7 +1270,8 @@ mod desktop {
                 cmd.current_dir(&dir);
             }
         }
-        let log_file = log_path().and_then(|p| {
+        let log_file_path = log_path();
+        let log_file = log_file_path.as_ref().and_then(|p| {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -1093,10 +1290,14 @@ mod desktop {
             .spawn()
             .map_err(|e| format!("Failed to spawn native metrodeck-daemon ({bin}): {e}"))?;
         *owned_pid().lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
-        Ok(format!("Spawned native daemon ({bin}) on {bind}"))
+        Ok(SpawnedDaemon::Native {
+            child,
+            action: format!("Spawned native daemon ({bin}) on {bind}"),
+            log_file: log_file_path,
+        })
     }
 
-    fn spawn_daemon(cfg: &DaemonSupervisorConfig) -> Result<String, String> {
+    fn spawn_daemon(cfg: &DaemonSupervisorConfig) -> Result<SpawnedDaemon, String> {
         let bind = if cfg.bind_addr.trim().is_empty() {
             "127.0.0.1:8420"
         } else {
@@ -1109,7 +1310,8 @@ mod desktop {
             }
             // First-install fallback: Windows installers bundle `metrodeck-daemon.exe` next to
             // `MetroDeck.exe`. If WSL2 is enabled on the PC but no Linux daemon is installed inside
-            // WSL2 yet, seamlessly launch the bundled native daemon instead of failing!
+            // WSL2 yet, seamlessly install/launch the bundled native daemon instead of failing!
+            let _ = install_or_upgrade(cfg);
             if let Some(native_bin) = detect_native_binary(cfg) {
                 return spawn_native_daemon(cfg, bind, &native_bin);
             }
@@ -1216,6 +1418,57 @@ mod desktop {
         build_status(cfg, None, false)
     }
 
+    fn validate_supervisor_bind_addr(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+            let (h, after) = rest
+                .split_once("]:")
+                .ok_or_else(|| format!("Invalid IPv6 bind_addr '{trimmed}' (expected [::1]:port)"))?;
+            (h.to_ascii_lowercase(), after)
+        } else {
+            let (h, p) = trimmed
+                .rsplit_once(':')
+                .ok_or_else(|| format!("Invalid bind_addr '{trimmed}' (expected host:port)"))?;
+            (h.to_ascii_lowercase(), p)
+        };
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("Invalid port in bind_addr '{trimmed}'"))?;
+        if port == 0 {
+            return Err("bind_addr port must be non-zero".to_string());
+        }
+        let allow_non_loopback = std::env::var("METRODECK_ALLOW_NONLOOPBACK_BIND")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+        if !is_loopback && !allow_non_loopback {
+            return Err(format!(
+                "Refusing to bind local unauthenticated daemon to non-loopback address '{trimmed}' (use 127.0.0.1:<port> or localhost:<port>)"
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn validate_custom_binary_path(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.chars().any(|c| c.is_control() || c == '\0') {
+            return Err("custom_binary_path contains invalid control characters".to_string());
+        }
+        let file_name = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let allowed_name = file_name.starts_with("metrodeck-daemon")
+            || file_name.starts_with("ae-daemon");
+        if !allowed_name {
+            return Err(format!(
+                "custom_binary_path must point to a metrodeck-daemon or ae-daemon executable (got '{file_name}')"
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
     pub fn update_config(args: SetDaemonBackendArgs) -> Result<DaemonSupervisorStatus, String> {
         let mut cfg = load_config();
         if let Some(b) = args.backend {
@@ -1233,7 +1486,7 @@ mod desktop {
         if let Some(addr) = args.bind_addr {
             let trimmed = addr.trim();
             if !trimmed.is_empty() {
-                cfg.bind_addr = trimmed.to_string();
+                cfg.bind_addr = validate_supervisor_bind_addr(trimmed)?;
             }
         }
         if let Some(v) = args.auto_start {
@@ -1243,8 +1496,12 @@ mod desktop {
             cfg.auto_update = v;
         }
         if let Some(p) = args.custom_binary_path {
-            let trimmed = p.trim().to_string();
-            cfg.custom_binary_path = if trimmed.is_empty() { None } else { Some(trimmed) };
+            let trimmed = p.trim();
+            cfg.custom_binary_path = if trimmed.is_empty() {
+                None
+            } else {
+                Some(validate_custom_binary_path(trimmed)?)
+            };
         }
         if let Some(db) = args.db_path {
             let trimmed = db.trim().to_string();
@@ -1265,6 +1522,80 @@ mod desktop {
         false
     }
 
+    /// Wait for a newly spawned daemon to answer `/health`, failing fast (<250ms) if a
+    /// native child process exits early and surfacing the exit code + daemon log tail.
+    pub fn wait_for_health_or_exit(
+        cfg: &DaemonSupervisorConfig,
+        mut spawned: SpawnedDaemon,
+        max_attempts: usize,
+    ) -> Result<String, String> {
+        let bind_addr = effective_bind(cfg);
+        for _ in 0..max_attempts {
+            thread::sleep(Duration::from_millis(250));
+            if let SpawnedDaemon::Native {
+                ref mut child,
+                ref log_file,
+                ..
+            } = spawned
+            {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let tail = log_file
+                        .as_deref()
+                        .and_then(|p| read_recent_log_tail(p, 6));
+                    let code_str = match status.code() {
+                        Some(code) => format!("exit code {code}"),
+                        None => "terminated by signal".to_string(),
+                    };
+                    return Err(match tail {
+                        Some(t) => format!(
+                            "MetroDeck Core exited immediately ({code_str}). Recent log: {t}"
+                        ),
+                        None => format!("MetroDeck Core exited immediately ({code_str})."),
+                    });
+                }
+            }
+            let (up, _, _) = probe_health(&bind_addr);
+            if up {
+                let action = spawned.action().to_string();
+                if let SpawnedDaemon::Native { mut child, .. } = spawned {
+                    // Reap the child in the background if it later exits so it never becomes a zombie.
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                return Ok(action);
+            }
+        }
+
+        // Timed out without becoming healthy — capture recent log lines to explain why.
+        let tail = match &spawned {
+            SpawnedDaemon::Native { log_file, .. } => {
+                log_file.as_deref().and_then(|p| read_recent_log_tail(p, 6))
+            }
+            SpawnedDaemon::Wsl { .. } => {
+                #[cfg(target_os = "windows")]
+                {
+                    read_wsl_log_tail(cfg, 6)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            }
+        };
+        if let SpawnedDaemon::Native { mut child, .. } = spawned {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(match tail {
+            Some(t) => format!(
+                "MetroDeck Core did not become healthy on {bind_addr}. Recent log: {t}"
+            ),
+            None => format!("MetroDeck Core did not become healthy on {bind_addr}."),
+        })
+    }
+
     pub fn ensure_local_daemon() -> Result<DaemonSupervisorStatus, String> {
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
@@ -1280,9 +1611,9 @@ mod desktop {
             let _ = wait_for_health(&cfg.bind_addr, 32);
             return Ok(build_status(cfg, Some("Started Host mode service".into()), false));
         }
-        let action = spawn_daemon(&cfg)?;
-        // Poll up to 8 seconds for /health to come online (handles cold WSL2 boots cleanly).
-        let _ = wait_for_health(&cfg.bind_addr, 32);
+        let spawned = spawn_daemon(&cfg)?;
+        // Poll up to 8 seconds for /health to come online (failing fast on early exit).
+        let action = wait_for_health_or_exit(&cfg, spawned, 32)?;
         Ok(build_status(cfg, Some(action), false))
     }
 
@@ -1302,10 +1633,10 @@ mod desktop {
             let _ = wait_for_health(&cfg.bind_addr, 24);
             return;
         }
-        if spawn_daemon(&cfg).is_ok() {
-            // Hold the lock until the newly spawned daemon responds or times out (up to 6s)
+        if let Ok(spawned) = spawn_daemon(&cfg) {
+            // Hold the lock until the newly spawned daemon responds, exits early, or times out (up to 6s)
             // so concurrent frontend `ensure_local_daemon` calls simply observe it healthy!
-            let _ = wait_for_health(&cfg.bind_addr, 24);
+            let _ = wait_for_health_or_exit(&cfg, spawned, 24);
         }
     }
 
@@ -1318,8 +1649,8 @@ mod desktop {
         }
         stop_daemon(&cfg);
         thread::sleep(Duration::from_millis(450));
-        let action = spawn_daemon(&cfg)?;
-        let _ = wait_for_health(&cfg.bind_addr, 32);
+        let spawned = spawn_daemon(&cfg)?;
+        let action = wait_for_health_or_exit(&cfg, spawned, 32)?;
         Ok(build_status(
             cfg,
             Some(format!("Restarted: {action}")),
@@ -1602,6 +1933,7 @@ pub async fn check_daemon_update(apply: Option<bool>) -> Result<DaemonSupervisor
 #[cfg(all(test, not(mobile)))]
 mod tests {
     use super::desktop::probe_health;
+    use super::DaemonSupervisorConfig;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -1668,5 +2000,175 @@ mod tests {
         assert!(!version_newer("0.2.2", "0.2.2"));
         assert!(!version_newer("0.2.1", "0.2.2"));
         assert!(!version_newer("0.2.2-beta.1", "0.2.2"));
+    }
+
+    #[test]
+    fn probe_health_falls_back_across_multiple_resolved_addrs() {
+        use super::desktop::probe_health_addrs;
+        use std::net::SocketAddr;
+
+        // Bind a healthy IPv4 listener
+        let healthy_addr_str = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"metrodeck\",\"version\":\"0.2.3\"}",
+        );
+        let healthy_sock: SocketAddr = healthy_addr_str.parse().unwrap();
+
+        // Reserve a closed ephemeral port so the first address fails to connect
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_sock: SocketAddr = format!("127.0.0.1:{dead_port}").parse().unwrap();
+
+        let (ok, ver, detail) = probe_health_addrs(&[dead_sock, healthy_sock], "localhost:8420");
+        assert!(ok, "expected fallback to second addr to succeed, got: {detail}");
+        assert_eq!(ver.as_deref(), Some("0.2.3"));
+    }
+
+    #[test]
+    fn probe_health_decodes_chunked_transfer_encoding() {
+        let body = "{\"ok\":true,\"service\":\"metrodeck\",\"version\":\"0.2.9\"}";
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let leaked: &'static str = Box::leak(chunked.into_boxed_str());
+        let addr = serve_once(leaked);
+        let (ok, ver, detail) = probe_health(&addr);
+        assert!(ok, "expected chunked health response to parse, got: {detail}");
+        assert_eq!(ver.as_deref(), Some("0.2.9"));
+    }
+
+    #[test]
+    fn read_recent_log_tail_extracts_last_nonempty_lines() {
+        use super::desktop::read_recent_log_tail;
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-sup-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("daemon.log");
+        std::fs::write(
+            &log_path,
+            "\nline 1\n\nline 2\n   \nline 3\nline 4: fatal bind error\n\n",
+        )
+        .unwrap();
+        let tail = read_recent_log_tail(&log_path, 2).unwrap();
+        assert_eq!(tail, "line 3 | line 4: fatal bind error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wsl_discovery_and_spawn_scripts_cover_standard_paths_and_detach() {
+        use super::desktop::{build_wsl_spawn_script, wsl_binary_discovery_script};
+        let disc = wsl_binary_discovery_script();
+        assert!(disc.contains("$HOME/.local/bin/metrodeck-daemon"));
+        assert!(disc.contains("$HOME/.local/share/metrodeck/bin/metrodeck-daemon"));
+        assert!(disc.contains("$HOME/.cargo/bin/metrodeck-daemon"));
+        assert!(disc.contains("/usr/local/bin/metrodeck-daemon"));
+
+        let spawn = build_wsl_spawn_script(
+            "127.0.0.1:8420",
+            "/home/user/.local/bin/metrodeck-daemon",
+            None,
+        );
+        assert!(spawn.contains("setsid"));
+        assert!(spawn.contains("--credentials-dir"));
+        assert!(spawn.contains("--workspaces-dir"));
+        assert!(spawn.contains("$BASE/logs/daemon.log"));
+        assert!(spawn.contains("disown"));
+    }
+
+    #[test]
+    fn install_or_upgrade_paths_installs_and_handles_same_path() {
+        use super::desktop::install_or_upgrade_paths;
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-sup-inst-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bundled = dir.join("bundled-daemon.bin");
+        let target = dir.join("bin").join("metrodeck-daemon.bin");
+        std::fs::write(&bundled, b"fake-daemon-binary-v1").unwrap();
+
+        let res = install_or_upgrade_paths(&bundled, &target).expect("install should succeed");
+        assert_eq!(res.action, "installed");
+        assert!(target.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"fake-daemon-binary-v1");
+
+        // Same canonical path must be a safe up_to_date no-op
+        let same = install_or_upgrade_paths(&target, &target).expect("same path no-op");
+        assert_eq!(same.action, "up_to_date");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_health_or_exit_fails_fast_with_exit_code_and_log_tail() {
+        use super::desktop::{wait_for_health_or_exit, SpawnedDaemon};
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-sup-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("daemon.log");
+        let log_file = std::fs::File::create(&log_path).unwrap();
+        let log_err = log_file.try_clone().unwrap();
+
+        // Spawn a real child process that logs an error and exits immediately with code 42.
+        let child = if cfg!(target_os = "windows") {
+            Command::new("cmd.exe")
+                .args(["/C", "echo Address already in use on 127.0.0.1:8420 & exit /B 42"])
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .spawn()
+                .expect("spawn failing cmd")
+        } else {
+            Command::new("sh")
+                .args(["-c", "echo 'Address already in use on 127.0.0.1:8420' >&2; exit 42"])
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .spawn()
+                .expect("spawn failing sh")
+        };
+
+        // Pick a closed ephemeral port so probe_health won't accidentally match a live daemon.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg = DaemonSupervisorConfig {
+            bind_addr: format!("127.0.0.1:{dead_port}"),
+            ..DaemonSupervisorConfig::default()
+        };
+        let spawned = SpawnedDaemon::Native {
+            child,
+            action: "test".into(),
+            log_file: Some(log_path.clone()),
+        };
+
+        let start = Instant::now();
+        let err = wait_for_health_or_exit(&cfg, spawned, 40)
+            .expect_err("expected immediate crash error");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed.as_secs() < 3,
+            "expected fail-fast crash detection (<3s), took {elapsed:?}"
+        );
+        assert!(err.contains("42"), "expected exit code 42 in error: {err}");
+        assert!(
+            err.contains("Address already in use"),
+            "expected log tail in error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

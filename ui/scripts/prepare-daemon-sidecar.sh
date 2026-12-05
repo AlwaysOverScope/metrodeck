@@ -11,7 +11,14 @@ OUT_DIR="${ROOT}/ui/src-tauri/binaries"
 cargo build --release --manifest-path "${ROOT}/Cargo.toml" \
   -p metrodeck-server --bin metrodeck-daemon --target "${TRIPLE}"
 
+EXT=""
+case "${TRIPLE}" in
+  *-windows-*) EXT=".exe" ;;
+esac
+
 mkdir -p "${OUT_DIR}"
-cp "${ROOT}/target/${TRIPLE}/release/metrodeck-daemon" "${OUT_DIR}/metrodeck-daemon-${TRIPLE}"
-chmod +x "${OUT_DIR}/metrodeck-daemon-${TRIPLE}"
-"${OUT_DIR}/metrodeck-daemon-${TRIPLE}" --version
+cp "${ROOT}/target/${TRIPLE}/release/metrodeck-daemon${EXT}" "${OUT_DIR}/metrodeck-daemon-${TRIPLE}${EXT}"
+if [ -z "${EXT}" ]; then
+  chmod +x "${OUT_DIR}/metrodeck-daemon-${TRIPLE}"
+fi
+"${OUT_DIR}/metrodeck-daemon-${TRIPLE}${EXT}" --version
