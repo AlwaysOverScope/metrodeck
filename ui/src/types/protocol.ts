@@ -285,6 +285,57 @@ export interface ProjectWorkspaceInfo {
   readme?: FilePreviewResponse | null;
 }
 
+export interface CodeRepoSummary {
+  id: string;
+  name: string;
+  abs_path: string;
+  is_git_repo: boolean;
+  branch?: string | null;
+  dirty_count: number;
+}
+
+export interface CodeFileItem {
+  rel_path: string;
+  name: string;
+  size_bytes?: number | null;
+  git_status?: string | null;
+}
+
+export interface TouchedCodeFile {
+  rel_path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+  insertions: number;
+  deletions: number;
+  commit_sha?: string | null;
+  commit_subject?: string | null;
+}
+
+export interface ProjectCodeOverview {
+  project_id: string;
+  project_name: string;
+  repos: CodeRepoSummary[];
+  active_repo_id?: string | null;
+  active_repo_name?: string | null;
+  active_repo_branch?: string | null;
+  active_repo_path?: string | null;
+  working_changes: TouchedCodeFile[];
+  recent_changes: TouchedCodeFile[];
+  files: CodeFileItem[];
+  total_files: number;
+  truncated: boolean;
+}
+
+export interface CodeFileDiffResponse {
+  repo_id: string;
+  rel_path: string;
+  scope: string;
+  commit_sha?: string | null;
+  diff: string;
+  truncated: boolean;
+}
+
 export interface NoteTreeEntry {
   name: string;
   rel_path: string;

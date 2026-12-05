@@ -2666,7 +2666,7 @@ pub async fn ensure_project_repo_cloned_for_host(
 
 /// If `dir` is a Clawtree-style `.bare` worktree parent (`<root>/.bare` + `<root>/.git`),
 /// resolve it to the primary checked-out worktree directory (e.g., `<root>/main`).
-fn resolve_bare_root_to_worktree(dir: &Path, default_branch: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_bare_root_to_worktree(dir: &Path, default_branch: Option<&str>) -> PathBuf {
     if !(dir.join(".bare").is_dir() && dir.join(".git").is_file()) {
         return dir.to_path_buf();
     }

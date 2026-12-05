@@ -2520,8 +2520,20 @@ export const useAppStore = defineStore('app', () => {
     return api.projectWorkspaceInfo(projectId, subpath);
   }
 
-  async function projectReadFile(projectId: string, subpath: string) {
-    return api.projectReadFile(projectId, subpath);
+  async function projectCodeOverview(projectId: string, repoId?: string | null) {
+    return api.projectCodeOverview(projectId, repoId);
+  }
+
+  async function projectCodeDiff(
+    projectId: string,
+    subpath: string,
+    opts?: { repo?: string | null; scope?: 'working' | 'commit'; sha?: string | null }
+  ) {
+    return api.projectCodeDiff(projectId, subpath, opts);
+  }
+
+  async function projectReadFile(projectId: string, subpath: string, repoId?: string | null) {
+    return api.projectReadFile(projectId, subpath, repoId);
   }
 
   async function notesList(projectId?: string | null) {
@@ -4904,6 +4916,8 @@ export const useAppStore = defineStore('app', () => {
     listIntegrationRepos,
     createIntegrationRepo,
     projectWorkspaceInfo,
+    projectCodeOverview,
+    projectCodeDiff,
     projectReadFile,
     notesList,
     notesReadFile,

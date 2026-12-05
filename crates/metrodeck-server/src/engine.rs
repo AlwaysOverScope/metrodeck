@@ -1694,6 +1694,51 @@ fn watcher_gen_map() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
     GENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn active_watcher_counts() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_turn_watcher_active(agent_id: &str) -> bool {
+    let guard = active_watcher_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(agent_id).copied().unwrap_or(0) > 0
+}
+
+struct ActiveWatcherGuard {
+    agent_id: String,
+}
+
+impl ActiveWatcherGuard {
+    fn enter(agent_id: &str) -> Self {
+        let mut guard = active_watcher_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(agent_id.to_string()).or_insert(0) += 1;
+        Self {
+            agent_id: agent_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ActiveWatcherGuard {
+    fn drop(&mut self) {
+        let mut guard = active_watcher_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(&self.agent_id) {
+            if *cnt <= 1 {
+                guard.remove(&self.agent_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
 fn current_watcher_gen(agent_id: &str) -> u64 {
     let guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.get(agent_id).copied().unwrap_or(0)
@@ -2257,6 +2302,7 @@ fn normalize_pane_for_stability(pane: &str) -> String {
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
 async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
     let (init_target, init_distro) = state
         .store
         .get_agent_session(&agent_id)
@@ -3164,6 +3210,7 @@ pub async fn decide_approval(
 
     if !req.approve {
         item.status = ApprovalStatus::Denied;
+        let mut deferred_denied_question: Option<(String, String)> = None;
         match &item.on_approve_action {
             Some(ApprovalContinuation::ApproveLockAiRequest {
                 host_id,
@@ -3219,19 +3266,13 @@ pub async fn decide_approval(
                         item.title
                     ),
                 };
-                let delivered = deliver_approval_message_to_agent(
-                    state,
-                    &target_agent,
-                    &declined_msg,
-                    "approval_user_question_denied",
-                )
-                .await;
                 item.execution_result = Some(json!({
                     "ok": true,
                     "agent_id": target_agent,
                     "answer": "[User declined to answer]",
-                    "delivered": delivered,
+                    "delivered": true,
                 }));
+                deferred_denied_question = Some((target_agent, declined_msg));
             }
             _ => {}
         }
@@ -3239,6 +3280,15 @@ pub async fn decide_approval(
             .store
             .update_approval(&item)
             .map_err(|e| e.to_string())?;
+        if let Some((target_agent, declined_msg)) = deferred_denied_question {
+            let _ = deliver_approval_message_to_agent(
+                state,
+                &target_agent,
+                &declined_msg,
+                "approval_user_question_denied",
+            )
+            .await;
+        }
         if item.kind == ApprovalKind::CodeReview {
             crate::code_review::notify_session_review_feedback(
                 state,
@@ -3254,6 +3304,7 @@ pub async fn decide_approval(
     item.status = ApprovalStatus::Approved;
 
     // Execute trusted host continuation upon approval.
+    let mut deferred_user_question: Option<(String, String)> = None;
     if let Some(action) = item.on_approve_action.clone() {
         match action {
             ApprovalContinuation::InvokeTool { tool_name, args } => {
@@ -3393,26 +3444,10 @@ pub async fn decide_approval(
                     "[User answered your question \"{}\"]: {}",
                     item.title, answer
                 );
-                // Mark the target agent Working immediately and deliver the answer asynchronously
-                // so the UI receives HTTP 200 in milliseconds rather than blocking on tmux I/O.
-                if let Ok(mut spec) = state.store.get_agent_session(&agent_id) {
-                    spec.status = EntityStatus::Working;
-                    spec.updated_at = Utc::now();
-                    let _ = state.store.upsert_agent_session(spec);
-                    let _ = state.store.update_entity_status(&agent_id, EntityStatus::Working);
-                }
-                let bg_state = state.clone();
-                let bg_agent = agent_id.clone();
-                let bg_msg = formatted.clone();
-                tokio::spawn(async move {
-                    let _ = deliver_approval_message_to_agent(
-                        &bg_state,
-                        &bg_agent,
-                        &bg_msg,
-                        "approval_user_question",
-                    )
-                    .await;
-                });
+                // Defer delivery until right after `update_approval(&item)` persists `Fulfilled`
+                // so `prompt_agent` sees the agent's real status (never self-queueing by
+                // pre-flipping `Working`!) and spawns tmux I/O asynchronously in milliseconds.
+                deferred_user_question = Some((agent_id.clone(), formatted));
                 item.status = ApprovalStatus::Fulfilled;
                 item.execution_result = Some(json!({
                     "ok": true,
@@ -3584,6 +3619,15 @@ pub async fn decide_approval(
         .store
         .update_approval(&item)
         .map_err(|e| e.to_string())?;
+    if let Some((target_agent, formatted)) = deferred_user_question {
+        let _ = deliver_approval_message_to_agent(
+            state,
+            &target_agent,
+            &formatted,
+            "approval_user_question",
+        )
+        .await;
+    }
     if item.kind == ApprovalKind::CodeReview && item.status == ApprovalStatus::Fulfilled {
         crate::code_review::notify_session_review_feedback(
             state,
@@ -3612,12 +3656,34 @@ fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> boo
         })
 }
 
+fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> bool {
+    if let Ok(mut spec) = state.store.get_agent_session(agent_id) {
+        if matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning)
+            && !is_turn_watcher_active(agent_id)
+        {
+            spec.status = EntityStatus::NeedsInput;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec);
+            let _ = state
+                .store
+                .update_entity_status(agent_id, EntityStatus::NeedsInput);
+            return true;
+        }
+    }
+    false
+}
+
 async fn deliver_approval_message_to_agent(
     state: &AppState,
     agent_id: &str,
     message: &str,
     source: &str,
 ) -> bool {
+    // If the agent is marked Working/Provisioning in SQLite but has NO active turn watcher loop
+    // running (e.g. stale status after daemon restart or manual tmux turn), clear the stale busy
+    // flag before calling `prompt_agent` so the answer is dispatched directly instead of being
+    // stranded in an orphaned prompt queue.
+    heal_stale_busy_status_before_delivery(state, agent_id);
     if prompt_agent(
         state,
         agent_id,
@@ -4321,5 +4387,142 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
 ";
         assert!(pane_looks_busy(agy_busy));
         assert!(!pane_looks_idle_prompt(agy_busy));
+    }
+    #[tokio::test]
+    async fn decide_approval_answer_user_question_dispatches_instead_of_stranding_in_queue() {
+        let tmp = std::env::temp_dir().join(format!("ae-qna-test-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+
+        let now = Utc::now();
+        let agent_id = "agent-qna-1".to_string();
+        let spec = AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "QA Agent".into(),
+            project_id: None,
+            host_id: "local-pc".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            runtime: AgentRuntime::Claude,
+            model: None,
+            effort: None,
+            role: "worker".into(),
+            status: EntityStatus::Working, // Even stale Working with no active watcher must NOT strand in queue!
+            conversation_id: None,
+            clawtree_session: None,
+            lockai_session_id: None,
+            integration_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+        state
+            .store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some(agent_id.clone()),
+                kind: EntityKind::Agent,
+                name: "QA Agent".into(),
+                status: EntityStatus::Working,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let approval = ApprovalItem {
+            id: "apr_q_test_001".into(),
+            kind: ApprovalKind::UserQuestion,
+            title: "Which database should we use?".into(),
+            summary: "Pick one".into(),
+            status: ApprovalStatus::Pending,
+            requester_entity_id: Some(agent_id.clone()),
+            project_id: None,
+            target: Some(agent_id.clone()),
+            preview: json!({
+                "question": "Which database should we use?",
+                "options": ["SQLite (recommended)", "Postgres"],
+            }),
+            on_approve_action: Some(ApprovalContinuation::AnswerUserQuestion {
+                agent_id: agent_id.clone(),
+            }),
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+        state.store.create_approval(approval).unwrap();
+
+        let (decided, _seq) = decide_approval(
+            &state,
+            "apr_q_test_001",
+            DecideApprovalRequest {
+                approve: true,
+                note: Some("SQLite (recommended)".into()),
+                decided_by: Some("operator".into()),
+                override_args: Some(json!({ "answer": "SQLite (recommended)" })),
+            },
+        )
+        .await
+        .expect("decide_approval succeeds");
+
+        assert_eq!(decided.status, ApprovalStatus::Fulfilled);
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "User answer must NOT be stranded in the prompt queue when no watcher is running"
+        );
+        let updated_agent = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(updated_agent.status, EntityStatus::Working);
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.event_type == "agent.prompted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+                    && e.payload
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.contains("SQLite (recommended)"))
+                        .unwrap_or(false)
+            }),
+            "Answer should be dispatched as an agent.prompted event"
+        );
+
+        // Verify stale Working heals when no watcher is active, but stays Working when a watcher IS active
+        assert!(heal_stale_busy_status_before_delivery(&state, &agent_id));
+        assert_eq!(
+            state.store.get_agent_session(&agent_id).unwrap().status,
+            EntityStatus::NeedsInput
+        );
+        {
+            let mut s = state.store.get_agent_session(&agent_id).unwrap();
+            s.status = EntityStatus::Working;
+            state.store.upsert_agent_session(s).unwrap();
+            let _guard = ActiveWatcherGuard::enter(&agent_id);
+            assert!(is_turn_watcher_active(&agent_id));
+            assert!(!heal_stale_busy_status_before_delivery(&state, &agent_id));
+            assert_eq!(
+                state.store.get_agent_session(&agent_id).unwrap().status,
+                EntityStatus::Working
+            );
+        }
+        assert!(!is_turn_watcher_active(&agent_id));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
