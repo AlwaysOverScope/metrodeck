@@ -12,10 +12,14 @@ use crate::types::{ChangesPage, RecordOperation, RecordResult};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.apple-cloudkit.com";
 
-/// Where a rotated web auth token may come back. Apple's reference only says "a new token is
-/// provided in the response"; the spike (`examples/cloudkit_spike.rs`) reports which one is
-/// used so this list can be narrowed. A top-level JSON `ckWebAuthToken` is also accepted.
-pub const ROTATED_TOKEN_HEADERS: &[&str] = &["x-apple-cloudkit-web-auth-token", "x-apple-cloudkit-webauthtoken"];
+/// Response header carrying the rotated web auth token. Apple's reference only says "a new
+/// token is provided in the response"; the Phase 0 spike confirmed this header against the
+/// live service on 2026-12-05. A top-level JSON `ckWebAuthToken` is still accepted as a fallback.
+pub const ROTATED_TOKEN_HEADER: &str = "x-apple-cloudkit-web-auth-token";
+
+/// Retry policy for transient failures (throttling, 5xx, network): attempts and delay cap.
+const MAX_ATTEMPTS: u32 = 4;
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Environment {
@@ -49,7 +53,7 @@ impl Database {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CloudKitConfig {
     /// e.g. `iCloud.dev.metrodeck.app`
     pub container: String,
@@ -57,6 +61,22 @@ pub struct CloudKitConfig {
     /// API token from the CloudKit Console (not secret on its own: it only identifies the app).
     pub api_token: String,
     pub base_url: String,
+}
+
+impl std::fmt::Debug for CloudKitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudKitConfig")
+            .field("container", &self.container)
+            .field("environment", &self.environment)
+            .field("api_token", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// reqwest errors print the request URL, which carries ckAPIToken and ckWebAuthToken.
+fn net_err(e: reqwest::Error) -> CloudKitError {
+    CloudKitError::Network(e.without_url().to_string())
 }
 
 impl CloudKitConfig {
@@ -147,19 +167,21 @@ impl CloudKitClient {
         if let Some(b) = &body {
             req = req.json(b);
         }
-        let resp = req.send().await.map_err(|e| CloudKitError::Network(e.to_string()))?;
+        let resp = req.send().await.map_err(net_err)?;
 
         let status = resp.status();
         let header_names: Vec<String> = resp.headers().keys().map(|k| k.as_str().to_string()).collect();
-        let header_token = ROTATED_TOKEN_HEADERS
-            .iter()
-            .find_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()).map(|v| (*h, v.to_string())));
+        let header_token = resp
+            .headers()
+            .get(ROTATED_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| (ROTATED_TOKEN_HEADER, v.to_string()));
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let text = resp.text().await.map_err(|e| CloudKitError::Network(e.to_string()))?;
+        let text = resp.text().await.map_err(net_err)?;
         let json: Value = if text.trim().is_empty() {
             Value::Null
         } else {
@@ -184,6 +206,27 @@ impl CloudKitClient {
             return Ok(json);
         }
         Err(self.map_error(status, &json, retry_after, sent_token.is_some()))
+    }
+
+    /// [`Self::request`], retried with backoff on throttling, 5xx and network errors.
+    /// Honours CloudKit's retry-after. Auth, conflict and quota errors are never retried.
+    pub async fn request_retrying(&self, method: Method, db: Database, subpath: &str, body: Option<Value>) -> CloudKitResult<Value> {
+        let mut attempt = 1;
+        loop {
+            match self.request(method.clone(), db, subpath, body.clone()).await {
+                Err(e) if e.is_transient() && attempt < MAX_ATTEMPTS => {
+                    let backoff = match &e {
+                        CloudKitError::Throttled { retry_after: Some(d) } => *d,
+                        _ => Duration::from_millis(500 * 2u64.pow(attempt - 1)),
+                    }
+                    .min(MAX_BACKOFF);
+                    tracing::debug!(attempt, ?backoff, error = %e, "CloudKit transient error; retrying");
+                    tokio::time::sleep(backoff).await;
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
     }
 
     fn map_error(&self, status: StatusCode, json: &Value, retry_after: Option<u64>, sent_token: bool) -> CloudKitError {
@@ -218,13 +261,13 @@ impl CloudKitClient {
 
     /// The signed-in user (`users/current`). The cheapest call to check a session.
     pub async fn current_user(&self) -> CloudKitResult<Value> {
-        self.request(Method::GET, Database::Public, "users/current", None).await
+        self.request_retrying(Method::GET, Database::Public, "users/current", None).await
     }
 
     /// Creates a custom zone in the private database (needed for change tracking).
     pub async fn ensure_zone(&self, zone: &str) -> CloudKitResult<()> {
         let body = json!({ "operations": [{ "operationType": "create", "zone": { "zoneID": { "zoneName": zone } } }] });
-        let resp = self.request(Method::POST, Database::Private, "zones/modify", Some(body)).await?;
+        let resp = self.request_retrying(Method::POST, Database::Private, "zones/modify", Some(body)).await?;
         let zones = resp.get("zones").and_then(Value::as_array).cloned().unwrap_or_default();
         match zones.iter().find_map(|z| z.get("serverErrorCode").and_then(Value::as_str)) {
             Some(code) => Err(CloudKitError::Server { status: 200, code: code.to_string(), reason: format!("zone {zone}") }),
@@ -234,14 +277,14 @@ impl CloudKitClient {
 
     pub async fn modify_records(&self, zone: &str, ops: &[RecordOperation]) -> CloudKitResult<Vec<RecordResult>> {
         let body = json!({ "operations": ops, "zoneID": { "zoneName": zone }, "atomic": false });
-        let resp = self.request(Method::POST, Database::Private, "records/modify", Some(body)).await?;
+        let resp = self.request_retrying(Method::POST, Database::Private, "records/modify", Some(body)).await?;
         Ok(records_of(&resp))
     }
 
     pub async fn lookup_records(&self, zone: &str, record_names: &[&str]) -> CloudKitResult<Vec<RecordResult>> {
         let records: Vec<Value> = record_names.iter().map(|n| json!({ "recordName": n })).collect();
         let body = json!({ "records": records, "zoneID": { "zoneName": zone } });
-        let resp = self.request(Method::POST, Database::Private, "records/lookup", Some(body)).await?;
+        let resp = self.request_retrying(Method::POST, Database::Private, "records/lookup", Some(body)).await?;
         Ok(records_of(&resp))
     }
 
@@ -251,7 +294,7 @@ impl CloudKitClient {
         if let Some(t) = sync_token {
             body["syncToken"] = json!(t);
         }
-        let resp = self.request(Method::POST, Database::Private, "records/changes", Some(body)).await?;
+        let resp = self.request_retrying(Method::POST, Database::Private, "records/changes", Some(body)).await?;
         Ok(ChangesPage {
             records: records_of(&resp),
             sync_token: resp.get("syncToken").and_then(Value::as_str).map(str::to_string),
@@ -266,7 +309,7 @@ impl CloudKitClient {
             "zoneID": { "zoneName": zone },
             "tokens": [{ "recordType": record_type, "recordName": record_name, "fieldName": field_name }],
         });
-        let resp = self.request(Method::POST, Database::Private, "assets/upload", Some(body)).await?;
+        let resp = self.request_retrying(Method::POST, Database::Private, "assets/upload", Some(body)).await?;
         let url = resp
             .pointer("/tokens/0/url")
             .and_then(Value::as_str)
@@ -278,9 +321,9 @@ impl CloudKitClient {
             .body(bytes)
             .send()
             .await
-            .map_err(|e| CloudKitError::Network(e.to_string()))?;
+            .map_err(net_err)?;
         let status = up.status();
-        let v: Value = up.json().await.map_err(|e| CloudKitError::InvalidResponse(e.to_string()))?;
+        let v: Value = up.json().await.map_err(|e| CloudKitError::InvalidResponse(e.without_url().to_string()))?;
         if !status.is_success() {
             return Err(CloudKitError::Server { status: status.as_u16(), code: "ASSET_UPLOAD".into(), reason: v.to_string() });
         }
@@ -296,11 +339,11 @@ impl CloudKitClient {
             .and_then(Value::as_str)
             .ok_or_else(|| CloudKitError::InvalidResponse("asset has no downloadURL".into()))?
             .replace("${f}", file_name);
-        let resp = self.http.get(url).send().await.map_err(|e| CloudKitError::Network(e.to_string()))?;
+        let resp = self.http.get(url).send().await.map_err(net_err)?;
         if !resp.status().is_success() {
             return Err(CloudKitError::Server { status: resp.status().as_u16(), code: "ASSET_DOWNLOAD".into(), reason: String::new() });
         }
-        Ok(resp.bytes().await.map_err(|e| CloudKitError::Network(e.to_string()))?.to_vec())
+        Ok(resp.bytes().await.map_err(net_err)?.to_vec())
     }
 }
 

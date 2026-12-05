@@ -6,8 +6,12 @@ else (including us) can read it.
 
 > **Deploying the schema to Production can't be undone.** After that, record types and fields
 > can only be added, never removed or changed. Review this before running the Production
-> deploy in the CloudKit Console. The Development environment creates types automatically on
-> first write (the spike relies on that); Production never does.
+> deploy in the CloudKit Console.
+
+> **The web API never creates record types on the fly**, not even in Development (confirmed
+> by the Phase 0 spike: `NOT_FOUND: could not find record_type`). Create every type below
+> by hand in CloudKit Console → Development → Schema → Record Types before first use.
+> Field names are case-sensitive.
 
 ## Zone
 

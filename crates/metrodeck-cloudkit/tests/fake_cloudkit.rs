@@ -7,17 +7,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
 use axum::{Json, Router};
+use metrodeck_cloudkit::client::ROTATED_TOKEN_HEADER;
 use metrodeck_cloudkit::{
-    CloudKitClient, CloudKitConfig, CloudKitError, Environment, FileTokenStore, MemoryTokenStore, OperationType,
-    Record, RecordOperation, RecordResult, TokenStore,
+    CloudKitClient, CloudKitConfig, CloudKitError, Database, Environment, FileTokenStore, MemoryTokenStore,
+    OperationType, Record, RecordOperation, RecordResult, TokenStore,
 };
+use reqwest::Method;
 use serde_json::{json, Value};
 
-const ROTATE_HEADER: &str = "x-apple-cloudkit-web-auth-token";
+const ROTATE_HEADER: &str = ROTATED_TOKEN_HEADER;
+
+/// One raw request, without the typed operations' retries.
+async fn raw(ck: &CloudKitClient) -> Result<Value, CloudKitError> {
+    ck.request(Method::GET, Database::Public, "users/current", None).await
+}
 
 /// Fake server state: the single currently valid web auth token, a scripted response for the
 /// next call (if any), and concurrency tracking.
@@ -190,7 +197,7 @@ async fn throttling_and_quota_map_to_typed_errors() {
     let ck = client(&base, Arc::new(MemoryTokenStore::with_token("t")));
 
     fake.script.lock().unwrap().push((429, json!({ "serverErrorCode": "THROTTLED" }), vec![("retry-after", "7".into())]));
-    match ck.current_user().await {
+    match raw(&ck).await {
         Err(e @ CloudKitError::Throttled { retry_after }) => {
             assert_eq!(retry_after, Some(Duration::from_secs(7)));
             assert!(e.is_transient());
@@ -213,7 +220,7 @@ async fn rotation_is_saved_even_when_the_call_fails() {
         .lock()
         .unwrap()
         .push((500, json!({ "serverErrorCode": "INTERNAL_ERROR" }), vec![(ROTATE_HEADER, "t1".into())]));
-    assert!(ck.current_user().await.is_err());
+    assert!(raw(&ck).await.is_err());
     assert_eq!(store.load().unwrap().as_deref(), Some("t1"));
 }
 
@@ -276,4 +283,53 @@ fn file_token_store_round_trips_privately() {
     store.clear().unwrap();
     assert_eq!(store.load().unwrap(), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn typed_operations_retry_transient_errors_with_the_rotated_token() {
+    let fake = Shared::default();
+    *fake.valid_token.lock().unwrap() = Some("t1".into());
+    let base = start(fake.clone()).await;
+    let store = Arc::new(MemoryTokenStore::with_token("t0"));
+    let ck = client(&base, store.clone());
+    // Apple rejects the first try (503, retry after 1s) but still rotates t0 -> t1.
+    fake.script.lock().unwrap().push((
+        503,
+        json!({ "serverErrorCode": "TRY_AGAIN_LATER" }),
+        vec![("retry-after", "1".into()), (ROTATE_HEADER, "t1".into())],
+    ));
+    ck.current_user().await.expect("retried after the transient error");
+    let seen = fake.seen_tokens.lock().unwrap().clone();
+    assert_eq!(seen, vec![Some("t0".into()), Some("t1".into())], "the retry must use the rotated token");
+}
+
+#[tokio::test]
+async fn sign_in_conflict_and_quota_errors_are_never_retried() {
+    let fake = Shared::default();
+    let base = start(fake.clone()).await;
+    let ck = client(&base, Arc::new(MemoryTokenStore::with_token("t")));
+    for (status, code) in [(421, "AUTHENTICATION_REQUIRED"), (409, "CONFLICT"), (413, "QUOTA_EXCEEDED")] {
+        let before = fake.seen_tokens.lock().unwrap().len();
+        fake.script.lock().unwrap().push((status, json!({ "serverErrorCode": code }), vec![]));
+        assert!(ck.current_user().await.is_err());
+        assert_eq!(fake.seen_tokens.lock().unwrap().len() - before, 1, "{code} must not be retried");
+    }
+}
+
+#[tokio::test]
+async fn errors_and_debug_output_never_contain_tokens() {
+    // Nothing listens on this port: reqwest's error would normally include the full URL.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let mut cfg = CloudKitConfig::new("iCloud.dev.metrodeck.app", Environment::Development, "api-SECRET-123");
+    cfg.base_url = dead;
+    assert!(!format!("{cfg:?}").contains("api-SECRET-123"), "config Debug must redact the API token");
+    let ck = CloudKitClient::new(cfg, Arc::new(MemoryTokenStore::with_token("web-SECRET-456")));
+    let err = raw(&ck).await.unwrap_err();
+    let text = format!("{err} {err:?}");
+    assert!(matches!(err, CloudKitError::Network(_)));
+    for secret in ["api-SECRET-123", "web-SECRET-456", "ckAPIToken", "ckWebAuthToken"] {
+        assert!(!text.contains(secret), "error leaks {secret}: {text}");
+    }
 }
