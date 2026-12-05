@@ -587,23 +587,24 @@ jobs:
           VER="$(python3 -c 'import json; print(json.load(open("ui/package.json"))["version"])')"
           APP_EXE="ui/src-tauri/target/release/metrodeck-app.exe"
           test -f "${APP_EXE}"
-          PAYLOAD_GZ="$(pwd)/ui/win-installer/payload.exe.gz"
-          python3 - "${APP_EXE}" "${PAYLOAD_GZ}" <<'PY'
-          import gzip, shutil, sys
-          with open(sys.argv[1], "rb") as src, gzip.open(sys.argv[2], "wb", compresslevel=9) as dst:
-              shutil.copyfileobj(src, dst)
-          PY
+          # Bundle metrodeck-daemon.exe (built by the sidecar step) alongside MetroDeck.exe so
+          # local Core starts out-of-the-box on Windows.
           DAEMON_EXE="ui/src-tauri/binaries/metrodeck-daemon-x86_64-pc-windows-msvc.exe"
           test -f "${DAEMON_EXE}"
+          "${DAEMON_EXE}" --version
+          PAYLOAD_GZ="$(pwd)/ui/win-installer/payload.exe.gz"
           DAEMON_GZ="$(pwd)/ui/win-installer/daemon.exe.gz"
-          python3 - "${DAEMON_EXE}" "${DAEMON_GZ}" <<'PY'
+          python3 - "${APP_EXE}" "${PAYLOAD_GZ}" "${DAEMON_EXE}" "${DAEMON_GZ}" <<'PY'
           import gzip, shutil, sys
-          with open(sys.argv[1], "rb") as src, gzip.open(sys.argv[2], "wb", compresslevel=9) as dst:
-              shutil.copyfileobj(src, dst)
+          for src_path, dst_path in [(sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])]:
+              with open(src_path, "rb") as src, gzip.open(dst_path, "wb", compresslevel=9) as dst:
+                  shutil.copyfileobj(src, dst)
           PY
           WIN_PAYLOAD_GZ="$(cygpath -w "${PAYLOAD_GZ}")"
           WIN_DAEMON_GZ="$(cygpath -w "${DAEMON_GZ}")"
-          METRODECK_PAYLOAD_GZ="${WIN_PAYLOAD_GZ}" METRODECK_DAEMON_PAYLOAD_GZ="${WIN_DAEMON_GZ}" METRODECK_VERSION="${VER}" \
+          METRODECK_PAYLOAD_GZ="${WIN_PAYLOAD_GZ}" \
+            METRODECK_DAEMON_PAYLOAD_GZ="${WIN_DAEMON_GZ}" \
+            METRODECK_VERSION="${VER}" \
             cargo build --release --manifest-path ui/win-installer/Cargo.toml
           mkdir -p dist-ui-desktop
           cp ui/win-installer/target/release/metrodeck-setup.exe "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"

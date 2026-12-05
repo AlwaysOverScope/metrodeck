@@ -29,7 +29,6 @@ fn main() {
         payload_path.display()
     );
 
-    // Optional second payload: the MetroDeck Core daemon, installed next to MetroDeck.exe.
     let daemon_payload_path = match env::var("METRODECK_DAEMON_PAYLOAD_GZ") {
         Ok(p) if !p.trim().is_empty() && PathBuf::from(&p).is_file() => {
             println!("cargo:rerun-if-changed={p}");
