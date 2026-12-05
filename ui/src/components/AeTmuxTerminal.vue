@@ -8,6 +8,10 @@ import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
+import {
+  resolveActiveTerminalTheme,
+  terminalContrastRatioForMode,
+} from '@/utils/terminalTheme';
 
 const props = withDefaults(
   defineProps<{
@@ -79,6 +83,7 @@ const TMUX_HISTORY_SETTLE_MS = 240;
 const TMUX_HISTORY_MAX_STREAM_MS = 1400;
 const TMUX_HISTORY_FALLBACK_MS = 2800;
 const TMUX_RECOVER_FALLBACK_MS = 3600;
+const WS_RESIZE_DEBOUNCE_MS = 120;
 const TOUCH_SCROLL_STEP_PX = 22;
 const TMUX_URL_RE = /https?:\/\/[^\s<>"')\]}>]+/g;
 
@@ -91,9 +96,11 @@ interface TerminalPane {
   connState: 'connecting' | 'connected' | 'disconnected';
   historyState: 'idle' | 'loading' | 'reloading' | 'ready';
   hasReceivedOutput: boolean;
+  pendingResetOnFirstFrame: boolean;
   firstByteAt: number;
   historySettleTimer: ReturnType<typeof setTimeout> | null;
   historyFallbackTimer: ReturnType<typeof setTimeout> | null;
+  wsResizeTimer: ReturnType<typeof setTimeout> | null;
   connectSeq: number;
   connectingSince: number;
   connectTimer: ReturnType<typeof setTimeout> | null;
@@ -102,6 +109,7 @@ interface TerminalPane {
   recoveryTimer: ReturnType<typeof setTimeout> | null;
   lastSentCols: number;
   lastSentRows: number;
+  lastReclaimAt: number;
   lastUsedAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   termDataSeq: number;
@@ -132,8 +140,7 @@ function updateTouchViewport() {
   if (typeof window === 'undefined') return;
   const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
   const hasTouch = 'ontouchstart' in window || (navigator.maxTouchPoints ?? 0) > 0;
-  isTouchViewport.value =
-    coarse || (hasTouch && window.innerWidth <= 1024) || window.innerWidth <= 820;
+  isTouchViewport.value = coarse || (hasTouch && window.innerWidth <= 900);
 }
 
 function sendPaneInput(pane: TerminalPane | undefined | null, data: string): boolean {
@@ -190,29 +197,24 @@ function sendDirectInput(withEnter: boolean) {
   }
 }
 
-const TERM_THEME = {
-  background: '#111318',
-  foreground: '#F0F2F7',
-  cursor: '#8B7DFF',
-  cursorAccent: '#111318',
-  selectionBackground: 'rgba(139, 125, 255, 0.32)',
-  black: '#3A4152',
-  red: '#FF756B',
-  green: '#34D399',
-  yellow: '#F7C24E',
-  blue: '#5BAEFF',
-  magenta: '#B09EFF',
-  cyan: '#4CC9F0',
-  white: '#E6EAF2',
-  brightBlack: '#8A94A8',
-  brightRed: '#FFA8B0',
-  brightGreen: '#6EE7B7',
-  brightYellow: '#FDE047',
-  brightBlue: '#8CC4FF',
-  brightMagenta: '#CFC3FF',
-  brightCyan: '#8CE0FF',
-  brightWhite: '#FFFFFF',
-};
+function currentTerminalTheme() {
+  return resolveActiveTerminalTheme(settings.theme, settings.themePreset);
+}
+
+function applyThemeToAllPanes() {
+  const nextTheme = currentTerminalTheme();
+  const nextContrast = terminalContrastRatioForMode(settings.theme);
+  for (const pane of panes.values()) {
+    if (pane.disposed) continue;
+    pane.term.options.theme = nextTheme;
+    pane.term.options.minimumContrastRatio = nextContrast;
+    try {
+      pane.term.refresh(0, Math.max(0, pane.term.rows - 1));
+    } catch {
+      // ignore refresh errors on hidden panes
+    }
+  }
+}
 
 const activeAgentId = computed(() => props.agentId);
 
@@ -365,7 +367,7 @@ function hasUsableLayout(): boolean {
   return el.clientWidth > 40 && el.clientHeight > 40;
 }
 
-function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true) {
+function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true, immediateWs = false) {
   if (pane.disposed || !hasUsableLayout()) return;
   try {
     const proposed = pane.fitAddon.proposeDimensions();
@@ -390,14 +392,37 @@ function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true) {
     pane.ws.readyState === WebSocket.OPEN &&
     (cols !== pane.lastSentCols || rows !== pane.lastSentRows)
   ) {
-    pane.lastSentCols = cols;
-    pane.lastSentRows = rows;
-    pane.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    const flushResize = () => {
+      pane.wsResizeTimer = null;
+      if (pane.disposed || !pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+      const curCols = pane.term.cols;
+      const curRows = pane.term.rows;
+      if (curCols <= 0 || curRows <= 0) return;
+      if (curCols === pane.lastSentCols && curRows === pane.lastSentRows) return;
+      pane.lastSentCols = curCols;
+      pane.lastSentRows = curRows;
+      pane.ws.send(JSON.stringify({ type: 'resize', cols: curCols, rows: curRows }));
+    };
+
+    if (pane.wsResizeTimer) {
+      clearTimeout(pane.wsResizeTimer);
+      pane.wsResizeTimer = null;
+    }
+    if (immediateWs) {
+      flushResize();
+    } else {
+      // Debounce WS resize frames so sidebar drags / mobile keyboard animations don't flood Ink with SIGWINCH
+      pane.wsResizeTimer = setTimeout(flushResize, WS_RESIZE_DEBOUNCE_MS);
+    }
   }
 }
 
 function closePaneSocket(pane: TerminalPane) {
   clearPaneHistoryTimers(pane);
+  if (pane.wsResizeTimer) {
+    clearTimeout(pane.wsResizeTimer);
+    pane.wsResizeTimer = null;
+  }
   if (pane.reconnectTimer) {
     clearTimeout(pane.reconnectTimer);
     pane.reconnectTimer = null;
@@ -516,6 +541,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
   if (resetBeforeConnect) {
     pane.term.reset();
     pane.hasReceivedOutput = false;
+    pane.pendingResetOnFirstFrame = false;
+  } else if (pane.hasReceivedOutput) {
+    // Defer reset until the first frame of the fresh attach arrives (zero black flash + zero ghost lines)
+    pane.pendingResetOnFirstFrame = true;
   }
 
   pane.connState = 'connecting';
@@ -576,7 +605,7 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       syncHeaderFromPane(pane);
       // Only send a resize if container dimensions changed while the WS handshake was in flight.
       if (props.visible && props.agentId === pane.agentId) {
-        fitPaneIfNeeded(pane, true);
+        fitPaneIfNeeded(pane, true, true);
         if (!showDirectInput.value) {
           pane.term.focus();
         }
@@ -586,6 +615,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
     socket.onmessage = (ev) => {
       if (seq !== pane.connectSeq || pane.disposed || pane.ws !== socket) return;
       if (ev.data instanceof ArrayBuffer) {
+        if (pane.pendingResetOnFirstFrame) {
+          pane.pendingResetOnFirstFrame = false;
+          pane.term.reset();
+        }
         pane.term.write(new Uint8Array(ev.data));
         notePaneHistoryFrame(pane, seq);
       } else if (typeof ev.data === 'string') {
@@ -624,6 +657,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
           } catch {
             // Not JSON control frame — fall through and render as terminal text
           }
+        }
+        if (pane.pendingResetOnFirstFrame) {
+          pane.pendingResetOnFirstFrame = false;
+          pane.term.reset();
         }
         pane.term.write(ev.data);
         notePaneHistoryFrame(pane, seq);
@@ -982,9 +1019,9 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     lineHeight: 1.3,
     fontWeight: '500',
     fontWeightBold: '700',
-    minimumContrastRatio: 7,
+    minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
     scrollback: 5000,
-    theme: TERM_THEME,
+    theme: currentTerminalTheme(),
   });
 
   const fitAddon = new FitAddon();
@@ -997,12 +1034,14 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     term,
     fitAddon,
     ws: null,
-    connState: 'connecting',
-    historyState: 'loading',
+    connState: 'disconnected',
+    historyState: 'idle',
     hasReceivedOutput: false,
+    pendingResetOnFirstFrame: false,
     firstByteAt: 0,
     historySettleTimer: null,
     historyFallbackTimer: null,
+    wsResizeTimer: null,
     connectSeq: 0,
     connectingSince: 0,
     connectTimer: null,
@@ -1011,6 +1050,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     recoveryTimer: null,
     lastSentCols: 0,
     lastSentRows: 0,
+    lastReclaimAt: 0,
     lastUsedAt: Date.now(),
     reconnectTimer: null,
     termDataSeq: 0,
@@ -1063,12 +1103,32 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   });
 
   panes.set(agentId, pane);
-  connectPane(pane, false);
+  // Only connect once the Tmux tab is visible and has real pixel dimensions; connecting while
+  // hidden opens a phantom client at fallback cols/rows that fights active clients for geometry.
+  if (props.visible && hasUsableLayout()) {
+    connectPane(pane, false);
+  }
   return pane;
+}
+
+function reclaimPaneGeometry(pane: TerminalPane) {
+  if (pane.disposed || !props.visible || !hasUsableLayout()) return;
+  if (!pane.ws || pane.ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  if (now - pane.lastReclaimAt < 400) return;
+  pane.lastReclaimAt = now;
+  fitPaneIfNeeded(pane, false);
+  const cols = pane.term.cols;
+  const rows = pane.term.rows;
+  if (cols <= 0 || rows <= 0) return;
+  pane.lastSentCols = cols;
+  pane.lastSentRows = rows;
+  pane.ws.send(JSON.stringify({ type: 'refresh', cols, rows }));
 }
 
 function activateSession(agentId: string) {
   if (!agentId || disposed || !poolEl.value) return;
+  if (!props.visible) return;
 
   const pane = getOrCreatePane(agentId);
   if (!pane) return;
@@ -1084,20 +1144,25 @@ function activateSession(agentId: string) {
     pane.connState === 'connecting' &&
     pane.connectingSince > 0 &&
     Date.now() - pane.connectingSince > WS_CONNECT_TIMEOUT_MS;
-  if (pane.connState === 'disconnected' || stuckConnecting) {
-    connectPane(pane, false);
+  const needsConnect = !pane.ws || pane.connState === 'disconnected' || stuckConnecting;
+  if (needsConnect) {
+    requestAnimationFrame(() => {
+      if (props.agentId !== pane.agentId || !props.visible || pane.disposed) return;
+      connectPane(pane, false);
+    });
+    return;
   }
 
-  if (props.visible) {
-    requestAnimationFrame(() => {
-      if (props.agentId === pane.agentId && props.visible) {
-        fitPaneIfNeeded(pane, true);
-        if (!showDirectInput.value) {
-          pane.term.focus();
-        }
+  requestAnimationFrame(() => {
+    if (props.agentId === pane.agentId && props.visible) {
+      // Reclaim tmux window geometry even when local cols === lastSentCols (e.g. another client
+      // like a phone resized the shared tmux window while this warm desktop pane stayed open).
+      reclaimPaneGeometry(pane);
+      if (!showDirectInput.value) {
+        pane.term.focus();
       }
-    });
-  }
+    }
+  });
 }
 
 function scheduleActiveResize() {
@@ -1118,7 +1183,7 @@ function handleWindowResize() {
 }
 
 function kickActiveIfStuck() {
-  if (disposed || !props.agentId) return;
+  if (disposed || !props.agentId || !props.visible) return;
   const active = panes.get(props.agentId);
   if (!active || active.disposed) return;
   const stuckConnecting =
@@ -1131,12 +1196,36 @@ function kickActiveIfStuck() {
     active.ws.readyState === WebSocket.CLOSING;
   if (active.connState === 'disconnected' || stuckConnecting || deadSocket) {
     connectPane(active, false);
+  } else if (active.connState === 'connected') {
+    reclaimPaneGeometry(active);
   }
 }
 
 function handleVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
     kickActiveIfStuck();
+  }
+}
+
+function redrawActive() {
+  const pane = panes.get(props.agentId);
+  if (!pane || pane.disposed) {
+    if (props.agentId) activateSession(props.agentId);
+    return;
+  }
+  fitPaneIfNeeded(pane, false);
+  if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+    pane.term.reset();
+    const cols = pane.term.cols || 120;
+    const rows = pane.term.rows || 36;
+    pane.lastSentCols = cols;
+    pane.lastSentRows = rows;
+    pane.ws.send(JSON.stringify({ type: 'refresh', cols, rows }));
+    if (!showDirectInput.value) {
+      pane.term.focus();
+    }
+  } else {
+    connectPane(pane, true);
   }
 }
 
@@ -1227,10 +1316,26 @@ watch(
     if (nextId) {
       activateSession(nextId);
     }
-    if (!isVisible) {
+    if (isVisible) {
+      scheduleActiveResize();
+      setTimeout(() => {
+        if (!disposed && props.visible) scheduleActiveResize();
+      }, 120);
+    } else {
       if (prevId) panes.get(prevId)?.term.blur();
       if (nextId) panes.get(nextId)?.term.blur();
     }
+  }
+);
+
+watch(
+  () => [settings.theme, settings.themePreset] as const,
+  () => {
+    void nextTick(() => {
+      requestAnimationFrame(() => {
+        if (!disposed) applyThemeToAllPanes();
+      });
+    });
   }
 );
 
@@ -1241,10 +1346,8 @@ watch(
     for (const pane of panes.values()) {
       if (pane.disposed) continue;
       pane.term.options.fontFamily = stack;
-      try {
-        pane.fitAddon.fit();
-      } catch {
-        // ignore hidden pane fit errors
+      if (props.visible && pane.agentId === props.agentId) {
+        fitPaneIfNeeded(pane, true, true);
       }
     }
   }
@@ -1348,6 +1451,14 @@ onUnmounted(() => {
           @click="copyAttachCommand"
         >
           <span>{{ copied ? 'Copied!' : attachCmd }}</span>
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          title="Clear local terminal glitches and force a clean full-width tmux redraw"
+          @click="redrawActive"
+        >
+          Redraw
         </button>
         <button
           type="button"
@@ -1556,13 +1667,14 @@ onUnmounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #111318;
+  background: var(--ae-term-bg);
+  color: var(--ae-term-fg);
 }
 
 .tmux-strip {
   min-height: 30px;
   padding: 4px 12px;
-  background: #0d1016;
+  background: var(--ae-bg-rail);
   border-bottom: 1px solid var(--ae-border-subtle);
   display: flex;
   align-items: center;
@@ -1621,7 +1733,7 @@ onUnmounted(() => {
   width: 11px;
   height: 11px;
   border-radius: 999px;
-  border: 1.5px solid rgba(255, 255, 255, 0.16);
+  border: 1.5px solid var(--ae-border-default);
   border-top-color: var(--ae-accent-primary);
   animation: ae-tmux-spin 0.8s linear infinite;
   flex-shrink: 0;
@@ -1641,14 +1753,14 @@ onUnmounted(() => {
   font-size: 10.5px;
   padding: 1px 7px;
   border-radius: 99px;
-  background: rgba(28, 200, 138, 0.14);
+  background: var(--ae-emerald-bg);
   color: var(--ae-emerald-fg);
-  border: 1px solid rgba(28, 200, 138, 0.3);
+  border: 1px solid var(--ae-emerald-border);
 }
 
 .tmux-cmd-btn {
   border: 1px solid var(--ae-border-subtle);
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--ae-bg-hover);
   color: var(--ae-text-muted);
   font-size: 10.5px;
   padding: 2px 8px;
@@ -1676,7 +1788,8 @@ onUnmounted(() => {
   flex: 1;
   min-height: 0;
   width: 100%;
-  padding: 6px 10px 10px;
+  padding: 6px 10px 6px;
+  background: var(--ae-term-bg);
   display: flex;
   overflow: hidden;
   box-sizing: border-box;
@@ -1705,12 +1818,12 @@ onUnmounted(() => {
   gap: 8px;
   padding: 6px 13px;
   border-radius: 999px;
-  background: rgba(13, 16, 22, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  background: var(--ae-bg-glass);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  color: #d6deeb;
+  color: var(--ae-text-primary);
   font-size: 11.5px;
   font-weight: 500;
 }
@@ -1732,6 +1845,7 @@ onUnmounted(() => {
   min-height: 0;
   height: 100%;
   width: 100%;
+  background: var(--ae-term-bg);
   overflow: hidden;
 }
 
@@ -1748,6 +1862,7 @@ onUnmounted(() => {
 .tmux-pool :deep(.tmux-pane) {
   position: absolute;
   inset: 0;
+  background: var(--ae-term-bg);
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
@@ -1765,6 +1880,13 @@ onUnmounted(() => {
 .tmux-pool :deep(.xterm) {
   height: 100%;
   width: 100%;
+  background-color: transparent !important;
+}
+
+/* Override xterm.css default #000 viewport fill so no mismatched black bar appears under fractional rows */
+.tmux-pool :deep(.xterm-viewport),
+.tmux-pool :deep(.xterm-screen) {
+  background-color: transparent !important;
 }
 
 .tmux-pool :deep(.xterm-viewport) {
@@ -1776,7 +1898,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  background: #0d1016;
+  background: var(--ae-bg-rail);
   border-top: 1px solid var(--ae-border-subtle);
   flex-shrink: 0;
 }
@@ -1788,8 +1910,8 @@ onUnmounted(() => {
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--ae-border-default);
-  background: #141821;
-  color: #e8edf5;
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
   font-size: 13px;
   outline: none;
 }
@@ -1802,9 +1924,9 @@ onUnmounted(() => {
   height: 34px;
   padding: 0 10px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #161b24;
-  color: #d0d7e3;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-secondary);
   font-size: 12px;
   font-weight: 550;
   cursor: pointer;
@@ -1824,7 +1946,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   padding: 6px 8px;
-  background: #0d1016;
+  background: var(--ae-bg-rail);
   border-top: 1px solid var(--ae-border-subtle);
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
@@ -1842,9 +1964,9 @@ onUnmounted(() => {
   min-width: 36px;
   padding: 0 9px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #151922;
-  color: #d8dee9;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
   font-family: var(--ae-font-mono);
   font-size: 11.5px;
   font-weight: 550;
@@ -1860,9 +1982,9 @@ onUnmounted(() => {
 }
 
 .tmux-key:active {
-  background: #232a38;
-  border-color: rgba(255, 255, 255, 0.24);
-  color: #ffffff;
+  background: var(--ae-bg-elevated);
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
 }
 
 .tmux-key--nav {
@@ -1872,14 +1994,14 @@ onUnmounted(() => {
 }
 
 .tmux-key--ctrl {
-  color: #f3c6c2;
-  border-color: rgba(249, 104, 93, 0.22);
+  color: var(--ae-rose-fg);
+  border-color: var(--ae-rose-border);
 }
 
 .tmux-key--enter {
-  color: #e8edf5;
-  border-color: rgba(255, 255, 255, 0.18);
-  background: #1a202c;
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border-default);
+  background: var(--ae-bg-elevated);
 }
 
 .tmux-key--active {

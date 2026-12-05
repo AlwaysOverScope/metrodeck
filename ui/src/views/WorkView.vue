@@ -103,12 +103,23 @@ function isCompleted(s: UnifiedSession): boolean {
   return s.status === 'idle' && completedKeys.value.has(s.key);
 }
 
-// Custom Right-Click Context Menu for Sessions
+// Custom Right-Click Context Menu for Sessions, VM Terminals, and VM Folders
 const sessionCtxMenu = ref<{
   x: number;
   y: number;
   session: UnifiedSession;
 } | null>(null);
+const vmTermCtxMenu = ref<{
+  x: number;
+  y: number;
+  terminal: VmTerminalSession;
+} | null>(null);
+const vmFolderCtxMenu = ref<{
+  x: number;
+  y: number;
+  folder: SessionVmFolder;
+} | null>(null);
+const activeVmPaneRef = ref<InstanceType<typeof AeVmTerminalPane> | null>(null);
 const ctxBusyShutdown = ref(false);
 const ctxBusyFork = ref(false);
 const showRenameModal = ref(false);
@@ -188,6 +199,8 @@ async function ctxForkSession() {
 }
 
 function openSessionContextMenu(e: MouseEvent, session: UnifiedSession) {
+  closeVmTermContextMenu();
+  closeVmFolderContextMenu();
   const menuW = 220;
   const menuH = 240;
   const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
@@ -197,6 +210,83 @@ function openSessionContextMenu(e: MouseEvent, session: UnifiedSession) {
 
 function closeSessionContextMenu() {
   sessionCtxMenu.value = null;
+}
+
+function openVmTermContextMenu(e: MouseEvent, terminal: VmTerminalSession) {
+  closeSessionContextMenu();
+  closeVmFolderContextMenu();
+  const menuW = 224;
+  const menuH = 270;
+  const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  vmTermCtxMenu.value = { x, y, terminal };
+}
+
+function closeVmTermContextMenu() {
+  vmTermCtxMenu.value = null;
+}
+
+function openVmFolderContextMenu(e: MouseEvent, folder: SessionVmFolder) {
+  closeSessionContextMenu();
+  closeVmTermContextMenu();
+  const menuW = 220;
+  const menuH = 210;
+  const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  vmFolderCtxMenu.value = { x, y, folder };
+}
+
+function closeVmFolderContextMenu() {
+  vmFolderCtxMenu.value = null;
+}
+
+function ctxOpenVmTerminal() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  selectWorkspaceTerminal(t);
+}
+
+function ctxReconnectVmTerminal() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  const wasActive = activeVmTerminal.value?.id === t.id;
+  selectWorkspaceTerminal(t);
+  if (wasActive) {
+    activeVmPaneRef.value?.reconnect();
+  } else {
+    void nextTick(() => {
+      activeVmPaneRef.value?.reconnect();
+    });
+  }
+}
+
+function ctxNewShellOnVmTermHost() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  void openWorkspaceTerminalForHostId(t.host_id, t.host_name);
+}
+
+function ctxNewAgentOnVmTermHost() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  openSpawnModal(undefined, resolveTargetKeyForHostId(t.host_id));
+}
+
+function ctxCloseVmTerminal() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  void closeWorkspaceVmTerminal(t.id);
+}
+
+function ctxOpenProjectVmsPage() {
+  closeVmTermContextMenu();
+  closeVmFolderContextMenu();
+  void router.push('/vms');
 }
 
 function ctxOpenMode(mode: 'chat' | 'tmux') {
@@ -209,6 +299,8 @@ function ctxOpenMode(mode: 'chat' | 'tmux') {
 
 async function ctxCopyText(label: string, text: string) {
   closeSessionContextMenu();
+  closeVmTermContextMenu();
+  closeVmFolderContextMenu();
   try {
     await navigator.clipboard.writeText(text);
     app.addToast('success', `Copied ${label}`, text);
@@ -1127,6 +1219,49 @@ const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>({});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
 const dismissedInteractivePromptKey = ref<string | null>(null);
+const interactivePromptMisses = new Map<string, number>();
+const interactivePromptSeenAt = new Map<string, number>();
+
+function interactivePromptKey(p: InteractivePromptInfo): string {
+  return `${p.kind}:${p.tool_name ?? ''}:${p.prompt_text}:${(p.options ?? []).join('|')}`;
+}
+
+function updateLiveInteractivePrompt(
+  agentId: string,
+  next: InteractivePromptInfo | null,
+  opts?: { immediateClear?: boolean }
+) {
+  if (next) {
+    interactivePromptMisses.set(agentId, 0);
+    interactivePromptSeenAt.set(agentId, Date.now());
+    const cur = liveInteractivePrompts[agentId];
+    if (cur && interactivePromptKey(cur) === interactivePromptKey(next)) {
+      return;
+    }
+    liveInteractivePrompts[agentId] = next;
+    return;
+  }
+  if (!liveInteractivePrompts[agentId]) {
+    interactivePromptMisses.delete(agentId);
+    return;
+  }
+  if (opts?.immediateClear) {
+    interactivePromptMisses.delete(agentId);
+    interactivePromptSeenAt.delete(agentId);
+    liveInteractivePrompts[agentId] = null;
+    return;
+  }
+  // Hysteresis against single-frame tmux redraw flickers: require 3 consecutive misses
+  // AND >= 3.5s since last positive sighting before clearing an active permission popup.
+  const misses = (interactivePromptMisses.get(agentId) ?? 0) + 1;
+  interactivePromptMisses.set(agentId, misses);
+  const ageMs = Date.now() - (interactivePromptSeenAt.get(agentId) ?? 0);
+  if (misses >= 3 && ageMs >= 3500) {
+    interactivePromptMisses.delete(agentId);
+    interactivePromptSeenAt.delete(agentId);
+    liveInteractivePrompts[agentId] = null;
+  }
+}
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
 const locallySettledIdleFp = reactive<Record<string, string>>({});
@@ -1208,6 +1343,35 @@ function normalizePromptText(s: string): string {
     .join('\n');
 }
 
+function stripAttachedImageMarkersForMatch(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim();
+      return !(t.startsWith('[Attached image:') && t.endsWith(']'));
+    })
+    .join('\n');
+}
+
+function isPendingPromptReflected(pendingText: string, transcriptUserText: string): boolean {
+  const norm = normalizePromptText(stripAttachedImageMarkersForMatch(pendingText));
+  const uNorm = normalizePromptText(stripAttachedImageMarkersForMatch(transcriptUserText));
+  if (!norm || !uNorm) return false;
+  if (uNorm === norm || uNorm.split('\n').includes(norm)) return true;
+  // For multi-paragraph / mega prompts, allow minor whitespace/wrapper differences between the
+  // optimistic bubble and the persisted JSONL entry so a single mega prompt never renders twice.
+  if (norm.length >= 120 && uNorm.length >= 120) {
+    const head = norm.slice(0, 100);
+    const tail = norm.slice(-60);
+    if (uNorm.includes(head) && uNorm.includes(tail)) return true;
+    const uHead = uNorm.slice(0, 100);
+    const uTail = uNorm.slice(-60);
+    if (norm.includes(uHead) && norm.includes(uTail)) return true;
+  }
+  return false;
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
@@ -1216,12 +1380,8 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
   const remaining: LocalPendingPrompt[] = [];
   for (const item of list) {
     if (now - item.sentAt > 15000) continue;
-    const norm = normalizePromptText(item.text);
     const tailUsers = userMsgs.slice(Math.max(0, item.baseUserCount));
-    const reflected = tailUsers.some((u) => {
-      const uNorm = normalizePromptText(u.text);
-      return uNorm === norm || uNorm.split('\n').includes(norm);
-    });
+    const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
     if (!reflected) {
       remaining.push(item);
     }
@@ -1495,9 +1655,9 @@ async function fetchLiveTranscript(
       activeGoalByAgent[agentId] = data.active_goal ?? null;
     }
     if (data.interactive_prompt !== undefined) {
-      liveInteractivePrompts[agentId] = data.interactive_prompt ?? null;
+      updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
     } else if (data.status && data.status !== 'needs_input') {
-      liveInteractivePrompts[agentId] = null;
+      updateLiveInteractivePrompt(agentId, null);
     }
     if (Array.isArray(data.queued_prompts)) {
       const serverItems = data.queued_prompts;
@@ -1772,12 +1932,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   if (localList.length > 0) {
     const userMsgs = displayMessages.value.filter((m) => m.role === 'user');
     for (const lp of localList) {
-      const norm = normalizePromptText(lp.text);
       const tailUsers = userMsgs.slice(Math.max(0, lp.baseUserCount));
-      const reflected = tailUsers.some((u) => {
-        const uNorm = normalizePromptText(u.text);
-        return uNorm === norm || uNorm.split('\n').includes(norm);
-      });
+      const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
       if (!reflected) {
         items.push({
           id: lp.id,
@@ -1796,11 +1952,30 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   return items;
 });
 
+let lastStreamScrollTop = 0;
+let userScrolledUpAt = 0;
+
+function onStreamWheel(ev: WheelEvent) {
+  if (ev.deltaY < 0) {
+    isUserNearBottom.value = false;
+    userScrolledUpAt = Date.now();
+  }
+}
+
 function onStreamScroll() {
   const el = streamEl.value;
   if (!el) return;
-  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-  const near = dist < 90;
+  const top = el.scrollTop;
+  const dist = el.scrollHeight - top - el.clientHeight;
+  const movedUp = top < lastStreamScrollTop - 2;
+  lastStreamScrollTop = top;
+  if (movedUp && dist > 8) {
+    isUserNearBottom.value = false;
+    userScrolledUpAt = Date.now();
+    return;
+  }
+  const recentlyScrolledUp = Date.now() - userScrolledUpAt < 250;
+  const near = !recentlyScrolledUp && dist <= 24;
   isUserNearBottom.value = near;
   if (near && unseenMessagesCount.value > 0) {
     unseenMessagesCount.value = 0;
@@ -1814,16 +1989,24 @@ function hasActiveDomSelection(): boolean {
 }
 
 function scrollChatToBottom(force = false) {
-  if (!force && (!isUserNearBottom.value || hasActiveDomSelection())) return;
+  if (
+    !force &&
+    (!isUserNearBottom.value || hasActiveDomSelection() || Date.now() - userScrolledUpAt < 1200)
+  ) {
+    return;
+  }
   void nextTick(() => {
     const el = streamEl.value;
     if (!el) return;
     if (!force) {
-      if (hasActiveDomSelection()) return;
+      if (hasActiveDomSelection() || !isUserNearBottom.value || Date.now() - userScrolledUpAt < 1200) {
+        return;
+      }
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (!isUserNearBottom.value && dist >= 90) return;
+      if (dist > 32) return;
     }
     el.scrollTop = el.scrollHeight;
+    lastStreamScrollTop = el.scrollTop;
     isUserNearBottom.value = true;
     unseenMessagesCount.value = 0;
   });
@@ -1890,23 +2073,27 @@ watch(
 watch(
   () => [workMode.value, activeSession.value?.entityId] as const,
   ([mode, entityId], prev) => {
+    const prevMode = prev?.[0];
     const prevEntityId = prev?.[1];
+    const switchedTarget = entityId !== prevEntityId || mode !== prevMode;
     if (entityId !== prevEntityId) {
       isFinalizingResponse.value = false;
       if (finalizingResetTimer) {
         clearTimeout(finalizingResetTimer);
         finalizingResetTimer = null;
       }
+      qaFreeAnswer.value = '';
       isUserNearBottom.value = true;
+      userScrolledUpAt = 0;
       unseenMessagesCount.value = 0;
     }
     if (mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
       const cached = transcriptCache[entityId];
-      if (cached) {
+      if (cached && switchedTarget) {
         scrollChatToBottom(true);
       }
-      void fetchLiveTranscript(entityId, true);
+      void fetchLiveTranscript(entityId, switchedTarget);
     }
   },
   { immediate: true }
@@ -2046,25 +2233,25 @@ watch(
         if (latest.event_type === 'agent.goal_updated' && 'goal' in p) {
           activeGoalByAgent[entityId] = (p.goal as AgentGoalState | null) ?? null;
         } else if (latest.event_type === 'agent.interactive_prompt') {
-          liveInteractivePrompts[entityId] = {
+          updateLiveInteractivePrompt(entityId, {
             kind: String(p.kind ?? 'permission'),
             prompt_text: String(p.prompt_text ?? p.prompt ?? p.message ?? 'Agent is waiting for approval'),
             options: Array.isArray(p.options) ? p.options.map(String) : undefined,
             tool_name: typeof p.tool_name === 'string' ? p.tool_name : null,
-          };
+          });
           dismissedInteractivePromptKey.value = null;
         } else if (
-          latest.event_type === 'agent.interactive_prompt_cleared' ||
-          latest.event_type === 'agent.output' ||
           latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded' ||
+          latest.event_type === 'agent.approval_responded'
+        ) {
+          updateLiveInteractivePrompt(entityId, null, { immediateClear: true });
+        } else if (
+          latest.event_type === 'agent.interactive_prompt_cleared' ||
           (latest.event_type === 'agent.status_changed' &&
             typeof p.status === 'string' &&
             p.status !== 'needs_input')
         ) {
-          if (liveInteractivePrompts[entityId]) {
-            liveInteractivePrompts[entityId] = null;
-          }
+          updateLiveInteractivePrompt(entityId, null);
         }
       }
     }
@@ -2544,9 +2731,11 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if (e.key === 'Escape' && sessionCtxMenu.value) {
+  if (e.key === 'Escape' && (sessionCtxMenu.value || vmTermCtxMenu.value || vmFolderCtxMenu.value)) {
     e.preventDefault();
     closeSessionContextMenu();
+    closeVmTermContextMenu();
+    closeVmFolderContextMenu();
     return;
   }
 
@@ -3061,11 +3250,27 @@ async function handleReconnectNow() {
 }
 
 // --- Inline Interactive Prompt & ask_user Q&A Bar ---
+const pendingOutboxApprovalIds = computed<Set<string>>(() => {
+  const ids = new Set<string>();
+  for (const entry of app.outbox) {
+    if (entry.command.action.type === 'decide_approval') {
+      ids.add(entry.command.action.approval_id);
+    }
+  }
+  return ids;
+});
+
 const activeSessionInteractiveApproval = computed(() => {
   const aid = activeSession.value?.entityId;
   if (!aid) return null;
+  const queuedIds = pendingOutboxApprovalIds.value;
   const candidates = app.approvals
-    .filter((a) => a.status === 'pending' && a.requester_entity_id === aid)
+    .filter(
+      (a) =>
+        a.status === 'pending' &&
+        a.requester_entity_id === aid &&
+        !queuedIds.has(a.id)
+    )
     .filter((a) => formatKind(a.kind) !== 'code_review');
   if (candidates.length === 0) return null;
   const priority = (k: string) =>
@@ -3074,6 +3279,24 @@ const activeSessionInteractiveApproval = computed(() => {
     (a, b) => priority(formatKind(a.kind)) - priority(formatKind(b.kind))
   )[0];
 });
+
+function approvalQuestionFullText(item: { title: string; summary: string; preview: unknown }): string {
+  const p = approvalPreviewObj(item);
+  return String(p.question || item.summary || item.title || '').trim();
+}
+
+function approvalQuestionContext(item: { title: string; summary: string; preview: unknown }): string {
+  const p = approvalPreviewObj(item);
+  const ctx = String(p.context || p.details || p.background || '').trim();
+  const q = approvalQuestionFullText(item);
+  if (!ctx || ctx === q) return '';
+  return ctx;
+}
+
+function approvalAllowsFreeText(item: { preview: unknown }): boolean {
+  const p = approvalPreviewObj(item);
+  return p.allow_free_text !== false;
+}
 
 const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() => {
   const s = activeSession.value;
@@ -3283,8 +3506,11 @@ async function submitUserQuestionAnswer(approvalId: string, answerText?: string)
     if (aid) {
       setTimeout(() => void fetchLiveTranscript(aid, false), 350);
       setTimeout(() => void fetchLiveTranscript(aid, false), 1100);
+      setTimeout(() => void fetchLiveTranscript(aid, false), 2200);
     }
-    void app.refreshAll(true);
+    if (!pendingOutboxApprovalIds.value.has(approvalId)) {
+      void app.refreshAll(true);
+    }
   } catch (err) {
     recentlyAnsweredBanner.value = null;
     app.addToast('danger', 'Failed to send answer', err instanceof Error ? err.message : String(err));
@@ -3331,7 +3557,7 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
     if (!resp.ok) {
       throw new Error(`Approval response failed (${resp.status})`);
     }
-    liveInteractivePrompts[aid] = null;
+    updateLiveInteractivePrompt(aid, null, { immediateClear: true });
     dismissedInteractivePromptKey.value = `${aid}:${promptInfo.kind}:${promptInfo.prompt_text}`;
     void fetchLiveTranscript(aid, false);
   } catch (err) {
@@ -6590,6 +6816,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 :class="{ 'ws-vm-folder__row--offline': folder.isOffline }"
                 :title="folder.isOffline ? `${folder.name} (offline)` : folder.name"
                 @click="toggleSessionFolder(folder.id)"
+                @contextmenu.prevent="openVmFolderContextMenu($event, folder)"
               >
                 <svg
                   class="ws-vm-folder__chev"
@@ -6756,8 +6983,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   :class="{ 'ws-term-row--active': activeVmTerminal?.id === term.id }"
                   role="treeitem"
                   :aria-selected="activeVmTerminal?.id === term.id"
-                  :title="term.target_summary"
+                  :title="`${term.target_summary} — right-click for actions`"
                   @click="selectWorkspaceTerminal(term)"
+                  @contextmenu.prevent="openVmTermContextMenu($event, term)"
                 >
                   <span
                     class="ws-term-row__dot"
@@ -6868,7 +7096,10 @@ async function quickApproveSessionReview(approvalId: string) {
 
       <!-- Live VM SSH Terminal Pane (when an SSH terminal is selected from a VM folder) -->
       <div v-else-if="activeVmTerminal" class="ws-term-stage">
-        <div class="stage-bar">
+        <div
+          class="stage-bar"
+          @contextmenu.prevent="openVmTermContextMenu($event, activeVmTerminal)"
+        >
           <div class="stage-bar__left">
             <button
               type="button"
@@ -6908,6 +7139,7 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
         <div class="ws-term-stage__body">
           <AeVmTerminalPane
+            ref="activeVmPaneRef"
             :key="activeVmTerminal.id"
             :terminal="activeVmTerminal"
             :active="true"
@@ -7134,7 +7366,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   activeBgActivity.active_count > 0 ||
                   showDetails ||
                   showNotesDrawer ||
-                  activeProjectPipelineMode === 'branch_approval'
+                  activeProjectPipelineMode === 'direct'
                 "
                 class="stage-more-dot"
                 aria-hidden="true"
@@ -7646,6 +7878,7 @@ async function quickApproveSessionReview(approvalId: string) {
           ref="streamEl"
           class="stage-stream"
           @scroll="onStreamScroll"
+          @wheel.passive="onStreamWheel"
           @touchstart.passive="onSessionSwipeStart($event, true)"
           @touchmove.passive="onSessionSwipeMove"
           @touchend.passive="onSessionSwipeEnd"
@@ -8114,20 +8347,36 @@ async function quickApproveSessionReview(approvalId: string) {
 
             <div
               v-if="
-                String(
-                  approvalPreviewObj(activeSessionInteractiveApproval).question ||
-                    activeSessionInteractiveApproval.summary ||
-                    ''
-                ).trim()
+                formatKind(activeSessionInteractiveApproval.kind) === 'user_question'
+                  ? approvalQuestionFullText(activeSessionInteractiveApproval) !==
+                    activeSessionInteractiveApproval.title.trim()
+                  : Boolean(
+                      String(
+                        approvalPreviewObj(activeSessionInteractiveApproval).question ||
+                          activeSessionInteractiveApproval.summary ||
+                          ''
+                      ).trim()
+                    )
               "
               class="t3-interactive-body"
             >
               {{
-                String(
-                  approvalPreviewObj(activeSessionInteractiveApproval).question ||
-                    activeSessionInteractiveApproval.summary
-                )
+                formatKind(activeSessionInteractiveApproval.kind) === 'user_question'
+                  ? approvalQuestionFullText(activeSessionInteractiveApproval)
+                  : String(
+                      approvalPreviewObj(activeSessionInteractiveApproval).question ||
+                        activeSessionInteractiveApproval.summary
+                    )
               }}
+            </div>
+            <div
+              v-if="
+                formatKind(activeSessionInteractiveApproval.kind) === 'user_question' &&
+                approvalQuestionContext(activeSessionInteractiveApproval)
+              "
+              class="t3-interactive-context"
+            >
+              {{ approvalQuestionContext(activeSessionInteractiveApproval) }}
             </div>
 
             <!-- Case 1: user_question Q&A options + free-text answer -->
@@ -8150,6 +8399,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
               </div>
               <form
+                v-if="
+                  approvalAllowsFreeText(activeSessionInteractiveApproval) ||
+                  approvalQuestionOptions(activeSessionInteractiveApproval).length === 0
+                "
                 class="t3-qa-form"
                 @submit.prevent="submitUserQuestionAnswer(activeSessionInteractiveApproval.id)"
               >
@@ -8176,6 +8429,16 @@ async function quickApproveSessionReview(approvalId: string) {
                   Dismiss
                 </button>
               </form>
+              <div v-else class="t3-interactive-actions">
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  :disabled="submittingInteractive"
+                  @click="decideInlineApproval(activeSessionInteractiveApproval.id, false)"
+                >
+                  Dismiss
+                </button>
+              </div>
             </template>
 
             <!-- Case 2: access_request / generic approval -->
@@ -8920,6 +9183,155 @@ async function quickApproveSessionReview(approvalId: string) {
               <span>{{ ctxBusyShutdown ? 'Shutting down…' : 'Shut Down Session' }}</span>
             </button>
           </template>
+        </div>
+      </div>
+
+      <!-- Custom VM Terminal Context Menu (Right-click on VM SSH session row or header) -->
+      <div
+        v-if="vmTermCtxMenu"
+        class="ctx-backdrop"
+        @click="closeVmTermContextMenu"
+        @contextmenu.prevent="closeVmTermContextMenu"
+      >
+        <div
+          class="ctx-menu"
+          role="menu"
+          aria-label="VM session actions"
+          :style="{ left: `${vmTermCtxMenu.x}px`, top: `${vmTermCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="ctx-menu__header">
+            <span class="ctx-menu__title">{{ vmTermCtxMenu.terminal.label }}</span>
+            <span class="ctx-menu__sub mono">
+              {{ vmTermCtxMenu.terminal.target_summary }}
+            </span>
+          </div>
+
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxOpenVmTerminal">
+            <span>Open Terminal</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxReconnectVmTerminal">
+            <span>Reconnect Stream</span>
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            :disabled="spawningWsTerminalHostId === vmTermCtxMenu.terminal.host_id"
+            @click="ctxNewShellOnVmTermHost"
+          >
+            <span>New Shell on {{ vmTermCtxMenu.terminal.host_name || 'VM' }}</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxNewAgentOnVmTermHost">
+            <span>New Agent Session</span>
+          </button>
+
+          <div class="ctx-sep" />
+
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="ctxCopyText('SSH Target', vmTermCtxMenu.terminal.target_summary)"
+          >
+            <span>Copy Target</span>
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="ctxCopyText('Terminal ID', vmTermCtxMenu.terminal.id)"
+          >
+            <span>Copy Terminal ID</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxOpenProjectVmsPage">
+            <span>Manage Project VMs</span>
+          </button>
+
+          <div class="ctx-sep" />
+
+          <button
+            type="button"
+            class="ctx-item ctx-item--danger"
+            role="menuitem"
+            @click="ctxCloseVmTerminal"
+          >
+            <span>Close Terminal</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Custom VM Folder Context Menu (Right-click on VM folder row in sidebar) -->
+      <div
+        v-if="vmFolderCtxMenu"
+        class="ctx-backdrop"
+        @click="closeVmFolderContextMenu"
+        @contextmenu.prevent="closeVmFolderContextMenu"
+      >
+        <div
+          class="ctx-menu"
+          role="menu"
+          aria-label="VM folder actions"
+          :style="{ left: `${vmFolderCtxMenu.x}px`, top: `${vmFolderCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="ctx-menu__header">
+            <span class="ctx-menu__title">{{ vmFolderCtxMenu.folder.name }}</span>
+            <span class="ctx-menu__sub mono">
+              {{ vmFolderCtxMenu.folder.hostId || vmFolderCtxMenu.folder.targetKey }}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="
+              openSpawnModal(undefined, vmFolderCtxMenu.folder.targetKey);
+              closeVmFolderContextMenu();
+            "
+          >
+            <span>New Agent Session</span>
+          </button>
+          <button
+            v-if="!isAndroidMobile"
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            :disabled="spawningWsTerminalHostId === vmFolderCtxMenu.folder.hostId"
+            @click="
+              openTerminalForSessionFolder(vmFolderCtxMenu.folder);
+              closeVmFolderContextMenu();
+            "
+          >
+            <span>Open SSH Terminal</span>
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="
+              toggleSessionFolder(vmFolderCtxMenu.folder.id);
+              closeVmFolderContextMenu();
+            "
+          >
+            <span>{{ isSessionFolderExpanded(vmFolderCtxMenu.folder.id) ? 'Collapse Folder' : 'Expand Folder' }}</span>
+          </button>
+
+          <div class="ctx-sep" />
+
+          <button
+            v-if="vmFolderCtxMenu.folder.hostId"
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="ctxCopyText('Host ID', vmFolderCtxMenu.folder.hostId)"
+          >
+            <span>Copy Host ID</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxOpenProjectVmsPage">
+            <span>Manage Project VMs</span>
+          </button>
         </div>
       </div>
     </Teleport>
@@ -11721,6 +12133,7 @@ async function quickApproveSessionReview(approvalId: string) {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
@@ -13918,6 +14331,15 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-secondary);
   white-space: pre-wrap;
   max-height: 120px;
+  overflow-y: auto;
+}
+
+.t3-interactive-context {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ae-text-muted);
+  white-space: pre-wrap;
+  max-height: 96px;
   overflow-y: auto;
 }
 

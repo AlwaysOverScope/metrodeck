@@ -151,9 +151,10 @@ fn exact_tmux_pane_target(session_name: &str) -> String {
     format!("={bare}:")
 }
 
-/// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `history-limit 10000`) to a
-/// session. Uses the `=session:` target form so tmux 3.2a (Ubuntu 22.04) and newer accept it
-/// reliably (`set-option -t =name` without a trailing colon fails on tmux 3.2a).
+/// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `window-size latest`,
+/// `aggressive-resize on`, `history-limit 10000`) to a session. Uses the `=session:` target
+/// form so tmux 3.2a (Ubuntu 22.04) and newer accept it reliably (`set-option -t =name`
+/// without a trailing colon fails on tmux 3.2a).
 async fn configure_tmux_session_options(
     session_name: &str,
     exec_target: SessionExecutionTarget,
@@ -164,7 +165,10 @@ async fn configure_tmux_session_options(
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
         ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
-        ["set-option", "-t", opt_target.as_str(), "default-terminal", "xterm-256color"],
+        ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
+        ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
+        ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
+        ["set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on"],
     ] {
         let _ = tmux_command_for(exec_target, exec_distro)
             .args(opt)
@@ -265,8 +269,6 @@ fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
     let tail_start = non_empty.len().saturating_sub(14);
     let tail = &non_empty[tail_start..];
 
-    // Most Ink/TUI prompt boxes (Claude Code, Gemini AGY, Codex) wrap the input area between
-    // horizontal rule lines (`────...────`) right above the status footer.
     let rule_indices: Vec<usize> = tail
         .iter()
         .enumerate()
@@ -289,7 +291,6 @@ fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
         if !after_rule.is_empty() {
             return after_rule;
         }
-        // Input box sits immediately above the last rule (bottom border above status footer)
         let start = last_rule.saturating_sub(4);
         return tail[start..last_rule]
             .iter()
@@ -298,7 +299,6 @@ fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
             .collect();
     }
 
-    // Fallback when no horizontal rules exist: inspect only the last 3 non-footer lines
     let filtered: Vec<&str> = tail
         .iter()
         .copied()
@@ -340,7 +340,6 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
     if input_box.is_empty() {
         return false;
     }
-    // If the input box itself contains only bare prompt glyphs (`❯`, `>`, `›`), it is already empty.
     if input_box
         .iter()
         .all(|l| matches!(l.trim(), "❯" | ">" | "›" | "│ ❯" | "│ >" | "│ ›"))
@@ -411,7 +410,6 @@ async fn wait_for_paste_to_settle(
     let initial_ms = paste_initial_settle_ms(payload_bytes);
     tokio::time::sleep(std::time::Duration::from_millis(initial_ms)).await;
 
-    // For short pastes (<= 1 KiB), the initial settle window is sufficient without extra capture calls.
     if payload_bytes <= 1024 {
         return;
     }
@@ -492,7 +490,6 @@ async fn deliver_text_to_tmux_opts_for(
                     "tmux paste-buffer error: {}",
                     String::from_utf8_lossy(&paste_out.stderr).trim()
                 );
-                // Clean up buffer if paste failed before retrying
                 let _ = tmux_command_for(target, distro)
                     .args(["delete-buffer", "-b", &buf_name])
                     .output()
@@ -504,8 +501,6 @@ async fn deliver_text_to_tmux_opts_for(
                 );
             }
         }
-        // Never silently fall back to raw `send-keys -l` for multiline/large prompts:
-        // raw keystrokes without bracketed paste split mega prompts into multiple messages.
         if sanitized.contains('\n') || sanitized.len() > 160 {
             return Err(if last_err.is_empty() {
                 "tmux bracketed paste failed for multiline/large prompt".into()
@@ -2270,6 +2265,8 @@ pub async fn ensure_tmux_session_detailed(
         "120",
         "-y",
         "36",
+        "-e",
+        "TERM=tmux-256color",
     ]);
     if let Some(dir) = &cwd {
         let effective_cwd = if cross_to_wsl {
@@ -2309,7 +2306,7 @@ pub async fn ensure_tmux_session_detailed(
     let pipeline_mode = linked_project
         .as_ref()
         .map(crate::code_review::project_git_pipeline_mode)
-        .unwrap_or(crate::code_review::PIPELINE_MODE_DIRECT);
+        .unwrap_or(crate::code_review::PIPELINE_MODE_BRANCH_APPROVAL);
     let pipeline_mode_file = spec.project_id.as_deref().and_then(|pid| {
         crate::code_review::write_pipeline_mode_file(
             &state.config.credentials_dir,
@@ -4035,6 +4032,12 @@ fn default_rows() -> u16 {
 enum WsClientControl {
     Resize { cols: u16, rows: u16 },
     Input { data: String },
+    Refresh {
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+    },
 }
 
 /// `POST /api/v1/agents/{id}/tmux/ensure`
@@ -4226,6 +4229,11 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
         .ok()
         .and_then(|s| s.execution_distro);
 
+    // Ensure `window-size latest` + `aggressive-resize on` are active on already-running sessions
+    // so an older/mobile client never forces a width mismatch that wraps Ink TUI horizontal rules.
+    configure_tmux_session_options(&session_name, ensured.execution_target, spec_distro.as_deref())
+        .await;
+
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
     let pty_system = native_pty_system();
@@ -4370,6 +4378,55 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                     WsClientControl::Input { data } => {
                                         let _ = writer.write_all(data.as_bytes());
                                         let _ = writer.flush();
+                                        continue;
+                                    }
+                                    WsClientControl::Refresh { cols, rows } => {
+                                        if let Some(c) = cols {
+                                            cur_cols = c.clamp(30, 400);
+                                        }
+                                        if let Some(r) = rows {
+                                            cur_rows = r.clamp(10, 200);
+                                        }
+                                        // Explicitly reclaim tmux window geometry for this active
+                                        // client (e.g. desktop refocusing after a phone shrunk the
+                                        // shared window), then nudge the PTY by 1 col so tmux + Ink
+                                        // emit a clean full-width SIGWINCH redraw.
+                                        let win_target = exact_tmux_pane_target(&session_name);
+                                        let x_arg = cur_cols.to_string();
+                                        let y_arg = cur_rows.to_string();
+                                        let _ = tmux_command_for(
+                                            ensured.execution_target,
+                                            spec_distro.as_deref(),
+                                        )
+                                        .args([
+                                            "resize-window",
+                                            "-t",
+                                            &win_target,
+                                            "-x",
+                                            &x_arg,
+                                            "-y",
+                                            &y_arg,
+                                        ])
+                                        .output()
+                                        .await;
+                                        let nudge_cols = if cur_cols > 30 {
+                                            cur_cols - 1
+                                        } else {
+                                            cur_cols + 1
+                                        };
+                                        let _ = master.resize(PtySize {
+                                            rows: cur_rows,
+                                            cols: nudge_cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                                        let _ = master.resize(PtySize {
+                                            rows: cur_rows,
+                                            cols: cur_cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
                                         continue;
                                     }
                                 }
