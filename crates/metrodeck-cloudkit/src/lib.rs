@@ -12,8 +12,13 @@
 //! - clears the stored token when Apple says it is no longer valid, and surfaces
 //!   [`CloudKitError::AuthRequired`] with Apple's sign-in URL.
 //!
-//! Where exactly Apple puts the rotated token is not documented; see
-//! [`client::ROTATED_TOKEN_HEADERS`]. `examples/cloudkit_spike.rs` checks it live.
+//! Where Apple puts the rotated token is not documented; the Phase 0 spike confirmed
+//! [`client::ROTATED_TOKEN_HEADER`] against the live service.
+//!
+//! Known limit: if the connection drops after CloudKit processed a request but before the
+//! response arrived, the rotated token is lost with it and the user must sign in again.
+//! Typed operations retry transient errors ([`CloudKitClient::request_retrying`]); the next
+//! call after such a loss reports [`CloudKitError::AuthRequired`].
 
 pub mod client;
 pub mod error;
