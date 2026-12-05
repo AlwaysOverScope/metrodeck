@@ -165,7 +165,7 @@ async fn configure_tmux_session_options(
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
         ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
-        ["set-option", "-t", opt_target.as_str(), "default-terminal", "xterm-256color"],
+        ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
         ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
         ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
         ["set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on"],
@@ -2265,6 +2265,8 @@ pub async fn ensure_tmux_session_detailed(
         "120",
         "-y",
         "36",
+        "-e",
+        "TERM=tmux-256color",
     ]);
     if let Some(dir) = &cwd {
         let effective_cwd = if cross_to_wsl {
@@ -4385,8 +4387,28 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                         if let Some(r) = rows {
                                             cur_rows = r.clamp(10, 200);
                                         }
-                                        // Nudge PTY by 1 col then immediately restore so tmux + Ink
-                                        // receive a clean SIGWINCH and emit a spotless full-width redraw.
+                                        // Explicitly reclaim tmux window geometry for this active
+                                        // client (e.g. desktop refocusing after a phone shrunk the
+                                        // shared window), then nudge the PTY by 1 col so tmux + Ink
+                                        // emit a clean full-width SIGWINCH redraw.
+                                        let win_target = exact_tmux_pane_target(&session_name);
+                                        let x_arg = cur_cols.to_string();
+                                        let y_arg = cur_rows.to_string();
+                                        let _ = tmux_command_for(
+                                            ensured.execution_target,
+                                            spec_distro.as_deref(),
+                                        )
+                                        .args([
+                                            "resize-window",
+                                            "-t",
+                                            &win_target,
+                                            "-x",
+                                            &x_arg,
+                                            "-y",
+                                            &y_arg,
+                                        ])
+                                        .output()
+                                        .await;
                                         let nudge_cols = if cur_cols > 30 {
                                             cur_cols - 1
                                         } else {
