@@ -530,6 +530,13 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
   const seq = ++pane.connectSeq;
   closePaneSocket(pane);
   if (disposed || pane.disposed) return;
+  // Never open or reconnect streaming WebSockets while backgrounded/screen-off
+  if (typeof document !== 'undefined' && document.hidden) {
+    pane.connState = 'disconnected';
+    pane.connectingSince = 0;
+    syncHeaderFromPane(pane);
+    return;
+  }
 
   if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
     pane.connState = 'disconnected';
@@ -1201,9 +1208,40 @@ function kickActiveIfStuck() {
   }
 }
 
+let mobileHideSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearMobileHideSuspendTimer() {
+  if (mobileHideSuspendTimer !== null) {
+    clearTimeout(mobileHideSuspendTimer);
+    mobileHideSuspendTimer = null;
+  }
+}
+
+function suspendAllPaneSockets() {
+  for (const pane of panes.values()) {
+    if (pane.disposed) continue;
+    pane.connectSeq += 1;
+    closePaneSocket(pane);
+    pane.connState = 'disconnected';
+    pane.connectingSince = 0;
+    if (pane.agentId === props.agentId) {
+      syncHeaderFromPane(pane);
+    }
+  }
+}
+
 function handleVisibilityChange() {
-  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-    kickActiveIfStuck();
+  if (typeof document === 'undefined') return;
+  if (document.visibilityState === 'visible') {
+    clearMobileHideSuspendTimer();
+    if (props.visible) {
+      kickActiveIfStuck();
+    }
+  } else {
+    // Immediately suspend live tmux WebSockets when backgrounded/screen-off so mobile radios
+    // and xterm ANSI parsers enter deep sleep with zero streaming battery drain.
+    clearMobileHideSuspendTimer();
+    suspendAllPaneSockets();
   }
 }
 
@@ -1338,10 +1376,11 @@ onActivated(() => {
 watch(
   () => [props.agentId, props.visible] as const,
   ([nextId, isVisible], [prevId]) => {
-    if (nextId) {
-      activateSession(nextId);
-    }
     if (isVisible) {
+      clearMobileHideSuspendTimer();
+      if (nextId) {
+        activateSession(nextId);
+      }
       scheduleActiveResize();
       setTimeout(() => {
         if (!disposed && props.visible) scheduleActiveResize();
@@ -1349,6 +1388,16 @@ watch(
     } else {
       if (prevId) panes.get(prevId)?.term.blur();
       if (nextId) panes.get(nextId)?.term.blur();
+      // On mobile/touch viewports, suspend tmux WebSockets shortly after switching back to Chat
+      // so background PTY streams don't keep cellular/Wi-Fi radios awake while reading Chat.
+      if (isTouchViewport.value && mobileHideSuspendTimer === null) {
+        mobileHideSuspendTimer = setTimeout(() => {
+          mobileHideSuspendTimer = null;
+          if (!disposed && !props.visible) {
+            suspendAllPaneSockets();
+          }
+        }, 6000);
+      }
     }
   }
 );
@@ -1382,7 +1431,15 @@ watch(
   () => [settings.serverUrl, settings.authToken] as const,
   () => {
     for (const pane of panes.values()) {
-      connectPane(pane, true);
+      if (props.visible && pane.agentId === props.agentId) {
+        connectPane(pane, true);
+      } else {
+        // Close stale-auth hidden sockets without eagerly reopening them until viewed
+        pane.connectSeq += 1;
+        closePaneSocket(pane);
+        pane.connState = 'disconnected';
+        pane.connectingSince = 0;
+      }
     }
   }
 );
@@ -1402,6 +1459,7 @@ watch(
 
 onUnmounted(() => {
   disposed = true;
+  clearMobileHideSuspendTimer();
   stopKeyRepeat();
   if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
   window.removeEventListener('resize', handleWindowResize);

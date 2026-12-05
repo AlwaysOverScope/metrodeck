@@ -676,6 +676,9 @@ async function fetchAgentSnippet(entityId: string, force = false) {
   };
   try {
     const res = await app.getAgentTranscript(entityId);
+    if (Array.isArray(res.queued_prompts)) {
+      app.setAgentQueue(entityId, res.queued_prompts);
+    }
     const summary = summarizeTranscript(res.messages ?? []);
     snippets[entityId] = { ...summary, loading: false, fetchedAt: Date.now() };
   } catch {
@@ -1770,6 +1773,13 @@ const criticalBannerItems = computed(() => {
                   </div>
 
                   <div class="agent-row__actions">
+                    <span
+                      v-if="app.queuedCountForAgent(agent.entityId) > 0"
+                      class="state-pill state-pill--amber mono"
+                      :title="`${app.queuedCountForAgent(agent.entityId)} queued message(s)`"
+                    >
+                      {{ app.queuedCountForAgent(agent.entityId) }} QUEUED
+                    </span>
                     <span
                       class="state-pill mono"
                       :class="

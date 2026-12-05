@@ -942,6 +942,29 @@ export const useAppStore = defineStore('app', () => {
             `Command ${ack.command_id.slice(0, 8)} failed`,
             ack.error ?? 'See Outbox drawer for details'
           );
+          continue;
+        }
+        if (ack.result && typeof ack.result === 'object') {
+          const res = ack.result as {
+            agent_id?: string;
+            queued?: boolean;
+            items?: QueuedPromptItem[];
+            prompt?: string;
+          };
+          if (res.agent_id && Array.isArray(res.items)) {
+            setAgentQueue(res.agent_id, res.items);
+          } else if (res.agent_id && !res.queued && typeof res.prompt === 'string') {
+            const norm = res.prompt.trim().replace(/\s+/g, ' ');
+            const cur = agentQueues.value[res.agent_id];
+            if (cur && cur.length > 0) {
+              const filtered = cur.filter(
+                (q) => !(q.id.startsWith('opt-q-') && q.prompt.trim().replace(/\s+/g, ' ') === norm)
+              );
+              if (filtered.length !== cur.length) {
+                setAgentQueue(res.agent_id, filtered);
+              }
+            }
+          }
         }
       }
       scheduleRefresh();
@@ -1902,6 +1925,29 @@ export const useAppStore = defineStore('app', () => {
       ...agentQueues.value,
       [agentId]: items,
     };
+  }
+
+  function queuedCountForAgent(entityId?: string | null): number {
+    if (!entityId) return 0;
+    const serverItems = agentQueues.value[entityId] ?? [];
+    const seen = new Set(
+      serverItems.map((q) => q.prompt.trim().replace(/\s+/g, ' '))
+    );
+    let extraOutbox = 0;
+    for (const entry of outbox.value) {
+      if (
+        entry.status !== 'failed' &&
+        entry.command.action.type === 'prompt_agent' &&
+        entry.command.action.agent_id === entityId
+      ) {
+        const norm = entry.command.action.request.prompt.trim().replace(/\s+/g, ' ');
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          extraOutbox += 1;
+        }
+      }
+    }
+    return serverItems.length + extraOutbox;
   }
 
   async function sendQueuedPromptNow(agentId: string, queueId: string) {
@@ -4868,6 +4914,7 @@ export const useAppStore = defineStore('app', () => {
     renameAgent,
     interruptAgent,
     setAgentQueue,
+    queuedCountForAgent,
     sendQueuedPromptNow,
     deleteQueuedPrompt,
     updateAgentQueuedPrompt,

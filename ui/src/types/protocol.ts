@@ -1401,6 +1401,14 @@ export interface AgentTranscriptResponse {
   source: string;
   conversation_id?: string | null;
   messages: AgentTranscriptMessage[];
+  queued_prompts?: Array<{
+    id: string;
+    agent_id: string;
+    prompt: string;
+    source: string;
+    waiting_for_infra?: string | null;
+    created_at: string;
+  }>;
   interactive_prompt?: InteractivePromptInfo | null;
   active_goal?: AgentGoalState | null;
   background?: AgentBackgroundActivity | null;

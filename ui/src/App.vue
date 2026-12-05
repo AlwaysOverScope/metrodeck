@@ -215,10 +215,34 @@ const notifiedApprovalIds = new Set<string>();
 const lastInfraHealth = new Map<string, string>();
 let lastUpsEmergency = false;
 
+function startDriveAutoSyncTimer() {
+  if (driveAutoSyncTimer !== null) return;
+  driveAutoSyncTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (needsMobileLogin.value) return;
+    if (app.isCloudSyncMode && !app.cloudSyncing) {
+      void app.syncFromGoogleDrive(true);
+    } else if (app.cloudSession) {
+      void getFreshCloudSession(false).catch(() => null);
+    }
+  }, 60_000);
+}
+
+function stopDriveAutoSyncTimer() {
+  if (driveAutoSyncTimer !== null) {
+    clearInterval(driveAutoSyncTimer);
+    driveAutoSyncTimer = null;
+  }
+}
+
 async function handleVisibilityOrOnlineSync() {
   if (typeof document !== 'undefined') {
     document.documentElement.classList.toggle('ae-app-hidden', document.hidden);
-    if (document.visibilityState === 'hidden') return;
+    if (document.visibilityState === 'hidden') {
+      stopDriveAutoSyncTimer();
+      return;
+    }
+    startDriveAutoSyncTimer();
   }
   if (needsMobileLogin.value || !app.initialSyncDone) return;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
@@ -327,15 +351,9 @@ onMounted(async () => {
     nativeImeVisible = true;
     mobileKeyboardOpen.value = true;
   }
-  driveAutoSyncTimer = setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) return;
-    if (needsMobileLogin.value) return;
-    if (app.isCloudSyncMode && !app.cloudSyncing) {
-      void app.syncFromGoogleDrive(true);
-    } else if (app.cloudSession) {
-      void getFreshCloudSession(false).catch(() => null);
-    }
-  }, 60_000);
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    startDriveAutoSyncTimer();
+  }
   const activePreset =
     THEME_PRESET_OPTIONS.find((p) => p.id === settings.themePreset) ?? THEME_PRESET_OPTIONS[0];
   syncAndroidStatusBar(
