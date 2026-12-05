@@ -103,6 +103,17 @@ const status = computed(() => app.systemUpdateStatus);
 const info = computed(() => status.value?.version_info ?? null);
 const check = computed(() => status.value?.last_check ?? null);
 const job = computed(() => status.value?.job ?? null);
+const companionTools = computed(() => {
+  const fromCheck = check.value?.companion_tools;
+  if (fromCheck && fromCheck.length > 0) return fromCheck;
+  return status.value?.companion_tools ?? [];
+});
+const installedCompanionCount = computed(
+  () => companionTools.value.filter((t) => t.installed).length
+);
+const updatableCompanionCount = computed(
+  () => companionTools.value.filter((t) => t.installed && t.update_available).length
+);
 const backups = computed(() => status.value?.rollback_backups ?? []);
 
 const jobInProgress = computed(() =>
@@ -532,6 +543,87 @@ function formatDate(iso?: string | null): string {
           </div>
         </dl>
       </article>
+    </section>
+
+    <!-- Supplied CLI & Companion Tools (auto-updated alongside Core when installed) -->
+    <section v-if="companionTools.length > 0" class="ae-card tools-ver-card">
+      <div class="card-head">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <h3 class="card-title">Supplied CLI &amp; Companion Tools</h3>
+          <span class="ae-pill ae-pill--muted mono">
+            {{ installedCompanionCount }}/{{ companionTools.length }} installed
+          </span>
+          <span
+            v-if="updatableCompanionCount > 0"
+            class="ae-pill ae-pill--warning mono"
+          >
+            {{ updatableCompanionCount }} auto-update with Core
+          </span>
+        </div>
+        <span class="muted" style="font-size: 11.5px">
+          Installed tools auto-update whenever Core updates
+        </span>
+      </div>
+
+      <div class="tools-ver-list">
+        <div
+          v-for="tool in companionTools"
+          :key="tool.name"
+          class="tools-ver-row"
+          :class="{
+            'tools-ver-row--outdated': tool.installed && tool.update_available,
+          }"
+        >
+          <div class="tools-ver-row__top">
+            <div class="tools-ver-row__main">
+              <span
+                class="tools-ver-dot"
+                :class="tool.installed ? 'tools-ver-dot--on' : 'tools-ver-dot--off'"
+                :title="tool.installed ? `Installed at ${tool.installed_path ?? ''}` : 'Not installed'"
+              />
+              <span class="tools-ver-name mono">{{ tool.name }}</span>
+              <span class="muted" style="font-size: 12px">{{ tool.description }}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <template v-if="tool.installed">
+                <span class="ae-pill mono" :class="tool.update_available ? 'ae-pill--warning' : 'ae-pill--success'">
+                  <template v-if="tool.update_available">
+                    {{ formatShortVersion(tool.installed_version) }} → {{ formatShortVersion(tool.latest_version) }}
+                  </template>
+                  <template v-else>
+                    {{ formatShortVersion(tool.installed_version ?? tool.latest_version) }} · up to date
+                  </template>
+                </span>
+                <span
+                  v-if="tool.last_update_result && tool.last_update_result !== 'not_installed'"
+                  class="ae-pill ae-pill--info mono"
+                >
+                  {{ tool.last_update_result }}
+                </span>
+              </template>
+              <template v-else>
+                <span class="ae-pill ae-pill--muted mono">Not installed</span>
+                <span v-if="tool.latest_version" class="ae-pill ae-pill--info mono">
+                  Latest {{ formatShortVersion(tool.latest_version) }}
+                </span>
+                <a
+                  v-if="tool.download_url"
+                  :href="tool.download_url"
+                  target="_blank"
+                  rel="noopener"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="openReleaseNotes(tool.download_url, $event)"
+                >
+                  Download
+                </a>
+              </template>
+            </div>
+          </div>
+          <div v-if="tool.installed && tool.installed_path" class="muted mono" style="font-size: 11px; margin-top: 4px">
+            {{ tool.installed_path }}
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Installed Tools & Extensions Versioning Matrix -->
