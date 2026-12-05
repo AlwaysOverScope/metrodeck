@@ -977,7 +977,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   const term = new Terminal({
     cursorBlink: true,
     cursorStyle: 'bar',
-    fontFamily: "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, SFMono-Regular, Menlo, monospace",
+    fontFamily: settings.resolvedMonoFontStack,
     fontSize: termFontSize.value,
     lineHeight: 1.3,
     fontWeight: '500',
@@ -1235,6 +1235,21 @@ watch(
 );
 
 // Reconnect warm panes cleanly if serverUrl or authToken changes
+watch(
+  () => settings.resolvedMonoFontStack,
+  (stack) => {
+    for (const pane of panes.values()) {
+      if (pane.disposed) continue;
+      pane.term.options.fontFamily = stack;
+      try {
+        pane.fitAddon.fit();
+      } catch {
+        // ignore hidden pane fit errors
+      }
+    }
+  }
+);
+
 watch(
   () => [settings.serverUrl, settings.authToken] as const,
   () => {
