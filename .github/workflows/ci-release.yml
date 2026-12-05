@@ -1190,10 +1190,15 @@ jobs:
           fi
 
   # After a tag release, record the released version on main (the build already used it).
+  # Because `main` is branch-protected (PR + required checks), GITHUB_TOKEN cannot push directly.
+  # If a bypass token (secrets.RELEASE_SYNC_TOKEN) is configured, push directly to main;
+  # otherwise push a release-sync branch `chore/release-v<VER>` and open a PR (or link the
+  # one-click compare/PR URL in the job summary if Actions PR creation is disabled).
   sync-release-version:
     name: Commit release version to main
     permissions:
       contents: write
+      pull-requests: write
     needs: [changes, publish-release]
     if: startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success'
     runs-on: ubuntu-latest
@@ -1202,8 +1207,12 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.RELEASE_SYNC_TOKEN || github.token }}
       - name: Bump manifests on main to the tag
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_SYNC_TOKEN || github.token }}
+          HAS_BYPASS_TOKEN: ${{ secrets.RELEASE_SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
@@ -1216,9 +1225,53 @@ jobs:
             echo "::warning::main is already at ${CUR} (newer than ${VER}); leaving it alone"
             exit 0
           fi
+
           bash scripts/bump-version.sh "${VER}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "chore(release): v${VER} [skip ci]"
-          git push origin HEAD:main
+
+          # 1. If a bypass token (RELEASE_SYNC_TOKEN) is configured, push directly to main.
+          if [[ "${HAS_BYPASS_TOKEN}" == "true" ]]; then
+            git commit -m "chore(release): v${VER} [skip ci]"
+            if git push origin HEAD:main; then
+              echo "Pushed v${VER} version bump directly to main."
+              exit 0
+            fi
+            echo "::warning::Direct push to main rejected; falling back to release-sync PR branch."
+            git reset --soft HEAD~1
+          fi
+
+          # 2. Protected-branch safe path: push `chore/release-v${VER}` (without [skip ci] so PR
+          #    status checks run) and open/update a PR to main.
+          BRANCH="chore/release-v${VER}"
+          git commit -m "chore(release): v${VER}"
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+
+          COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
+          EXISTING_PR="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --base main --state open --json url --jq '.[0].url' 2>/dev/null || true)"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            echo "Updated existing release-sync PR: ${EXISTING_PR}"
+            echo "Updated release version bump PR for \`v${VER}\`: ${EXISTING_PR}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if PR_URL="$(gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(release): v${VER}" \
+            --body "Automated manifest version sync after publishing release \`v${VER}\`." 2>&1)"; then
+            echo "Opened release-sync PR: ${PR_URL}"
+            echo "Opened release version bump PR for \`v${VER}\`: ${PR_URL}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::notice::Pushed ${BRANCH} for v${VER} version sync, but Actions is not permitted to create PRs (${PR_URL}). Open the PR here: ${COMPARE_URL}"
+            {
+              echo "### Release version bump ready (\`v${VER}\`)"
+              echo ""
+              echo "Branch \`${BRANCH}\` was pushed with the \`v${VER}\` manifest bump because \`main\` is branch-protected and GitHub Actions cannot create pull requests automatically."
+              echo ""
+              echo "- [Open PR for \`${BRANCH}\`](${COMPARE_URL})"
+              echo "- To automate this PR on future tags, enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** (or configure a \`RELEASE_SYNC_TOKEN\` secret)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
