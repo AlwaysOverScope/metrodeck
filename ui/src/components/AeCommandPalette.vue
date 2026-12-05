@@ -186,16 +186,20 @@ const allCommands = computed<PaletteCommand[]>(() => {
       tone: (settings.themePreset === preset.id ? 'emerald' : 'neutral') as 'emerald' | 'neutral',
       run: () => settings.setThemePreset(preset.id),
     })),
-    {
-      id: 'act-offline',
-      group: 'Actions',
-      label: settings.simulatedOffline
-        ? 'Exit NYC Subway Offline Mode'
-        : 'Simulate NYC Subway Offline Mode',
-      subtitle: 'Test durable offline queueing & idempotent replay',
-      tone: 'amber',
-      run: () => settings.toggleSimulatedOffline(),
-    },
+    ...(settings.developerMode || settings.simulatedOffline
+      ? [
+          {
+            id: 'act-offline',
+            group: 'Actions' as const,
+            label: settings.simulatedOffline
+              ? 'Exit Offline Simulation'
+              : 'Simulate Offline Mode (Dev)',
+            subtitle: 'Test durable offline queueing & idempotent replay',
+            tone: 'amber' as const,
+            run: () => settings.toggleSimulatedOffline(),
+          },
+        ]
+      : []),
     {
       id: 'act-sidebar',
       group: 'Actions',

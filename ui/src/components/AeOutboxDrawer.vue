@@ -83,14 +83,14 @@ function statusPillClass(status: string) {
         </button>
 
         <button
+          v-if="settings.simulatedOffline"
           type="button"
-          class="toggle-pill"
-          :class="{ 'toggle-pill--active': settings.simulatedOffline }"
-          @click="settings.toggleSimulatedOffline()"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="settings.setSimulatedOffline(false)"
         >
-          <span class="toggle-track"><span class="toggle-thumb" /></span>
-          <span>Subway Offline Mode</span>
+          Exit Offline Simulation
         </button>
+        <span v-else class="auto-offline-hint">Automatic offline queueing active</span>
       </div>
     </template>
 
@@ -245,6 +245,11 @@ function statusPillClass(status: string) {
   background: var(--ae-amber-bg);
   border-bottom: 1px solid var(--ae-amber-border);
   word-break: break-word;
+}
+
+.auto-offline-hint {
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
 }
 
 .toggle-pill {
