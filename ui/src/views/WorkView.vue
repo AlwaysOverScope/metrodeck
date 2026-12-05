@@ -514,7 +514,19 @@ watch(stageMoreOpen, (open) => {
   }
 });
 
+const nowClockMs = ref(Date.now());
+let nowClockTimer: number | null = null;
+if (typeof window !== 'undefined') {
+  nowClockTimer = window.setInterval(() => {
+    nowClockMs.value = Date.now();
+  }, 30000);
+}
+
 onUnmounted(() => {
+  if (nowClockTimer !== null) {
+    window.clearInterval(nowClockTimer);
+    nowClockTimer = null;
+  }
   if (typeof window === 'undefined') return;
   window.removeEventListener('pointerdown', handleStageMoreOutsideClick, true);
   window.removeEventListener('keydown', handleStageMoreKeydown, true);
@@ -1247,6 +1259,136 @@ function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string }
     }
   }
   return null;
+}
+
+interface SessionResponseTiming {
+  hoverShort: string;
+  tooltipDetail: string;
+}
+
+function formatRelativeAgeShort(ms: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (diffSec < 45) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function formatExactClock(ms: number, nowMs: number): string {
+  const d = new Date(ms);
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const timeStr = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  if (sameDay) return timeStr;
+  const dateStr = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return `${dateStr}, ${timeStr}`;
+}
+
+function formatCompactDuration(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 0) return '';
+  if (secs < 60) return `${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin > 0 ? `${hrs}h ${remMin}m` : `${hrs}h`;
+}
+
+function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | null {
+  const nowMs = nowClockMs.value;
+  let tsMs: number | null = null;
+  let durationSecs: number | null = null;
+  let kindLabel = 'Last response';
+
+  // 1. Prefer cached transcript's most recent assistant/error response timestamp
+  const cached = s.entityId ? transcriptCache[s.entityId] : undefined;
+  if (cached && cached.messages.length > 0) {
+    for (let i = cached.messages.length - 1; i >= 0; i--) {
+      const m = cached.messages[i];
+      if (m.role !== 'assistant' && m.role !== 'error') continue;
+      if (!m.created_at) continue;
+      const parsed = Date.parse(m.created_at);
+      if (Number.isNaN(parsed)) continue;
+      tsMs = parsed;
+      // Pair with the immediately preceding user message for turn duration when reasonable (< 6h)
+      for (let j = i - 1; j >= 0; j--) {
+        if (cached.messages[j].role === 'user' && cached.messages[j].created_at) {
+          const uMs = Date.parse(cached.messages[j].created_at!);
+          if (!Number.isNaN(uMs) && parsed > uMs) {
+            const delta = (parsed - uMs) / 1000;
+            if (delta >= 0.2 && delta < 6 * 3600) {
+              durationSecs = delta;
+            }
+          }
+          break;
+        }
+      }
+      break;
+    }
+  }
+
+  // 2. Check durable eventLog for `agent.output` timestamp & explicit `duration_seconds`
+  for (let i = 0; i < app.eventLog.length; i++) {
+    const ev = app.eventLog[i];
+    if (ev.event_type !== 'agent.output') continue;
+    const matches =
+      (s.entityId && ev.entity_id === s.entityId) ||
+      (s.clawtreeName && ev.entity_id === s.clawtreeName);
+    if (!matches) continue;
+    const evMs = Date.parse(ev.created_at);
+    const payload = (ev.payload ?? {}) as Record<string, unknown>;
+    const payloadDur =
+      typeof payload.duration_seconds === 'number' && payload.duration_seconds > 0
+        ? payload.duration_seconds
+        : null;
+    if (!Number.isNaN(evMs)) {
+      if (tsMs === null || evMs >= tsMs) {
+        tsMs = evMs;
+        if (payloadDur !== null) durationSecs = payloadDur;
+      } else if (durationSecs === null && payloadDur !== null && Math.abs(evMs - tsMs) < 15000) {
+        durationSecs = payloadDur;
+      }
+    }
+    break;
+  }
+
+  // 3. Fallback to agent `updated_at` if transcript hasn't loaded yet
+  if (tsMs === null && s.entityId) {
+    const ag = app.agents.find((a) => a.entity_id === s.entityId);
+    if (ag?.updated_at) {
+      const parsed = Date.parse(ag.updated_at);
+      if (!Number.isNaN(parsed)) {
+        tsMs = parsed;
+        kindLabel = 'Last activity';
+      }
+    }
+  }
+
+  if (tsMs === null) return null;
+
+  const rel = formatRelativeAgeShort(tsMs, nowMs);
+  const exact = formatExactClock(tsMs, nowMs);
+  const dur = durationSecs !== null ? formatCompactDuration(durationSecs) : '';
+  const hoverShort = dur ? `${rel} · ${dur}` : rel;
+  const tooltipDetail = dur
+    ? `${kindLabel} ${rel} (${exact} · took ${dur})`
+    : `${kindLabel} ${rel} (${exact})`;
+
+  return { hoverShort, tooltipDetail };
+}
+
+function sessionRowTooltip(s: UnifiedSession): string {
+  const base = `${s.label}${app.isOrchestratorRole(s.role) ? ' (Project Orchestrator)' : ''} — ${statusLabel(s.status, isCompleted(s))}`;
+  const timing = sessionLastResponseTiming(s);
+  return timing ? `${base}\n${timing.tooltipDetail}` : `${base}\nNo responses yet`;
 }
 
 const SESSION_SKELETON_WIDTHS = ['58%', '72%', '64%', '78%', '52%', '68%'];
@@ -6410,7 +6552,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     'session-row--completed': isCompleted(s),
                     'session-row--orchestrator': app.isOrchestratorRole(s.role),
                   }"
-                  :title="`${s.label}${app.isOrchestratorRole(s.role) ? ' (Project Orchestrator)' : ''} — ${statusLabel(s.status, isCompleted(s))}`"
+                  :title="sessionRowTooltip(s)"
                   @click="selectSession(s.key)"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                 >
@@ -6475,6 +6617,12 @@ async function quickApproveSessionReview(approvalId: string) {
                       aria-hidden="true"
                     />
                     <span v-else class="session-row__preview-empty">No messages yet</span>
+                    <span
+                      v-if="sessionLastResponseTiming(s)"
+                      class="session-row__timing mono"
+                    >
+                      {{ sessionLastResponseTiming(s)!.hoverShort }}
+                    </span>
                   </div>
                 </button>
 
@@ -10695,6 +10843,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .session-row__preview-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -10702,10 +10851,31 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .session-row__preview-empty {
+  flex: 1 1 auto;
+  min-width: 0;
   opacity: 0.55;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.session-row__timing {
+  flex: 0 0 auto;
+  max-width: 0;
+  margin-left: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--ae-text-secondary);
+  transition: opacity 120ms ease, max-width 140ms ease, margin-left 140ms ease;
+}
+
+.session-row:hover .session-row__timing,
+.session-row:focus-visible .session-row__timing {
+  opacity: 1;
+  max-width: 120px;
+  margin-left: 6px;
 }
 
 .session-row__skeleton {
