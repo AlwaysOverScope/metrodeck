@@ -11,6 +11,7 @@ import type {
   ClawtreeSendRequest,
   ClawtreeSendResponse,
   ClawtreeSession,
+  CodeFileDiffResponse,
   CompatibilityReconciliationResult,
   CompatibilitySelfTestReport,
   CompleteOnboardingRequest,
@@ -59,6 +60,7 @@ import type {
   NotificationRecord,
   PermissionRule,
   Project,
+  ProjectCodeOverview,
   ProjectGitSetup,
   ProjectSecretSpec,
   ProjectVmTarget,
@@ -799,12 +801,39 @@ export class AeApiClient {
     );
   }
 
+  async projectCodeOverview(
+    projectId: string,
+    repoId?: string | null
+  ): Promise<ProjectCodeOverview> {
+    const qs = repoId ? `?repo=${encodeURIComponent(repoId)}` : '';
+    return this.request<ProjectCodeOverview>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/code${qs}`
+    );
+  }
+
+  async projectCodeDiff(
+    projectId: string,
+    subpath: string,
+    opts?: { repo?: string | null; scope?: 'working' | 'commit'; sha?: string | null }
+  ): Promise<CodeFileDiffResponse> {
+    const params = new URLSearchParams({ subpath });
+    if (opts?.repo) params.set('repo', opts.repo);
+    if (opts?.scope) params.set('scope', opts.scope);
+    if (opts?.sha) params.set('sha', opts.sha);
+    return this.request<CodeFileDiffResponse>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/code/diff?${params.toString()}`
+    );
+  }
+
   async projectReadFile(
     projectId: string,
-    subpath: string
+    subpath: string,
+    repoId?: string | null
   ): Promise<FilePreviewResponse> {
+    const params = new URLSearchParams({ subpath });
+    if (repoId) params.set('repo', repoId);
     return this.request<FilePreviewResponse>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/fs/file?subpath=${encodeURIComponent(subpath)}`
+      `/api/v1/projects/${encodeURIComponent(projectId)}/fs/file?${params.toString()}`
     );
   }
 

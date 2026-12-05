@@ -165,7 +165,7 @@ async fn configure_tmux_session_options(
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
         ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
-        ["set-option", "-t", opt_target.as_str(), "default-terminal", "xterm-256color"],
+        ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
         ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
         ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
         ["set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on"],
@@ -255,6 +255,59 @@ fn pane_looks_ready_for_input(pane: &str) -> bool {
     false
 }
 
+/// Isolate lines belonging to the active bottom TUI input box (ignoring historical scrollback
+/// above the input box's top divider rule and status footer lines below the bottom divider).
+fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    let tail_start = non_empty.len().saturating_sub(14);
+    let tail = &non_empty[tail_start..];
+
+    let rule_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| if is_tui_rule_line(l) { Some(i) } else { None })
+        .collect();
+
+    if rule_indices.len() >= 2 {
+        let top = rule_indices[rule_indices.len() - 2];
+        let bottom = rule_indices[rule_indices.len() - 1];
+        if bottom > top + 1 {
+            return tail[top + 1..bottom].to_vec();
+        }
+    }
+    if let Some(&last_rule) = rule_indices.last() {
+        let after_rule: Vec<&str> = tail[last_rule + 1..]
+            .iter()
+            .copied()
+            .filter(|l| !is_tui_footer_chrome(l))
+            .collect();
+        if !after_rule.is_empty() {
+            return after_rule;
+        }
+        let start = last_rule.saturating_sub(4);
+        return tail[start..last_rule]
+            .iter()
+            .copied()
+            .filter(|l| !is_tui_rule_line(l))
+            .collect();
+    }
+
+    let filtered: Vec<&str> = tail
+        .iter()
+        .copied()
+        .filter(|l| !is_tui_footer_chrome(l))
+        .collect();
+    let keep = filtered.len().saturating_sub(3);
+    filtered[keep..].to_vec()
+}
+
 /// Detect when a freshly pasted prompt is still sitting unsubmitted in the TUI input box
 /// (e.g. Claude Code's `[Pasted text #1 +22 lines]` or prompt text still after `❯`/`›`/`>`).
 fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
@@ -266,13 +319,14 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
     if non_empty.is_empty() {
         return false;
     }
-    let tail_start = non_empty.len().saturating_sub(12);
+    let tail_start = non_empty.len().saturating_sub(14);
     let tail = &non_empty[tail_start..];
 
     // If the CLI already transitioned into an active working/thinking state, it was submitted!
     for line in tail {
         let lower = line.to_ascii_lowercase();
         if lower.contains("esc to interrupt")
+            || lower.contains("esc to cancel")
             || lower.contains("ctrl+c to interrupt")
             || lower.contains("thinking")
             || lower.contains("working")
@@ -280,6 +334,17 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
         {
             return false;
         }
+    }
+
+    let input_box = extract_active_input_box_lines(pane);
+    if input_box.is_empty() {
+        return false;
+    }
+    if input_box
+        .iter()
+        .all(|l| matches!(l.trim(), "❯" | ">" | "›" | "│ ❯" | "│ >" | "│ ›"))
+    {
+        return false;
     }
 
     let first_line_needle: String = prompt
@@ -300,7 +365,7 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
         .take(36)
         .collect();
 
-    for line in tail {
+    for line in &input_box {
         let lower = line.to_ascii_lowercase();
         if lower.contains("[pasted text #")
             || lower.contains("[pasted content")
@@ -308,26 +373,74 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
         {
             return true;
         }
-        let is_prompt_line = line.starts_with('❯')
-            || line.starts_with('›')
-            || line.starts_with("> ")
-            || line.starts_with("│ ❯")
-            || line.starts_with("│ >");
-        if is_prompt_line {
-            if !first_line_needle.is_empty() && line.contains(&first_line_needle) {
-                return true;
-            }
-            if !last_line_needle.is_empty() && line.contains(&last_line_needle) {
-                return true;
-            }
+        if !first_line_needle.is_empty() && line.contains(&first_line_needle) {
+            return true;
+        }
+        if !last_line_needle.is_empty() && line.contains(&last_line_needle) {
+            return true;
         }
     }
     false
 }
 
-/// Deliver text into a tmux pane using bracketed paste (`load-buffer` + `paste-buffer -p`)
+/// Normalize pasted prompt text so newlines stay pure LF (`\n`) and embedded escape sequences
+/// cannot prematurely close bracketed paste (`\x1b[201~`) or inject stray CR (`\r`) submits.
+fn sanitize_paste_payload(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "")
+}
+
+/// Compute initial post-paste settle wait scaled gently by payload size so large mega prompts
+/// finish draining across 4 KiB kernel PTY chunks before Enter is pressed.
+fn paste_initial_settle_ms(payload_bytes: usize) -> u64 {
+    let extra = ((payload_bytes / 2048) as u64).saturating_mul(50).min(1000);
+    350 + extra
+}
+
+/// Wait until a bracketed paste has finished streaming into the tmux pane and the TUI stops
+/// re-rendering paste chunks (2 consecutive identical captures, bounded so we never stall).
+async fn wait_for_paste_to_settle(
+    exact_target: &str,
+    payload_bytes: usize,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) {
+    let initial_ms = paste_initial_settle_ms(payload_bytes);
+    tokio::time::sleep(std::time::Duration::from_millis(initial_ms)).await;
+
+    if payload_bytes <= 1024 {
+        return;
+    }
+
+    let mut prev = capture_pane_plain_for(exact_target, target, distro)
+        .await
+        .unwrap_or_default();
+    let mut stable_ticks = 0u8;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let Ok(curr) = capture_pane_plain_for(exact_target, target, distro).await else {
+            break;
+        };
+        if curr == prev {
+            stable_ticks += 1;
+            if stable_ticks >= 2 {
+                break;
+            }
+        } else {
+            stable_ticks = 0;
+            prev = curr;
+        }
+    }
+}
+
+/// Deliver text into a tmux pane using bracketed paste (`load-buffer` + `paste-buffer -p -r`)
 /// for multiline/long prompts (or when `force_bracketed` is true, e.g. image file paths for
 /// AGY's `handleImplicitPasteMedia` and Claude Code's `[Image #1]` paste detector).
+///
+/// Passing `-r` is critical: without `-r`, tmux replaces every `\n` with `\r` (Enter), which
+/// breaks mega prompts across 4 KiB PTY chunk boundaries into multiple separate submissions.
 async fn deliver_text_to_tmux_opts_for(
     exact_target: &str,
     text: &str,
@@ -338,40 +451,62 @@ async fn deliver_text_to_tmux_opts_for(
     let use_bracketed_paste =
         force_bracketed || text.contains('\n') || text.contains('\r') || text.len() > 160;
     if use_bracketed_paste {
-        let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
-        let mut load = tmux_command_for(target, distro)
-            .args(["load-buffer", "-b", &buf_name, "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
-
-        if let Some(mut stdin) = load.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(text.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let load_out = load
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
-
-        if load_out.status.success() {
-            let paste_out = tmux_command_for(target, distro)
-                .args(["paste-buffer", "-p", "-d", "-b", &buf_name, "-t", exact_target])
-                .output()
-                .await
-                .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
-            if paste_out.status.success() {
-                return Ok(true);
+        let sanitized = sanitize_paste_payload(text);
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
-            // Clean up buffer if paste failed before falling back
-            let _ = tmux_command_for(target, distro)
-                .args(["delete-buffer", "-b", &buf_name])
-                .output()
-                .await;
+            let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
+            let mut load = tmux_command_for(target, distro)
+                .args(["load-buffer", "-b", &buf_name, "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
+
+            if let Some(mut stdin) = load.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(sanitized.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+
+            let load_out = load
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
+
+            if load_out.status.success() {
+                let paste_out = tmux_command_for(target, distro)
+                    .args(["paste-buffer", "-p", "-r", "-d", "-b", &buf_name, "-t", exact_target])
+                    .output()
+                    .await
+                    .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
+                if paste_out.status.success() {
+                    return Ok(true);
+                }
+                last_err = format!(
+                    "tmux paste-buffer error: {}",
+                    String::from_utf8_lossy(&paste_out.stderr).trim()
+                );
+                let _ = tmux_command_for(target, distro)
+                    .args(["delete-buffer", "-b", &buf_name])
+                    .output()
+                    .await;
+            } else {
+                last_err = format!(
+                    "tmux load-buffer error: {}",
+                    String::from_utf8_lossy(&load_out.stderr).trim()
+                );
+            }
+        }
+        if sanitized.contains('\n') || sanitized.len() > 160 {
+            return Err(if last_err.is_empty() {
+                "tmux bracketed paste failed for multiline/large prompt".into()
+            } else {
+                last_err
+            });
         }
     }
 
@@ -629,21 +764,30 @@ pub async fn send_prompt_to_tmux(
         deliver_text_to_tmux_for(&exact_target, prompt, exec_target, exec_distro.as_deref()).await?
     };
 
-    // Wait for Ink/TUI paste-debounce window to close before pressing Enter so Enter submits
-    // the prompt instead of being swallowed into the paste burst!
-    let settle_ms = if was_pasted { 400 } else { 120 };
-    tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
-
-    send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await?;
-
-    // Verify submission: if the pasted draft is still sitting in the input box (common on
-    // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
-    // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
+    // Wait for Ink/TUI paste-debounce window & multi-chunk PTY drain to finish before pressing
+    // Enter so mega prompts submit atomically as ONE message instead of splitting mid-paste!
     let check_prompt = if !image_paths.is_empty() {
         caption.as_str()
     } else {
         prompt
     };
+    if was_pasted {
+        wait_for_paste_to_settle(
+            &exact_target,
+            check_prompt.len(),
+            exec_target,
+            exec_distro.as_deref(),
+        )
+        .await;
+    } else {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await?;
+
+    // Verify submission: if the pasted draft is still sitting in the active input box (common on
+    // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
+    // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
     for _ in 0..2 {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         let Ok(after) =
@@ -2121,6 +2265,8 @@ pub async fn ensure_tmux_session_detailed(
         "120",
         "-y",
         "36",
+        "-e",
+        "TERM=tmux-256color",
     ]);
     if let Some(dir) = &cwd {
         let effective_cwd = if cross_to_wsl {
@@ -3886,6 +4032,12 @@ fn default_rows() -> u16 {
 enum WsClientControl {
     Resize { cols: u16, rows: u16 },
     Input { data: String },
+    Refresh {
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+    },
 }
 
 /// `POST /api/v1/agents/{id}/tmux/ensure`
@@ -4077,6 +4229,11 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
         .ok()
         .and_then(|s| s.execution_distro);
 
+    // Ensure `window-size latest` + `aggressive-resize on` are active on already-running sessions
+    // so an older/mobile client never forces a width mismatch that wraps Ink TUI horizontal rules.
+    configure_tmux_session_options(&session_name, ensured.execution_target, spec_distro.as_deref())
+        .await;
+
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
     let pty_system = native_pty_system();
@@ -4223,6 +4380,55 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                         let _ = writer.flush();
                                         continue;
                                     }
+                                    WsClientControl::Refresh { cols, rows } => {
+                                        if let Some(c) = cols {
+                                            cur_cols = c.clamp(30, 400);
+                                        }
+                                        if let Some(r) = rows {
+                                            cur_rows = r.clamp(10, 200);
+                                        }
+                                        // Explicitly reclaim tmux window geometry for this active
+                                        // client (e.g. desktop refocusing after a phone shrunk the
+                                        // shared window), then nudge the PTY by 1 col so tmux + Ink
+                                        // emit a clean full-width SIGWINCH redraw.
+                                        let win_target = exact_tmux_pane_target(&session_name);
+                                        let x_arg = cur_cols.to_string();
+                                        let y_arg = cur_rows.to_string();
+                                        let _ = tmux_command_for(
+                                            ensured.execution_target,
+                                            spec_distro.as_deref(),
+                                        )
+                                        .args([
+                                            "resize-window",
+                                            "-t",
+                                            &win_target,
+                                            "-x",
+                                            &x_arg,
+                                            "-y",
+                                            &y_arg,
+                                        ])
+                                        .output()
+                                        .await;
+                                        let nudge_cols = if cur_cols > 30 {
+                                            cur_cols - 1
+                                        } else {
+                                            cur_cols + 1
+                                        };
+                                        let _ = master.resize(PtySize {
+                                            rows: cur_rows,
+                                            cols: nudge_cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                                        let _ = master.resize(PtySize {
+                                            rows: cur_rows,
+                                            cols: cur_cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -4243,4 +4449,67 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     // Detach cleanly (killing the `tmux attach-session` client leaves the detached tmux session alive!)
     let _ = child.kill();
     send_task.abort();
+}
+
+#[cfg(test)]
+mod mega_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_paste_payload_normalizes_cr_and_strips_bracketed_paste_escapes() {
+        let raw = "Part 1\r\nPart 2\rPart 3\x1b[201~injected\x1b[200~tail";
+        let clean = sanitize_paste_payload(raw);
+        assert_eq!(clean, "Part 1\nPart 2\nPart 3injectedtail");
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains("\x1b[201~"));
+        assert!(!clean.contains("\x1b[200~"));
+    }
+
+    #[test]
+    fn paste_initial_settle_ms_scales_and_caps_for_mega_prompts() {
+        assert_eq!(paste_initial_settle_ms(100), 350);
+        assert!(paste_initial_settle_ms(20_000) > paste_initial_settle_ms(100));
+        assert_eq!(paste_initial_settle_ms(200_000), 1350);
+    }
+
+    #[test]
+    fn pane_still_has_unsent_draft_ignores_submitted_paste_in_scrollback() {
+        let submitted_pane = "\
+❯ [Pasted text #1 +240 lines]
+────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────
+? for shortcuts";
+        assert!(!pane_still_has_unsent_draft(
+            submitted_pane,
+            "Line 1\nLine 2\nLine 3"
+        ));
+    }
+
+    #[test]
+    fn pane_still_has_unsent_draft_detects_pasted_draft_inside_active_input_box() {
+        let unsent_pane = "\
+Previous assistant reply
+────────────────────────────────────────────────────
+❯ [Pasted text #1 +240 lines]
+────────────────────────────────────────────────────
+? for shortcuts";
+        assert!(pane_still_has_unsent_draft(
+            unsent_pane,
+            "Line 1\nLine 2\nLine 3"
+        ));
+    }
+
+    #[test]
+    fn pane_still_has_unsent_draft_recognizes_agy_esc_to_cancel() {
+        let agy_working_pane = "\
+────────────────────────────────────────────────────
+> [Pasted text #1 +120 lines]
+────────────────────────────────────────────────────
+esc to cancel            auto · Gemini";
+        assert!(!pane_still_has_unsent_draft(
+            agy_working_pane,
+            "Line 1\nLine 2"
+        ));
+    }
 }
