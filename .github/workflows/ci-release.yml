@@ -76,6 +76,13 @@ jobs:
             ui:
               - 'ui/**'
               - '.github/workflows/ci-release.yml'
+            desktop:
+              - 'ui/src-tauri/**'
+              - 'ui/win-installer/**'
+              - 'ui/scripts/**'
+              - 'crates/metrodeck-server/**'
+              - 'Cargo.lock'
+              - '.github/workflows/ci-release.yml'
             site:
               - 'site/**'
               - '.github/workflows/ci-release.yml'
@@ -116,6 +123,11 @@ jobs:
             if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
               DEPLOY="true"
               [[ "$UI" == "true" ]] && UI_DESKTOP="true"
+            fi
+            # Pull requests that touch the desktop app, installer or bundled daemon build and
+            # verify all three installers (deploy stays false, so nothing is published).
+            if [[ "${{ github.event_name }}" == "pull_request" && "${{ steps.filter.outputs.desktop }}" == "true" ]]; then
+              UI_DESKTOP="true"
             fi
           fi
 
@@ -360,17 +372,20 @@ jobs:
   build-ui-desktop:
     name: Build UI Desktop (${{ matrix.suffix }})
     needs: [changes, test-ui]
-    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui_desktop == 'true'
+    if: needs.changes.outputs.ui_desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             suffix: linux-x86_64
+            triple: x86_64-unknown-linux-gnu
           - os: macos-15
             suffix: darwin-aarch64
+            triple: aarch64-apple-darwin
           - os: windows-latest
             suffix: windows-x86_64
+            triple: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -407,12 +422,12 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      # The macOS app ships its own Core daemon (tauri.macos.conf.json externalBin), which
-      # the app installs to ~/.local/share/metrodeck/bin and starts on first launch.
-      - name: Build bundled Core daemon (macOS sidecar)
-        if: runner.os == 'macOS'
+      # Every desktop installer ships its own Core daemon: a Tauri sidecar on macOS/Linux
+      # (tauri.<os>.conf.json externalBin) and an embedded payload in the Windows installer.
+      # The app copies it to its data folder's bin/ and starts it on first launch.
+      - name: Build bundled Core daemon
         shell: bash
-        run: bash ui/scripts/prepare-daemon-sidecar.sh aarch64-apple-darwin
+        run: bash ui/scripts/prepare-daemon-sidecar.sh ${{ matrix.triple }}
 
       - name: Build Tauri v2 desktop bundle
         working-directory: ui
@@ -454,6 +469,12 @@ jobs:
           fi
         shell: bash
 
+      # Daemon lifecycle design invariants (daemon_supervisor_design_tests.rs) on every OS.
+      # Runs after the bundle build so ui/dist and the sidecar exist for tauri-build.
+      - name: Test desktop app (Core lifecycle invariants)
+        shell: bash
+        run: cargo test --manifest-path ui/src-tauri/Cargo.toml
+
       - name: Verify macOS app signature
         if: runner.os == 'macOS'
         shell: bash
@@ -493,13 +514,57 @@ jobs:
           with open(sys.argv[1], "rb") as src, gzip.open(sys.argv[2], "wb", compresslevel=9) as dst:
               shutil.copyfileobj(src, dst)
           PY
+          DAEMON_EXE="ui/src-tauri/binaries/metrodeck-daemon-x86_64-pc-windows-msvc.exe"
+          test -f "${DAEMON_EXE}"
+          DAEMON_GZ="$(pwd)/ui/win-installer/daemon.exe.gz"
+          python3 - "${DAEMON_EXE}" "${DAEMON_GZ}" <<'PY'
+          import gzip, shutil, sys
+          with open(sys.argv[1], "rb") as src, gzip.open(sys.argv[2], "wb", compresslevel=9) as dst:
+              shutil.copyfileobj(src, dst)
+          PY
           WIN_PAYLOAD_GZ="$(cygpath -w "${PAYLOAD_GZ}")"
-          METRODECK_PAYLOAD_GZ="${WIN_PAYLOAD_GZ}" METRODECK_VERSION="${VER}" \
+          WIN_DAEMON_GZ="$(cygpath -w "${DAEMON_GZ}")"
+          METRODECK_PAYLOAD_GZ="${WIN_PAYLOAD_GZ}" METRODECK_DAEMON_PAYLOAD_GZ="${WIN_DAEMON_GZ}" METRODECK_VERSION="${VER}" \
             cargo build --release --manifest-path ui/win-installer/Cargo.toml
           mkdir -p dist-ui-desktop
           cp ui/win-installer/target/release/metrodeck-setup.exe "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
-          rm -f "${PAYLOAD_GZ}"
+          rm -f "${PAYLOAD_GZ}" "${DAEMON_GZ}"
           ls -lh "dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
+
+      - name: Verify Linux packages ship Core
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB="$(realpath "$(ls ui/src-tauri/target/release/bundle/deb/*.deb | head -n1)")"
+          dpkg-deb -c "${DEB}" | grep -E '\./usr/bin/metrodeck-daemon$'
+          X="$(mktemp -d)"
+          dpkg-deb -x "${DEB}" "${X}"
+          "${X}/usr/bin/metrodeck-daemon" --version
+          APPIMAGE="$(realpath "$(ls ui/src-tauri/target/release/bundle/appimage/*.AppImage | head -n1)")"
+          chmod +x "${APPIMAGE}"
+          Y="$(mktemp -d)"
+          (cd "${Y}" && "${APPIMAGE}" --appimage-extract >/dev/null)
+          "${Y}/squashfs-root/usr/bin/metrodeck-daemon" --version
+
+      - name: Verify Windows installer ships Core
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/package.json"))["version"])')"
+          SETUP="dist-ui-desktop/MetroDeck_${VER}_x64-setup.exe"
+          DEST="${RUNNER_TEMP}/md-install"
+          WIN_DEST="$(cygpath -w "${DEST}")"
+          "./${SETUP}" /S "/D=${WIN_DEST}"
+          test -f "${DEST}/MetroDeck.exe"
+          test -f "${DEST}/metrodeck-daemon.exe"
+          "${DEST}/metrodeck-daemon.exe" --version
+          "${DEST}/uninstall.exe" --uninstall /S "/D=${WIN_DEST}"
+          test ! -f "${DEST}/metrodeck-daemon.exe"
+          test ! -f "${DEST}/MetroDeck.exe"
 
       - name: Collect desktop installers
         shell: bash
