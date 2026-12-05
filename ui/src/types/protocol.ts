@@ -2268,6 +2268,19 @@ export interface DataSchemaVersions {
   vault_archive_version: number;
 }
 
+export interface PqcPostureInfo {
+  tls_outbound_pqc_active: boolean;
+  tls_kx_groups: string[];
+  daemon_tls_enabled: boolean;
+  vault_at_rest: string;
+  vault_asymmetric_kem: string;
+  oidc_supported_algs: string[];
+  release_signing: string;
+  release_signing_key_configured: boolean;
+  release_signature_required: boolean;
+  ssh_kex_preferred: string;
+}
+
 export interface BuildVersionInfo {
   service: string;
   version: string;
@@ -2281,6 +2294,7 @@ export interface BuildVersionInfo {
   protocol_version: number;
   supported_apis?: string[];
   schema_versions?: DataSchemaVersions | null;
+  pqc_status?: PqcPostureInfo | null;
   started_at: string;
   uptime_secs: number;
   executable_path?: string | null;

@@ -639,6 +639,68 @@ onMounted(() => {
           </div>
         </section>
       </div>
+
+      <section v-if="info?.pqc_status" class="ae-card dev-card">
+        <div class="card-head">
+          <h2 class="card-title">Post-Quantum Cryptography Posture</h2>
+          <span
+            class="ae-pill mono"
+            :class="info.pqc_status.tls_outbound_pqc_active ? 'ae-pill--success' : 'ae-pill--warning'"
+          >
+            {{
+              info.pqc_status.tls_outbound_pqc_active
+                ? 'HYBRID PQ TLS 1.3 ACTIVE'
+                : 'CLASSICAL TLS FALLBACK'
+            }}
+          </span>
+        </div>
+
+        <dl class="kv-list mono">
+          <div>
+            <dt>TLS Key Exchange</dt>
+            <dd>{{ info.pqc_status.tls_kx_groups.join(' → ') }}</dd>
+          </div>
+          <div>
+            <dt>Daemon Native TLS</dt>
+            <dd>
+              {{
+                info.pqc_status.daemon_tls_enabled
+                  ? 'Enabled (TLS 1.3 X25519MLKEM768)'
+                  : 'Reverse-proxy / loopback mode (set --tls-cert & --tls-key to terminate natively)'
+              }}
+            </dd>
+          </div>
+          <div>
+            <dt>Vault At-Rest</dt>
+            <dd>{{ info.pqc_status.vault_at_rest }}</dd>
+          </div>
+          <div>
+            <dt>Vault Asymmetric KEM</dt>
+            <dd>{{ info.pqc_status.vault_asymmetric_kem }}</dd>
+          </div>
+          <div>
+            <dt>OIDC Verifier</dt>
+            <dd>{{ info.pqc_status.oidc_supported_algs.join(', ') }}</dd>
+          </div>
+          <div>
+            <dt>Release Signing</dt>
+            <dd>
+              {{ info.pqc_status.release_signing }}
+              ({{
+                info.pqc_status.release_signing_key_configured
+                  ? info.pqc_status.release_signature_required
+                    ? 'key pinned · required'
+                    : 'key pinned · optional'
+                  : 'no verifying key pinned'
+              }})
+            </dd>
+          </div>
+          <div>
+            <dt>Native SSH KEX</dt>
+            <dd>{{ info.pqc_status.ssh_kex_preferred }} (NIST FIPS 203)</dd>
+          </div>
+        </dl>
+      </section>
     </template>
   </div>
 </template>

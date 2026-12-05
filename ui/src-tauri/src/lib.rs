@@ -2,6 +2,7 @@ mod bitwarden_sm;
 mod daemon_supervisor;
 mod desktop_oauth;
 mod native_ssh;
+mod pqc_tls;
 #[cfg(desktop)]
 mod tray;
 
@@ -19,6 +20,7 @@ pub struct PlatformInfo {
     pub app_version: String,
     pub runtime: String,
     pub is_mobile: bool,
+    pub pqc_tls_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +45,7 @@ fn get_platform_info() -> PlatformInfo {
             "tauri-desktop".to_string()
         },
         is_mobile,
+        pqc_tls_active: pqc_tls::is_pqc_rustls_provider_active(),
     }
 }
 
@@ -111,6 +114,9 @@ fn restart_desktop_app(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Enable pure-Rust hybrid Post-Quantum TLS 1.3 (`X25519MLKEM768`) before any reqwest/TLS client starts.
+    let _ = pqc_tls::install_pqc_rustls_provider();
+
     tauri::Builder::default()
         .setup(|_app| {
             daemon_supervisor::spawn_startup_auto_ensure();

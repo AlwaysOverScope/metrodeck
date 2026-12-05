@@ -13,6 +13,7 @@
 pub mod crypto;
 pub mod envelope;
 pub mod plugin;
+pub mod pqc;
 pub mod transport;
 
 pub use crypto::{
@@ -26,6 +27,13 @@ pub use envelope::{
 pub use plugin::{
     EnterprisePlugin, PluginCapabilityDescriptor, VaultAuditEvent, VaultAuditHook,
     VaultPluginRegistry,
+};
+pub use pqc::{
+    active_tls_kx_group_names, install_pqc_rustls_provider, is_pqc_rustls_provider_active,
+    load_pqc_tls_server_config, pqc_rustls_crypto_provider, verify_ml_dsa_65, verify_ml_dsa_87,
+    HybridPqEnvelopeProvider, HybridPqKeypair, HybridPqPublicKey, HybridSignature,
+    HybridSigningKeypair, HybridVerifyingKey, HYBRID_KEM_KDF_ID, HYBRID_SIG_CONTEXT, MLKEM768,
+    SECP256R1MLKEM768, X25519MLKEM768,
 };
 pub use transport::{
     FilesystemEnvelopeTransport, PeerHttpEnvelopeTransport, VaultSyncTransport,

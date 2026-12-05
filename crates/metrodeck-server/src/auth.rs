@@ -22,12 +22,28 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
+use ring::signature::{
+    RsaPublicKeyComponents, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED,
+    ED25519, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::state::AppState;
+
+/// Crypto-agile JWT signature algorithms supported by MetroDeck's OIDC verifier,
+/// spanning classical RSA/ECDSA/EdDSA and NIST FIPS 204 post-quantum ML-DSA.
+pub const SUPPORTED_OIDC_ALGS: &[&str] = &[
+    "RS256",
+    "RS384",
+    "RS512",
+    "ES256",
+    "ES384",
+    "EdDSA",
+    "ML-DSA-65",
+    "ML-DSA-87",
+];
 
 const CLOCK_SKEW_SECS: i64 = 30;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -66,9 +82,120 @@ struct JwkKey {
     kid: Option<String>,
     kty: String,
     #[serde(default)]
+    alg: Option<String>,
+    #[serde(default)]
     n: Option<String>,
     #[serde(default)]
     e: Option<String>,
+    #[serde(default)]
+    crv: Option<String>,
+    #[serde(default)]
+    x: Option<String>,
+    #[serde(default)]
+    y: Option<String>,
+    /// Public key field for IETF `AKP` (Algorithm Key Pair) post-quantum JWKs (`ML-DSA-65` / `ML-DSA-87`).
+    #[serde(default, rename = "pub")]
+    pub_key: Option<String>,
+}
+
+/// Verify a JWT signature against a single JWK with strict key-type & algorithm binding
+/// (prevents `alg=none` and cross-algorithm key-confusion attacks).
+fn verify_jwk_signature(
+    alg: &str,
+    jwk: &JwkKey,
+    signing_input: &[u8],
+    sig_bytes: &[u8],
+) -> bool {
+    if let Some(ref key_alg) = jwk.alg {
+        if key_alg != alg {
+            return false;
+        }
+    }
+    match alg {
+        "RS256" | "RS384" | "RS512" => {
+            if jwk.kty != "RSA" {
+                return false;
+            }
+            let (Some(n_b64), Some(e_b64)) = (&jwk.n, &jwk.e) else {
+                return false;
+            };
+            let (Ok(n), Ok(e)) = (URL_SAFE_NO_PAD.decode(n_b64), URL_SAFE_NO_PAD.decode(e_b64))
+            else {
+                return false;
+            };
+            let params = match alg {
+                "RS256" => &RSA_PKCS1_2048_8192_SHA256,
+                "RS384" => &RSA_PKCS1_2048_8192_SHA384,
+                "RS512" => &RSA_PKCS1_2048_8192_SHA512,
+                _ => return false,
+            };
+            RsaPublicKeyComponents { n, e }
+                .verify(params, signing_input, sig_bytes)
+                .is_ok()
+        }
+        "ES256" | "ES384" => {
+            if jwk.kty != "EC" {
+                return false;
+            }
+            let (expected_crv, coord_len, verifier): (&str, usize, &dyn ring::signature::VerificationAlgorithm) =
+                match alg {
+                    "ES256" => ("P-256", 32, &ECDSA_P256_SHA256_FIXED),
+                    "ES384" => ("P-384", 48, &ECDSA_P384_SHA384_FIXED),
+                    _ => return false,
+                };
+            if jwk.crv.as_deref() != Some(expected_crv) {
+                return false;
+            }
+            let (Some(x_b64), Some(y_b64)) = (&jwk.x, &jwk.y) else {
+                return false;
+            };
+            let (Ok(x), Ok(y)) = (URL_SAFE_NO_PAD.decode(x_b64), URL_SAFE_NO_PAD.decode(y_b64))
+            else {
+                return false;
+            };
+            if x.len() != coord_len || y.len() != coord_len {
+                return false;
+            }
+            let mut uncompressed = Vec::with_capacity(1 + coord_len * 2);
+            uncompressed.push(0x04);
+            uncompressed.extend_from_slice(&x);
+            uncompressed.extend_from_slice(&y);
+            UnparsedPublicKey::new(verifier, uncompressed)
+                .verify(signing_input, sig_bytes)
+                .is_ok()
+        }
+        "EdDSA" => {
+            if jwk.kty != "OKP" || jwk.crv.as_deref() != Some("Ed25519") {
+                return false;
+            }
+            let Some(x_b64) = &jwk.x else {
+                return false;
+            };
+            let Ok(pk) = URL_SAFE_NO_PAD.decode(x_b64) else {
+                return false;
+            };
+            UnparsedPublicKey::new(&ED25519, pk)
+                .verify(signing_input, sig_bytes)
+                .is_ok()
+        }
+        "ML-DSA-65" | "ML-DSA-87" => {
+            if jwk.kty != "AKP" && jwk.kty != "ML-DSA" {
+                return false;
+            }
+            let Some(pk_b64) = jwk.pub_key.as_ref().or(jwk.x.as_ref()) else {
+                return false;
+            };
+            let Ok(pk) = URL_SAFE_NO_PAD.decode(pk_b64) else {
+                return false;
+            };
+            if alg == "ML-DSA-65" {
+                metrodeck_vault::verify_ml_dsa_65(&pk, signing_input, sig_bytes, b"")
+            } else {
+                metrodeck_vault::verify_ml_dsa_87(&pk, signing_input, sig_bytes, b"")
+            }
+        }
+        _ => false,
+    }
 }
 
 struct CachedJwks {
@@ -168,7 +295,7 @@ impl DaemonOidcVerifier {
 
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid JWT header JSON".into()))?;
-        if header.alg != "RS256" {
+        if !SUPPORTED_OIDC_ALGS.contains(&header.alg.as_str()) {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 format!("unsupported JWT alg '{}'", header.alg),
@@ -183,26 +310,9 @@ impl DaemonOidcVerifier {
 
         let verify_with_keys = |ks: &[JwkKey]| -> bool {
             ks.iter()
-                .filter(|k| {
-                    k.kty == "RSA"
-                        && (header.kid.is_none() || k.kid == header.kid)
-                        && k.n.is_some()
-                        && k.e.is_some()
-                })
+                .filter(|k| header.kid.is_none() || k.kid == header.kid)
                 .any(|jwk| {
-                    let (Some(n_b64), Some(e_b64)) = (&jwk.n, &jwk.e) else {
-                        return false;
-                    };
-                    let (Ok(n), Ok(e)) = (URL_SAFE_NO_PAD.decode(n_b64), URL_SAFE_NO_PAD.decode(e_b64)) else {
-                        return false;
-                    };
-                    RsaPublicKeyComponents { n, e }
-                        .verify(
-                            &RSA_PKCS1_2048_8192_SHA256,
-                            signing_input.as_bytes(),
-                            &sig_bytes,
-                        )
-                        .is_ok()
+                    verify_jwk_signature(&header.alg, jwk, signing_input.as_bytes(), &sig_bytes)
                 })
         };
 
@@ -212,7 +322,10 @@ impl DaemonOidcVerifier {
                 keys = fresh_keys;
             }
             if !verify_with_keys(&keys) {
-                return Err((StatusCode::UNAUTHORIZED, "invalid RS256 JWT signature".into()));
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    format!("invalid {} JWT signature", header.alg),
+                ));
             }
         }
 
@@ -540,5 +653,74 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn crypto_agile_jwk_verifier_supports_es256_eddsa_and_ml_dsa_65() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{
+            EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING,
+        };
+
+        let rng = SystemRandom::new();
+        let signing_input = b"eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ";
+
+        // 1. ES256 (ECDSA P-256)
+        let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let ec_kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap();
+        let ec_pub = ec_kp.public_key().as_ref();
+        assert_eq!(ec_pub.len(), 65);
+        let ec_jwk = JwkKey {
+            kid: Some("ec-1".into()),
+            kty: "EC".into(),
+            alg: Some("ES256".into()),
+            n: None,
+            e: None,
+            crv: Some("P-256".into()),
+            x: Some(URL_SAFE_NO_PAD.encode(&ec_pub[1..33])),
+            y: Some(URL_SAFE_NO_PAD.encode(&ec_pub[33..65])),
+            pub_key: None,
+        };
+        let ec_sig = ec_kp.sign(&rng, signing_input).unwrap();
+        assert!(verify_jwk_signature("ES256", &ec_jwk, signing_input, ec_sig.as_ref()));
+        assert!(!verify_jwk_signature("ES384", &ec_jwk, signing_input, ec_sig.as_ref()));
+        assert!(!verify_jwk_signature("none", &ec_jwk, signing_input, ec_sig.as_ref()));
+
+        // 2. EdDSA (Ed25519)
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let ed_kp = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).unwrap();
+        let ed_jwk = JwkKey {
+            kid: Some("ed-1".into()),
+            kty: "OKP".into(),
+            alg: Some("EdDSA".into()),
+            n: None,
+            e: None,
+            crv: Some("Ed25519".into()),
+            x: Some(URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref())),
+            y: None,
+            pub_key: None,
+        };
+        let ed_sig = ed_kp.sign(signing_input);
+        assert!(verify_jwk_signature("EdDSA", &ed_jwk, signing_input, ed_sig.as_ref()));
+        assert!(!verify_jwk_signature("EdDSA", &ed_jwk, b"tampered", ed_sig.as_ref()));
+
+        // 3. ML-DSA-65 (NIST FIPS 204 post-quantum AKP JWK)
+        let pq_kp = metrodeck_vault::HybridSigningKeypair::generate().unwrap();
+        let pq_vk = pq_kp.verifying_key();
+        let pq_sig = pq_kp.sign_ml_dsa_65_raw(signing_input, b"").unwrap();
+        let pq_jwk = JwkKey {
+            kid: Some("pq-1".into()),
+            kty: "AKP".into(),
+            alg: Some("ML-DSA-65".into()),
+            n: None,
+            e: None,
+            crv: None,
+            x: None,
+            y: None,
+            pub_key: Some(URL_SAFE_NO_PAD.encode(&pq_vk.ml_dsa_65_pk)),
+        };
+        assert!(verify_jwk_signature("ML-DSA-65", &pq_jwk, signing_input, &pq_sig));
+        assert!(!verify_jwk_signature("ML-DSA-65", &pq_jwk, b"tampered", &pq_sig));
+        assert!(!verify_jwk_signature("ML-DSA-87", &pq_jwk, signing_input, &pq_sig));
     }
 }
