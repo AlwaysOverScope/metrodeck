@@ -118,7 +118,7 @@ pub fn is_secret_accessible_to_project(spec: &ProjectSecretSpec, project_id: &st
         || spec.shared_with_projects.iter().any(|p| p == project_id)
 }
 
-fn cli_available(bin: &str) -> bool {
+pub(crate) fn cli_available(bin: &str) -> bool {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             if dir.join(bin).exists() {
@@ -650,19 +650,14 @@ pub async fn resolve_external_ref_for_state(
     if trimmed.is_empty() {
         return Err("external secret reference URI is empty".into());
     }
-    if let Some(rest) = trimmed.strip_prefix("op://") {
-        let op_ref = format!("op://{rest}");
-        return run_secret_cli("op", &["read", &op_ref]).await;
+    if trimmed.starts_with("op://") {
+        return crate::secrets_providers::resolve_onepassword_uri(state, trimmed).await;
     }
     if trimmed.starts_with("bw://") || trimmed.starts_with("bws://") {
         return resolve_bitwarden_uri(state, trimmed).await;
     }
-    if let Some(stripped) = trimmed.strip_prefix("vault://") {
-        let (path, field) = stripped
-            .split_once('#')
-            .ok_or_else(|| "HashiCorp Vault / OpenBao ref must include '#<field>' (e.g. vault://secret/prod#api_key)".to_string())?;
-        let field_arg = format!("-field={}", field.trim());
-        return run_vault_or_openbao_kv_get(&field_arg, path.trim()).await;
+    if trimmed.starts_with("vault://") {
+        return crate::secrets_providers::resolve_hashicorp_vault_uri(state, trimmed).await;
     }
     if let Some(stripped) = trimmed.strip_prefix("infisical://") {
         let (env_name, secret_name) = stripped.split_once('/').unwrap_or(("dev", stripped));
@@ -710,12 +705,7 @@ pub async fn resolve_secret_value_local(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "1Password reference (op://Vault/Item/field) is required".to_string())?;
-            let op_ref = if raw_ref.starts_with("op://") {
-                raw_ref.to_string()
-            } else {
-                format!("op://{raw_ref}")
-            };
-            run_secret_cli("op", &["read", &op_ref]).await
+            crate::secrets_providers::resolve_onepassword_uri(Some(state), raw_ref).await
         }
         SecretSource::Bitwarden => {
             let raw_ref = spec
@@ -733,12 +723,7 @@ pub async fn resolve_secret_value_local(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "HashiCorp Vault / OpenBao reference (vault://secret/path#field) is required".to_string())?;
-            let stripped = raw_ref.strip_prefix("vault://").unwrap_or(raw_ref);
-            let (path, field) = stripped
-                .split_once('#')
-                .ok_or_else(|| "HashiCorp Vault / OpenBao ref must include '#<field>' (e.g. vault://secret/prod#ssh_key)".to_string())?;
-            let field_arg = format!("-field={}", field.trim());
-            run_vault_or_openbao_kv_get(&field_arg, path.trim()).await
+            crate::secrets_providers::resolve_hashicorp_vault_uri(Some(state), raw_ref).await
         }
         SecretSource::Infisical => {
             let raw_ref = spec
@@ -794,7 +779,7 @@ pub async fn resolve_secret_value(
     }
 }
 
-async fn run_vault_or_openbao_kv_get(field_arg: &str, path: &str) -> Result<String, String> {
+pub(crate) async fn run_vault_or_openbao_kv_get(field_arg: &str, path: &str) -> Result<String, String> {
     let args = ["kv", "get", field_arg, path];
     match run_secret_cli("vault", &args).await {
         Ok(val) => Ok(val),
@@ -1059,7 +1044,7 @@ pub fn save_host_broker_ssh_key(
     Ok(spec)
 }
 
-fn slug_for_vault_key(raw: &str) -> String {
+pub(crate) fn slug_for_vault_key(raw: &str) -> String {
     let s: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -1205,39 +1190,14 @@ pub async fn save_secret_to_external_vault(
             }
         }
         SecretSource::OnePassword => {
-            let vault_name = target_opt.unwrap_or("Private");
-            let field_arg = format!("notesPlain={value}");
-            let raw = run_secret_cli(
-                "op",
-                &[
-                    "item",
-                    "create",
-                    "--category=Secure Note",
-                    &format!("--title={clean_name}"),
-                    &format!("--vault={vault_name}"),
-                    &field_arg,
-                    "--format=json",
-                ],
-            )
-            .await?;
-            let title_or_id = serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
-                .unwrap_or_else(|| clean_name.to_string());
-            Ok(format!("op://{vault_name}/{title_or_id}/notesPlain"))
+            crate::secrets_providers::write_onepassword_secret(state, clean_name, value, target_opt)
+                .await
         }
         SecretSource::HashicorpVault => {
-            let default_path = format!(
-                "secret/metrodeck/{}#ssh_key",
-                slug_for_vault_key(clean_name).to_ascii_lowercase()
-            );
-            let spec = target_opt
-                .map(|s| s.trim_start_matches("vault://"))
-                .unwrap_or(&default_path);
-            let (path, field) = spec.split_once('#').unwrap_or((spec, "ssh_key"));
-            let kv_arg = format!("{}={value}", field.trim());
-            let _ = run_secret_cli("vault", &["kv", "put", path.trim(), &kv_arg]).await?;
-            Ok(format!("vault://{}#{}", path.trim(), field.trim()))
+            crate::secrets_providers::write_hashicorp_vault_secret(
+                state, clean_name, value, target_opt,
+            )
+            .await
         }
         SecretSource::Infisical => {
             let default_key = slug_for_vault_key(clean_name).to_ascii_uppercase();
@@ -2738,8 +2698,8 @@ pub fn get_active_default_external_vault(
     let src = parse_vault_source(raw)?;
     let ready = match src {
         SecretSource::Bitwarden => is_bitwarden_ready(state),
-        SecretSource::OnePassword => cli_available("op"),
-        SecretSource::HashicorpVault => cli_available("vault"),
+        SecretSource::OnePassword => crate::secrets_providers::is_onepassword_ready(state),
+        SecretSource::HashicorpVault => crate::secrets_providers::is_hashicorp_vault_ready(state),
         SecretSource::Infisical => cli_available("infisical"),
         _ => false,
     };
@@ -2836,6 +2796,11 @@ pub async fn api_get_default_vault(State(state): State<AppState>) -> ApiResult<V
     let (effective_vault, target) = get_default_secret_vault(&state);
     let bw_cfg = load_bitwarden_config(&state);
     let bw_ready = is_bitwarden_ready(&state);
+    let op_cfg = crate::secrets_providers::load_onepassword_config(&state);
+    let op_ready = crate::secrets_providers::is_onepassword_ready(&state);
+    let hv_cfg = crate::secrets_providers::load_hashicorp_vault_config(&state);
+    let hv_ready = crate::secrets_providers::is_hashicorp_vault_ready(&state);
+    let hv_http = crate::secrets_providers::is_hashicorp_vault_http_configured(&state);
     let clis = detect_external_secret_clis();
     let summary = build_vault_audit_summary(&state, &effective_vault);
 
@@ -2846,6 +2811,11 @@ pub async fn api_get_default_vault(State(state): State<AppState>) -> ApiResult<V
         "default_vault_target": target,
         "bitwarden_connected": bw_ready,
         "bitwarden_mode": bw_cfg.mode,
+        "onepassword_connected": op_ready,
+        "onepassword_mode": op_cfg.mode,
+        "hashicorp_vault_connected": hv_http || hv_ready,
+        "hashicorp_vault_http_connected": hv_http,
+        "hashicorp_vault_address": hv_cfg.address,
         "external_clis": clis,
         "summary": summary,
     })))
@@ -2886,6 +2856,8 @@ pub async fn api_set_default_vault(
         "default_secret_vault": normalized,
         "default_vault_target": target,
         "bitwarden_connected": is_bitwarden_ready(&state),
+        "onepassword_connected": crate::secrets_providers::is_onepassword_ready(&state),
+        "hashicorp_vault_connected": crate::secrets_providers::is_hashicorp_vault_ready(&state),
         "summary": summary,
     })))
 }

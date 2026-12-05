@@ -33,6 +33,7 @@ pub mod project_fs;
 pub mod account_sync;
 pub mod integrations;
 pub mod secrets;
+pub mod secrets_providers;
 pub mod storage_sync;
 
 // Multi-machine homelab fleet, rotating infra leases, peer federation, and WSL/Windows interop

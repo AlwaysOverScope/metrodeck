@@ -19,6 +19,7 @@ import {
   cancelCliOAuthLoopbackRelay,
   isTauriRuntime,
   listenCliOAuthLoopbackRelay,
+  openExternalUrl,
 } from '@/services/tauriBridge';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
@@ -255,7 +256,11 @@ function extractLoopbackRedirectTarget(authUrl: string): { port: number; path: s
 let activeRelayKey: string | null = null;
 
 async function armLocalLoopbackRelayForUrl(integrationId: string, url: string): Promise<void> {
-  if (!isTauriRuntime() || (!isAndroid.value && !isRemoteClient.value)) return;
+  // Arm on ANY Tauri runtime (Android, remote Desktop -> Homelab, AND Windows Desktop -> WSL2):
+  // if the CLI already bound the port locally, the Tauri listener cleanly yields (AddrInUse);
+  // if the CLI is on a remote host or inside WSL2 without IPv4/IPv6 localhost forwarding,
+  // our dual-stack listener catches Chrome/Edge's localhost redirect and relays it to the daemon!
+  if (!isTauriRuntime()) return;
   const target = extractLoopbackRedirectTarget(url);
   if (!target) return;
   const key = `${integrationId}:${target.port}:${target.path}`;
@@ -287,19 +292,39 @@ async function armLocalLoopbackRelayForUrl(integrationId: string, url: string): 
   await new Promise((resolve) => setTimeout(resolve, 140));
 }
 
+async function launchLocalLoginBrowser(url: string): Promise<void> {
+  if (isAndroid.value) {
+    triggerHaptic('click');
+    openAuthBrowser(url);
+    return;
+  }
+  if (isTauriRuntime()) {
+    try {
+      await openExternalUrl(url);
+      return;
+    } catch {
+      // fall through to window.open
+    }
+  }
+  openAuthBrowser(url);
+}
+
 watch(
   () => activeLoginSession.value?.auth_url,
   (url) => {
-    if (!url || !isAndroid.value || !loginModalId.value) return;
+    if (!url || !loginModalId.value) return;
     if (isDeviceCodeFlow.value) return;
+    const targetId = loginModalId.value;
     const key = `${activeLoginSession.value?.session_id ?? loginModalId.value}:${url}`;
     if (autoOpenedAuthUrl.value === key) return;
-    autoOpenedAuthUrl.value = key;
-    const targetId = loginModalId.value;
-    triggerHaptic('click');
-    void armLocalLoopbackRelayForUrl(targetId, url).then(() => {
-      openAuthBrowser(url);
-    });
+    if (isAndroid.value || isTauriRuntime()) {
+      autoOpenedAuthUrl.value = key;
+      // Arm the dual-stack localhost callback relay FIRST, then automatically open the OS
+      // browser via native Tauri `open_external_url` (Desktop) or Chrome Custom Tabs (Android).
+      void armLocalLoopbackRelayForUrl(targetId, url).then(() => {
+        void launchLocalLoginBrowser(url);
+      });
+    }
   }
 );
 
@@ -379,6 +404,12 @@ function onIntegrationsKeydown(e: KeyboardEvent) {
   if (showBitwardenModal.value) {
     e.preventDefault();
     showBitwardenModal.value = false;
+  } else if (showOnePasswordModal.value) {
+    e.preventDefault();
+    showOnePasswordModal.value = false;
+  } else if (showHashiCorpModal.value) {
+    e.preventDefault();
+    showHashiCorpModal.value = false;
   } else if (apiKeyTargetGroup.value) {
     e.preventDefault();
     apiKeyTargetGroup.value = null;
@@ -404,6 +435,12 @@ function applyIntegrationsRouteAction() {
   if (action === 'bitwarden') {
     openBitwardenModal('secrets');
     void router.replace({ path: route.path, query: {} });
+  } else if (action === 'onepassword' || action === 'one_password') {
+    openOnePasswordModal();
+    void router.replace({ path: route.path, query: {} });
+  } else if (action === 'hashicorp-vault' || action === 'hashicorp_vault') {
+    openHashiCorpModal();
+    void router.replace({ path: route.path, query: {} });
   }
 }
 
@@ -420,6 +457,8 @@ onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityReturn);
   void app.refreshIntegrations().catch(() => {});
   void app.refreshBitwardenStatus().catch(() => {});
+  void app.refreshOnePasswordStatus().catch(() => {});
+  void app.refreshHashiCorpVaultStatus().catch(() => {});
   void app.refreshDefaultSecretVault().catch(() => {});
   syncLoginPolling();
   applyIntegrationsRouteAction();
@@ -510,7 +549,7 @@ async function addAndLoginAccount(group: IntegrationGroup) {
     await app.startIntegrationLogin(slot.id, {
       mode: loginMode.value || null,
       hostname: loginHostname.value.trim() || null,
-      remote_client: isRemoteClient.value,
+      remote_client: isRemoteClient.value || isTauriRuntime(),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -550,7 +589,7 @@ async function reloginAccount(acc: ProviderIntegration) {
     await app.startIntegrationLogin(acc.id, {
       mode: loginMode.value || null,
       hostname: loginHostname.value.trim() || null,
-      remote_client: isRemoteClient.value,
+      remote_client: isRemoteClient.value || isTauriRuntime(),
     });
   } catch (err) {
     loginStartError.value = err instanceof Error ? err.message : String(err);
@@ -569,7 +608,7 @@ async function restartActiveLogin() {
     await app.startIntegrationLogin(item.id, {
       mode: loginMode.value || null,
       hostname: loginHostname.value.trim() || null,
-      remote_client: isRemoteClient.value,
+      remote_client: isRemoteClient.value || isTauriRuntime(),
     });
   } catch (err) {
     loginStartError.value = err instanceof Error ? err.message : String(err);
@@ -929,12 +968,14 @@ async function openActiveLoginBrowser() {
   const item = activeLoginIntegration.value;
   const url = activeLoginSession.value?.auth_url;
   if (!item || !url) return;
-  // On Android (Chrome Custom Tabs) or any remote browser client, open directly on THIS device
-  // instead of popping a browser window on the remote daemon host!
-  if (isAndroid.value || isRemoteClient.value) {
-    if (isAndroid.value) triggerHaptic('click');
-    await armLocalLoopbackRelayForUrl(item.id, url);
-    openAuthBrowser(url);
+  // Always arm our local dual-stack loopback relay before launching the browser so
+  // OAuth redirects to http://localhost:<port>/callback succeed across both remote
+  // homelabs and Windows -> WSL2.
+  await armLocalLoopbackRelayForUrl(item.id, url);
+  // On Android (Chrome Custom Tabs), Desktop Tauri (native `open_external_url`), or any
+  // remote browser client, open directly on THIS device instead of popping a window on the daemon host!
+  if (isAndroid.value || isTauriRuntime() || isRemoteClient.value) {
+    await launchLocalLoginBrowser(url);
     return;
   }
   try {
@@ -1399,6 +1440,297 @@ async function runBitwardenRefTest() {
     bwTesting.value = false;
   }
 }
+
+// ============================================================================
+// 1Password Secret Manager (Connect Server HTTP API + Service Account / CLI)
+// ============================================================================
+
+const showOnePasswordModal = ref(false);
+const opBusy = ref(false);
+const opEditSettings = ref(false);
+const opConfirmDisconnect = ref(false);
+let opConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+const opVaults = ref<Array<{ id: string; name: string; items?: number }>>([]);
+const opVaultsLoading = ref(false);
+const opTestRef = ref('');
+const opTesting = ref(false);
+const opTestResult = ref<{ ok: boolean; text: string } | null>(null);
+
+const opForm = reactive({
+  mode: 'connect' as 'connect' | 'service_account' | 'desktop_cli',
+  connect_host: '',
+  default_vault: 'Private',
+  account: '',
+  token: '',
+  tls_skip_verify: false,
+});
+
+const opStatus = computed(() => app.onePasswordStatus);
+const opStateSummary = computed(() => {
+  if (!opStatus.value) return 'Not configured';
+  if (opStatus.value.connected) return opStatus.value.detail || 'Connected';
+  return opStatus.value.detail || 'Not connected';
+});
+
+function openOnePasswordModal() {
+  const st = opStatus.value;
+  if (st) {
+    opForm.mode =
+      st.mode === 'service_account' || st.mode === 'desktop_cli' ? st.mode : 'connect';
+    opForm.connect_host = st.connect_host || '';
+    opForm.default_vault = st.default_vault || 'Private';
+    opForm.account = st.account || '';
+    opForm.tls_skip_verify = Boolean(st.tls_skip_verify);
+  }
+  opForm.token = '';
+  opTestResult.value = null;
+  opEditSettings.value = !Boolean(st?.connected);
+  showOnePasswordModal.value = true;
+  if (st?.connected) {
+    void loadOnePasswordVaults();
+  }
+}
+
+async function loadOnePasswordVaults() {
+  opVaultsLoading.value = true;
+  try {
+    const res = await app.listOnePasswordVaults();
+    opVaults.value = res.vaults ?? [];
+  } catch {
+    opVaults.value = [];
+  } finally {
+    opVaultsLoading.value = false;
+  }
+}
+
+async function saveAndConnectOnePassword() {
+  opBusy.value = true;
+  opTestResult.value = null;
+  try {
+    const res = await app.configureOnePassword({
+      mode: opForm.mode,
+      connect_host: opForm.connect_host.trim(),
+      default_vault: opForm.default_vault.trim() || 'Private',
+      account: opForm.account.trim(),
+      tls_skip_verify: opForm.tls_skip_verify,
+      token: opForm.token.trim() || undefined,
+    });
+    opForm.token = '';
+    opVaults.value = res.vaults ?? [];
+    opEditSettings.value = false;
+    app.addToast('success', '1Password connected', `${res.vault_count} vault(s) reachable`);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      '1Password connection failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    opBusy.value = false;
+  }
+}
+
+async function runOnePasswordTest() {
+  opTesting.value = true;
+  opTestResult.value = null;
+  try {
+    const res = await app.testOnePassword(opTestRef.value.trim() || undefined);
+    opTestResult.value = { ok: true, text: res.detail };
+  } catch (err) {
+    opTestResult.value = {
+      ok: false,
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    opTesting.value = false;
+  }
+}
+
+async function handleDisconnectOnePassword() {
+  if (!opConfirmDisconnect.value) {
+    opConfirmDisconnect.value = true;
+    if (opConfirmTimer) clearTimeout(opConfirmTimer);
+    opConfirmTimer = setTimeout(() => {
+      opConfirmDisconnect.value = false;
+    }, 3500);
+    return;
+  }
+  opConfirmDisconnect.value = false;
+  opBusy.value = true;
+  try {
+    await app.disconnectOnePassword();
+    opVaults.value = [];
+    opEditSettings.value = true;
+    app.addToast('info', '1Password disconnected');
+  } catch (err) {
+    app.addToast('danger', 'Failed to disconnect 1Password', String(err));
+  } finally {
+    opBusy.value = false;
+  }
+}
+
+// ============================================================================
+// HashiCorp Vault / OpenBao (Pure-Rust HTTP KV v2/v1 + Token/AppRole)
+// ============================================================================
+
+const showHashiCorpModal = ref(false);
+const hvBusy = ref(false);
+const hvEditSettings = ref(false);
+const hvConfirmDisconnect = ref(false);
+let hvConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+const hvSecrets = ref<Array<{ key: string; path: string; ref: string }>>([]);
+const hvSecretsLoading = ref(false);
+const hvTestRef = ref('');
+const hvTesting = ref(false);
+const hvTestResult = ref<{ ok: boolean; text: string } | null>(null);
+
+const hvForm = reactive({
+  address: '',
+  namespace: '',
+  kv_mount: 'secret',
+  kv_version: 2 as 1 | 2,
+  path_prefix: 'metrodeck',
+  auth_method: 'token' as 'token' | 'approle',
+  approle_mount: 'approle',
+  role_id: '',
+  token: '',
+  tls_skip_verify: false,
+});
+
+const hvStatus = computed(() => app.hashiCorpVaultStatus);
+const hvServerHost = computed(() => {
+  const raw = hvStatus.value?.address || '';
+  if (!raw) return 'HTTP API';
+  try {
+    return new URL(raw).host;
+  } catch {
+    return raw;
+  }
+});
+const hvStateSummary = computed(() => {
+  if (!hvStatus.value) return 'Not configured';
+  return hvStatus.value.detail || (hvStatus.value.connected ? 'Connected' : 'Not connected');
+});
+
+function openHashiCorpModal() {
+  const st = hvStatus.value;
+  if (st) {
+    hvForm.address = st.address || '';
+    hvForm.namespace = st.namespace || '';
+    hvForm.kv_mount = st.kv_mount || 'secret';
+    hvForm.kv_version = st.kv_version === 1 ? 1 : 2;
+    hvForm.path_prefix = st.path_prefix || 'metrodeck';
+    hvForm.auth_method = st.auth_method === 'approle' ? 'approle' : 'token';
+    hvForm.approle_mount = st.approle_mount || 'approle';
+    hvForm.role_id = st.role_id || '';
+    hvForm.tls_skip_verify = Boolean(st.tls_skip_verify);
+  }
+  hvForm.token = '';
+  hvTestResult.value = null;
+  hvEditSettings.value = !Boolean(st?.connected);
+  showHashiCorpModal.value = true;
+  if (st?.connected) {
+    void loadHashiCorpSecrets();
+  }
+}
+
+async function loadHashiCorpSecrets() {
+  hvSecretsLoading.value = true;
+  try {
+    const res = await app.listHashiCorpVaultSecrets();
+    hvSecrets.value = res.secrets ?? [];
+  } catch {
+    hvSecrets.value = [];
+  } finally {
+    hvSecretsLoading.value = false;
+  }
+}
+
+async function saveAndConnectHashiCorpVault() {
+  hvBusy.value = true;
+  hvTestResult.value = null;
+  try {
+    await app.configureHashiCorpVault({
+      address: hvForm.address.trim(),
+      namespace: hvForm.namespace.trim(),
+      kv_mount: hvForm.kv_mount.trim() || 'secret',
+      kv_version: hvForm.kv_version,
+      path_prefix: hvForm.path_prefix.trim(),
+      auth_method: hvForm.auth_method,
+      approle_mount: hvForm.approle_mount.trim() || 'approle',
+      role_id: hvForm.role_id.trim(),
+      tls_skip_verify: hvForm.tls_skip_verify,
+      token: hvForm.auth_method === 'token' ? hvForm.token.trim() || undefined : undefined,
+      secret_id: hvForm.auth_method === 'approle' ? hvForm.token.trim() || undefined : undefined,
+    });
+    hvForm.token = '';
+    hvEditSettings.value = false;
+    void loadHashiCorpSecrets();
+    app.addToast('success', 'HashiCorp Vault connected', hvForm.address.trim());
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'HashiCorp Vault connection failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    hvBusy.value = false;
+  }
+}
+
+async function runHashiCorpTest() {
+  hvTesting.value = true;
+  hvTestResult.value = null;
+  try {
+    const res = await app.testHashiCorpVault(hvTestRef.value.trim() || undefined);
+    hvTestResult.value = { ok: true, text: res.detail };
+  } catch (err) {
+    hvTestResult.value = {
+      ok: false,
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    hvTesting.value = false;
+  }
+}
+
+async function handleDisconnectHashiCorpVault() {
+  if (!hvConfirmDisconnect.value) {
+    hvConfirmDisconnect.value = true;
+    if (hvConfirmTimer) clearTimeout(hvConfirmTimer);
+    hvConfirmTimer = setTimeout(() => {
+      hvConfirmDisconnect.value = false;
+    }, 3500);
+    return;
+  }
+  hvConfirmDisconnect.value = false;
+  hvBusy.value = true;
+  try {
+    await app.disconnectHashiCorpVault();
+    hvSecrets.value = [];
+    hvEditSettings.value = true;
+    app.addToast('info', 'HashiCorp Vault disconnected');
+  } catch (err) {
+    app.addToast('danger', 'Failed to disconnect HashiCorp Vault', String(err));
+  } finally {
+    hvBusy.value = false;
+  }
+}
+
+function defaultVaultDisplayName(v?: string | null): string {
+  if (v === 'bitwarden') return 'Bitwarden';
+  if (v === 'one_password') return '1Password';
+  if (v === 'hashicorp_vault') return 'HashiCorp Vault';
+  return v || 'Vault';
+}
+
+const defaultVaultIsConnected = computed(() => {
+  const v = app.defaultSecretVault?.default_secret_vault;
+  if (v === 'bitwarden') return Boolean(app.defaultSecretVault?.bitwarden_connected);
+  if (v === 'one_password') return Boolean(app.defaultSecretVault?.onepassword_connected);
+  if (v === 'hashicorp_vault') return Boolean(app.defaultSecretVault?.hashicorp_vault_connected);
+  return false;
+});
 </script>
 
 <template>
@@ -1769,7 +2101,7 @@ async function runBitwardenRefTest() {
       v-if="
         app.defaultSecretVault?.summary.split_brained &&
         app.defaultSecretVault.default_secret_vault !== 'local_host' &&
-        (app.defaultSecretVault.default_secret_vault !== 'bitwarden' || app.defaultSecretVault.bitwarden_connected)
+        defaultVaultIsConnected
       "
       class="ae-card"
       style="
@@ -1786,7 +2118,7 @@ async function runBitwardenRefTest() {
       <div style="font-size: 12.5px">
         <strong>{{ app.defaultSecretVault.summary.migratable_count }} secret(s)</strong>
         still stored locally or outside your default vault
-        (<span class="mono">{{ app.defaultSecretVault.default_secret_vault }}</span>).
+        ({{ defaultVaultDisplayName(app.defaultSecretVault.default_secret_vault) }}).
       </div>
       <div style="display: flex; align-items: center; gap: 8px">
         <button
@@ -1798,7 +2130,7 @@ async function runBitwardenRefTest() {
           {{
             migratingToDefaultVault
               ? 'Migrating…'
-              : `Migrate All to ${app.defaultSecretVault.default_secret_vault === 'bitwarden' ? 'Bitwarden' : app.defaultSecretVault.default_secret_vault}`
+              : `Migrate All to ${defaultVaultDisplayName(app.defaultSecretVault.default_secret_vault)}`
           }}
         </button>
       </div>
@@ -1890,7 +2222,686 @@ async function runBitwardenRefTest() {
           </div>
         </div>
       </section>
+
+      <!-- 1Password Card -->
+      <section
+        class="ae-card group-card"
+        :class="{ 'group-card--connected': Boolean(opStatus?.connected) }"
+        :style="{
+          '--brand-accent': '#0572EC',
+          '--brand-glow': 'rgba(5, 114, 236, 0.16)',
+          '--brand-border': 'rgba(5, 114, 236, 0.42)',
+        }"
+      >
+        <div class="group-head">
+          <div class="group-identity">
+            <div class="bw-logo" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+                <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" />
+                <circle cx="12" cy="12" r="3.5" stroke="currentColor" stroke-width="1.6" />
+                <path
+                  d="M12 7.2v1.6M12 15.2v1.6"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </div>
+            <div class="group-title-wrap">
+              <div class="group-title-row">
+                <h2 class="group-title">1Password</h2>
+                <span class="cli-chip mono">op://</span>
+                <span v-if="opStatus?.default_vault" class="cli-chip mono">
+                  {{ opStatus.default_vault }}
+                </span>
+              </div>
+              <div class="group-sub">
+                <span
+                  class="ae-beacon"
+                  :class="{ 'ae-beacon--live': Boolean(opStatus?.connected) }"
+                  :style="{
+                    background: opStatus?.connected
+                      ? 'var(--ae-emerald-fg)'
+                      : 'var(--ae-text-muted)',
+                    width: '6px',
+                    height: '6px',
+                  }"
+                />
+                <span>{{ opStateSummary }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-actions">
+            <button
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :class="opStatus?.connected ? '' : 'ae-btn--primary'"
+              :disabled="opBusy"
+              @click="openOnePasswordModal"
+            >
+              {{ opStatus?.connected ? 'Manage' : 'Set up' }}
+            </button>
+            <button
+              v-if="opStatus?.connected || opStatus?.has_token"
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :class="opConfirmDisconnect ? 'ae-btn--danger' : 'ae-btn--ghost'"
+              :disabled="opBusy"
+              @click="handleDisconnectOnePassword"
+            >
+              {{ opConfirmDisconnect ? 'Confirm?' : 'Disconnect' }}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- HashiCorp Vault / OpenBao Card -->
+      <section
+        class="ae-card group-card"
+        :class="{ 'group-card--connected': Boolean(hvStatus?.connected) }"
+        :style="{
+          '--brand-accent': '#D9A404',
+          '--brand-glow': 'rgba(217, 164, 4, 0.16)',
+          '--brand-border': 'rgba(217, 164, 4, 0.42)',
+        }"
+      >
+        <div class="group-head">
+          <div class="group-identity">
+            <div class="bw-logo" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+                <path
+                  d="M4.2 5.5L12 20l7.8-14.5H4.2Z"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linejoin="round"
+                />
+                <circle cx="12" cy="10.2" r="1.4" fill="currentColor" />
+              </svg>
+            </div>
+            <div class="group-title-wrap">
+              <div class="group-title-row">
+                <h2 class="group-title">HashiCorp Vault / OpenBao</h2>
+                <span class="cli-chip mono">vault://</span>
+                <span class="cli-chip mono">{{ hvServerHost }}</span>
+              </div>
+              <div class="group-sub">
+                <span
+                  class="ae-beacon"
+                  :class="{ 'ae-beacon--live': Boolean(hvStatus?.connected) }"
+                  :style="{
+                    background: hvStatus?.connected
+                      ? 'var(--ae-emerald-fg)'
+                      : hvStatus?.cli_fallback_ready
+                        ? 'var(--ae-amber-fg)'
+                        : 'var(--ae-text-muted)',
+                    width: '6px',
+                    height: '6px',
+                  }"
+                />
+                <span>{{ hvStateSummary }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-actions">
+            <button
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :class="hvStatus?.connected ? '' : 'ae-btn--primary'"
+              :disabled="hvBusy"
+              @click="openHashiCorpModal"
+            >
+              {{ hvStatus?.connected ? 'Manage' : 'Set up' }}
+            </button>
+            <button
+              v-if="hvStatus?.connected || hvStatus?.has_token"
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :class="hvConfirmDisconnect ? 'ae-btn--danger' : 'ae-btn--ghost'"
+              :disabled="hvBusy"
+              @click="handleDisconnectHashiCorpVault"
+            >
+              {{ hvConfirmDisconnect ? 'Confirm?' : 'Disconnect' }}
+            </button>
+          </div>
+        </div>
+      </section>
     </div>
+
+    <!-- 1Password Configuration & Vaults Modal -->
+    <Teleport to="body">
+      <Transition name="ae-modal">
+        <div
+          v-if="showOnePasswordModal"
+          class="ae-scrim"
+          @click.self="showOnePasswordModal = false"
+        >
+          <div class="ae-modal" style="max-width: 500px">
+            <div class="ae-section-header">
+              <div style="display: flex; align-items: center; gap: 8px">
+                <h2 style="margin: 0; font-size: 15.5px; font-weight: 650">1Password</h2>
+                <span v-if="opStatus?.connected" class="ae-pill ae-pill--emerald">Connected</span>
+              </div>
+              <button
+                type="button"
+                class="ae-icon-btn"
+                aria-label="Close"
+                @click="showOnePasswordModal = false"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                  <path
+                    d="M4 4l8 8M12 4l-8 8"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 12px">
+              <template v-if="opStatus?.connected && !opEditSettings">
+                <div class="bw-ready-bar">
+                  <div>
+                    <div style="font-size: 13px; font-weight: 600">{{ opStateSummary }}</div>
+                    <div class="muted mono" style="font-size: 11.5px">
+                      Default vault: {{ opStatus.default_vault }}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="opEditSettings = true"
+                  >
+                    Settings
+                  </button>
+                </div>
+
+                <div v-if="opVaults.length > 0" style="display: flex; flex-direction: column; gap: 6px">
+                  <div class="ae-label" style="margin: 0">Accessible Vaults</div>
+                  <div class="bw-keys-list">
+                    <div v-for="v in opVaults" :key="v.id" class="bw-key-row">
+                      <span style="font-size: 12.5px; font-weight: 500">{{ v.name }}</span>
+                      <span class="muted mono" style="font-size: 11px">{{ v.id }}</span>
+                    </div>
+                  </div>
+                </div>
+                <div v-else-if="opVaultsLoading" class="muted" style="font-size: 12px">
+                  Loading vaults…
+                </div>
+
+                <div class="bw-test-box">
+                  <div class="ae-label" style="margin-bottom: 6px">Test secret resolution</div>
+                  <div style="display: flex; gap: 6px">
+                    <input
+                      v-model="opTestRef"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="op://Private/ItemName/password (blank to verify vaults)"
+                    />
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--sm"
+                      :disabled="opTesting"
+                      @click="runOnePasswordTest"
+                    >
+                      {{ opTesting ? 'Testing…' : 'Test' }}
+                    </button>
+                  </div>
+                  <div
+                    v-if="opTestResult"
+                    class="mono"
+                    style="font-size: 11.5px; margin-top: 6px"
+                    :style="{ color: opTestResult.ok ? 'var(--ae-emerald-fg)' : 'var(--ae-rose-fg)' }"
+                  >
+                    {{ opTestResult.text }}
+                  </div>
+                </div>
+
+                <div style="display: flex; justify-content: space-between; align-items: center">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :class="opConfirmDisconnect ? 'ae-btn--danger' : 'ae-btn--ghost'"
+                    :disabled="opBusy"
+                    @click="handleDisconnectOnePassword"
+                  >
+                    {{ opConfirmDisconnect ? 'Confirm Disconnect?' : 'Disconnect' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    @click="showOnePasswordModal = false"
+                  >
+                    Done
+                  </button>
+                </div>
+              </template>
+
+              <form
+                v-else
+                style="display: flex; flex-direction: column; gap: 12px"
+                @submit.prevent="saveAndConnectOnePassword"
+              >
+                <div class="ae-segmented">
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': opForm.mode === 'connect' }"
+                    @click="opForm.mode = 'connect'"
+                  >
+                    Connect Server
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': opForm.mode === 'service_account' }"
+                    @click="opForm.mode = 'service_account'"
+                  >
+                    Service Account
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': opForm.mode === 'desktop_cli' }"
+                    @click="opForm.mode = 'desktop_cli'"
+                  >
+                    Desktop CLI
+                  </button>
+                </div>
+
+                <p class="muted" style="margin: 0; font-size: 12px; line-height: 1.45">
+                  <template v-if="opForm.mode === 'connect'">
+                    Talks directly to your self-hosted 1Password Connect Server over HTTP — no
+                    <code class="mono">op</code> CLI binary required.
+                  </template>
+                  <template v-else-if="opForm.mode === 'service_account'">
+                    Stores your <code class="mono">OP_SERVICE_ACCOUNT_TOKEN</code> strictly on this
+                    host (<code class="mono">0600</code>) and invokes <code class="mono">op</code>
+                    just-in-time.
+                  </template>
+                  <template v-else>
+                    Uses your locally signed-in <code class="mono">op</code> CLI (with 1Password
+                    desktop biometric unlock).
+                  </template>
+                </p>
+
+                <div v-if="opForm.mode === 'connect'" class="ae-field">
+                  <label class="ae-label">Connect Server URL</label>
+                  <input
+                    v-model="opForm.connect_host"
+                    type="url"
+                    class="ae-input mono"
+                    placeholder="http://127.0.0.1:8080"
+                    required
+                  />
+                </div>
+
+                <div v-if="opForm.mode !== 'desktop_cli'" class="ae-field">
+                  <label class="ae-label">
+                    {{
+                      opForm.mode === 'connect'
+                        ? 'Connect Access Token'
+                        : 'Service Account Token (ops_...)'
+                    }}
+                  </label>
+                  <input
+                    v-model="opForm.token"
+                    type="password"
+                    class="ae-input mono"
+                    :placeholder="
+                      opStatus?.has_token
+                        ? 'Saved in host vault (leave blank to keep)'
+                        : opForm.mode === 'connect'
+                          ? 'eyJhbGciOi...'
+                          : 'ops_eyJ...'
+                    "
+                    autocomplete="off"
+                  />
+                </div>
+
+                <div class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">Default Vault Name</label>
+                    <input
+                      v-model="opForm.default_vault"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="Private"
+                    />
+                  </div>
+                  <div v-if="opForm.mode === 'desktop_cli'" class="ae-field">
+                    <label class="ae-label">Account Shorthand (optional)</label>
+                    <input
+                      v-model="opForm.account"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="my.1password.com"
+                    />
+                  </div>
+                </div>
+
+                <label v-if="opForm.mode === 'connect'" class="check-inline" style="font-size: 12px">
+                  <input v-model="opForm.tls_skip_verify" type="checkbox" />
+                  <span>Allow self-signed TLS certificate</span>
+                </label>
+
+                <div style="display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px">
+                  <button
+                    v-if="opStatus?.connected"
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="opEditSettings = false"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="opBusy"
+                  >
+                    {{ opBusy ? 'Verifying…' : 'Verify & Connect' }}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- HashiCorp Vault / OpenBao Configuration & Secrets Modal -->
+    <Teleport to="body">
+      <Transition name="ae-modal">
+        <div
+          v-if="showHashiCorpModal"
+          class="ae-scrim"
+          @click.self="showHashiCorpModal = false"
+        >
+          <div class="ae-modal" style="max-width: 520px">
+            <div class="ae-section-header">
+              <div style="display: flex; align-items: center; gap: 8px">
+                <h2 style="margin: 0; font-size: 15.5px; font-weight: 650">
+                  HashiCorp Vault / OpenBao
+                </h2>
+                <span v-if="hvStatus?.connected" class="ae-pill ae-pill--emerald">Connected</span>
+              </div>
+              <button
+                type="button"
+                class="ae-icon-btn"
+                aria-label="Close"
+                @click="showHashiCorpModal = false"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                  <path
+                    d="M4 4l8 8M12 4l-8 8"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 12px">
+              <template v-if="hvStatus?.connected && !hvEditSettings">
+                <div class="bw-ready-bar">
+                  <div>
+                    <div style="font-size: 13px; font-weight: 600">{{ hvStateSummary }}</div>
+                    <div class="muted mono" style="font-size: 11.5px">
+                      Prefix: {{ hvStatus.kv_mount }}/{{ hvStatus.path_prefix || '' }}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="hvEditSettings = true"
+                  >
+                    Settings
+                  </button>
+                </div>
+
+                <div style="display: flex; flex-direction: column; gap: 6px">
+                  <div style="display: flex; justify-content: space-between; align-items: center">
+                    <span class="ae-label" style="margin: 0">Secrets under prefix</span>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      :disabled="hvSecretsLoading"
+                      @click="loadHashiCorpSecrets"
+                    >
+                      {{ hvSecretsLoading ? 'Refreshing…' : 'Refresh' }}
+                    </button>
+                  </div>
+                  <div v-if="hvSecrets.length === 0" class="muted" style="font-size: 12px">
+                    No keys listed under this prefix yet.
+                  </div>
+                  <div v-else class="bw-keys-list">
+                    <div v-for="sec in hvSecrets" :key="sec.path" class="bw-key-row">
+                      <span class="mono" style="font-size: 12px">{{ sec.key }}</span>
+                      <button
+                        type="button"
+                        class="ae-btn ae-btn--ghost ae-btn--sm"
+                        @click="copyText(`hv-${sec.path}`, sec.ref)"
+                      >
+                        {{ copiedField === `hv-${sec.path}` ? 'Copied' : 'Copy ref' }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="bw-test-box">
+                  <div class="ae-label" style="margin-bottom: 6px">Test secret resolution</div>
+                  <div style="display: flex; gap: 6px">
+                    <input
+                      v-model="hvTestRef"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="vault://secret/metrodeck/key#value (blank to verify token)"
+                    />
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--sm"
+                      :disabled="hvTesting"
+                      @click="runHashiCorpTest"
+                    >
+                      {{ hvTesting ? 'Testing…' : 'Test' }}
+                    </button>
+                  </div>
+                  <div
+                    v-if="hvTestResult"
+                    class="mono"
+                    style="font-size: 11.5px; margin-top: 6px"
+                    :style="{ color: hvTestResult.ok ? 'var(--ae-emerald-fg)' : 'var(--ae-rose-fg)' }"
+                  >
+                    {{ hvTestResult.text }}
+                  </div>
+                </div>
+
+                <div style="display: flex; justify-content: space-between; align-items: center">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :class="hvConfirmDisconnect ? 'ae-btn--danger' : 'ae-btn--ghost'"
+                    :disabled="hvBusy"
+                    @click="handleDisconnectHashiCorpVault"
+                  >
+                    {{ hvConfirmDisconnect ? 'Confirm Disconnect?' : 'Disconnect' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    @click="showHashiCorpModal = false"
+                  >
+                    Done
+                  </button>
+                </div>
+              </template>
+
+              <form
+                v-else
+                style="display: flex; flex-direction: column; gap: 12px"
+                @submit.prevent="saveAndConnectHashiCorpVault"
+              >
+                <p class="muted" style="margin: 0; font-size: 12px; line-height: 1.45">
+                  Connects directly to HashiCorp Vault or OpenBao over HTTP — no CLI binary
+                  required. Credentials stay strictly in this host's <code class="mono">0600</code>
+                  vault.
+                </p>
+
+                <div class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">Vault / OpenBao URL</label>
+                    <input
+                      v-model="hvForm.address"
+                      type="url"
+                      class="ae-input mono"
+                      placeholder="https://vault.example.com:8200"
+                      required
+                    />
+                  </div>
+                  <div class="ae-field">
+                    <label class="ae-label">Namespace (optional)</label>
+                    <input
+                      v-model="hvForm.namespace"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="admin (HCP / Enterprise)"
+                    />
+                  </div>
+                </div>
+
+                <div class="ae-segmented">
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': hvForm.auth_method === 'token' }"
+                    @click="hvForm.auth_method = 'token'"
+                  >
+                    Token Auth
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': hvForm.auth_method === 'approle' }"
+                    @click="hvForm.auth_method = 'approle'"
+                  >
+                    AppRole
+                  </button>
+                </div>
+
+                <div v-if="hvForm.auth_method === 'token'" class="ae-field">
+                  <label class="ae-label">Vault Token</label>
+                  <input
+                    v-model="hvForm.token"
+                    type="password"
+                    class="ae-input mono"
+                    :placeholder="
+                      hvStatus?.has_token
+                        ? 'Saved in host vault (leave blank to keep)'
+                        : 'hvs.CAES...'
+                    "
+                    autocomplete="off"
+                  />
+                </div>
+
+                <div v-else class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">Role ID</label>
+                    <input
+                      v-model="hvForm.role_id"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="approle role_id"
+                      required
+                    />
+                  </div>
+                  <div class="ae-field">
+                    <label class="ae-label">Secret ID</label>
+                    <input
+                      v-model="hvForm.token"
+                      type="password"
+                      class="ae-input mono"
+                      :placeholder="
+                        hvStatus?.has_token
+                          ? 'Saved in host vault (leave blank to keep)'
+                          : 'approle secret_id'
+                      "
+                      autocomplete="off"
+                    />
+                  </div>
+                </div>
+
+                <div class="ae-grid-2">
+                  <div class="ae-field">
+                    <label class="ae-label">KV Mount</label>
+                    <input
+                      v-model="hvForm.kv_mount"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="secret"
+                    />
+                  </div>
+                  <div class="ae-field">
+                    <label class="ae-label">Path Prefix</label>
+                    <input
+                      v-model="hvForm.path_prefix"
+                      type="text"
+                      class="ae-input mono"
+                      placeholder="metrodeck"
+                    />
+                  </div>
+                </div>
+
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+                  <div class="ae-segmented" style="max-width: 170px">
+                    <button
+                      type="button"
+                      class="ae-segmented__btn"
+                      :class="{ 'ae-segmented__btn--active': hvForm.kv_version === 2 }"
+                      @click="hvForm.kv_version = 2"
+                    >
+                      KV v2
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-segmented__btn"
+                      :class="{ 'ae-segmented__btn--active': hvForm.kv_version === 1 }"
+                      @click="hvForm.kv_version = 1"
+                    >
+                      KV v1
+                    </button>
+                  </div>
+                  <label class="check-inline" style="font-size: 12px">
+                    <input v-model="hvForm.tls_skip_verify" type="checkbox" />
+                    <span>Allow self-signed TLS</span>
+                  </label>
+                </div>
+
+                <div style="display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px">
+                  <button
+                    v-if="hvStatus?.connected"
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="hvEditSettings = false"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="hvBusy"
+                  >
+                    {{ hvBusy ? 'Verifying…' : 'Verify & Connect' }}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- Bitwarden / Vaultwarden Guided Onboarding Modal -->
     <Teleport to="body">
