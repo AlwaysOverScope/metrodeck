@@ -73,7 +73,7 @@ Open **MetroDeck** — the guided setup walks you through linking your vault, AI
 | Choice | Why |
 |---|---|
 | **Rust + Tauri v2** | **6.9 MB** desktop installer (OS WebView, no Chromium), **0.57 MB** web UI, **~34 MB** single-binary server. No Node, Python, Postgres, or Docker required. |
-| **SQLite WAL** | One file to back up, zero DB ops. Built for personal & team homelabs, not multi-tenant SaaS. |
+| **SQLite WAL (by default)** | One file to back up and zero DB ops out of the box, with the option to plug in a dedicated database as needed. |
 | **`tmux` + JSONL** | Chat and Terminal share the same live session. Agents keep running across daemon restarts and deploys. |
 | **UUIDv7 outbox + SSE `seq`** | Prompts and approvals queue locally offline, retry without duplicating side effects, and catch up on reconnect. |
 | **Default-deny + isolated creds** | Tools start denied; sensitive actions pause for approval. Agents never inherit your `~/.claude` or `~/.gemini`. |
