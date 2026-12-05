@@ -236,6 +236,20 @@ pub async fn update_project_infras(
 pub struct ProjectFsQuery {
     #[serde(default)]
     pub subpath: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectCodeDiffQuery {
+    #[serde(default)]
+    pub subpath: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub sha: Option<String>,
 }
 
 pub async fn project_workspace_info(
@@ -251,6 +265,56 @@ pub async fn project_workspace_info(
     Ok(Json(serde_json::to_value(info).unwrap_or(Value::Null)))
 }
 
+pub async fn project_code_overview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFsQuery>,
+) -> ApiResult<Value> {
+    if let Ok(project) = state.store.get_project(&id) {
+        let _ = crate::git::ensure_project_repo_cloned_for_host(&state, &project).await;
+    }
+    let repo_owned = q.repo.clone();
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let overview = tokio::task::spawn_blocking(move || {
+        crate::project_fs::inspect_project_code(&state_bg, &id_bg, repo_owned.as_deref())
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(overview).unwrap_or(Value::Null)))
+}
+
+pub async fn project_code_diff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectCodeDiffQuery>,
+) -> ApiResult<Value> {
+    let sub = q.subpath.unwrap_or_default();
+    if sub.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "subpath query parameter is required"));
+    }
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let repo_owned = q.repo.clone();
+    let scope_owned = q.scope.clone();
+    let sha_owned = q.sha.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        crate::project_fs::read_project_code_diff(
+            &state_bg,
+            &id_bg,
+            repo_owned.as_deref(),
+            &sub,
+            scope_owned.as_deref(),
+            sha_owned.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(diff).unwrap_or(Value::Null)))
+}
+
 pub async fn project_read_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -260,8 +324,13 @@ pub async fn project_read_file(
     if sub.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "subpath query parameter is required"));
     }
-    let preview = crate::project_fs::read_project_file(&state, &id, sub)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let preview = crate::project_fs::read_project_file_in_repo(
+        &state,
+        &id,
+        q.repo.as_deref(),
+        sub,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::to_value(preview).unwrap_or(Value::Null)))
 }
 
