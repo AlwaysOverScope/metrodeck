@@ -9,6 +9,11 @@ import {
   formatExactClock,
   formatRelativeAgeShort,
 } from '@/utils/sessionTiming';
+import {
+  NEAR_BOTTOM_PX,
+  sessionScrollStore,
+  shouldAutoScrollOnUpdate,
+} from '@/utils/chatScroll';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
@@ -371,14 +376,21 @@ async function submitRenameSession() {
 }
 
 function selectSession(key: string) {
+  const prevKey = selectedKey.value;
+  const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
+  const switchingSession = prevKey !== key;
+  if (prevKey && !wasViewingAuxPane) {
+    saveCurrentSessionScroll(prevKey);
+  }
   selectedTerminalId.value = null;
   selectedBrowserTabId.value = null;
-  if (selectedKey.value && selectedKey.value !== key) {
-    flushDraftSync(selectedKey.value, promptText.value);
+  if (prevKey && prevKey !== key) {
+    flushDraftSync(prevKey, promptText.value);
   }
   selectedKey.value = key;
-  isUserNearBottom.value = true;
-  unseenMessagesCount.value = 0;
+  if (switchingSession || wasViewingAuxPane) {
+    requestSessionScrollRestore(key);
+  }
   if (completedKeys.value.has(key)) {
     const next = new Set(completedKeys.value);
     next.delete(key);
@@ -1749,10 +1761,13 @@ async function fetchLiveTranscript(
     if (
       !prefetchOnly &&
       activeSession.value?.entityId === agentId &&
-      workMode.value === 'chat' &&
-      (forceScroll || changed)
+      workMode.value === 'chat'
     ) {
-      scrollChatToBottom(forceScroll);
+      if (selectedKey.value && pendingScrollRestoreKey === selectedKey.value) {
+        void applyPendingSessionScrollRestore();
+      } else if (forceScroll || changed) {
+        scrollChatToBottom(forceScroll);
+      }
     }
   } catch {
     // Aborted or offline/unreachable: keep warm cache / fall back to local durable eventLog
@@ -1954,31 +1969,139 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
 
 let lastStreamScrollTop = 0;
 let userScrolledUpAt = 0;
+let ignoreProgrammaticScrollUntil = 0;
+let pendingScrollRestoreKey: string | null = null;
+let scrollRestoreRafId: number | null = null;
+let scrollRestoreSeq = 0;
 
-function onStreamWheel(ev: WheelEvent) {
-  if (ev.deltaY < 0) {
+function nowMonotonicMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function cancelPendingRestoreRaf() {
+  scrollRestoreSeq += 1;
+  if (scrollRestoreRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollRestoreRafId);
+    scrollRestoreRafId = null;
+  }
+}
+
+function isStreamDomLive(el: HTMLElement | null): el is HTMLElement {
+  return Boolean(el && el.isConnected && el.clientHeight > 0);
+}
+
+function saveCurrentSessionScroll(key = selectedKey.value) {
+  if (!key || !isWorkViewActive.value || workMode.value !== 'chat') return;
+  if (activeVmTerminal.value || activeBrowserTab.value) return;
+  if (pendingScrollRestoreKey === key) return;
+  if (isSessionTranscriptLoading.value) return;
+  if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return;
+  const el = streamEl.value;
+  if (!isStreamDomLive(el)) return;
+  sessionScrollStore.capture(key, {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  });
+}
+
+function applyProgrammaticScroll(
+  el: HTMLElement,
+  targetTop: number,
+  atBottom: boolean,
+  key: string | null,
+  persistSnapshot = false
+) {
+  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 240;
+  el.scrollTop = targetTop;
+  lastStreamScrollTop = el.scrollTop;
+  isUserNearBottom.value = atBottom;
+  if (atBottom) {
+    unseenMessagesCount.value = 0;
+  }
+  if (
+    persistSnapshot &&
+    key &&
+    !isSessionTranscriptLoading.value &&
+    (feedItems.value.length > 0 || pendingPrompts.value.length > 0)
+  ) {
+    if (atBottom) {
+      sessionScrollStore.markPinnedToBottom(key, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+    } else {
+      sessionScrollStore.capture(key, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+    }
+  }
+}
+
+function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
+  cancelPendingRestoreRaf();
+  const hasVisibleContent =
+    !isSessionTranscriptLoading.value &&
+    (feedItems.value.length > 0 || pendingPrompts.value.length > 0);
+  if (scrolledUp || hasVisibleContent) {
+    pendingScrollRestoreKey = null;
+    ignoreProgrammaticScrollUntil = 0;
+  }
+  if (scrolledUp) {
     isUserNearBottom.value = false;
     userScrolledUpAt = Date.now();
   }
 }
 
+function onStreamPointerDown() {
+  if (pendingScrollRestoreKey !== null || scrollRestoreRafId !== null || ignoreProgrammaticScrollUntil > 0) {
+    cancelAutoRestoreOnUserInteraction(false);
+  }
+}
+
+function onStreamWheel(ev: WheelEvent) {
+  if (ev.deltaY < 0) {
+    cancelAutoRestoreOnUserInteraction(true);
+  } else if (ev.deltaY > 0) {
+    cancelAutoRestoreOnUserInteraction(false);
+  }
+}
+
 function onStreamScroll() {
   const el = streamEl.value;
-  if (!el) return;
+  if (!isStreamDomLive(el)) return;
+  const key = selectedKey.value;
   const top = el.scrollTop;
-  const dist = el.scrollHeight - top - el.clientHeight;
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+  const dist = Math.max(0, maxScroll - top);
+
+  // Ignore browser scroll/clamp events caused by programmatic restores, session swaps, or DOM reattachment
+  if (nowMonotonicMs() < ignoreProgrammaticScrollUntil || (key && pendingScrollRestoreKey === key)) {
+    lastStreamScrollTop = top;
+    return;
+  }
+
   const movedUp = top < lastStreamScrollTop - 2;
   lastStreamScrollTop = top;
   if (movedUp && dist > 8) {
     isUserNearBottom.value = false;
     userScrolledUpAt = Date.now();
+    if (key) {
+      saveCurrentSessionScroll(key);
+    }
     return;
   }
   const recentlyScrolledUp = Date.now() - userScrolledUpAt < 250;
-  const near = !recentlyScrolledUp && dist <= 24;
+  const near = !recentlyScrolledUp && dist <= NEAR_BOTTOM_PX;
   isUserNearBottom.value = near;
   if (near && unseenMessagesCount.value > 0) {
     unseenMessagesCount.value = 0;
+  }
+  if (key) {
+    saveCurrentSessionScroll(key);
   }
 }
 
@@ -1988,37 +2111,130 @@ function hasActiveDomSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
 }
 
+function requestSessionScrollRestore(key: string | null) {
+  cancelPendingRestoreRaf();
+  if (!key) {
+    pendingScrollRestoreKey = null;
+    return;
+  }
+  pendingScrollRestoreKey = key;
+  const saved = sessionScrollStore.get(key);
+  isUserNearBottom.value = saved ? saved.atBottom : true;
+  userScrolledUpAt = 0;
+  unseenMessagesCount.value = 0;
+  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 300;
+  void applyPendingSessionScrollRestore();
+}
+
+async function applyPendingSessionScrollRestore() {
+  const key = pendingScrollRestoreKey;
+  if (!key || selectedKey.value !== key) return;
+  if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+
+  const seq = ++scrollRestoreSeq;
+  await nextTick();
+  if (seq !== scrollRestoreSeq || pendingScrollRestoreKey !== key || selectedKey.value !== key) {
+    return;
+  }
+  if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+  if (activeVmTerminal.value || activeBrowserTab.value) return;
+
+  const el = streamEl.value;
+  if (!isStreamDomLive(el)) return;
+
+  const hasContent = feedItems.value.length > 0 || pendingPrompts.value.length > 0;
+  if (isSessionTranscriptLoading.value || !hasContent) {
+    const entityId = activeSession.value?.entityId;
+    const confirmedEmpty =
+      !isSessionTranscriptLoading.value && (!entityId || transcriptFetchedIds.value.has(entityId));
+    if (confirmedEmpty) {
+      pendingScrollRestoreKey = null;
+      isUserNearBottom.value = true;
+    }
+    return;
+  }
+
+  const target = sessionScrollStore.computeRestoreTarget(key, {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  });
+  // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes
+  applyProgrammaticScroll(el, target.scrollTop, target.atBottom, key, target.atBottom);
+  pendingScrollRestoreKey = null;
+
+  if (typeof requestAnimationFrame === 'function') {
+    scrollRestoreRafId = requestAnimationFrame(() => {
+      scrollRestoreRafId = null;
+      if (seq !== scrollRestoreSeq || selectedKey.value !== key) return;
+      if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+      if (activeVmTerminal.value || activeBrowserTab.value) return;
+      const liveEl = streamEl.value;
+      if (!isStreamDomLive(liveEl)) return;
+      const refined = sessionScrollStore.computeRestoreTarget(key, {
+        scrollTop: liveEl.scrollTop,
+        scrollHeight: liveEl.scrollHeight,
+        clientHeight: liveEl.clientHeight,
+      });
+      applyProgrammaticScroll(liveEl, refined.scrollTop, refined.atBottom, key, refined.atBottom);
+    });
+  }
+}
+
 function scrollChatToBottom(force = false) {
   if (
-    !force &&
-    (!isUserNearBottom.value || hasActiveDomSelection() || Date.now() - userScrolledUpAt < 1200)
+    !shouldAutoScrollOnUpdate({
+      force,
+      isUserNearBottom: isUserNearBottom.value,
+      hasActiveSelection: hasActiveDomSelection(),
+      nowMs: Date.now(),
+      userScrolledUpAtMs: userScrolledUpAt,
+    })
   ) {
     return;
   }
+  if (force) {
+    cancelPendingRestoreRaf();
+    pendingScrollRestoreKey = null;
+    userScrolledUpAt = 0;
+  }
   void nextTick(() => {
     const el = streamEl.value;
-    if (!el) return;
-    if (!force) {
-      if (hasActiveDomSelection() || !isUserNearBottom.value || Date.now() - userScrolledUpAt < 1200) {
-        return;
-      }
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (dist > 32) return;
+    if (!isStreamDomLive(el)) return;
+    if (
+      !shouldAutoScrollOnUpdate({
+        force,
+        isUserNearBottom: isUserNearBottom.value,
+        hasActiveSelection: hasActiveDomSelection(),
+        nowMs: Date.now(),
+        userScrolledUpAtMs: userScrolledUpAt,
+      })
+    ) {
+      return;
     }
-    el.scrollTop = el.scrollHeight;
-    lastStreamScrollTop = el.scrollTop;
-    isUserNearBottom.value = true;
-    unseenMessagesCount.value = 0;
+    applyProgrammaticScroll(el, el.scrollHeight, true, selectedKey.value, true);
   });
 }
 
 function jumpToBottomSmooth() {
+  cancelPendingRestoreRaf();
+  pendingScrollRestoreKey = null;
+  userScrolledUpAt = 0;
   unseenMessagesCount.value = 0;
   isUserNearBottom.value = true;
   void nextTick(() => {
     const el = streamEl.value;
-    if (!el) return;
+    if (!isStreamDomLive(el)) return;
+    ignoreProgrammaticScrollUntil = nowMonotonicMs() + 450;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    lastStreamScrollTop = el.scrollHeight;
+    if (selectedKey.value) {
+      sessionScrollStore.markPinnedToBottom(selectedKey.value, {
+        scrollTop: el.scrollHeight,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+    }
   });
 }
 
@@ -2083,17 +2299,13 @@ watch(
         finalizingResetTimer = null;
       }
       qaFreeAnswer.value = '';
-      isUserNearBottom.value = true;
-      userScrolledUpAt = 0;
-      unseenMessagesCount.value = 0;
     }
     if (mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
-      const cached = transcriptCache[entityId];
-      if (cached && switchedTarget) {
-        scrollChatToBottom(true);
+      if (switchedTarget && selectedKey.value) {
+        requestSessionScrollRestore(selectedKey.value);
       }
-      void fetchLiveTranscript(entityId, switchedTarget);
+      void fetchLiveTranscript(entityId, false);
     }
   },
   { immediate: true }
@@ -2154,19 +2366,66 @@ watch(
   }
 );
 
+// Save previous session scroll BEFORE Vue patches the DOM on session or mode switches
+watch(
+  selectedKey,
+  (nextKey, prevKey) => {
+    if (prevKey && prevKey !== nextKey) {
+      saveCurrentSessionScroll(prevKey);
+    }
+    if (nextKey && nextKey !== prevKey && workMode.value === 'chat') {
+      requestSessionScrollRestore(nextKey);
+    }
+  },
+  { flush: 'pre' }
+);
+
+watch(
+  workMode,
+  (nextMode, prevMode) => {
+    if (prevMode === 'chat' && nextMode !== 'chat') {
+      saveCurrentSessionScroll(selectedKey.value);
+    } else if (nextMode === 'chat' && prevMode !== 'chat' && selectedKey.value) {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+  },
+  { flush: 'pre' }
+);
+
+// Restore scroll whenever streamEl freshly mounts (initial mount, mobile route return,
+// or returning from a VM terminal / browser preview tab).
+watch(
+  streamEl,
+  (el, prevEl) => {
+    if (!el || prevEl) return;
+    if (!selectedKey.value || workMode.value !== 'chat') return;
+    if (pendingScrollRestoreKey === selectedKey.value) {
+      void applyPendingSessionScrollRestore();
+    } else {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+  },
+  { flush: 'post' }
+);
+
 watch(
   () => [
     workMode.value,
     selectedKey.value,
     feedItems.value.length,
+    isSessionTranscriptLoading.value,
     activeSession.value?.status,
   ] as const,
   ([mode, key, nextFeedLen], prev) => {
     const prevKey = prev?.[1];
     const prevFeedLen = typeof prev?.[2] === 'number' ? prev[2] : nextFeedLen;
     if (mode !== 'chat') return;
-    if (key !== prevKey) {
-      scrollChatToBottom(true);
+    if (key && pendingScrollRestoreKey === key) {
+      void applyPendingSessionScrollRestore();
+      return;
+    }
+    if (key && key !== prevKey) {
+      requestSessionScrollRestore(key);
       return;
     }
     if (nextFeedLen > prevFeedLen && !isUserNearBottom.value) {
@@ -3030,9 +3289,19 @@ onActivated(() => {
   isWorkViewActive.value = true;
   void refreshWorkspaceTerminals();
   scheduleTranscriptPoll();
+  if (
+    selectedKey.value &&
+    workMode.value === 'chat' &&
+    !activeVmTerminal.value &&
+    !activeBrowserTab.value
+  ) {
+    requestSessionScrollRestore(selectedKey.value);
+  }
 });
 
 onDeactivated(() => {
+  saveCurrentSessionScroll(selectedKey.value);
+  cancelPendingRestoreRaf();
   isWorkViewActive.value = false;
   if (hotkeyHeld.value || recordingVoice.value) {
     stopVoice(true);
@@ -3043,6 +3312,8 @@ onDeactivated(() => {
 });
 
 onUnmounted(() => {
+  saveCurrentSessionScroll(selectedKey.value);
+  cancelPendingRestoreRaf();
   stopRailResize();
   if (selectedKey.value) {
     flushDraftSync(selectedKey.value, promptText.value);
@@ -3941,6 +4212,9 @@ function scheduleSwipeDomFrame(x: number, opacity: number) {
 }
 
 function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
+  if (checkScrollableChild) {
+    cancelAutoRestoreOnUserInteraction(false);
+  }
   if (e.touches.length !== 1 || sessions.value.length <= 1 || hasActiveDomSelection()) {
     swipeOrigin.active = false;
     return;
@@ -5085,6 +5359,19 @@ const activeBrowserTab = computed<BrowserPreviewTab | null>(() => {
     null
   );
 });
+
+// Preserve & restore chat scroll when switching to/from VM Terminals or Browser Preview tabs
+watch(
+  () => Boolean(activeVmTerminal.value || activeBrowserTab.value),
+  (viewingAux, wasViewingAux) => {
+    if (viewingAux && !wasViewingAux) {
+      saveCurrentSessionScroll(selectedKey.value);
+    } else if (!viewingAux && wasViewingAux && selectedKey.value && workMode.value === 'chat') {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+  },
+  { flush: 'pre' }
+);
 
 function formatBrowserHostTag(url: string): string {
   try {
@@ -7879,6 +8166,7 @@ async function quickApproveSessionReview(approvalId: string) {
           class="stage-stream"
           @scroll="onStreamScroll"
           @wheel.passive="onStreamWheel"
+          @pointerdown.passive="onStreamPointerDown"
           @touchstart.passive="onSessionSwipeStart($event, true)"
           @touchmove.passive="onSessionSwipeMove"
           @touchend.passive="onSessionSwipeEnd"
