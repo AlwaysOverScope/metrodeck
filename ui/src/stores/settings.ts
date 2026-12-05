@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { generateUuidV7 } from '@/services/uuid7';
 import { syncAndroidStatusBar } from '@/services/androidBridge';
 
@@ -13,8 +13,148 @@ export type ThemePresetId =
   | 'warm-carbon'
   | 'nordic-slate'
   | 'tactical-phosphor';
+export type UiFontId =
+  | 'inter'
+  | 'system'
+  | 'jakarta'
+  | 'ibm-plex'
+  | 'serif'
+  | 'terminal-mono';
+export type MonoFontId =
+  | 'jetbrains-mono'
+  | 'cascadia-mono'
+  | 'ibm-plex-mono'
+  | 'fira-code'
+  | 'source-code-pro'
+  | 'system-mono';
 export type VoiceHotkeyMode = 'hold' | 'toggle';
 export type ProjectSwitcherMode = 'tabs' | 'dropdown';
+
+export interface UiFontMeta {
+  id: UiFontId;
+  name: string;
+  tagline: string;
+  badge?: string;
+  stack: string;
+  googleFontUrl?: string;
+}
+
+export interface MonoFontMeta {
+  id: MonoFontId;
+  name: string;
+  tagline: string;
+  stack: string;
+  googleFontUrl?: string;
+}
+
+export const UI_FONT_OPTIONS: UiFontMeta[] = [
+  {
+    id: 'inter',
+    name: 'Inter',
+    tagline: 'Clean geometric UI sans-serif',
+    badge: 'Default',
+    stack: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+  },
+  {
+    id: 'system',
+    name: 'System UI',
+    tagline: 'Native OS sans-serif with crisp hinting',
+    stack: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
+  },
+  {
+    id: 'jakarta',
+    name: 'Plus Jakarta Sans',
+    tagline: 'Airy modern humanist sans for long reading',
+    stack: "'Plus Jakarta Sans', 'Inter', -apple-system, sans-serif",
+    googleFontUrl:
+      'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap',
+  },
+  {
+    id: 'ibm-plex',
+    name: 'IBM Plex Sans',
+    tagline: 'Precision technical engineering sans',
+    stack: "'IBM Plex Sans', 'Inter', -apple-system, sans-serif",
+    googleFontUrl:
+      'https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap',
+  },
+  {
+    id: 'serif',
+    name: 'Source Serif 4',
+    tagline: 'Calm editorial serif for prose-heavy chat',
+    stack: "'Source Serif 4', Georgia, 'Times New Roman', serif",
+    googleFontUrl:
+      'https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,500;8..60,600;8..60,700&display=swap',
+  },
+  {
+    id: 'terminal-mono',
+    name: 'Terminal Mono',
+    tagline: 'Full monospaced terminal look across UI & chat',
+    badge: 'Terminal',
+    stack: 'var(--ae-font-mono)',
+  },
+];
+
+export const MONO_FONT_OPTIONS: MonoFontMeta[] = [
+  {
+    id: 'jetbrains-mono',
+    name: 'JetBrains Mono',
+    tagline: 'Tall developer monospace with sharp punctuation',
+    stack:
+      "'JetBrains Mono', 'Cascadia Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+  },
+  {
+    id: 'cascadia-mono',
+    name: 'Cascadia Mono',
+    tagline: 'Windows Terminal native monospace',
+    stack:
+      "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, Menlo, monospace",
+  },
+  {
+    id: 'ibm-plex-mono',
+    name: 'IBM Plex Mono',
+    tagline: 'Crisp technical terminal typeface',
+    stack: "'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    googleFontUrl:
+      'https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&display=swap',
+  },
+  {
+    id: 'fira-code',
+    name: 'Fira Code',
+    tagline: 'Compact coding monospace',
+    stack: "'Fira Code', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    googleFontUrl:
+      'https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&display=swap',
+  },
+  {
+    id: 'source-code-pro',
+    name: 'Source Code Pro',
+    tagline: 'Open, evenly spaced terminal console font',
+    stack:
+      "'Source Code Pro', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    googleFontUrl:
+      'https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;500;600;700&display=swap',
+  },
+  {
+    id: 'system-mono',
+    name: 'System Mono',
+    tagline: 'Native OS console monospace (Consolas / Menlo)',
+    stack: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+  },
+];
+
+const VALID_UI_FONTS = new Set<UiFontId>(UI_FONT_OPTIONS.map((f) => f.id));
+const VALID_MONO_FONTS = new Set<MonoFontId>(MONO_FONT_OPTIONS.map((f) => f.id));
+
+function ensureWebFontLoaded(key: string, url?: string) {
+  if (!url || typeof document === 'undefined') return;
+  const linkId = `ae-gfont-${key}`;
+  if (document.getElementById(linkId)) return;
+  const link = document.createElement('link');
+  link.id = linkId;
+  link.rel = 'stylesheet';
+  link.href = url;
+  document.head.appendChild(link);
+}
 
 export interface ThemePresetMeta {
   id: ThemePresetId;
@@ -92,6 +232,8 @@ interface PersistedSettings {
   theme: ThemeMode;
   themePreference?: ThemePreference;
   themePreset?: ThemePresetId;
+  uiFont?: UiFontId;
+  monoFont?: MonoFontId;
   setupComplete: boolean;
   simulatedOffline: boolean;
   clientId: string;
@@ -111,6 +253,7 @@ interface PersistedSettings {
   voiceMode: VoiceHotkeyMode;
   voiceAutoSend: boolean;
   uiZoom: number;
+  developerMode: boolean;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -140,6 +283,8 @@ function loadInitialSettings(): PersistedSettings {
     theme: detectDefaultTheme(),
     themePreference: 'system',
     themePreset: 'oled-ink',
+    uiFont: 'inter',
+    monoFont: 'jetbrains-mono',
     setupComplete: false,
     simulatedOffline: false,
     clientId: defaultClient,
@@ -159,6 +304,7 @@ function loadInitialSettings(): PersistedSettings {
     voiceMode: 'hold',
     voiceAutoSend: false,
     uiZoom: 1,
+    developerMode: false,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -176,6 +322,14 @@ function loadInitialSettings(): PersistedSettings {
       parsed.themePreset && VALID_PRESETS.has(parsed.themePreset)
         ? parsed.themePreset
         : 'oled-ink';
+    const uiFont: UiFontId =
+      parsed.uiFont && VALID_UI_FONTS.has(parsed.uiFont)
+        ? parsed.uiFont
+        : 'inter';
+    const monoFont: MonoFontId =
+      parsed.monoFont && VALID_MONO_FONTS.has(parsed.monoFont)
+        ? parsed.monoFont
+        : 'jetbrains-mono';
     return {
       ...defaults,
       ...parsed,
@@ -184,6 +338,8 @@ function loadInitialSettings(): PersistedSettings {
       theme: resolvedTheme,
       themePreference: pref,
       themePreset: preset,
+      uiFont,
+      monoFont,
       pinnedProjectTabs:
         parsed.pinnedProjectTabs === undefined ? true : Boolean(parsed.pinnedProjectTabs),
       projectSwitcherMode:
@@ -209,6 +365,7 @@ function loadInitialSettings(): PersistedSettings {
           : {},
       lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
+      developerMode: Boolean(parsed.developerMode),
     };
   } catch {
     return defaults;
@@ -223,6 +380,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const themePreference = ref<ThemePreference>(initial.themePreference ?? 'system');
   const theme = ref<ThemeMode>(initial.theme);
   const themePreset = ref<ThemePresetId>(initial.themePreset ?? 'oled-ink');
+  const uiFont = ref<UiFontId>(initial.uiFont ?? 'inter');
+  const monoFont = ref<MonoFontId>(initial.monoFont ?? 'jetbrains-mono');
   const setupComplete = ref<boolean>(initial.setupComplete);
   const simulatedOffline = ref<boolean>(false);
   const clientId = ref<string>(initial.clientId);
@@ -243,6 +402,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const voiceMode = ref<VoiceHotkeyMode>(initial.voiceMode);
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
   const uiZoom = ref<number>(initial.uiZoom);
+  const developerMode = ref<boolean>(initial.developerMode);
 
   async function applyUiZoom(scale: number = uiZoom.value) {
     const safe = clampUiZoom(scale);
@@ -298,6 +458,41 @@ export const useSettingsStore = defineStore('settings', () => {
     syncAndroidStatusBar(mode, bgHex);
   }
 
+  const resolvedMonoFontStack = computed(() => {
+    const meta =
+      MONO_FONT_OPTIONS.find((f) => f.id === monoFont.value) ?? MONO_FONT_OPTIONS[0];
+    return meta.stack;
+  });
+
+  function applyTypography(
+    ui: UiFontId = uiFont.value,
+    mono: MonoFontId = monoFont.value
+  ) {
+    const uiMeta = UI_FONT_OPTIONS.find((f) => f.id === ui) ?? UI_FONT_OPTIONS[0];
+    const monoMeta = MONO_FONT_OPTIONS.find((f) => f.id === mono) ?? MONO_FONT_OPTIONS[0];
+    ensureWebFontLoaded(`ui-${uiMeta.id}`, uiMeta.googleFontUrl);
+    ensureWebFontLoaded(`mono-${monoMeta.id}`, monoMeta.googleFontUrl);
+    if (typeof document !== 'undefined') {
+      const root = document.documentElement;
+      root.style.setProperty('--ae-font-mono', monoMeta.stack);
+      root.style.setProperty(
+        '--ae-font-sans',
+        uiMeta.id === 'terminal-mono' ? monoMeta.stack : uiMeta.stack
+      );
+      root.setAttribute('data-ui-font', uiMeta.id);
+      root.setAttribute('data-mono-font', monoMeta.id);
+    }
+  }
+
+  function ensureAllPreviewFontsLoaded() {
+    for (const f of UI_FONT_OPTIONS) {
+      ensureWebFontLoaded(`ui-${f.id}`, f.googleFontUrl);
+    }
+    for (const f of MONO_FONT_OPTIONS) {
+      ensureWebFontLoaded(`mono-${f.id}`, f.googleFontUrl);
+    }
+  }
+
   function persist() {
     try {
       const data: PersistedSettings = {
@@ -306,6 +501,8 @@ export const useSettingsStore = defineStore('settings', () => {
         theme: theme.value,
         themePreference: themePreference.value,
         themePreset: themePreset.value,
+        uiFont: uiFont.value,
+        monoFont: monoFont.value,
         setupComplete: setupComplete.value,
         simulatedOffline: simulatedOffline.value,
         clientId: clientId.value,
@@ -325,6 +522,7 @@ export const useSettingsStore = defineStore('settings', () => {
         voiceMode: voiceMode.value,
         voiceAutoSend: voiceAutoSend.value,
         uiZoom: uiZoom.value,
+        developerMode: developerMode.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -333,6 +531,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   applyTheme(theme.value, themePreset.value);
+  applyTypography(uiFont.value, monoFont.value);
   if (Math.abs(uiZoom.value - 1) >= 0.001) {
     void applyUiZoom(uiZoom.value);
   }
@@ -353,6 +552,10 @@ export const useSettingsStore = defineStore('settings', () => {
     applyTheme(t, p);
   });
 
+  watch([uiFont, monoFont], ([u, m]) => {
+    applyTypography(u, m);
+  });
+
   watch(
     [
       serverUrl,
@@ -360,6 +563,8 @@ export const useSettingsStore = defineStore('settings', () => {
       theme,
       themePreference,
       themePreset,
+      uiFont,
+      monoFont,
       setupComplete,
       simulatedOffline,
       clientId,
@@ -379,6 +584,7 @@ export const useSettingsStore = defineStore('settings', () => {
       voiceMode,
       voiceAutoSend,
       uiZoom,
+      developerMode,
     ],
     () => {
       persist();
@@ -396,6 +602,16 @@ export const useSettingsStore = defineStore('settings', () => {
     themePreset.value = preset;
   }
 
+  function setUiFont(font: UiFontId) {
+    if (!VALID_UI_FONTS.has(font)) return;
+    uiFont.value = font;
+  }
+
+  function setMonoFont(font: MonoFontId) {
+    if (!VALID_MONO_FONTS.has(font)) return;
+    monoFont.value = font;
+  }
+
   function toggleTheme() {
     const next: ThemeMode = theme.value === 'dark' ? 'light' : 'dark';
     themePreference.value = next;
@@ -408,6 +624,14 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function toggleSimulatedOffline() {
     simulatedOffline.value = !simulatedOffline.value;
+  }
+
+  function setDeveloperMode(val: boolean) {
+    developerMode.value = Boolean(val);
+  }
+
+  function toggleDeveloperMode() {
+    developerMode.value = !developerMode.value;
   }
 
   function setServerUrl(url: string) {
@@ -518,6 +742,13 @@ export const useSettingsStore = defineStore('settings', () => {
     themePreset,
     setThemePreference,
     setThemePreset,
+    uiFont,
+    monoFont,
+    resolvedMonoFontStack,
+    setUiFont,
+    setMonoFont,
+    applyTypography,
+    ensureAllPreviewFontsLoaded,
     setupComplete,
     simulatedOffline,
     clientId,
@@ -541,6 +772,9 @@ export const useSettingsStore = defineStore('settings', () => {
     voiceMode,
     voiceAutoSend,
     uiZoom,
+    developerMode,
+    setDeveloperMode,
+    toggleDeveloperMode,
     applyUiZoom,
     setUiZoom,
     zoomIn,
