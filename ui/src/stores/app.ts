@@ -1308,9 +1308,12 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  let refreshEpoch = 0;
+
   async function refreshAll(silent = false): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return false;
+    const myEpoch = ++refreshEpoch;
     if (!silent) loading.value = true;
     lastRefreshError.value = null;
 
@@ -1360,6 +1363,11 @@ export const useAppStore = defineStore('app', () => {
         api.listExtensions().catch(() => null),
         api.getAccountProfile().catch(() => null),
       ]);
+
+      // Discard stale refresh responses superseded by a newer refresh or direct mutation
+      if (myEpoch !== refreshEpoch) {
+        return true;
+      }
 
       overview.value = ov;
       projects.value = projList;
@@ -2773,10 +2781,8 @@ export const useAppStore = defineStore('app', () => {
   function projectPipelineMode(projectId?: string | null): 'direct' | 'branch_approval' {
     const pid = projectId ?? activeProject.value?.id;
     const proj = projects.value.find((p) => p.id === pid);
-    const raw = (proj?.metadata?.git_pipeline_mode ?? '').toLowerCase();
-    return raw === 'branch_approval' || raw === 'pr_approval' || raw === 'protected'
-      ? 'branch_approval'
-      : 'direct';
+    const raw = (proj?.metadata?.git_pipeline_mode ?? '').trim().toLowerCase();
+    return raw === 'direct' ? 'direct' : 'branch_approval';
   }
 
   async function getVsCodeStatus(
@@ -2842,7 +2848,9 @@ export const useAppStore = defineStore('app', () => {
     projectId: string,
     mode: 'direct' | 'branch_approval'
   ) {
+    refreshEpoch += 1;
     const res = await api.setProjectPipelineMode(projectId, mode);
+    refreshEpoch += 1;
     if (res.project) {
       projects.value = projects.value.map((p) => (p.id === res.project.id ? res.project : p));
     }

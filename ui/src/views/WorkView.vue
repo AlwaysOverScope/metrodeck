@@ -1127,6 +1127,49 @@ const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>({});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
 const dismissedInteractivePromptKey = ref<string | null>(null);
+const interactivePromptMisses = new Map<string, number>();
+const interactivePromptSeenAt = new Map<string, number>();
+
+function interactivePromptKey(p: InteractivePromptInfo): string {
+  return `${p.kind}:${p.tool_name ?? ''}:${p.prompt_text}:${(p.options ?? []).join('|')}`;
+}
+
+function updateLiveInteractivePrompt(
+  agentId: string,
+  next: InteractivePromptInfo | null,
+  opts?: { immediateClear?: boolean }
+) {
+  if (next) {
+    interactivePromptMisses.set(agentId, 0);
+    interactivePromptSeenAt.set(agentId, Date.now());
+    const cur = liveInteractivePrompts[agentId];
+    if (cur && interactivePromptKey(cur) === interactivePromptKey(next)) {
+      return;
+    }
+    liveInteractivePrompts[agentId] = next;
+    return;
+  }
+  if (!liveInteractivePrompts[agentId]) {
+    interactivePromptMisses.delete(agentId);
+    return;
+  }
+  if (opts?.immediateClear) {
+    interactivePromptMisses.delete(agentId);
+    interactivePromptSeenAt.delete(agentId);
+    liveInteractivePrompts[agentId] = null;
+    return;
+  }
+  // Hysteresis against single-frame tmux redraw flickers: require 3 consecutive misses
+  // AND >= 3.5s since last positive sighting before clearing an active permission popup.
+  const misses = (interactivePromptMisses.get(agentId) ?? 0) + 1;
+  interactivePromptMisses.set(agentId, misses);
+  const ageMs = Date.now() - (interactivePromptSeenAt.get(agentId) ?? 0);
+  if (misses >= 3 && ageMs >= 3500) {
+    interactivePromptMisses.delete(agentId);
+    interactivePromptSeenAt.delete(agentId);
+    liveInteractivePrompts[agentId] = null;
+  }
+}
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
 const locallySettledIdleFp = reactive<Record<string, string>>({});
@@ -1495,9 +1538,9 @@ async function fetchLiveTranscript(
       activeGoalByAgent[agentId] = data.active_goal ?? null;
     }
     if (data.interactive_prompt !== undefined) {
-      liveInteractivePrompts[agentId] = data.interactive_prompt ?? null;
+      updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
     } else if (data.status && data.status !== 'needs_input') {
-      liveInteractivePrompts[agentId] = null;
+      updateLiveInteractivePrompt(agentId, null);
     }
     if (Array.isArray(data.queued_prompts)) {
       const serverItems = data.queued_prompts;
@@ -1796,11 +1839,30 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   return items;
 });
 
+let lastStreamScrollTop = 0;
+let userScrolledUpAt = 0;
+
+function onStreamWheel(ev: WheelEvent) {
+  if (ev.deltaY < 0) {
+    isUserNearBottom.value = false;
+    userScrolledUpAt = Date.now();
+  }
+}
+
 function onStreamScroll() {
   const el = streamEl.value;
   if (!el) return;
-  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-  const near = dist < 90;
+  const top = el.scrollTop;
+  const dist = el.scrollHeight - top - el.clientHeight;
+  const movedUp = top < lastStreamScrollTop - 2;
+  lastStreamScrollTop = top;
+  if (movedUp && dist > 8) {
+    isUserNearBottom.value = false;
+    userScrolledUpAt = Date.now();
+    return;
+  }
+  const recentlyScrolledUp = Date.now() - userScrolledUpAt < 250;
+  const near = !recentlyScrolledUp && dist <= 24;
   isUserNearBottom.value = near;
   if (near && unseenMessagesCount.value > 0) {
     unseenMessagesCount.value = 0;
@@ -1814,16 +1876,24 @@ function hasActiveDomSelection(): boolean {
 }
 
 function scrollChatToBottom(force = false) {
-  if (!force && (!isUserNearBottom.value || hasActiveDomSelection())) return;
+  if (
+    !force &&
+    (!isUserNearBottom.value || hasActiveDomSelection() || Date.now() - userScrolledUpAt < 1200)
+  ) {
+    return;
+  }
   void nextTick(() => {
     const el = streamEl.value;
     if (!el) return;
     if (!force) {
-      if (hasActiveDomSelection()) return;
+      if (hasActiveDomSelection() || !isUserNearBottom.value || Date.now() - userScrolledUpAt < 1200) {
+        return;
+      }
       const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (!isUserNearBottom.value && dist >= 90) return;
+      if (dist > 32) return;
     }
     el.scrollTop = el.scrollHeight;
+    lastStreamScrollTop = el.scrollTop;
     isUserNearBottom.value = true;
     unseenMessagesCount.value = 0;
   });
@@ -1890,7 +1960,9 @@ watch(
 watch(
   () => [workMode.value, activeSession.value?.entityId] as const,
   ([mode, entityId], prev) => {
+    const prevMode = prev?.[0];
     const prevEntityId = prev?.[1];
+    const switchedTarget = entityId !== prevEntityId || mode !== prevMode;
     if (entityId !== prevEntityId) {
       isFinalizingResponse.value = false;
       if (finalizingResetTimer) {
@@ -1898,15 +1970,16 @@ watch(
         finalizingResetTimer = null;
       }
       isUserNearBottom.value = true;
+      userScrolledUpAt = 0;
       unseenMessagesCount.value = 0;
     }
     if (mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
       const cached = transcriptCache[entityId];
-      if (cached) {
+      if (cached && switchedTarget) {
         scrollChatToBottom(true);
       }
-      void fetchLiveTranscript(entityId, true);
+      void fetchLiveTranscript(entityId, switchedTarget);
     }
   },
   { immediate: true }
@@ -2046,25 +2119,25 @@ watch(
         if (latest.event_type === 'agent.goal_updated' && 'goal' in p) {
           activeGoalByAgent[entityId] = (p.goal as AgentGoalState | null) ?? null;
         } else if (latest.event_type === 'agent.interactive_prompt') {
-          liveInteractivePrompts[entityId] = {
+          updateLiveInteractivePrompt(entityId, {
             kind: String(p.kind ?? 'permission'),
             prompt_text: String(p.prompt_text ?? p.prompt ?? p.message ?? 'Agent is waiting for approval'),
             options: Array.isArray(p.options) ? p.options.map(String) : undefined,
             tool_name: typeof p.tool_name === 'string' ? p.tool_name : null,
-          };
+          });
           dismissedInteractivePromptKey.value = null;
         } else if (
-          latest.event_type === 'agent.interactive_prompt_cleared' ||
-          latest.event_type === 'agent.output' ||
           latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded' ||
+          latest.event_type === 'agent.approval_responded'
+        ) {
+          updateLiveInteractivePrompt(entityId, null, { immediateClear: true });
+        } else if (
+          latest.event_type === 'agent.interactive_prompt_cleared' ||
           (latest.event_type === 'agent.status_changed' &&
             typeof p.status === 'string' &&
             p.status !== 'needs_input')
         ) {
-          if (liveInteractivePrompts[entityId]) {
-            liveInteractivePrompts[entityId] = null;
-          }
+          updateLiveInteractivePrompt(entityId, null);
         }
       }
     }
@@ -3331,7 +3404,7 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
     if (!resp.ok) {
       throw new Error(`Approval response failed (${resp.status})`);
     }
-    liveInteractivePrompts[aid] = null;
+    updateLiveInteractivePrompt(aid, null, { immediateClear: true });
     dismissedInteractivePromptKey.value = `${aid}:${promptInfo.kind}:${promptInfo.prompt_text}`;
     void fetchLiveTranscript(aid, false);
   } catch (err) {
@@ -7134,7 +7207,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   activeBgActivity.active_count > 0 ||
                   showDetails ||
                   showNotesDrawer ||
-                  activeProjectPipelineMode === 'branch_approval'
+                  activeProjectPipelineMode === 'direct'
                 "
                 class="stage-more-dot"
                 aria-hidden="true"
@@ -7646,6 +7719,7 @@ async function quickApproveSessionReview(approvalId: string) {
           ref="streamEl"
           class="stage-stream"
           @scroll="onStreamScroll"
+          @wheel.passive="onStreamWheel"
           @touchstart.passive="onSessionSwipeStart($event, true)"
           @touchmove.passive="onSessionSwipeMove"
           @touchend.passive="onSessionSwipeEnd"
@@ -11721,6 +11795,7 @@ async function quickApproveSessionReview(approvalId: string) {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
