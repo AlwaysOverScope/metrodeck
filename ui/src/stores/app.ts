@@ -4200,6 +4200,12 @@ export const useAppStore = defineStore('app', () => {
     return resolved;
   }
 
+  async function verifyAllSecrets(
+    backend?: import('@/types/protocol').SecretAccessBackend | null
+  ): Promise<import('@/types/protocol').SecretAccessCheckResponse> {
+    return api.verifyAllSecrets(backend);
+  }
+
   async function configureBitwarden(req: import('@/types/protocol').ConfigureBitwardenRequest) {
     if (shouldUseNativeBws() && req.mode !== 'vault') {
       const res = await bwsNativeConfigure(req.bws_access_token, req.server_url);
@@ -5027,6 +5033,7 @@ export const useAppStore = defineStore('app', () => {
     bitwardenSmSecrets,
     refreshBitwardenStatus,
     configureBitwarden,
+    verifyAllSecrets,
     unlockBitwarden,
     disconnectBitwarden,
     testBitwardenRef,

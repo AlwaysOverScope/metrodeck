@@ -1972,6 +1972,14 @@ export class AeApiClient {
     });
   }
 
+  /** Resolve every stored secret / vault-backed integration on the host; optionally one backend. */
+  async verifyAllSecrets(
+    backend?: import('@/types/protocol').SecretAccessBackend | null
+  ): Promise<import('@/types/protocol').SecretAccessCheckResponse> {
+    const qs = backend ? `?backend=${encodeURIComponent(backend)}` : '';
+    return this.request(`/api/v1/secrets/verify-all${qs}`, { method: 'POST' });
+  }
+
   async exportE2eeVault(
     passphrase: string,
     copyToPortable = true

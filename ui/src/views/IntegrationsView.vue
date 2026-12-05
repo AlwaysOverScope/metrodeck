@@ -26,6 +26,7 @@ import {
   shouldRequestRemoteOAuthClient,
 } from '@/utils/oauthHelpers';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
+import { accountsLinkedElsewhere, linkedElsewhereHeadline } from '@/utils/linkedAccounts';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 
 const app = useAppStore();
@@ -545,6 +546,10 @@ async function addAndLoginAccount(group: IntegrationGroup) {
     busyKey.value = null;
   }
 }
+
+// Accounts synced from another device that are not signed in here. OAuth sessions are never
+// copied between devices (see utils/linkedAccounts.ts for why), so each needs a sign-in here.
+const linkedElsewhere = computed(() => accountsLinkedElsewhere(app.integrations));
 
 async function reloginAccount(acc: ProviderIntegration) {
   if (acc.auth_method === 'api_key' || acc.metadata?.external_secret_ref) {
@@ -1127,6 +1132,21 @@ const bwForm = reactive({
 });
 
 const bwStatus = computed(() => app.bitwardenStatus);
+// Bulk check that every stored Bitwarden reference resolves on this host.
+const bwAccessCheck = ref<import('@/types/protocol').SecretAccessCheckResponse | null>(null);
+const bwAccessChecking = ref(false);
+const bwAccessFailures = computed(() => bwAccessCheck.value?.items.filter((i) => !i.ok) ?? []);
+
+async function verifyBitwardenAccess() {
+  bwAccessChecking.value = true;
+  try {
+    bwAccessCheck.value = await app.verifyAllSecrets('bitwarden');
+  } catch {
+    bwAccessCheck.value = null;
+  } finally {
+    bwAccessChecking.value = false;
+  }
+}
 
 const bwServerHost = computed(() => {
   const raw = bwStatus.value?.server_url || 'https://vault.bitwarden.com';
@@ -1143,6 +1163,7 @@ const bwStateSummary = computed(() => {
   if (st.mode === 'secrets_manager') {
     if (st.connected) {
       const n = st.bws_secret_count ?? 0;
+      if (n === 0) return 'Secrets Manager · connected, but no secrets visible';
       return `Secrets Manager · ${n} secret${n === 1 ? '' : 's'}`;
     }
     return 'Not connected';
@@ -1346,6 +1367,7 @@ async function saveAndConnectBitwarden() {
       bwEditSettings.value = false;
       await app.refreshProjectSecrets();
       await loadBwsSecretsPreview();
+      await verifyBitwardenAccess();
       return;
     }
 
@@ -1354,6 +1376,7 @@ async function saveAndConnectBitwarden() {
       await app.unlockBitwarden({ master_password: bwForm.master_password });
       bwForm.master_password = '';
       await app.refreshProjectSecrets();
+      await verifyBitwardenAccess();
       return;
     }
 
@@ -1381,6 +1404,7 @@ async function saveAndConnectBitwarden() {
     await app.refreshProjectSecrets();
     if (bwStatus.value?.connected) {
       bwEditSettings.value = false;
+      await verifyBitwardenAccess();
     }
   } catch (err) {
     bwError.value = err instanceof Error ? err.message : String(err);
@@ -1738,6 +1762,41 @@ const defaultVaultIsConnected = computed(() => {
           {{ expiredAccounts.map((a) => accountDisplay(a)).join(', ') }} — sign in again to restore sessions and live usage.
         </span>
       </div>
+    </div>
+
+    <div v-if="linkedElsewhere.length > 0" class="ae-card expired-banner linked-banner">
+      <div class="expired-banner__copy">
+        <strong>{{ linkedElsewhereHeadline(linkedElsewhere.length) }}</strong>
+        <span class="muted">
+          Sign-ins stay on the device where they were made. Sign in to each account here to use
+          it on this device, or remove it if you don't need it here.
+        </span>
+      </div>
+      <ul class="linked-banner__list">
+        <li v-for="acc in linkedElsewhere" :key="acc.id" class="linked-banner__item">
+          <AeProviderLogo :provider="acc.provider" :name="acc.name" size="sm" />
+          <span class="linked-banner__name">
+            {{ acc.name }}
+            <span v-if="acc.account_label" class="muted">· {{ acc.account_label }}</span>
+          </span>
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            :disabled="busyKey === acc.id"
+            @click="reloginAccount(acc)"
+          >
+            Sign in
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busyKey === acc.id"
+            @click="handleRemoveAccount(acc)"
+          >
+            Remove
+          </button>
+        </li>
+      </ul>
     </div>
 
     <div class="integrations-usage-desktop">
@@ -2928,13 +2987,35 @@ const defaultVaultIsConnected = computed(() => {
                     <div style="font-size: 13px; font-weight: 600">{{ bwStateSummary }}</div>
                     <div class="muted mono" style="font-size: 11.5px">{{ bwServerHost }}</div>
                   </div>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--sm"
-                    @click="bwEditSettings = true"
-                  >
-                    Connection
-                  </button>
+                  <div style="display: flex; gap: 6px">
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      :disabled="bwAccessChecking"
+                      @click="verifyBitwardenAccess"
+                    >
+                      {{ bwAccessChecking ? 'Checking…' : 'Verify access' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="bwEditSettings = true"
+                    >
+                      Connection
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="bwStatus.detail" class="err-inline">{{ bwStatus.detail }}</div>
+                <div v-if="bwAccessCheck" :class="bwAccessCheck.ok ? 'muted' : 'err-inline'" style="font-size: 11.5px">
+                  <div>{{ bwAccessCheck.message }}</div>
+                  <ul v-if="bwAccessFailures.length" style="margin: 4px 0 0; padding-left: 16px">
+                    <li v-for="item in bwAccessFailures" :key="item.kind + item.id">
+                      <strong>{{ item.name }}</strong>
+                      <span v-if="item.reference" class="mono"> · {{ item.reference }}</span>
+                      <div v-if="item.hint">{{ item.hint }}</div>
+                    </li>
+                  </ul>
                 </div>
 
                 <!-- Secrets Manager Tabs: Secrets List vs + Add Secret -->
@@ -4383,6 +4464,34 @@ const defaultVaultIsConnected = computed(() => {
 .account-label {
   font-size: 13px;
   font-weight: 550;
+}
+
+.linked-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.linked-banner__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.linked-banner__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.linked-banner__name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .err-inline {

@@ -1415,9 +1415,21 @@ fn collect_vault_files_recursive(
 /// Targeted list of auth/credential files stored inside each isolated `credentials/<integration_id>/`
 /// profile. Explicitly allowlisted so we never sweep `.npm`, `.local`, `plugins`, or `sessions`
 /// caches into `vault.enc` and keep export/unlock sub-second!
-const INTEGRATION_AUTH_REL_PATHS: &[&str] = &[
-    "vault.json",
-    "git/token",
+/// Integration credential files that MAY travel inside the E2EE vault: user-owned API keys and
+/// personal access tokens that MetroDeck stores itself.
+///
+/// CLI OAuth sessions (everything in [`CLI_OAUTH_SESSION_REL_PATHS`]) are deliberately excluded.
+/// They are sessions a provider issued to one user's CLI on one machine; provider terms treat
+/// them as personal, non-transferable credentials, and many providers rotate refresh tokens, so
+/// a copied session can breach those terms, get the account flagged, and break the original
+/// device's sign-in. Each device signs in on its own instead (the UI asks for this when it finds
+/// accounts linked on another device; see `ui/src/utils/linkedAccounts.ts`).
+const SYNCABLE_INTEGRATION_REL_PATHS: &[&str] = &["vault.json", "git/token"];
+
+/// CLI OAuth session files that must never be exported to, or restored from, the E2EE vault.
+/// Listed explicitly so older archives that still contain them are recognised and skipped.
+#[cfg_attr(not(test), allow(dead_code))]
+const CLI_OAUTH_SESSION_REL_PATHS: &[&str] = &[
     "claude/.credentials.json",
     "claude/.claude.json",
     "codex/auth.json",
@@ -1453,7 +1465,7 @@ fn collect_integration_credentials_targeted(
         if id_name.starts_with('_') || id_name.starts_with('.') {
             continue;
         }
-        for rel in INTEGRATION_AUTH_REL_PATHS {
+        for rel in SYNCABLE_INTEGRATION_REL_PATHS {
             let full = profile_dir.join(rel);
             if !full.is_file() {
                 continue;
@@ -1482,8 +1494,10 @@ pub fn export_encrypted_vault(
     let vault_dir = vault_root_dir(state);
     let mut entries = BTreeMap::new();
     collect_vault_files_recursive(&vault_dir, &vault_dir, &mut entries);
-    // Also encrypt isolated AI & Git integration vault/OAuth auth files so unlocking
-    // E2EE envelopes on a new machine or remote Station restores integration auth seamlessly.
+    // Also encrypt user-owned integration keys (API keys, personal access tokens) so unlocking
+    // E2EE envelopes on a new machine or remote Station restores them. CLI OAuth sessions are
+    // excluded: each machine, including a remote Station, signs in on its own
+    // (see SYNCABLE_INTEGRATION_REL_PATHS).
     let creds_dir = state.integrations.credentials_dir();
     if creds_dir.is_dir() {
         collect_integration_credentials_targeted(creds_dir, &mut entries);
@@ -1540,6 +1554,15 @@ pub fn export_encrypted_vault(
     Ok((vault_enc_path, entries.len()))
 }
 
+/// `cred_rel` is `<integration-id>/<path>` (the part after `__credentials__/`). Only user-owned
+/// key files may be restored; CLI OAuth sessions from older archives are ignored.
+fn is_syncable_credential_rel(cred_rel: &str) -> bool {
+    match cred_rel.split_once('/') {
+        Some((id, rel)) => !id.is_empty() && SYNCABLE_INTEGRATION_REL_PATHS.contains(&rel),
+        None => false,
+    }
+}
+
 fn write_restored_vault_entry(
     vault_dir: &Path,
     creds_dir: &Path,
@@ -1550,6 +1573,10 @@ fn write_restored_vault_entry(
         return None;
     }
     let (dst, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
+        if !is_syncable_credential_rel(cred_rel) {
+            // A CLI OAuth session from an older export: never install it on this device.
+            return None;
+        }
         (creds_dir.join(cred_rel), true)
     } else {
         (vault_dir.join(rel), false)
@@ -1594,6 +1621,10 @@ pub fn import_encrypted_vault(
             for env in &merged {
                 if env.deleted {
                     let target = if let Some(cred_rel) = env.rel_path.strip_prefix("__credentials__/") {
+                        if !is_syncable_credential_rel(cred_rel) {
+                            // Never let a synced tombstone sign this device out of a CLI session.
+                            continue;
+                        }
                         creds_dir.join(cred_rel)
                     } else {
                         vault_dir.join(&env.rel_path)
@@ -1981,6 +2012,24 @@ pub async fn api_verify_secret(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct VerifyAllSecretsQuery {
+    /// Optional backend family filter (`bitwarden`, `one_password`, `hashicorp_vault`,
+    /// `infisical`, `host_env`, `local_vault`).
+    #[serde(default)]
+    pub backend: Option<String>,
+}
+
+/// `POST /api/v1/secrets/verify-all` — Resolve every Project Secret and vault-backed Integration
+/// on this host and report which ones are inaccessible (values are never returned).
+pub async fn api_verify_all_secrets(
+    State(state): State<AppState>,
+    Query(q): Query<VerifyAllSecretsQuery>,
+) -> ApiResult<Value> {
+    let filter = q.backend.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    Ok(Json(crate::secret_access::verify_secret_access(&state, filter).await))
+}
+
 /// `POST /api/v1/secrets/vault/export-e2ee` — Encrypt local Vault into per-entry Argon2id E2EE envelopes + `vault.enc`.
 pub async fn api_export_e2ee_vault(
     State(state): State<AppState>,
@@ -2145,6 +2194,14 @@ async fn build_bitwarden_status_json(state: &AppState) -> Value {
                 if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
                     bws_secret_count = Some(arr.len());
                     cli_status = "unlocked".to_string();
+                    if arr.is_empty() {
+                        detail = Some(
+                            "The access token works, but its machine account cannot see any secrets. \
+                             In Bitwarden Secrets Manager, give this machine account access to the \
+                             project(s) holding your secrets."
+                                .to_string(),
+                        );
+                    }
                 }
             }
             Err(e) => {
@@ -2311,7 +2368,12 @@ pub async fn api_bitwarden_configure(
     }
 
     state.integrations.reconcile_restored_vault_integrations();
-    Ok(Json(build_bitwarden_status_json(&state).await))
+    let mut status = build_bitwarden_status_json(&state).await;
+    // Verify every stored Bitwarden reference right away, so a token or session that is valid
+    // but lacks access to the secrets this workspace uses is reported at setup time.
+    status["access_check"] =
+        crate::secret_access::verify_secret_access(&state, Some("bitwarden")).await;
+    Ok(Json(status))
 }
 
 /// `POST /api/v1/secrets/bitwarden/unlock` — Unlock Bitwarden vault and save ONLY `BW_SESSION`
@@ -2927,6 +2989,11 @@ pub async fn api_migrate_integrations_to_vault(
         if intg.status != metrodeck_protocol::IntegrationStatus::Connected {
             continue;
         }
+        // CLI OAuth sign-ins (Claude Code, Codex, Gemini/AGY, gh, glab) are sessions issued to one
+        // user's CLI on one machine. Provider terms treat them as personal, non-transferable
+        // credentials, and many providers rotate refresh tokens, so a shared copy would break the
+        // other device's session. They are never copied into a shared vault; each device signs in
+        // on its own (the UI asks for this when it finds accounts linked on another device).
         if intg.auth_method == metrodeck_protocol::IntegrationAuthMethod::CliOAuth {
             skipped_oauth.push(intg.name.clone());
             continue;
@@ -3165,6 +3232,52 @@ mod tests {
         assert_eq!(restored, 2);
         assert!(load_local_secret_value(&state, "sec-vm-ssh").unwrap().contains("TESTKEY"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn e2ee_vault_never_carries_cli_oauth_sessions() {
+        for rel in CLI_OAUTH_SESSION_REL_PATHS {
+            assert!(
+                !SYNCABLE_INTEGRATION_REL_PATHS.contains(rel),
+                "{rel} is a CLI OAuth session and must not be exported"
+            );
+            assert!(
+                !is_syncable_credential_rel(&format!("int_anthropic_1/{rel}")),
+                "{rel} must not be restored from older archives"
+            );
+        }
+    }
+
+    #[test]
+    fn e2ee_vault_still_carries_user_owned_keys() {
+        assert!(is_syncable_credential_rel("int_openai/vault.json"));
+        assert!(is_syncable_credential_rel("int_github_1/git/token"));
+        assert!(!is_syncable_credential_rel("vault.json"));
+        assert!(!is_syncable_credential_rel("/vault.json"));
+    }
+
+    #[test]
+    fn restore_skips_cli_oauth_files_from_older_archives() {
+        let tmp = std::env::temp_dir().join(format!("mdt-e2ee-oauth-{}", uuid::Uuid::new_v4()));
+        let vault = tmp.join("vault");
+        let creds = tmp.join("credentials");
+        let written = write_restored_vault_entry(
+            &vault,
+            &creds,
+            "__credentials__/int_anthropic_1/claude/.credentials.json",
+            b"{}",
+        );
+        assert!(written.is_none());
+        assert!(!creds.join("int_anthropic_1/claude/.credentials.json").exists());
+
+        let written = write_restored_vault_entry(
+            &vault,
+            &creds,
+            "__credentials__/int_openai/vault.json",
+            b"{}",
+        );
+        assert_eq!(written, Some(true));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

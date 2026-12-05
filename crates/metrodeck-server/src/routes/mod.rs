@@ -405,6 +405,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(crate::secrets::api_delete_secret),
         )
         .route(
+            "/api/v1/secrets/verify-all",
+            post(crate::secrets::api_verify_all_secrets),
+        )
+        .route(
             "/api/v1/secrets/{id}/verify",
             post(crate::secrets::api_verify_secret),
         )
