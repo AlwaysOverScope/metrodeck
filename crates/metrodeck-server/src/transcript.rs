@@ -238,49 +238,12 @@ pub async fn api_agent_transcript(
         )
     })?;
 
-    // Self-heal stale `Working`, `WaitingOnSubagents`, or `NeedsInput` status against live tmux
-    // (including when a CLI permission prompt times out or disappears in terminal).
-    if matches!(
-        spec.status,
-        metrodeck_protocol::EntityStatus::Working
-            | metrodeck_protocol::EntityStatus::WaitingOnSubagents
-            | metrodeck_protocol::EntityStatus::NeedsInput
-    ) {
-        spec.status = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
-    }
-
-    // Always inspect the live tmux pane for an active interactive approval/permission dialog
-    // (e.g., AGY `Allow calling this tool?`, Claude `Do you want to proceed?`, `[y/n]`) so Chat
-    // surfaces it immediately even after reloads, session switches, or mid-turn tool calls.
-    let live_sess_name =
-        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-    let interactive_prompt = crate::tmux::capture_pane_plain_for(
-        &live_sess_name,
-        spec.execution_target,
-        spec.execution_distro.as_deref(),
-    )
-    .await
-    .ok()
-    .and_then(|pane| crate::tmux::detect_interactive_prompt_in_pane(&pane));
-
-    if interactive_prompt.is_some() && spec.status != metrodeck_protocol::EntityStatus::NeedsInput {
-        spec.status = metrodeck_protocol::EntityStatus::NeedsInput;
-        let mut updated = spec.clone();
-        updated.updated_at = chrono::Utc::now();
-        let _ = state.store.upsert_agent_session(updated);
-        let _ = state
-            .store
-            .update_entity_status(&spec.entity_id, metrodeck_protocol::EntityStatus::NeedsInput);
-        let _ = state.store.append_event(
-            "agent.status_changed",
-            Some(spec.entity_id.clone()),
-            spec.project_id.clone(),
-            json!({
-                "status": metrodeck_protocol::EntityStatus::NeedsInput,
-                "reconciled_from_tmux": true,
-            }),
-        );
-    }
+    // Reconcile status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`) and inspect
+    // the live tmux pane for any active interactive permission dialog in one pass so Chat always
+    // reflects live AGY/Claude activity (including after daemon restarts or subagent wakeups).
+    let (reconciled_status, interactive_prompt) =
+        crate::engine::reconcile_status_and_prompt_from_tmux(&state, &spec).await;
+    spec.status = reconciled_status;
 
     let resolved_env = state
         .integrations
