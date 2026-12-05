@@ -107,11 +107,24 @@ pub async fn spi_request(
     verify_spi_auth(&state, &headers)?;
 
     let ar = ev.request;
-    let host_id = ar
-        .metadata
-        .get("host_id")
-        .cloned()
+    // Resolve the originating host_id authoritatively from our stored agent sessions by sandbox_id
+    // before falling back to event metadata or "local-default".
+    let resolved_session = state
+        .store
+        .list_agent_sessions()
+        .ok()
+        .and_then(|sessions| sessions.into_iter().find(|s| s.sandbox_id == ar.sandbox_id));
+    let host_id = resolved_session
+        .as_ref()
+        .map(|s| s.host_id.clone())
+        .filter(|h| !h.trim().is_empty())
+        .or_else(|| ar.metadata.get("host_id").cloned())
         .unwrap_or_else(|| "local-default".into());
+    let resolved_project_id = ar
+        .metadata
+        .get("project_id")
+        .cloned()
+        .or_else(|| resolved_session.as_ref().and_then(|s| s.project_id.clone()));
     let kind = if ar.kind == "permission" {
         ApprovalKind::LockAiPermission
     } else {
@@ -141,7 +154,7 @@ pub async fn spi_request(
         } else {
             Some(ar.agent_name.clone())
         },
-        project_id: ar.metadata.get("project_id").cloned(),
+        project_id: resolved_project_id,
         target: Some(ar.target.clone()),
         preview: json!({
             "lockai_request_id": ar.id,
@@ -157,6 +170,7 @@ pub async fn spi_request(
         }),
         on_approve_action: Some(ApprovalContinuation::ApproveLockAiRequest {
             host_id,
+            sandbox_id: ar.sandbox_id.clone(),
             request_id: ar.id.clone(),
             ttl_seconds: if ar.ttl_seconds > 0 {
                 Some(ar.ttl_seconds)

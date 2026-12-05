@@ -692,7 +692,7 @@ pub async fn register_lockai_plugin(
     let resp = state
         .hosts
         .lockai()
-        .register_plugin(&spec.lockai_endpoint, &manifest)
+        .register_plugin_with_token(&spec.lockai_endpoint, &manifest, spec.resolved_api_token())
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(json!({ "ok": true, "manifest": manifest, "lockai_response": resp })))
@@ -821,7 +821,7 @@ pub async fn shutdown_agent(
 
     // Kill any live persistent tmux session for this agent
     let sess_name = crate::tmux::tmux_session_name(&id, None);
-    let _ = tokio::process::Command::new("tmux")
+    let _ = crate::tmux::tmux_command()
         .args(["kill-session", "-t", &format!("={sess_name}")])
         .output()
         .await;
