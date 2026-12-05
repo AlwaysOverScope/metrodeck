@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, onUnmounted, watch, nextTick } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 import MetroDeckLogo from "./MetroDeckLogo.vue";
 import { useReleaseDownload } from "../composables/useReleaseDownload.js";
 
@@ -20,63 +20,44 @@ function onNavKeydown(e) {
   }
 }
 
-let lastHeroRect = null;
+let heroBtnObserver = null;
 
 function updateScrollState() {
   const y = window.scrollY || 0;
   isScrolled.value = y > 12;
-
-  if (showNavDownload.value) return;
-
-  const heroBtn = document.getElementById("hero-download-btn");
-  if (!heroBtn) {
-    if (y > 260) showNavDownload.value = true;
-    return;
-  }
-  const rect = heroBtn.getBoundingClientRect();
-  if (rect.bottom <= 56) {
+  if (!heroBtnObserver && !showNavDownload.value && y > 260) {
     showNavDownload.value = true;
-  } else {
-    lastHeroRect = rect;
   }
 }
 
-watch(showNavDownload, async (visible) => {
-  if (!visible) return;
-  if (typeof window === "undefined") return;
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-
-  await nextTick();
-  const el = navDownloadRef.value;
-  if (!el || !lastHeroRect) return;
-
-  const target = el.getBoundingClientRect();
-  if (!target.width || !target.height) return;
-
-  const dx = lastHeroRect.left + lastHeroRect.width / 2 - (target.left + target.width / 2);
-  const dy = Math.min(220, Math.max(-40, lastHeroRect.top + lastHeroRect.height / 2 - (target.top + target.height / 2)));
-
-  el.style.transition = "none";
-  el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.08)`;
-  el.style.opacity = "0.25";
-  // Force layout so the FLIP transition starts from the hero button's position
-  void el.offsetWidth;
-  el.style.transition = "transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease";
-  el.style.transform = "translate3d(0, 0, 0) scale(1)";
-  el.style.opacity = "1";
-});
-
 onMounted(() => {
   window.addEventListener("scroll", updateScrollState, { passive: true });
-  window.addEventListener("resize", updateScrollState, { passive: true });
   window.addEventListener("keydown", onNavKeydown);
   updateScrollState();
+
+  const heroBtn = document.getElementById("hero-download-btn");
+  if (heroBtn && typeof IntersectionObserver !== "undefined") {
+    heroBtnObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        if (!entry.isIntersecting && entry.boundingClientRect.bottom <= 56) {
+          showNavDownload.value = true;
+          heroBtnObserver?.disconnect();
+          heroBtnObserver = null;
+        }
+      },
+      { rootMargin: "-56px 0px 0px 0px", threshold: 0 }
+    );
+    heroBtnObserver.observe(heroBtn);
+  }
 });
 
 onUnmounted(() => {
   window.removeEventListener("scroll", updateScrollState);
-  window.removeEventListener("resize", updateScrollState);
   window.removeEventListener("keydown", onNavKeydown);
+  heroBtnObserver?.disconnect();
+  heroBtnObserver = null;
 });
 </script>
 
@@ -103,7 +84,7 @@ onUnmounted(() => {
           ref="navDownloadRef"
           :href="href"
           :download="isDirectDownload ? assetName : undefined"
-          :title="assetName ? `Download ${assetName}${releaseTag ? ` (${releaseTag})` : ''}` : 'Download MetroDeck'"
+          :title="assetName ? `Download ${assetName} (Alpha build${releaseTag ? `, ${releaseTag}` : ''})` : 'Download MetroDeck (Alpha build)'"
           class="nav-download-btn"
         >
           <svg v-if="os === 'mac'" width="12" height="12" viewBox="0 0 814 1000" fill="currentColor" aria-hidden="true">
@@ -118,7 +99,7 @@ onUnmounted(() => {
             <line x1="12" y1="15" x2="12" y2="3" />
           </svg>
           <span>Download</span>
-          <span v-if="releaseTag" class="nav-download-tag mono">{{ releaseTag }}</span>
+          <span class="nav-download-tag nav-download-tag--dev mono">ALPHA{{ releaseTag ? ` ${releaseTag}` : '' }}</span>
         </a>
 
         <a

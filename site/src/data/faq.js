@@ -17,7 +17,7 @@ export const FAQ_ITEMS = [
   },
   {
     q: "Can I drop into a real terminal instead of using the UI?",
-    a: "Yes. Every agent session runs inside a real, detached tmux session. You can supervise from the desktop or mobile UI, or run tmux attach locally or over SSH any time for direct CLI control — and sessions keep running even across restarts.",
+    a: "Yes. Every agent session runs inside a real, detached tmux session. You can supervise from the desktop or mobile UI, or run tmux attach locally or over SSH any time for direct CLI control, and sessions keep running even across restarts.",
   },
   {
     q: "Is MetroDeck free and open source?",

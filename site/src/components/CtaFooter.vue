@@ -28,7 +28,7 @@ function handleLegalNav(event, path) {
           id="cta-download-btn"
           :href="href"
           :download="isDirectDownload ? assetName : undefined"
-          :title="assetName ? `Download ${assetName}${releaseTag ? ` (${releaseTag})` : ''}` : 'Download MetroDeck'"
+          :title="assetName ? `Download ${assetName} (Alpha build${releaseTag ? `, ${releaseTag}` : ''})` : 'Download MetroDeck (Alpha build)'"
           class="btn btn-primary btn-lg"
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -37,7 +37,7 @@ function handleLegalNav(event, path) {
             <line x1="12" y1="15" x2="12" y2="3" />
           </svg>
           <span id="cta-download-label">{{ label }}</span>
-          <span v-if="releaseTag" class="btn-tag mono">{{ releaseTag }}</span>
+          <span class="btn-tag btn-tag--dev mono">ALPHA{{ releaseTag ? ` ${releaseTag}` : '' }}</span>
         </a>
         <a
           class="btn btn-secondary btn-lg"

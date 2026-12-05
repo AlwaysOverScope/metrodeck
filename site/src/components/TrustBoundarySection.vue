@@ -21,7 +21,7 @@
           <h3 class="ss-headline">Zero direct internet.</h3>
           <p class="ss-copy">
             Agents run inside disposable microVMs or locked namespaces with isolated profiles
-            and workspace-only mounts &mdash; they cannot roam your disk or call the internet directly.
+            and workspace-only mounts. They cannot roam your disk or call the internet directly.
           </p>
 
           <div class="iso-tags mono">

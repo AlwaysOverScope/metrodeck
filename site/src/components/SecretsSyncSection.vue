@@ -113,7 +113,7 @@ const VPN_BACKENDS = [
               Connect Bitwarden, Vaultwarden, 1Password, OpenBao, or a local vault with E2EE sync
               once on your control plane. Every other machine runs on per-infra rotating
               short-lived leases with automatic reuse-detection revocation and RAM-backed secret
-              brokering &mdash; only granted to what you approve.
+              brokering, only granted to what you approve.
             </p>
           </article>
 
@@ -171,7 +171,7 @@ const VPN_BACKENDS = [
             <h3 class="ss-headline">Sync your fleet, not your laptop.</h3>
             <p class="ss-copy">
               Your phone pairs to Data Sync for projects and machine endpoints, then connects
-              straight to remote machines over VPN &mdash; backed by a UUIDv7 outbox so choppy
+              straight to remote machines over VPN, backed by a UUIDv7 outbox so choppy
               retries never double-send.
             </p>
           </article>

@@ -22,7 +22,7 @@ const turns = ref([
       { fn: "Bash", arg: "cargo test", out: "4 passed (0.42s)", ok: true },
     ],
     reply: "Added a retry guard in invoice.rs so dropped connections never send the same invoice twice. All 4 billing tests pass.",
-    shortReply: "Added a retry guard in invoice.rs — all 4 billing tests pass.",
+    shortReply: "Added a retry guard in invoice.rs. All 4 billing tests pass.",
   },
 ]);
 
@@ -50,7 +50,7 @@ function buildAgentTurn(promptText) {
       worklogSummary: "Worked · 1 tool call",
       worklogMeta: "cargo test",
       tools: [{ fn: "Bash", arg: "cargo test --workspace", out: "42 passed; 0 failed (0.61s)", ok: true }],
-      reply: "Ran the workspace test suite inside the sandbox — all 42 tests passed with zero warnings.",
+      reply: "Ran the workspace test suite inside the sandbox. All 42 tests passed with zero warnings.",
       shortReply: "All 42 workspace tests passed (0.61s).",
     };
   }
@@ -72,7 +72,7 @@ function buildAgentTurn(promptText) {
         { fn: "Bash", arg: "npm run build", out: "built cleanly in 1.12s", ok: true },
       ],
       reply: "Added an Export PDF button to BillingView.vue and verified the production bundle builds cleanly.",
-      shortReply: "Added Export PDF button to BillingView.vue — build green.",
+      shortReply: "Added Export PDF button to BillingView.vue. Build is green.",
     };
   }
   if (low.includes("tmux") || low.includes("attach") || low.includes("hello") || low.includes("hi")) {
@@ -80,8 +80,8 @@ function buildAgentTurn(promptText) {
       worklogSummary: "Worked · 1 tool call",
       worklogMeta: "tmux 0:claude",
       tools: [{ fn: "Bash", arg: "tmux display-message -p '#S:#W'", out: "metrodeck:claude (synced)", ok: true }],
-      reply: "Live inside tmux session metrodeck (window 0:claude). Toggle between Chat and tmux — both views share this exact session.",
-      shortReply: "Live in tmux metrodeck:claude — both views stay synced.",
+      reply: "Live inside tmux session metrodeck (window 0:claude). Toggle between Chat and tmux; both views share this exact session.",
+      shortReply: "Live in tmux metrodeck:claude. Both views stay synced.",
     };
   }
   return {
@@ -91,8 +91,8 @@ function buildAgentTurn(promptText) {
       { fn: "Read", arg: "crates/billing/src/invoice.rs", out: "84 lines loaded", ok: false },
       { fn: "Bash", arg: "cargo test -p billing", out: "4 passed (0.39s)", ok: true },
     ],
-    reply: `Handled "${promptText.slice(0, 64)}" in the sandbox and re-ran billing tests — everything stays synced between Chat and tmux.`,
-    shortReply: `Done — "${promptText.slice(0, 52)}" verified in sandbox (4 tests pass).`,
+    reply: `Handled "${promptText.slice(0, 64)}" in the sandbox and re-ran billing tests. Everything stays synced between Chat and tmux.`,
+    shortReply: `Done: "${promptText.slice(0, 52)}" verified in sandbox (4 tests pass).`,
   };
 }
 
@@ -158,8 +158,8 @@ onBeforeUnmount(() => {
         <!-- Left Column: Why tmux matters -->
         <div class="tmux-copy-col">
           <p class="tmux-lead">
-            Every agent runs in a real <code class="tmux-code mono">tmux</code> session &mdash; so you get clean chat
-            day-to-day, while still being able to jump straight into the CLI whenever an agent needs a hand.
+            Every agent runs in a real <code class="tmux-code mono">tmux</code> session, so you get clean chat
+            day-to-day while still being able to jump straight into the CLI whenever an agent needs a hand.
           </p>
 
           <div class="tmux-points">
@@ -187,7 +187,7 @@ onBeforeUnmount(() => {
               </span>
               <div>
                 <strong>Sessions outlive the UI</strong>
-                <p>Close the desktop window, restart the daemon, or reconnect from your phone &mdash; detached tmux sessions keep running on your host (and 24/7 when hosted on a remote VM).</p>
+                <p>Close the desktop window, restart the daemon, or reconnect from your phone. Detached tmux sessions keep running on your host (and 24/7 when hosted on a remote VM).</p>
               </div>
             </div>
 
@@ -201,7 +201,7 @@ onBeforeUnmount(() => {
               </span>
               <div>
                 <strong>Same session, both views</strong>
-                <p>Type in Chat or straight in tmux &mdash; both stay live and synced to the exact same agent session.</p>
+                <p>Type in Chat or straight in tmux. Both stay live and synced to the exact same agent session.</p>
               </div>
             </div>
           </div>
@@ -252,7 +252,7 @@ onBeforeUnmount(() => {
             <div v-if="viewMode === 'chat'" key="chat" class="tmux-chat-view">
               <div ref="scrollBodyRef" class="tmux-scroll-body tmux-chat-messages">
                 <div v-if="turns.length === 0" class="tmux-empty-hint mono">
-                  Session cleared — send a message below to resume.
+                  Session cleared. Send a message below to resume.
                 </div>
 
                 <template v-for="t in turns" :key="t.id">
@@ -296,7 +296,7 @@ onBeforeUnmount(() => {
             <div v-else key="tmux" class="tmux-ascii-view mono" @click="cliInputRef?.focus()">
               <div ref="scrollBodyRef" class="tmux-scroll-body tmux-cli-stream">
                 <div v-if="turns.length === 0" class="tmux-empty-hint">
-                  Session cleared — type a prompt below.
+                  Session cleared. Type a prompt below.
                 </div>
 
                 <div v-for="t in turns" :key="t.id" class="cc-turn">
