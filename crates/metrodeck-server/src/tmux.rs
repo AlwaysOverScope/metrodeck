@@ -992,6 +992,114 @@ mod tests {
             "AGY scroll view must not trigger interactive permission prompt"
         );
     }
+
+    #[test]
+    fn sync_fleet_rules_writes_and_clears_all_runtime_profiles() {
+        let tmp = std::env::temp_dir().join(format!("ae-tmux-rules-{}", uuid::Uuid::new_v4()));
+        let creds_dir = tmp.join("credentials");
+        let profile = creds_dir.join("prof-test");
+        let claude_dir = profile.join("claude");
+        let agy_cli_dir = profile.join("home").join(".gemini").join("antigravity-cli");
+        let agy_cfg_dir = profile.join("home").join(".gemini").join("config");
+        let codex_dir = profile.join("codex");
+        for d in [&claude_dir, &agy_cli_dir, &agy_cfg_dir, &codex_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let cfg = crate::AppConfig {
+            credentials_dir: creds_dir.clone(),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        crate::extensions::ensure_default_core_extensions(&state);
+
+        // Configure global rules + inline and MCP-reference KB resources
+        let mut ext = state.store.get_extension("core.agent_rules").unwrap();
+        ext.enabled = true;
+        ext.config_values.insert(
+            "global_rules".into(),
+            json!("Always run cargo test before committing."),
+        );
+        ext.config_values.insert(
+            "resources".into(),
+            json!([
+                {
+                    "id": "kb_style",
+                    "title": "Code Style Guide",
+                    "kind": "markdown_inline",
+                    "content": "Prefer small pure functions.",
+                    "inject_mode": "inline",
+                    "enabled": true
+                },
+                {
+                    "id": "kb_runbook",
+                    "title": "Incident Runbook",
+                    "kind": "markdown_file",
+                    "content": "Call on-call engineer first.",
+                    "inject_mode": "reference",
+                    "enabled": true
+                }
+            ]),
+        );
+        state.store.upsert_extension(ext.clone()).unwrap();
+
+        sync_tool_allow_rules_to_profiles(&state);
+
+        for file in [
+            claude_dir.join("CLAUDE.md"),
+            agy_cli_dir.join("GEMINI.md"),
+            agy_cfg_dir.join("GEMINI.md"),
+            codex_dir.join("AGENTS.md"),
+        ] {
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("missing synced profile file {}: {e}", file.display()));
+            assert!(
+                text.contains("<!-- AE_FLEET_RULES_START -->"),
+                "missing start marker in {}",
+                file.display()
+            );
+            assert!(text.contains("Always run cargo test before committing."));
+            assert!(text.contains("Prefer small pure functions."));
+            assert!(text.contains("Incident Runbook"));
+            assert!(
+                !text.contains("Call on-call engineer first."),
+                "reference-only KB body should not be inlined in {}",
+                file.display()
+            );
+        }
+
+        // Disable core.agent_rules and re-sync: fleet rules block must be cleanly stripped,
+        // while AE_QNA_POLICY stays intact in CLAUDE.md and GEMINI.md.
+        ext.enabled = false;
+        state.store.upsert_extension(ext).unwrap();
+        sync_tool_allow_rules_to_profiles(&state);
+
+        for file in [
+            claude_dir.join("CLAUDE.md"),
+            agy_cli_dir.join("GEMINI.md"),
+            agy_cfg_dir.join("GEMINI.md"),
+            codex_dir.join("AGENTS.md"),
+        ] {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                !text.contains("<!-- AE_FLEET_RULES_START -->"),
+                "fleet rules marker should be stripped when disabled in {}",
+                file.display()
+            );
+            assert!(!text.contains("Always run cargo test before committing."));
+        }
+        assert!(std::fs::read_to_string(claude_dir.join("CLAUDE.md"))
+            .unwrap()
+            .contains("<!-- AE_QNA_POLICY_START -->"));
+        assert!(std::fs::read_to_string(agy_cli_dir.join("GEMINI.md"))
+            .unwrap()
+            .contains("<!-- AE_QNA_POLICY_START -->"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 const AE_QNA_POLICY_START: &str = "<!-- AE_QNA_POLICY_START -->";

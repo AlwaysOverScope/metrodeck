@@ -1147,4 +1147,92 @@ mod tests {
         // Cross-alg confusion blocked
         assert!(!verify_jwk_signature("ML-DSA-87", &pq_jwk, signing_input, &pq_sig));
     }
+
+    #[tokio::test]
+    async fn disabled_auth_mode_still_blocks_untrusted_origin_and_dns_rebinding() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::Request;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!("ae-auth-disabled-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AppConfig {
+            bind_addr: "127.0.0.1:8420".into(),
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::Disabled,
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        let app = build_router(state);
+
+        // 1. Untrusted web origin is blocked with 403 even when auth_mode == Disabled
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Opaque `Origin: null` (sandboxed iframe / data URL) is blocked
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .header(header::ORIGIN, "null")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. DNS-rebinding attack against loopback (`Host: attacker.example:8420`) is blocked
+        let mut rebind_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "attacker.example:8420")
+            .body(Body::empty())
+            .unwrap();
+        rebind_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+        let resp = app.clone().oneshot(rebind_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Trusted Tauri desktop origin + valid loopback Host succeeds
+        let mut ok_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::ORIGIN, "http://tauri.localhost")
+            .body(Body::empty())
+            .unwrap();
+        ok_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54322))));
+        let resp = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. Direct unit assertions on is_allowed_origin
+        assert!(is_allowed_origin("http://localhost:5173", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("tauri://localhost", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("https://tauri.localhost", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("https://deck.myhomelab.ts.net", Some("deck.myhomelab.ts.net")));
+        assert!(!is_allowed_origin("https://evil.example", Some("deck.myhomelab.ts.net")));
+        assert!(!is_allowed_origin("null", Some("127.0.0.1:8420")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

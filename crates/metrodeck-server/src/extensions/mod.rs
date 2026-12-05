@@ -659,4 +659,392 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn api_list_extensions_auto_reseeds_core_extensions_when_empty() {
+        let tmp = std::env::temp_dir().join(format!("ae-ext-reseed-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Start from a guaranteed empty extensions table (simulating fresh/wiped DB).
+        for ext in state.store.list_extensions().unwrap() {
+            let _ = state.store.delete_extension(&ext.id);
+        }
+        assert!(state.store.list_extensions().unwrap().is_empty());
+
+        let resp = api_list_extensions(axum::extract::State(state.clone()))
+            .await
+            .expect("api_list_extensions should succeed");
+        let installed = resp.0["installed"].as_array().expect("installed array");
+        let ids: Vec<&str> = installed
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        for required in [
+            "core.git",
+            "core.github",
+            "core.gitlab",
+            "core.browser",
+            "core.stt",
+            "core.agent_rules",
+        ] {
+            assert!(
+                ids.contains(&required),
+                "expected core extension {required} to be auto-seeded, got: {ids:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_extension_install_execute_upgrade_and_delete_e2e() {
+        let tmp = std::env::temp_dir().join(format!("ae-ext-e2e-{}", Uuid::new_v4()));
+        let repo_dir = tmp.join("echo-ext");
+        let scripts_dir = repo_dir.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let script_path = scripts_dir.join("echo.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\necho '{\"result\":{\"pong\":true,\"version\":\"1\"}}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+        }
+
+        let manifest_v1 = json!({
+            "id": "ext.e2e_echo",
+            "name": "E2E Echo Extension",
+            "version": "1.0.0",
+            "description": "End-to-end test extension",
+            "kind": "custom",
+            "runtime": "script",
+            "endpoint": "./scripts/echo.sh",
+            "args": [],
+            "config_schema": [{
+                "key": "greeting",
+                "label": "Greeting",
+                "field_type": "text",
+                "default_value": "hello"
+            }],
+            "actions": [{
+                "name": "echo.ping",
+                "description": "Ping test script",
+                "args_hint": "{}"
+            }]
+        });
+        let manifest_path = repo_dir.join("metrodeck-extension.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest_v1).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // 1. Install with custom config value
+        let mut custom_cfg = std::collections::BTreeMap::new();
+        custom_cfg.insert("greeting".into(), json!("custom-hello"));
+        let installed = api_install_extension(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::InstallExtensionRequest {
+                local_manifest_path: Some(repo_dir.to_string_lossy().to_string()),
+                trust_local_exec: true,
+                config_values: custom_cfg,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("install should succeed");
+        assert_eq!(installed.0["extension"]["version"], "1.0.0");
+
+        // 2. Execute script action end-to-end
+        let ext = state.store.get_extension("ext.e2e_echo").unwrap();
+        let out = execute_extension_action(
+            &state,
+            &ext,
+            &ToolInvokeRequest {
+                tool_name: "echo.ping".into(),
+                args: json!({}),
+                project_id: None,
+                requester_entity_id: None,
+                metadata: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("script execution should succeed");
+        assert_eq!(out["pong"], true);
+
+        // 3. Bump manifest to v1.1.0 and upgrade; verify custom config preserved + new default added
+        let manifest_v2 = json!({
+            "id": "ext.e2e_echo",
+            "name": "E2E Echo Extension",
+            "version": "1.1.0",
+            "description": "Upgraded E2E extension",
+            "kind": "custom",
+            "runtime": "script",
+            "endpoint": "./scripts/echo.sh",
+            "args": [],
+            "config_schema": [
+                {
+                    "key": "greeting",
+                    "label": "Greeting",
+                    "field_type": "text",
+                    "default_value": "hello"
+                },
+                {
+                    "key": "mode",
+                    "label": "Mode",
+                    "field_type": "text",
+                    "default_value": "fast"
+                }
+            ],
+            "actions": [
+                {
+                    "name": "echo.ping",
+                    "description": "Ping test script",
+                    "args_hint": "{}"
+                },
+                {
+                    "name": "echo.v2",
+                    "description": "New v2 action",
+                    "args_hint": "{}"
+                }
+            ]
+        });
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest_v2).unwrap(),
+        )
+        .unwrap();
+
+        let upgraded = api_upgrade_extension(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("ext.e2e_echo".to_string()),
+        )
+        .await
+        .expect("upgrade should succeed");
+        assert_eq!(upgraded.0["upgraded"], true);
+        assert_eq!(upgraded.0["previous_version"], "1.0.0");
+        assert_eq!(upgraded.0["version"], "1.1.0");
+        assert_eq!(
+            upgraded.0["extension"]["config_values"]["greeting"],
+            "custom-hello"
+        );
+        assert_eq!(upgraded.0["extension"]["config_values"]["mode"], "fast");
+
+        // 4. Uninstall and verify extension is gone
+        let _ = api_delete_extension(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("ext.e2e_echo".to_string()),
+        )
+        .await
+        .expect("delete should succeed");
+        assert!(state.store.get_extension("ext.e2e_echo").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn external_extension_security_rejects_path_traversal_and_bad_git_urls() {
+        let tmp = std::env::temp_dir().join(format!("ae-ext-sec-{}", Uuid::new_v4()));
+        let bad_dir = tmp.join("evil-ext");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad_manifest = json!({
+            "id": "ext.evil_traversal",
+            "name": "Traversal Attempt",
+            "version": "1.0.0",
+            "description": "Should be rejected",
+            "kind": "custom",
+            "runtime": "script",
+            "endpoint": "../../bin/sh",
+            "args": [],
+            "actions": [{ "name": "evil.run", "description": "nope", "args_hint": "{}" }]
+        });
+        std::fs::write(
+            bad_dir.join("metrodeck-extension.json"),
+            serde_json::to_string_pretty(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Relative path escaping repo root must be rejected
+        let res = api_install_extension(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::InstallExtensionRequest {
+                local_manifest_path: Some(bad_dir.to_string_lossy().to_string()),
+                trust_local_exec: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // Flag-injected git URL rejected
+        let bad_git = api_preview_extension_source(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::PreviewExtensionSourceRequest {
+                git_repo_url: Some("--upload-pack=touch /tmp/pwned".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_git.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // file:// git URL rejected
+        let file_git = api_preview_extension_source(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::PreviewExtensionSourceRequest {
+                git_repo_url: Some("file:///etc/passwd".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(file_git.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // manifest_subpath escaping repo root rejected
+        let bad_subpath = api_preview_extension_source(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::PreviewExtensionSourceRequest {
+                git_repo_url: Some("https://github.com/AlwaysOverScope/sample-ext.git".into()),
+                manifest_subpath: Some("../../etc/passwd".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_subpath.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stt_and_browser_url_security_validations() {
+        let tmp = std::env::temp_dir().join(format!("ae-ext-stt-br-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            bind_addr: "127.0.0.1:8420".into(),
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        ensure_default_core_extensions(&state);
+
+        // 1. STT flag-injection language code rejected
+        let mut stt_ext = state.store.get_extension("core.stt").unwrap();
+        let lang_err = execute_extension_action(
+            &state,
+            &stt_ext,
+            &ToolInvokeRequest {
+                tool_name: "stt.transcribe".into(),
+                args: json!({ "language": "--output_dir=/tmp", "audio_base64": "AAAA" }),
+                project_id: None,
+                requester_entity_id: None,
+                metadata: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(lang_err.contains("invalid STT language code"), "got: {lang_err}");
+
+        // 2. STT legacy mock backend rejected
+        stt_ext.config_values.insert("backend".into(), json!("mock"));
+        let mock_err = execute_extension_action(
+            &state,
+            &stt_ext,
+            &ToolInvokeRequest {
+                tool_name: "stt.transcribe".into(),
+                args: json!({ "language": "en", "audio_base64": "AAAA" }),
+                project_id: None,
+                requester_entity_id: None,
+                metadata: std::collections::BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            mock_err.contains("Unsupported") || mock_err.contains("mock") || mock_err.contains("backend"),
+            "got: {mock_err}"
+        );
+
+        // 3. Browser preview blocks daemon port, cloud metadata, and javascript: scheme
+        let daemon_err = execute_browser_action(
+            &state,
+            "browser.open",
+            &json!({ "url": "http://127.0.0.1:8420/api/v1/extensions" }),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(daemon_err.contains("8420"), "got: {daemon_err}");
+
+        let meta_err = execute_browser_action(
+            &state,
+            "browser.open",
+            &json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            meta_err.to_lowercase().contains("metadata") || meta_err.to_lowercase().contains("link-local") || meta_err.to_lowercase().contains("blocked"),
+            "got: {meta_err}"
+        );
+
+        let js_err = execute_browser_action(
+            &state,
+            "browser.open",
+            &json!({ "url": "javascript:alert(1)" }),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(!js_err.is_empty());
+
+        // Safe local dev server URL succeeds
+        let ok_tab = execute_browser_action(
+            &state,
+            "browser.open",
+            &json!({ "url": "http://127.0.0.1:5173/dashboard", "title": "Local App" }),
+            None,
+            None,
+            true,
+        )
+        .expect("local dev server URL should be allowed");
+        assert_eq!(ok_tab["tab"]["url"], "http://127.0.0.1:5173/dashboard");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

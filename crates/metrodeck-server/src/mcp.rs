@@ -2151,4 +2151,265 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn mcp_agent_rules_tools_work_when_enabled_and_fail_closed_when_disabled() {
+        let tmp = std::env::temp_dir().join(format!("ae-mcp-rules-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        crate::extensions::ensure_default_core_extensions(&state);
+
+        let mut ext = state.store.get_extension("core.agent_rules").unwrap();
+        ext.enabled = true;
+        ext.config_values.insert(
+            "global_rules".into(),
+            json!("Never leak vault secrets in stdout."),
+        );
+        ext.config_values.insert(
+            "resources".into(),
+            json!([
+                {
+                    "id": "kb_deploy",
+                    "title": "Deployment Checklist",
+                    "kind": "markdown_inline",
+                    "content": "Always run safe-deploy-homelab.sh before promoting.",
+                    "inject_mode": "reference",
+                    "enabled": true
+                }
+            ]),
+        );
+        state.store.upsert_extension(ext.clone()).unwrap();
+
+        let empty_q = McpHttpQuery {
+            project_id: None,
+            agent_id: None,
+            agent_name: None,
+            agent_role: None,
+        };
+
+        // 1. agent_rules_get returns global rules when enabled
+        let r_get = api_mcp_http(
+            State(state.clone()),
+            Query(empty_q),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "agent_rules_get", "arguments": {} }
+            })),
+        )
+        .await;
+        assert_eq!(r_get.0["result"]["isError"], false);
+        let get_text = r_get.0["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(get_text.contains("Never leak vault secrets in stdout."));
+
+        // 2. agent_rules_list_resources, read_resource, and search_kb work
+        let r_list = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: None,
+                agent_id: None,
+                agent_name: None,
+                agent_role: None,
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "agent_rules_list_resources", "arguments": {} }
+            })),
+        )
+        .await;
+        assert_eq!(r_list.0["result"]["isError"], false);
+        assert!(r_list.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Deployment Checklist"));
+
+        let r_read = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: None,
+                agent_id: None,
+                agent_name: None,
+                agent_role: None,
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "agent_rules_read_resource", "arguments": { "id": "kb_deploy" } }
+            })),
+        )
+        .await;
+        assert_eq!(r_read.0["result"]["isError"], false);
+        assert!(r_read.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("safe-deploy-homelab.sh"));
+
+        let r_search = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: None,
+                agent_id: None,
+                agent_name: None,
+                agent_role: None,
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "agent_rules_search_kb", "arguments": { "query": "homelab" } }
+            })),
+        )
+        .await;
+        assert_eq!(r_search.0["result"]["isError"], false);
+        assert!(r_search.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("kb_deploy"));
+
+        // 3. Disable core.agent_rules -> all agent_rules_* MCP tools must fail closed
+        ext.enabled = false;
+        state.store.upsert_extension(ext).unwrap();
+
+        let r_disabled = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: None,
+                agent_id: None,
+                agent_name: None,
+                agent_role: None,
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "agent_rules_get", "arguments": {} }
+            })),
+        )
+        .await;
+        assert_eq!(r_disabled.0["result"]["isError"], true);
+        assert!(r_disabled.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("disabled"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_enforces_cross_project_isolation_and_browser_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!("ae-mcp-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        crate::extensions::ensure_default_core_extensions(&state);
+
+        // 1. Project-scoped worker in proj_a cannot read notes from proj_b
+        let r_notes = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_a".into()),
+                agent_id: Some("worker_1".into()),
+                agent_name: Some("worker-1".into()),
+                agent_role: Some("worker".into()),
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "notes_read",
+                    "arguments": { "project_id": "proj_b", "path": "secrets.md" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_notes.0["result"]["isError"], true);
+        let notes_err = r_notes.0["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            notes_err.to_lowercase().contains("cross-project access denied"),
+            "expected cross-project denial, got: {notes_err}"
+        );
+
+        // 2. Project-scoped worker in proj_a cannot send_message into proj_b
+        let r_msg = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_a".into()),
+                agent_id: Some("worker_1".into()),
+                agent_name: Some("worker-1".into()),
+                agent_role: Some("worker".into()),
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": {
+                        "project_id": "proj_b",
+                        "to_session": "orch",
+                        "message": "cross-project inject"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_msg.0["result"]["isError"], true);
+        let msg_err = r_msg.0["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg_err.to_lowercase().contains("cross-project access denied"),
+            "expected cross-project denial on send_message, got: {msg_err}"
+        );
+
+        // 3. Disable core.browser -> browser_open must fail closed
+        let mut browser_ext = state.store.get_extension("core.browser").unwrap();
+        browser_ext.enabled = false;
+        state.store.upsert_extension(browser_ext).unwrap();
+
+        let r_browser = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_a".into()),
+                agent_id: None,
+                agent_name: None,
+                agent_role: None,
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_open",
+                    "arguments": { "url": "http://127.0.0.1:5173" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_browser.0["result"]["isError"], true);
+        let browser_err = r_browser.0["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            browser_err.to_lowercase().contains("disabled") || browser_err.contains("core.browser"),
+            "expected fail-closed browser error, got: {browser_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
