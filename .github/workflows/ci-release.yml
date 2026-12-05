@@ -20,7 +20,7 @@ on:
           - ui
           - site
       build_desktop_ui:
-        description: "Build native Tauri v2 desktop installers (Linux/macOS/Windows) when UI runs"
+        description: "Build native Tauri v2 desktop installers (Linux/macOS/Windows) when UI runs (never published: only v* tags publish)"
         required: false
         default: true
         type: boolean
@@ -98,8 +98,10 @@ jobs:
           SITE="false"
           DEPLOY="false"
 
+          # Releases are published ONLY from a pushed version tag (v1.2.3). Pushes to main,
+          # pull requests and manual runs test and build but never publish, so a main merge
+          # can't silently replace the installers of an already released version.
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            DEPLOY="true"
             COMP="${{ inputs.component }}"
             [[ "$COMP" == "all" || "$COMP" == "core" ]] && CORE="true"
             [[ "$COMP" == "all" || "$COMP" == "tools" ]] && TOOLS="true"
@@ -108,25 +110,26 @@ jobs:
               [[ "${{ inputs.build_desktop_ui }}" == "true" ]] && UI_DESKTOP="true"
             fi
             [[ "$COMP" == "all" || "$COMP" == "site" ]] && SITE="true"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]] || [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             CORE="true"
             TOOLS="true"
             UI="true"
             UI_DESKTOP="true"
             SITE="true"
             DEPLOY="true"
+          elif [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+            CORE="true"
+            TOOLS="true"
+            UI="true"
+            SITE="true"
           else
             CORE="${{ steps.filter.outputs.core || 'false' }}"
             TOOLS="${{ steps.filter.outputs.tools || 'false' }}"
             UI="${{ steps.filter.outputs.ui || 'false' }}"
             SITE="${{ steps.filter.outputs.site || 'false' }}"
-            if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
-              DEPLOY="true"
-              [[ "$UI" == "true" ]] && UI_DESKTOP="true"
-            fi
-            # Pull requests that touch the desktop app, installer or bundled daemon build and
-            # verify all three installers (deploy stays false, so nothing is published).
-            if [[ "${{ github.event_name }}" == "pull_request" && "${{ steps.filter.outputs.desktop }}" == "true" ]]; then
+            # Changes to the desktop app, installer or bundled daemon build and verify all
+            # three installers (on PRs and main; nothing is published).
+            if [[ "${{ steps.filter.outputs.desktop }}" == "true" ]]; then
               UI_DESKTOP="true"
             fi
           fi
@@ -138,6 +141,48 @@ jobs:
           echo "site=${SITE}" >> "$GITHUB_OUTPUT"
           echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
           echo "Resolved matrix: core=${CORE} tools=${TOOLS} ui=${UI} ui_desktop=${UI_DESKTOP} site=${SITE} deploy=${DEPLOY}"
+
+      # A version tag publishes only when it is a NEW version: every manifest must carry the
+      # tag's version, the commit must be on main, and no release of that version may exist
+      # for a different commit (re-running the same tag's workflow is allowed).
+      - name: Release guard
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          VER="${TAG#v}"
+          [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Tag ${TAG} is not vMAJOR.MINOR.PATCH"; exit 1; }
+          ws_ver() { awk -F'"' '/^\[(workspace\.)?package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' "$1"; }
+          FAIL=0
+          check() {
+            if [[ "$2" != "${VER}" ]]; then
+              echo "::error file=$1::version is '$2' but the tag is ${TAG}. Bump every manifest before tagging."
+              FAIL=1
+            fi
+          }
+          check Cargo.toml "$(ws_ver Cargo.toml)"
+          check ui/src-tauri/Cargo.toml "$(ws_ver ui/src-tauri/Cargo.toml)"
+          check ui/win-installer/Cargo.toml "$(ws_ver ui/win-installer/Cargo.toml)"
+          check ui/package.json "$(python3 -c 'import json;print(json.load(open("ui/package.json"))["version"])')"
+          check ui/src-tauri/tauri.conf.json "$(python3 -c 'import json;print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          git fetch -q origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${TAG} points at a commit that is not on main"
+            FAIL=1
+          fi
+          for RTAG in "${TAG}" "app-${TAG}" "tools-${TAG}" "site-${TAG}"; do
+            if gh release view "${RTAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              AT="$(git rev-list -n1 "refs/tags/${RTAG}" 2>/dev/null || true)"
+              if [[ "${AT}" != "${GITHUB_SHA}" ]]; then
+                echo "::error::Release ${RTAG} already exists (commit ${AT:-unknown}). Versions are immutable: bump the version and tag again."
+                FAIL=1
+              fi
+            fi
+          done
+          exit "${FAIL}"
 
   # ---------------------------------------------------------------------------
   # 2. Test & Verification Suite (runs on PRs, main pushes, tags, and dispatch)
@@ -908,6 +953,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
+          GIT_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -945,6 +991,7 @@ jobs:
                 NOTES_ARGS=(--notes-file "${NOTES_FILE}")
               fi
               gh release create "${RTAG}" "${FILES[@]}" \
+                --target "${GIT_SHA}" \
                 --title "${TITLE}" \
                 "${NOTES_ARGS[@]}" \
                 --latest="${IS_LATEST}" \

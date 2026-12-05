@@ -177,6 +177,25 @@ fn every_desktop_installer_ships_core() {
 }
 
 #[test]
+fn releases_publish_only_from_new_version_tags() {
+    // A main merge once re-published new installers under an already released version.
+    for needle in [
+        "elif [[ \"${{ github.ref }}\" == refs/tags/v* ]]; then",
+        "- name: Release guard",
+        "Versions are immutable",
+        "needs.changes.outputs.deploy == 'true' &&",
+        "--target \"${GIT_SHA}\"",
+    ] {
+        assert!(CI_WORKFLOW.contains(needle), "release gating lost: {needle}");
+    }
+    assert_eq!(
+        CI_WORKFLOW.matches("DEPLOY=\"true\"").count(),
+        1,
+        "only the v* tag branch may set DEPLOY=true"
+    );
+}
+
+#[test]
 fn windows_host_mode_task_name_matches_installer() {
     // The uninstaller deletes the Host mode task by name; a rename would orphan it.
     let expected = format!(
