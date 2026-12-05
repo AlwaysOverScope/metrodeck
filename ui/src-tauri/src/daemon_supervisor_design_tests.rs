@@ -217,7 +217,8 @@ fn dmg_opens_as_branded_drag_to_install_window() {
     for needle in [
         "TAURI_BUNDLER_DMG_IGNORE_CI: \"true\"",
         "DMG has no .DS_Store",
-        "timeout-minutes: 30",
+        // Bounded even on tag builds, which also wait for Apple notarization.
+        "timeout-minutes: ${{ startsWith(github.ref, 'refs/tags/v') && 120 || 30 }}",
     ] {
         assert!(CI_WORKFLOW.contains(needle), "DMG layout CI guard lost: {needle}");
     }
