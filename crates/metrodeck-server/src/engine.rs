@@ -3622,18 +3622,36 @@ pub async fn decide_approval(
         .map_err(|e| e.to_string())?;
 
     if item.status.is_terminal() {
-        return Err(format!(
-            "approval '{}' is already in terminal state {:?}",
-            approval_id, item.status
-        ));
+        let seq = state.store.latest_seq().unwrap_or(0);
+        return Ok((item, seq));
     }
 
     item.decision_note = req.note.clone();
     item.decided_by = req.decided_by.clone().or_else(|| Some("operator".into()));
     item.updated_at = Utc::now();
+    item.status = if req.approve {
+        ApprovalStatus::Approved
+    } else {
+        ApprovalStatus::Denied
+    };
+
+    // Atomically claim the `Pending -> Approved/Denied` transition via SQLite CAS BEFORE
+    // executing any side effect. If another PC/device answered first, ignore this late answer
+    // idempotently and return the canonical winning decision without re-sending to the agent!
+    let Some(_claim_seq) = state
+        .store
+        .claim_approval_decision(&item)
+        .map_err(|e| e.to_string())?
+    else {
+        let canonical = state
+            .store
+            .get_approval(approval_id)
+            .map_err(|e| e.to_string())?;
+        let seq = state.store.latest_seq().unwrap_or(0);
+        return Ok((canonical, seq));
+    };
 
     if !req.approve {
-        item.status = ApprovalStatus::Denied;
         let mut deferred_denied_question: Option<(String, String)> = None;
         match &item.on_approve_action {
             Some(ApprovalContinuation::ApproveLockAiRequest {
@@ -5231,6 +5249,140 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
         );
 
         clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn decide_approval_is_idempotent_when_answered_elsewhere() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-approval-idempotent-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let now = Utc::now();
+        let agent_id = format!("agt_idem_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "Idem Agent".into(),
+                project_id: None,
+                host_id: "local-pc".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                runtime: AgentRuntime::Claude,
+                model: None,
+                effort: None,
+                role: "worker".into(),
+                status: EntityStatus::NeedsInput,
+                conversation_id: None,
+                clawtree_session: None,
+                lockai_session_id: None,
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                updated_at: now,
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some(agent_id.clone()),
+                kind: EntityKind::Agent,
+                name: "Idem Agent".into(),
+                status: EntityStatus::NeedsInput,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let approval_id = "apr_idem_test_001";
+        state
+            .store
+            .create_approval(ApprovalItem {
+                id: approval_id.into(),
+                kind: ApprovalKind::UserQuestion,
+                title: "Deploy now?".into(),
+                summary: "Pick one".into(),
+                status: ApprovalStatus::Pending,
+                requester_entity_id: Some(agent_id.clone()),
+                project_id: None,
+                target: Some(agent_id.clone()),
+                preview: json!({ "question": "Deploy now?", "options": ["Yes", "No"] }),
+                on_approve_action: Some(ApprovalContinuation::AnswerUserQuestion {
+                    agent_id: agent_id.clone(),
+                }),
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // PC A answers "Yes"
+        let (first, _) = decide_approval(
+            &state,
+            approval_id,
+            DecideApprovalRequest {
+                approve: true,
+                note: Some("Yes".into()),
+                decided_by: Some("pc-a".into()),
+                override_args: Some(json!({ "answer": "Yes" })),
+            },
+        )
+        .await
+        .expect("first decision succeeds");
+        assert_eq!(first.status, ApprovalStatus::Fulfilled);
+        assert_eq!(first.decided_by.as_deref(), Some("pc-a"));
+
+        // PC B later clicks "No" (or different answer) — must succeed idempotently, ignore PC B's
+        // answer, return PC A's canonical decision, and NOT send a second prompt to the agent.
+        let (second, _) = decide_approval(
+            &state,
+            approval_id,
+            DecideApprovalRequest {
+                approve: false,
+                note: Some("No".into()),
+                decided_by: Some("pc-b".into()),
+                override_args: Some(json!({ "answer": "No" })),
+            },
+        )
+        .await
+        .expect("second decision must be idempotent, not an error");
+        assert_eq!(second.status, ApprovalStatus::Fulfilled);
+        assert_eq!(second.decided_by.as_deref(), Some("pc-a"));
+        assert_eq!(second.decision_note.as_deref(), Some("Yes"));
+
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        let prompt_events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.event_type == "agent.prompted" && e.entity_id.as_deref() == Some(agent_id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            prompt_events.len(),
+            1,
+            "late answer from another PC must never dispatch a second prompt"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

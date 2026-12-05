@@ -1246,17 +1246,33 @@ pub async fn send_queued_prompt_now(
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         return Ok(Json(res));
     }
-    let (item, remaining, seq) = engine::send_queued_prompt_now(&state, &id, &queue_id)
-        .await
-        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({
-        "ok": true,
-        "agent_id": id,
-        "sent_item": item,
-        "items": remaining,
-        "count": remaining.len(),
-        "seq": seq,
-    })))
+    match engine::send_queued_prompt_now(&state, &id, &queue_id).await {
+        Ok((item, remaining, seq)) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "sent_item": item,
+            "items": remaining,
+            "count": remaining.len(),
+            "seq": seq,
+        }))),
+        Err(e) => {
+            // Idempotent multi-PC handling: if another device already sent or removed this queued
+            // item while the agent itself exists, return the current server queue instead of 404.
+            if state.store.get_agent_session(&id).is_ok() {
+                let remaining = engine::list_queued_prompts(&id);
+                let seq = state.store.latest_seq().unwrap_or(0);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "already_handled": true,
+                    "items": remaining,
+                    "count": remaining.len(),
+                    "seq": seq,
+                })));
+            }
+            Err(err(StatusCode::NOT_FOUND, e))
+        }
+    }
 }
 
 /// `DELETE /api/v1/agents/{id}/queue/{queue_id}` — Cancel/remove a queued prompt.
@@ -1279,15 +1295,30 @@ pub async fn delete_queued_prompt(
             return Ok(Json(res));
         }
     }
-    let (remaining, seq) = engine::remove_queued_prompt(&state, &id, &queue_id)
-        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({
-        "ok": true,
-        "agent_id": id,
-        "items": remaining,
-        "count": remaining.len(),
-        "seq": seq,
-    })))
+    match engine::remove_queued_prompt(&state, &id, &queue_id) {
+        Ok((remaining, seq)) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "items": remaining,
+            "count": remaining.len(),
+            "seq": seq,
+        }))),
+        Err(e) => {
+            if state.store.get_agent_session(&id).is_ok() {
+                let remaining = engine::list_queued_prompts(&id);
+                let seq = state.store.latest_seq().unwrap_or(0);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "already_handled": true,
+                    "items": remaining,
+                    "count": remaining.len(),
+                    "seq": seq,
+                })));
+            }
+            Err(err(StatusCode::NOT_FOUND, e))
+        }
+    }
 }
 
 /// `GET /api/v1/agents/{id}/goal` — Get the active `/goal` state attached to an agent session.
@@ -1455,17 +1486,50 @@ pub struct AgentApprovalResponseBody {
     pub scope: Option<String>,
     #[serde(default)]
     pub runtime: Option<String>,
+    #[serde(default)]
+    pub expected_prompt_text: Option<String>,
 }
 
 /// `POST /api/v1/agents/{id}/approval-response` — Deliver an interactive approval choice into an
 /// agent's tmux pane, optionally saving a persistent always-allow `ToolAllowRule`.
+/// Idempotent: if already answered on another PC, returns `delivered: false, already_resolved: true`
+/// without typing keys into the pane or applying side effects.
 pub async fn send_agent_approval_response(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<AgentApprovalResponseBody>,
 ) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({
+            "choice": req.choice,
+            "always_allow": req.always_allow,
+            "tool_pattern": req.tool_pattern,
+            "scope": req.scope,
+            "runtime": req.runtime,
+            "expected_prompt_text": req.expected_prompt_text,
+        });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/approval-response"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let delivered = crate::tmux::send_approval_response_to_tmux(
+        &state,
+        &id,
+        &req.choice,
+        req.expected_prompt_text.as_deref(),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+
     let mut saved_rule: Option<ToolAllowRule> = None;
-    if req.always_allow {
+    if delivered && req.always_allow {
         if let Some(pattern) = req
             .tool_pattern
             .as_deref()
@@ -1521,33 +1585,12 @@ pub async fn send_agent_approval_response(
         }
     }
 
-    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
-        let payload = json!({
-            "choice": req.choice,
-            "always_allow": req.always_allow,
-            "tool_pattern": req.tool_pattern,
-            "scope": req.scope,
-            "runtime": req.runtime,
-        });
-        let res = crate::peer_federation::proxy_peer_post(
-            &state,
-            &peer,
-            &format!("/api/v1/agents/{id}/approval-response"),
-            Some(&payload),
-        )
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-        return Ok(Json(res));
-    }
-
-    let delivered = crate::tmux::send_approval_response_to_tmux(&state, &id, &req.choice)
-        .await
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({
         "ok": true,
         "agent_id": id,
         "choice": req.choice,
         "delivered": delivered,
+        "already_resolved": !delivered,
         "saved_rule": saved_rule,
     })))
 }
