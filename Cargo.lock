@@ -1185,6 +1185,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "libc",
  "mdt-sdk",
  "reqwest",
  "serde",
@@ -1238,6 +1239,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -1256,6 +1258,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1373,6 +1376,7 @@ dependencies = [
  "chrono",
  "fips203",
  "fips204",
+ "libc",
  "metrodeck-protocol",
  "rcgen",
  "reqwest",

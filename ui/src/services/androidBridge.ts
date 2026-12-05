@@ -1,3 +1,5 @@
+import { safeHttpUrl } from '@/utils/urlSafety';
+
 export type HapticKind = 'click' | 'tick' | 'success' | 'approve' | 'deny' | 'warning' | 'heavy';
 export type AndroidNotifChannel = 'approvals' | 'ups_alerts' | 'agents';
 
@@ -118,16 +120,18 @@ export function sendMobileNotification(
 }
 
 export function openAuthBrowser(url: string): boolean {
+  const safe = safeHttpUrl(url);
+  if (!safe) return false;
   const bridge = getNativeBridge();
   if (bridge && typeof bridge.openAuthBrowser === 'function') {
     try {
-      return Boolean(bridge.openAuthBrowser(url));
+      return Boolean(bridge.openAuthBrowser(safe));
     } catch {
       // fall through
     }
   }
   if (typeof window !== 'undefined') {
-    window.open(url, '_blank', 'noopener');
+    window.open(safe, '_blank', 'noopener,noreferrer');
     return true;
   }
   return false;

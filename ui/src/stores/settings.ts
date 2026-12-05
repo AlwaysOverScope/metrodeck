@@ -315,10 +315,11 @@ function loadInitialSettings(): PersistedSettings {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
     const rawVer = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
-    // Preserve a safety backup copy of legacy unversioned settings before upgrading in place.
+    // Preserve a secret-free safety backup copy of legacy unversioned settings before upgrading in place.
     if (rawVer < SETTINGS_SCHEMA_VERSION) {
       try {
-        localStorage.setItem(`${STORAGE_KEY}_backup_v${rawVer}`, raw);
+        const sanitizedBackup = { ...parsed, authToken: '' };
+        localStorage.setItem(`${STORAGE_KEY}_backup_v${rawVer}`, JSON.stringify(sanitizedBackup));
       } catch {
         // ignore backup write errors
       }
@@ -507,8 +508,31 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  function clearLegacySettingBackups() {
+    try {
+      localStorage.removeItem(`${STORAGE_KEY}_backup_v1`);
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(`${STORAGE_KEY}_backup_v`)) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  function clearAuthToken() {
+    authToken.value = '';
+    clearLegacySettingBackups();
+    persist();
+  }
+
   function persist() {
     try {
+      if (!authToken.value) {
+        clearLegacySettingBackups();
+      }
       const data: PersistedSettings = {
         schemaVersion: SETTINGS_SCHEMA_VERSION,
         serverUrl: serverUrl.value,
@@ -800,6 +824,7 @@ export const useSettingsStore = defineStore('settings', () => {
     setSimulatedOffline,
     toggleSimulatedOffline,
     setServerUrl,
+    clearAuthToken,
     setProjectTabOrder,
     setFavoriteProjectIds,
     isProjectFavorite,

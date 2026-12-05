@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
 
-use crate::validate::{validate_https_endpoint, validate_secret_env_name};
+use crate::validate::{validate_https_endpoint, validate_secret_env_name, verify_endpoint_dns};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 /// Generic external Cloud VM host provider (Hetzner, Vultr, Linode, AWS, GCP, Fly, or custom).
@@ -42,6 +42,7 @@ impl CloudVmProvider {
             return Ok(());
         }
         let url = validate_https_endpoint(raw_url)?;
+        verify_endpoint_dns(&url).await?;
         let mut req = self.http.post(&url).json(&json!({
             "host_id": spec.id,
             "name": spec.name,

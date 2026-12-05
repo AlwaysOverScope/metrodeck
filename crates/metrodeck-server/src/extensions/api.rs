@@ -25,7 +25,7 @@ use super::{
     delete_extension_secrets, execute_extension_action, hydrate_secret_flags,
     load_extension_secrets, save_extension_secrets, semver_is_newer,
     sync_extension_to_tools_and_policy, validate_extension_id, validate_outbound_http_url,
-    ApiResult,
+    validate_outbound_remote_http_url, ApiResult,
 };
 use crate::state::AppState;
 
@@ -149,7 +149,7 @@ fn validate_git_repo_url(raw: &str) -> Result<String, String> {
         return Err("git_repo_url contains invalid characters".into());
     }
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        let _ = validate_outbound_http_url(trimmed, &[])?;
+        let _ = validate_outbound_remote_http_url(trimmed, &[])?;
         return Ok(trimmed.to_string());
     }
     if trimmed.starts_with("ssh://") || trimmed.starts_with("git@") {
@@ -314,7 +314,9 @@ fn parse_github_owner_repo(repo_url: &str) -> Option<(String, String)> {
     Some((owner, repo))
 }
 
-async fn read_bounded_manifest_json(mut resp: reqwest::Response) -> Result<ExtensionPackage, String> {
+pub(crate) async fn read_bounded_manifest_bytes(
+    mut resp: reqwest::Response,
+) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > MAX_MANIFEST_BYTES {
             return Err(format!(
@@ -336,6 +338,13 @@ async fn read_bounded_manifest_json(mut resp: reqwest::Response) -> Result<Exten
         }
         buf.extend_from_slice(&chunk);
     }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_manifest_json(
+    resp: reqwest::Response,
+) -> Result<ExtensionPackage, String> {
+    let buf = read_bounded_manifest_bytes(resp).await?;
     serde_json::from_slice::<ExtensionPackage>(&buf)
         .map_err(|e| format!("invalid extension manifest JSON: {e}"))
 }
@@ -610,7 +619,7 @@ pub async fn api_preview_extension_source(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let parsed_url = validate_outbound_http_url(url, &[])
+        let parsed_url = validate_outbound_remote_http_url(url, &[])
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest_url: {e}")))?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
@@ -796,7 +805,7 @@ pub async fn api_install_extension(
         fetched.updated_at = Utc::now();
         fetched
     } else if let Some(url) = req.manifest_url.as_deref().filter(|s| !s.trim().is_empty()) {
-        let parsed_manifest_url = validate_outbound_http_url(url, &[])
+        let parsed_manifest_url = validate_outbound_remote_http_url(url, &[])
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest_url: {e}")))?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
@@ -941,6 +950,12 @@ pub async fn api_install_extension(
             "Auto-disabled on install (incompatible with daemon v{}): {reason}",
             target_now.daemon_version
         ));
+    }
+
+    if let Some(fp) = compute_local_exec_fingerprint(&pkg) {
+        let _ = state
+            .store
+            .set_system_setting(&format!("ext_exec_fp:{}", pkg.id), &fp);
     }
 
     // Store any initial secrets strictly in local Vault (NEVER in SQLite or portable/)
@@ -1337,6 +1352,67 @@ pub async fn api_test_extension_action(
     })))
 }
 
+fn compute_local_exec_fingerprint(ext: &ExtensionPackage) -> Option<String> {
+    if !matches!(
+        ext.runtime,
+        ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+    ) {
+        return None;
+    }
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(format!("{:?}\0{}\0", ext.runtime, ext.endpoint).as_bytes());
+    let ep_path = Path::new(ext.endpoint.trim());
+    if ep_path.is_file() {
+        if let Ok(bytes) = std::fs::read(ep_path) {
+            ctx.update(b"EPFILE:");
+            ctx.update(&bytes);
+        }
+    }
+    for arg in &ext.args {
+        ctx.update(b"ARG:");
+        ctx.update(arg.as_bytes());
+        ctx.update(b"\0");
+        let ap = Path::new(arg.trim());
+        if ap.is_file() {
+            if let Ok(bytes) = std::fs::read(ap) {
+                ctx.update(b"ARGFILE:");
+                ctx.update(&bytes);
+            }
+        }
+    }
+    let digest = ctx.finish();
+    Some(
+        digest
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+fn required_domains_widened(existing: &[String], incoming: &[String]) -> bool {
+    let norm = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|d| d.trim().trim_start_matches("*.").to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect()
+    };
+    let old_doms = norm(existing);
+    let new_doms = norm(incoming);
+    if !old_doms.is_empty() && new_doms.is_empty() {
+        return true;
+    }
+    for nd in &new_doms {
+        let covered = old_doms
+            .iter()
+            .any(|od| nd == od || nd.ends_with(&format!(".{od}")));
+        if !covered {
+            return true;
+        }
+    }
+    false
+}
+
 /// Upgrade a single installed extension from the latest Core Catalog definition or its `source_url`
 /// manifest, preserving user settings (`enabled`, `permission_mode`, `scope`, `config_values`, Vault secrets).
 async fn upgrade_extension_inner(
@@ -1403,11 +1479,42 @@ async fn upgrade_extension_inner(
     }
 
     if let Some(url) = ext.source_url.clone().filter(|u| !u.trim().is_empty()) {
+        let prior_fp = state
+            .store
+            .get_system_setting::<String>(&format!("ext_exec_fp:{}", ext.id))
+            .ok()
+            .flatten()
+            .or_else(|| compute_local_exec_fingerprint(&ext));
+
         let remote: ExtensionPackage = if let Some((repo_url, git_ref, subpath)) =
             decode_git_source_url(url.trim())
         {
             let dest = extension_repo_dir(state, &ext.id)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+            let prev_head = if dest.join(".git").exists() {
+                Command::new("git")
+                    .args([
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-c",
+                        "protocol.file.allow=never",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                    ])
+                    .arg("-C")
+                    .arg(&dest)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             if dest.join(".git").exists() {
                 let out = tokio::time::timeout(
                     Duration::from_secs(60),
@@ -1446,13 +1553,34 @@ async fn upgrade_extension_inner(
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             resolve_relative_extension_paths(&mut m, &dest)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-            if (matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+            let new_fp = compute_local_exec_fingerprint(&m);
+            let exec_files_changed = matches!(
+                ext.runtime,
+                ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+            ) && prior_fp.is_some()
+                && new_fp != prior_fp;
+            if ((matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
                 || matches!(m.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio))
-                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime)
+                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime))
+                || exec_files_changed
             {
+                if let Some(ref old_sha) = prev_head {
+                    let _ = Command::new("git")
+                        .args([
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-c",
+                            "core.fsmonitor=false",
+                        ])
+                        .arg("-C")
+                        .arg(&dest)
+                        .args(["reset", "--hard", old_sha])
+                        .output()
+                        .await;
+                }
                 return Err(api_err(
                     StatusCode::FORBIDDEN,
-                    "Upgraded extension changed its local execution command/args or runtime; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
+                    "Upgraded extension changed its local execution command/args, runtime, or executable file contents; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
                 ));
             }
             m
@@ -1464,18 +1592,25 @@ async fn upgrade_extension_inner(
                 resolve_relative_extension_paths(&mut m, base_dir)
                     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             }
-            if (matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
+            let new_fp = compute_local_exec_fingerprint(&m);
+            let exec_files_changed = matches!(
+                ext.runtime,
+                ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+            ) && prior_fp.is_some()
+                && new_fp != prior_fp;
+            if ((matches!(ext.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio)
                 || matches!(m.runtime, ExtensionRuntime::Script | ExtensionRuntime::McpStdio))
-                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime)
+                && (m.endpoint != ext.endpoint || m.args != ext.args || m.runtime != ext.runtime))
+                || exec_files_changed
             {
                 return Err(api_err(
                     StatusCode::FORBIDDEN,
-                    "Upgraded extension changed its local execution command/args or runtime; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
+                    "Upgraded extension changed its local execution command/args, runtime, or executable file contents; preview and reinstall with explicit `trust_local_exec: true` re-consent.",
                 ));
             }
             m
         } else {
-            let parsed_source_url = validate_outbound_http_url(&url, &[])
+            let parsed_source_url = validate_outbound_remote_http_url(&url, &[])
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid source_url: {e}")))?;
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(12))
@@ -1507,6 +1642,12 @@ async fn upgrade_extension_inner(
             }
             m
         };
+        if required_domains_widened(&ext.required_domains, &remote.required_domains) {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Upgraded extension widened `required_domains`; preview and reinstall to explicitly approve new outbound network domains.",
+            ));
+        }
         let newer = semver_is_newer(&remote.version, &ext.version);
         ext.name = remote.name;
         ext.version = remote.version;

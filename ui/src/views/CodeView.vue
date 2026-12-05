@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { safeHttpUrl } from '@/utils/urlSafety';
 import type {
   ApprovalItem,
   CodeFileDiffResponse,
@@ -23,10 +24,14 @@ const router = useRouter();
 const isAndroid = isAndroidNativeApp();
 
 function openExternalLink(url: string, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -1131,20 +1136,20 @@ function fileStatusClass(st: string): string {
             </div>
             <div class="outcome-links">
               <a
-                v-if="typeof execResult?.pr_url === 'string' && execResult.pr_url"
-                :href="String(execResult.pr_url)"
+                v-if="typeof execResult?.pr_url === 'string' && safeHttpUrl(execResult.pr_url)"
+                :href="safeHttpUrl(String(execResult.pr_url)) ?? undefined"
                 target="_blank"
-                rel="noopener"
+                rel="noopener noreferrer"
                 class="ae-btn ae-btn--primary ae-btn--sm"
                 @click="openExternalLink(String(execResult.pr_url), $event)"
               >
                 Open Pull Request ↗
               </a>
               <a
-                v-else-if="typeof execResult?.compare_url === 'string' && execResult.compare_url"
-                :href="String(execResult.compare_url)"
+                v-else-if="typeof execResult?.compare_url === 'string' && safeHttpUrl(execResult.compare_url)"
+                :href="safeHttpUrl(String(execResult.compare_url)) ?? undefined"
                 target="_blank"
-                rel="noopener"
+                rel="noopener noreferrer"
                 class="ae-btn ae-btn--sm"
                 @click="openExternalLink(String(execResult.compare_url), $event)"
               >
@@ -1298,9 +1303,10 @@ function fileStatusClass(st: string): string {
               Reload
             </button>
             <a
-              :href="vsStatus.folder_url"
+              v-if="safeHttpUrl(vsStatus.folder_url)"
+              :href="safeHttpUrl(vsStatus.folder_url) ?? undefined"
               target="_blank"
-              rel="noopener"
+              rel="noopener noreferrer"
               class="ae-btn ae-btn--sm"
               @click="openExternalLink(vsStatus.folder_url, $event)"
             >
@@ -1409,8 +1415,8 @@ function fileStatusClass(st: string): string {
             <span class="mono">Loading VS Code Workbench…</span>
           </div>
           <iframe
-            :key="`${iframeKey}-${vsStatus.folder_url}`"
-            :src="vsStatus.folder_url"
+            :key="`${iframeKey}-${safeHttpUrl(vsStatus.folder_url) ?? 'about:blank'}`"
+            :src="safeHttpUrl(vsStatus.folder_url) ?? 'about:blank'"
             class="vscode-iframe"
             :class="{ 'vscode-iframe--ready': iframeLoaded }"
             title="Integrated VS Code"

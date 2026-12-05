@@ -2530,23 +2530,60 @@ fn resolve_binary_in_path(bin: &str, path_env: Option<&str>) -> Option<PathBuf> 
     None
 }
 
+pub(crate) fn validate_provider_cli_binary(
+    provider: &AiProviderKind,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = validate_cli_binary(raw)?;
+    let base = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let base_stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    let allowed: &[&str] = match provider {
+        AiProviderKind::Anthropic => &["claude"],
+        AiProviderKind::OpenAi => &["codex"],
+        AiProviderKind::Gemini => &["agy", "gemini"],
+        AiProviderKind::Github => &["gh"],
+        AiProviderKind::Gitlab => &["glab"],
+        AiProviderKind::Custom(_) => &[
+            "gh",
+            "glab",
+            "claude",
+            "codex",
+            "gemini",
+            "agy",
+            "bws",
+            "op",
+            "infisical",
+            "vault",
+            "bao",
+        ],
+    };
+    if !allowed.contains(&base_stem) {
+        return Err(format!(
+            "disallowed cli_binary '{trimmed}' for provider '{}'",
+            provider.display_name()
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn build_login_command(
     integration: &ProviderIntegration,
     req: &StartProviderLoginRequest,
 ) -> Result<Vec<String>, String> {
-    if let Some(custom_cmd) = integration.metadata.get("custom_login_argv") {
-        let parts: Vec<String> = custom_cmd.split_whitespace().map(String::from).collect();
-        if !parts.is_empty() {
-            return Ok(parts);
-        }
-    }
-
     match &integration.provider {
         AiProviderKind::Anthropic => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "claude".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("claude"),
+            )?;
             let mut argv = vec![bin, "auth".into(), "login".into()];
             match req.mode.as_deref() {
                 Some("console") => argv.push("--console".into()),
@@ -2560,10 +2597,10 @@ fn build_login_command(
             Ok(argv)
         }
         AiProviderKind::OpenAi => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "codex".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("codex"),
+            )?;
             let mut argv = vec![bin, "login".into()];
             if req.mode.as_deref() != Some("browser") {
                 argv.push("--device-auth".into());
@@ -2571,21 +2608,21 @@ fn build_login_command(
             Ok(argv)
         }
         AiProviderKind::Gemini => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "agy".into());
-            if bin.ends_with("gemini") {
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("agy"),
+            )?;
+            if bin.to_ascii_lowercase().ends_with("gemini") {
                 Ok(vec![bin, "auth".into(), "login".into()])
             } else {
                 Ok(vec![bin])
             }
         }
         AiProviderKind::Github => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "gh".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("gh"),
+            )?;
             let host = req
                 .hostname
                 .as_deref()
@@ -2611,10 +2648,10 @@ fn build_login_command(
             ])
         }
         AiProviderKind::Gitlab => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "glab".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("glab"),
+            )?;
             let host = req
                 .hostname
                 .as_deref()
@@ -2644,9 +2681,10 @@ fn build_login_command(
             Ok(argv)
         }
         AiProviderKind::Custom(name) => {
-            let bin = integration.cli_binary.clone().ok_or_else(|| {
+            let raw_bin = integration.cli_binary.as_deref().ok_or_else(|| {
                 format!("custom provider '{name}' has no cli_binary; set one or use an API key")
             })?;
+            let bin = validate_provider_cli_binary(&integration.provider, raw_bin)?;
             Ok(vec![bin, "login".into()])
         }
     }
@@ -2692,6 +2730,47 @@ pub(crate) fn integration_hostname(integration: &ProviderIntegration) -> String 
         .unwrap_or_else(|| "github.com".into())
 }
 
+/// Validate a Forge `api_base_url`: requires `https://` for non-loopback hosts,
+/// permits `http://` only for loopback (`127.0.0.1` / `localhost` / `[::1]`), rejects embedded
+/// credentials, and blocks cloud metadata / link-local IP addresses.
+pub(crate) fn validate_forge_api_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("invalid forge api_base_url '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("forge api_base_url must use https:// (or http:// on loopback)".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("forge api_base_url must not contain embedded credentials".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "forge api_base_url must include a host".to_string())?;
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let is_loopback = bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .map(|ip| match ip {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            })
+            .unwrap_or(false);
+    if parsed.scheme() == "http" && !is_loopback {
+        return Err(format!(
+            "forge api_base_url '{trimmed}' must use https:// for non-loopback hosts"
+        ));
+    }
+    // Enforce metadata / link-local / NAT64 / unspecified IP blocks.
+    crate::extensions::validate_outbound_http_url(trimmed, &[])?;
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
     if let Some(explicit) = integration
         .metadata
@@ -2699,7 +2778,9 @@ pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
     {
-        return explicit;
+        if let Ok(validated) = validate_forge_api_base_url(&explicit) {
+            return validated;
+        }
     }
     let host = integration_hostname(integration);
     match integration.provider {
@@ -2718,11 +2799,22 @@ pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
 async fn probe_git_token(integration: &ProviderIntegration, secret: &str) -> GitTokenProbe {
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return GitTokenProbe::Unreachable;
     };
 
+    if let Some(explicit) = integration
+        .metadata
+        .get("api_base_url")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if validate_forge_api_base_url(explicit).is_err() {
+            return GitTokenProbe::Unreachable;
+        }
+    }
     let api_base = git_api_base_url(integration);
     let (url, req) = match integration.provider {
         AiProviderKind::Github => {

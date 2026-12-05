@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp } from '@/services/androidBridge';
-import { isLocalhostUrl } from '@/services/endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { formatKind, type AgentRuntime, type NoteTreeEntry, type NoteVersionItem } from '@/types/protocol';
 import {
   findNearestHeading,
@@ -2839,7 +2839,9 @@ function notesApiHeaders(): Record<string, string> {
     Accept: 'application/json',
   };
   const tok = settings.authToken?.trim();
-  if (tok) h.Authorization = `Bearer ${tok}`;
+  if (tok && isSafeBearerEndpoint(notesApiBase())) {
+    h.Authorization = `Bearer ${tok}`;
+  }
   return h;
 }
 

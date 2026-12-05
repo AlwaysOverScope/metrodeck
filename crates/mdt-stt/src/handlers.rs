@@ -15,6 +15,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
@@ -37,6 +38,7 @@ pub struct SttAppState {
 impl SttAppState {
     pub fn new(config: SttConfig) -> Self {
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .expect("build STT HTTP client");
@@ -241,7 +243,24 @@ async fn handle_invoke(
                     )),
                 );
             }
-            let meta = match tokio::fs::metadata(&canon_target).await {
+            // Open once with O_NOFOLLOW to close TOCTOU symlink-swap windows between
+            // canonicalization, metadata check, and file read.
+            let mut open_opts = tokio::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            {
+                open_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = match open_opts.open(&canon_target).await {
+                Ok(f) => f,
+                Err(_) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(InvokeResponse::err("audio file_path is inaccessible or disallowed")),
+                    );
+                }
+            };
+            let meta = match file.metadata().await {
                 Ok(m) => m,
                 Err(_) => {
                     return (
@@ -264,14 +283,28 @@ async fn handle_invoke(
                     ))),
                 );
             }
-            match tokio::fs::read(&canon_target).await {
-                Ok(bytes) => {
+            let mut bytes = Vec::with_capacity(meta.len().min(MAX_AUDIO_BYTES as u64) as usize);
+            match file
+                .take(MAX_AUDIO_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .await
+            {
+                Ok(_) => {
+                    if bytes.len() > MAX_AUDIO_BYTES {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(InvokeResponse::err(format!(
+                                "audio file exceeds maximum allowed size ({MAX_AUDIO_BYTES} bytes)"
+                            ))),
+                        );
+                    }
                     let fname = canon_target
                         .file_name()
                         .and_then(|s| s.to_str())
                         .map(sanitize_audio_filename)
                         .unwrap_or_else(|| "audio.wav".to_string());
-                    (bytes, Some(canon_target), fname)
+                    // Never pass the original host path downstream (backends use validated bytes).
+                    (bytes, None, fname)
                 }
                 Err(e) => {
                     return (
@@ -338,6 +371,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/invoke")
+                    .header("host", "127.0.0.1:7840")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                     .unwrap(),

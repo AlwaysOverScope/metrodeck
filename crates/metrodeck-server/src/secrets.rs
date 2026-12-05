@@ -880,25 +880,44 @@ pub async fn resolve_ssh_key_for_target(
         return None;
     }
 
-    let target_lower = ssh_target.trim().to_lowercase();
-    let target_host = target_lower
-        .rsplit('@')
-        .next()
-        .unwrap_or(&target_lower)
-        .split(':')
-        .next()
-        .unwrap_or(&target_lower);
+    let normalize_ssh_target = |raw: &str| -> (Option<String>, String) {
+        let s = raw.trim().to_ascii_lowercase();
+        let (user, host_port) = match s.rsplit_once('@') {
+            Some((u, hp)) => {
+                let clean_u = u.trim();
+                (
+                    (!clean_u.is_empty()).then(|| clean_u.to_string()),
+                    hp.trim(),
+                )
+            }
+            None => (None, s.as_str()),
+        };
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(host_port)
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        (user, host.to_string())
+    };
+    let (target_user, target_host) = normalize_ssh_target(ssh_target);
 
     let chosen = explicit_secret_id
         .and_then(|eid| candidates.iter().find(|c| c.id == eid))
         .or_else(|| {
             candidates.iter().find(|c| {
                 c.ssh_host_hint.as_deref().is_some_and(|hint| {
-                    let h = hint.trim().to_lowercase();
-                    !h.is_empty()
-                        && (h == target_lower
-                            || h.contains(target_host)
-                            || target_lower.contains(&h))
+                    let trimmed = hint.trim();
+                    if trimmed.is_empty() || target_host.is_empty() {
+                        return false;
+                    }
+                    let (hint_user, hint_host) = normalize_ssh_target(trimmed);
+                    if hint_host.is_empty() || hint_host != target_host {
+                        return false;
+                    }
+                    match hint_user {
+                        Some(hu) => target_user.as_deref() == Some(hu.as_str()),
+                        None => true,
+                    }
                 })
             })
         })
@@ -1659,14 +1678,18 @@ pub fn import_encrypted_vault(
         if !merged.is_empty() {
             for env in &merged {
                 if env.deleted {
-                    if !env.ciphertext_b64.trim().is_empty() {
-                        provider.open_entry(env).map_err(|e| {
-                            format!(
-                                "tombstone AEAD verification failed for '{}': {e}",
-                                env.rel_path
-                            )
-                        })?;
+                    if env.ciphertext_b64.trim().is_empty() {
+                        return Err(format!(
+                            "tombstone missing authenticated AEAD payload for '{}'",
+                            env.rel_path
+                        ));
                     }
+                    provider.open_entry(env).map_err(|e| {
+                        format!(
+                            "tombstone AEAD verification failed for '{}': {e}",
+                            env.rel_path
+                        )
+                    })?;
                     match resolve_safe_vault_entry_path(&vault_dir, creds_dir, &env.rel_path) {
                         Ok((target, _)) => {
                             if let Ok(meta) = std::fs::symlink_metadata(&target) {
@@ -3278,6 +3301,110 @@ mod tests {
 
         assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "api-keys/demo.json").is_ok());
         assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "__credentials__/intg-1/vault.json").is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ssh_host_hint_requires_exact_host_match_and_empty_tombstone_fails_aead() {
+        let tmp = std::env::temp_dir().join(format!("ae-sec-r2-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Seed two SSH keys so single-key fallback doesn't trigger
+        let now = Utc::now();
+        for (id, name, hint) in [
+            ("sec_ssh_1", "PROD_KEY", "prod.example.com"),
+            ("sec_ssh_2", "STAGE_KEY", "deploy@stage.example.com"),
+        ] {
+            state
+                .store
+                .upsert_project_secret(ProjectSecretSpec {
+                    id: id.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    kind: SecretKind::SshKey,
+                    source: SecretSource::LocalVault,
+                    external_ref: None,
+                    injection_mode: SecretInjectionMode::HostBrokerOnly,
+                    env_var_name: None,
+                    owner_project_id: Some("proj_1".into()),
+                    shared_with_projects: vec![],
+                    target_infra_id: None,
+                    ssh_host_hint: Some(hint.into()),
+                    require_approval: true,
+                    org_id: None,
+                    is_set: true,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+            save_local_secret_value(&state, id, "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n").unwrap();
+        }
+
+        // Exact host match works; substring spoofing fails
+        assert_eq!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "ubuntu@prod.example.com:22", None)
+                .await
+                .map(|(n, _)| n),
+            Some("PROD_KEY".into())
+        );
+        assert!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "ubuntu@evil-prod.example.com", None)
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "root@stage.example.com", None)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "deploy@stage.example.com:2222", None)
+                .await
+                .map(|(n, _)| n),
+            Some("STAGE_KEY".into())
+        );
+
+        // SRV-R2-C6: Empty ciphertext_b64 tombstone must fail closed (never delete local file)
+        let vault_dir = crate::infra_registry::vault_root_dir(&state);
+        let victim = vault_dir.join("project-secrets").join("victim.secret");
+        std::fs::create_dir_all(victim.parent().unwrap()).unwrap();
+        std::fs::write(&victim, "keep-me").unwrap();
+
+        let pdir = default_portable_dir(&state);
+        let forged_tomb = EncryptedVaultEntry {
+            version: 3,
+            entry_id: metrodeck_vault::entry_id_for_rel_path("project-secrets/victim.secret"),
+            rel_path: "project-secrets/victim.secret".into(),
+            org_id: None,
+            updated_at: Utc::now(),
+            deleted: true,
+            kdf: "argon2id".into(),
+            kdf_params: None,
+            cipher: "chacha20-poly1305".into(),
+            salt_b64: String::new(),
+            nonce_b64: String::new(),
+            ciphertext_b64: String::new(),
+        };
+        FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted)
+            .write_merged_sync(&[forged_tomb])
+            .unwrap();
+
+        let unlock_err = import_encrypted_vault(&state, "correct horse battery staple", None)
+            .unwrap_err();
+        assert!(
+            unlock_err.contains("tombstone missing authenticated AEAD payload"),
+            "unexpected error: {unlock_err}"
+        );
+        assert!(victim.exists(), "forged empty tombstone must not delete local secret file");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

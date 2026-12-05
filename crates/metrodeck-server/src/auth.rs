@@ -338,7 +338,8 @@ impl DaemonOidcVerifier {
         issuer_url: &str,
         allowed_subs: &[String],
         allowed_emails: &[String],
-    ) -> Result<(), (StatusCode, String)> {
+        expected_audiences: &[String],
+    ) -> Result<String, (StatusCode, String)> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             return Err((StatusCode::UNAUTHORIZED, "malformed JWT".into()));
@@ -396,9 +397,37 @@ impl DaemonOidcVerifier {
             issuer_url,
             allowed_subs,
             allowed_emails,
-            &configured_oidc_audiences(),
-        )
+            expected_audiences,
+        )?;
+        Ok(claims.sub)
     }
+}
+
+/// Shared cryptographic OIDC JWT verifier (signature via JWKS + `iss` + `aud` + `exp` + `nbf` +
+/// `email_verified` + fail-closed allowlist). Returns the verified `sub` claim.
+pub(crate) async fn verify_oidc_bearer_token(
+    token: &str,
+    issuer_url: &str,
+    allowed_subs: &[String],
+    allowed_emails: &[String],
+    extra_audiences: &[String],
+) -> Result<String, (StatusCode, String)> {
+    let mut expected_audiences = configured_oidc_audiences();
+    for aud in extra_audiences {
+        let clean = aud.trim();
+        if !clean.is_empty() && !expected_audiences.iter().any(|x| x == clean) {
+            expected_audiences.push(clean.to_string());
+        }
+    }
+    oidc_verifier()
+        .verify_rs256_jwt(
+            token,
+            issuer_url,
+            allowed_subs,
+            allowed_emails,
+            &expected_audiences,
+        )
+        .await
 }
 
 fn configured_oidc_audiences() -> Vec<String> {
@@ -494,19 +523,40 @@ fn validate_jwt_claims(
     Ok(())
 }
 
+/// Extract `(lowercase_hostname, optional_explicit_port)` from a `Host` header value.
+fn extract_host_and_port(host_header: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']')?;
+        let host = ipv6.to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        let h = host.to_ascii_lowercase();
+        if h.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((h, Some(port)));
+    }
+    Some((trimmed.to_ascii_lowercase(), None))
+}
+
 /// Extract bare lowercase hostname from a `Host` header value (stripping optional `:port`).
 fn extract_host_name(host_header: &str) -> String {
-    let trimmed = host_header.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ipv6, _)) = rest.split_once(']') {
-            return ipv6.to_ascii_lowercase();
-        }
-    }
-    trimmed
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    extract_host_and_port(host_header)
+        .map(|(h, _)| h)
+        .unwrap_or_default()
 }
 
 fn is_loopback_hostname(host: &str) -> bool {
@@ -564,11 +614,26 @@ pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
         return true;
     }
 
-    // 4. Same-host origin (e.g. Web UI served from homelab LAN IP, Tailscale `*.ts.net`, or custom domain)
+    // 4. Same-host + exact-port origin (e.g. Web UI served from homelab LAN IP, Tailscale `*.ts.net`,
+    //    or custom domain). Requiring matching port (and scheme for default ports 80/443) blocks
+    //    cross-port attacks from unrelated services sharing the same LAN/Tailscale host.
     if let Some(req_host) = host_header {
-        let req_host_clean = extract_host_name(req_host);
-        if !req_host_clean.is_empty() && req_host_clean == origin_host_clean {
-            return true;
+        if let Some((req_host_clean, req_port)) = extract_host_and_port(req_host) {
+            if !req_host_clean.is_empty() && req_host_clean == origin_host_clean {
+                let port_matches = match req_port {
+                    Some(443) => {
+                        parsed.scheme() == "https" && parsed.port_or_known_default() == Some(443)
+                    }
+                    Some(80) => {
+                        parsed.scheme() == "http" && parsed.port_or_known_default() == Some(80)
+                    }
+                    Some(p) => parsed.port_or_known_default() == Some(p),
+                    None => parsed.port().is_none(),
+                };
+                if port_matches {
+                    return true;
+                }
+            }
         }
     }
 
@@ -774,8 +839,13 @@ pub async fn daemon_auth_middleware(
         return next.run(req).await;
     }
 
-    // Allow direct loopback requests (local MCP / CLI / git-credential-helper) unless reverse-proxied.
-    if is_direct_loopback {
+    // Allow direct loopback requests from non-browser local clients (CLI / MCP / git-credential-helper)
+    // unless reverse-proxied. Browser requests carrying `Origin` or `Sec-Fetch-Mode` MUST still
+    // present valid credentials when auth_mode != Disabled so pages on another localhost port cannot
+    // access the daemon unauthenticated.
+    let has_browser_headers = req.headers().contains_key(header::ORIGIN)
+        || req.headers().contains_key("sec-fetch-mode");
+    if is_direct_loopback && !has_browser_headers {
         return next.run(req).await;
     }
 
@@ -850,11 +920,9 @@ pub async fn daemon_auth_middleware(
                 }
             }
 
-            match oidc_verifier()
-                .verify_rs256_jwt(&token, issuer, &allowed_subs, &allowed_emails)
-                .await
+            match verify_oidc_bearer_token(&token, issuer, &allowed_subs, &allowed_emails, &[]).await
             {
-                Ok(()) => next.run(req).await,
+                Ok(_) => next.run(req).await,
                 Err((status, msg)) => auth_error_response(status, msg),
             }
         }
@@ -1404,6 +1472,66 @@ mod tests {
         }
 
         assert!(is_public_path("/api/v1/internal/git-credential"));
+
+        // SRV-R2-C2: Direct loopback WITH browser Origin or Sec-Fetch-Mode requires auth when enabled
+        let mut browser_origin_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::ORIGIN, "http://localhost:5173")
+            .body(Body::empty())
+            .unwrap();
+        browser_origin_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55556))));
+        let resp = app.clone().oneshot(browser_origin_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let mut browser_fetch_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header("sec-fetch-mode", "cors")
+            .body(Body::empty())
+            .unwrap();
+        browser_fetch_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55557))));
+        let resp = app.clone().oneshot(browser_fetch_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-browser local CLI/MCP direct loopback without Origin/Sec-Fetch-Mode still succeeds
+        let mut cli_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .body(Body::empty())
+            .unwrap();
+        cli_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55558))));
+        let resp = app.clone().oneshot(cli_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // SRV-R2-C2: Same-host cross-port Origin on LAN/Tailscale is blocked
+        assert!(is_allowed_origin("http://homelab.ts.net:8420", Some("homelab.ts.net:8420")));
+        assert!(!is_allowed_origin("http://homelab.ts.net:3000", Some("homelab.ts.net:8420")));
+        assert!(!is_allowed_origin("http://homelab.ts.net:3000", Some("homelab.ts.net")));
+        assert!(!is_allowed_origin("http://homelab.ts.net:443", Some("homelab.ts.net:443")));
+
+        // SRV-R2-C2: Private Network Access preflight omits Allow-Private-Network for untrusted Origin
+        let evil_pna = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/v1/sync")
+            .header(header::ORIGIN, "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-private-network", "true")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(evil_pna).await.unwrap();
+        assert!(
+            resp.headers()
+                .get("access-control-allow-private-network")
+                .is_none(),
+            "untrusted origin must not receive Access-Control-Allow-Private-Network"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

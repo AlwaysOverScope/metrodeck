@@ -18,16 +18,57 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 const MAX_SCROLLBACK_BYTES: usize = 65_536;
 const MAX_CONCURRENT_SESSIONS: usize = 16;
+const MAX_SSH_INPUT_CHUNK_BYTES: usize = 64 * 1024;
+const SSH_CMD_CHANNEL_CAPACITY: usize = 256;
 const SSH_OP_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static SESSIONS: OnceLock<Mutex<HashMap<String, ActiveSshSession>>> = OnceLock::new();
+static SESSIONS: OnceLock<Mutex<HashMap<String, SessionEntry>>> = OnceLock::new();
 
-fn sessions_map() -> &'static Mutex<HashMap<String, ActiveSshSession>> {
+fn sessions_map() -> &'static Mutex<HashMap<String, SessionEntry>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum SessionEntry {
+    Reserved,
+    Active(ActiveSshSession),
+}
+
+struct SessionReservationGuard {
+    id: String,
+    committed: bool,
+}
+
+impl Drop for SessionReservationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut map) = sessions_map().lock() {
+                map.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn reserve_session_slot() -> Result<SessionReservationGuard, String> {
+    let mut map = sessions_map()
+        .lock()
+        .map_err(|_| "SSH session registry lock poisoned".to_string())?;
+    if map.len() >= MAX_CONCURRENT_SESSIONS {
+        return Err(format!(
+            "Maximum concurrent SSH sessions reached ({MAX_CONCURRENT_SESSIONS}). Close an existing shell first."
+        ));
+    }
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = format!("native-ssh-{seq}");
+    map.insert(id.clone(), SessionEntry::Reserved);
+    Ok(SessionReservationGuard {
+        id,
+        committed: false,
+    })
 }
 
 enum SshCmd {
@@ -50,7 +91,7 @@ pub struct NativeSshSessionInfo {
 
 struct ActiveSshSession {
     info: NativeSshSessionInfo,
-    tx: mpsc::UnboundedSender<SshCmd>,
+    tx: mpsc::Sender<SshCmd>,
     scrollback: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -90,6 +131,20 @@ pub struct NativeSshOpenArgs {
     /// When `true`, restrict SSH key exchange strictly to NIST FIPS 203 hybrid PQ (`mlkem768x25519-sha256`).
     #[serde(default)]
     pub require_pq_kex: Option<bool>,
+}
+
+impl Drop for NativeSshOpenArgs {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.private_key_pem {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.key_passphrase {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.password {
+            s.zeroize();
+        }
+    }
 }
 
 fn known_hosts_path(app: &AppHandle) -> Option<PathBuf> {
@@ -140,21 +195,41 @@ fn verify_or_pin_host_key_at_path(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create SSH known_hosts directory: {e}"))?;
     }
-    let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, &raw)
-        .map_err(|e| format!("Failed to persist SSH known_hosts entry: {e}"))?;
-    #[cfg(unix)]
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed to create SSH known_hosts temp file: {e}"))?;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            f.write_all(raw.as_bytes())
+                .map_err(|e| format!("Failed to persist SSH known_hosts entry: {e}"))?;
+            let _ = f.sync_all();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed to create SSH known_hosts temp file: {e}"))?;
+            f.write_all(raw.as_bytes())
+                .map_err(|e| format!("Failed to persist SSH known_hosts entry: {e}"))?;
+            let _ = f.sync_all();
+        }
     }
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("Failed to commit SSH known_hosts entry: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to commit SSH known_hosts entry: {e}")
+    })?;
     Ok(())
 }
 
@@ -266,14 +341,17 @@ fn append_scrollback(buf: &Arc<Mutex<Vec<u8>>>, chunk: &[u8]) {
 #[tauri::command]
 pub async fn ssh_native_open(
     app: AppHandle,
-    args: NativeSshOpenArgs,
+    mut args: NativeSshOpenArgs,
 ) -> Result<NativeSshSessionInfo, String> {
     let (user, host, port) = parse_ssh_target(&args.ssh_target)?;
     let cols = args.cols.unwrap_or(80).clamp(20, 400);
     let rows = args.rows.unwrap_or(24).clamp(6, 200);
 
+    // Reserve a concurrent session slot atomically BEFORE any async I/O / connect to eliminate TOCTOU races.
+    let mut reservation = reserve_session_slot()?;
+
     // Resolve private key from Bitwarden Secrets Manager (kept strictly in Rust memory)
-    let resolved_key_pem: Option<String> = if let Some(ref pem) = args.private_key_pem {
+    let mut resolved_key_pem: Option<String> = if let Some(ref pem) = args.private_key_pem {
         let p = pem.trim();
         if !p.is_empty() {
             Some(normalize_pem(p))
@@ -283,10 +361,12 @@ pub async fn ssh_native_open(
     } else if let Some(ref bws_ref) = args.bws_secret_ref {
         let r = bws_ref.trim();
         if !r.is_empty() {
-            let val = crate::bitwarden_sm::bws_native_resolve_secret(app.clone(), r.to_string())
+            let mut val = crate::bitwarden_sm::bws_native_resolve_secret(app.clone(), r.to_string())
                 .await
                 .map_err(|e| format!("Could not resolve Bitwarden SSH key ({r}): {e}"))?;
-            Some(normalize_pem(&val))
+            let normalized = normalize_pem(&val);
+            val.zeroize();
+            Some(normalized)
         } else {
             None
         }
@@ -332,17 +412,6 @@ pub async fn ssh_native_open(
         ..Default::default()
     });
 
-    {
-        let map = sessions_map()
-            .lock()
-            .map_err(|_| "SSH session registry lock poisoned".to_string())?;
-        if map.len() >= MAX_CONCURRENT_SESSIONS {
-            return Err(format!(
-                "Maximum concurrent SSH sessions reached ({MAX_CONCURRENT_SESSIONS}). Close an existing shell first."
-            ));
-        }
-    }
-
     let addr = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -376,12 +445,14 @@ pub async fn ssh_native_open(
     let mut authenticated = false;
     let mut last_auth_err: Option<String> = None;
 
-    if let Some(pem) = resolved_key_pem {
+    if let Some(mut pem) = resolved_key_pem.take() {
         let passphrase = args
             .key_passphrase
             .as_deref()
             .filter(|p| !p.is_empty());
-        match decode_secret_key(&pem, passphrase) {
+        let decoded = decode_secret_key(&pem, passphrase);
+        pem.zeroize();
+        match decoded {
             Ok(key_pair) => {
                 let hash_alg = tokio::time::timeout(SSH_OP_TIMEOUT, handle.best_supported_rsa_hash())
                     .await
@@ -414,14 +485,16 @@ pub async fn ssh_native_open(
     }
 
     if !authenticated {
-        if let Some(pwd) = args.password.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(mut pwd) = args.password.take().filter(|p| !p.is_empty()) {
             let auth_res = tokio::time::timeout(
                 SSH_OP_TIMEOUT,
-                handle.authenticate_password(user.clone(), pwd.to_string()),
+                handle.authenticate_password(user.clone(), pwd.clone()),
             )
-            .await
-            .map_err(|_| format!("Timed out during SSH password auth to {addr}"))?
-            .map_err(|e| format!("SSH password auth error: {e}"))?;
+            .await;
+            pwd.zeroize();
+            let auth_res = auth_res
+                .map_err(|_| format!("Timed out during SSH password auth to {addr}"))?
+                .map_err(|e| format!("SSH password auth error: {e}"))?;
             if auth_res.success() {
                 authenticated = true;
             } else {
@@ -430,6 +503,17 @@ pub async fn ssh_native_open(
                 ));
             }
         }
+    }
+
+    // Explicitly zeroize all secret material immediately after auth completes
+    if let Some(ref mut s) = args.private_key_pem {
+        s.zeroize();
+    }
+    if let Some(ref mut s) = args.key_passphrase {
+        s.zeroize();
+    }
+    if let Some(ref mut s) = args.password {
+        s.zeroize();
     }
 
     if !authenticated {
@@ -460,8 +544,7 @@ pub async fn ssh_native_open(
         .map_err(|_| format!("Timed out starting remote shell on {addr}"))?
         .map_err(|e| format!("Failed to start remote shell: {e}"))?;
 
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let id = format!("native-ssh-{seq}");
+    let id = reservation.id.clone();
     let target_summary = if port == 22 {
         format!("{user}@{host}")
     } else {
@@ -481,8 +564,8 @@ pub async fn ssh_native_open(
         .unwrap_or(0);
     let info = NativeSshSessionInfo {
         id: id.clone(),
-        project_id: args.project_id,
-        host_id: args.host_id,
+        project_id: args.project_id.take(),
+        host_id: args.host_id.take(),
         label,
         transport: "ssh".to_string(),
         target_summary,
@@ -490,7 +573,7 @@ pub async fn ssh_native_open(
         created_at: format!("{now_secs}"),
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<SshCmd>();
+    let (tx, mut rx) = mpsc::channel::<SshCmd>(SSH_CMD_CHANNEL_CAPACITY);
     let scrollback = Arc::new(Mutex::new(Vec::<u8>::new()));
 
     {
@@ -499,12 +582,13 @@ pub async fn ssh_native_open(
             .map_err(|_| "SSH session registry lock poisoned".to_string())?;
         map.insert(
             id.clone(),
-            ActiveSshSession {
+            SessionEntry::Active(ActiveSshSession {
                 info: info.clone(),
                 tx,
                 scrollback: Arc::clone(&scrollback),
-            },
+            }),
         );
+        reservation.committed = true;
     }
 
     let task_id = id.clone();
@@ -585,15 +669,24 @@ pub async fn ssh_native_open(
 
 #[tauri::command]
 pub fn ssh_native_write(id: String, data: String) -> Result<(), String> {
+    if data.len() > MAX_SSH_INPUT_CHUNK_BYTES {
+        return Err(format!(
+            "SSH input chunk exceeds maximum size ({MAX_SSH_INPUT_CHUNK_BYTES} bytes)"
+        ));
+    }
     let map = sessions_map()
         .lock()
         .map_err(|_| "SSH session registry lock poisoned".to_string())?;
-    let sess = map
-        .get(&id)
-        .ok_or_else(|| format!("SSH session '{id}' is not active"))?;
+    let sess = match map.get(&id) {
+        Some(SessionEntry::Active(s)) => s,
+        _ => return Err(format!("SSH session '{id}' is not active")),
+    };
     sess.tx
-        .send(SshCmd::Input(data.into_bytes()))
-        .map_err(|_| "SSH session input channel closed".to_string())
+        .try_send(SshCmd::Input(data.into_bytes()))
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => "SSH session input buffer full".to_string(),
+            mpsc::error::TrySendError::Closed(_) => "SSH session input channel closed".to_string(),
+        })
 }
 
 #[tauri::command]
@@ -601,10 +694,10 @@ pub fn ssh_native_resize(id: String, cols: u32, rows: u32) -> Result<(), String>
     let map = sessions_map()
         .lock()
         .map_err(|_| "SSH session registry lock poisoned".to_string())?;
-    let Some(sess) = map.get(&id) else {
+    let Some(SessionEntry::Active(sess)) = map.get(&id) else {
         return Ok(());
     };
-    let _ = sess.tx.send(SshCmd::Resize {
+    let _ = sess.tx.try_send(SshCmd::Resize {
         cols: cols.clamp(20, 400),
         rows: rows.clamp(6, 200),
     });
@@ -619,8 +712,8 @@ pub fn ssh_native_close(id: String) -> Result<(), String> {
             .map_err(|_| "SSH session registry lock poisoned".to_string())?;
         map.remove(&id)
     };
-    if let Some(sess) = removed {
-        let _ = sess.tx.send(SshCmd::Close);
+    if let Some(SessionEntry::Active(sess)) = removed {
+        let _ = sess.tx.try_send(SshCmd::Close);
     }
     Ok(())
 }
@@ -630,7 +723,12 @@ pub fn ssh_native_list() -> Vec<NativeSshSessionInfo> {
     let Ok(map) = sessions_map().lock() else {
         return Vec::new();
     };
-    map.values().map(|s| s.info.clone()).collect()
+    map.values()
+        .filter_map(|entry| match entry {
+            SessionEntry::Active(s) => Some(s.info.clone()),
+            SessionEntry::Reserved => None,
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -638,7 +736,7 @@ pub fn ssh_native_scrollback(id: String) -> String {
     let Ok(map) = sessions_map().lock() else {
         return String::new();
     };
-    let Some(sess) = map.get(&id) else {
+    let Some(SessionEntry::Active(sess)) = map.get(&id) else {
         return String::new();
     };
     let Ok(buf) = sess.scrollback.lock() else {
@@ -682,6 +780,39 @@ mod tests {
             .expect_err("corrupted known_hosts must fail closed");
         assert!(corrupt.contains("fail-closed"), "unexpected error: {corrupt}");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::remove_file(&kh_path);
+            verify_or_pin_host_key_at_path(&kh_path, &host_id, "SHA256:fp-perm").unwrap();
+            let mode = std::fs::metadata(&kh_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "known_hosts must have 0600 permissions, got {mode:o}");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_slot_reservation_enforces_limit_and_releases_on_drop() {
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SESSIONS {
+            guards.push(reserve_session_slot().expect("should reserve slot"));
+        }
+        assert!(
+            reserve_session_slot().is_err(),
+            "exceeding MAX_CONCURRENT_SESSIONS must fail"
+        );
+        // Reserved slots must not appear in ssh_native_list
+        assert!(ssh_native_list().is_empty());
+        // Dropping one reservation immediately frees a slot
+        guards.pop();
+        let next = reserve_session_slot().expect("slot freed after drop");
+        drop(next);
+        drop(guards);
+
+        // Oversized SSH write is rejected before touching session map
+        let huge = "a".repeat(MAX_SSH_INPUT_CHUNK_BYTES + 1);
+        let err = ssh_native_write("native-ssh-9999".to_string(), huge).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "unexpected err: {err}");
     }
 }

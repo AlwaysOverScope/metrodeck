@@ -18,7 +18,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::render::{render_preview_text, render_receipt_markdown};
+use crate::render::{render_preview_text, render_receipt_markdown, sanitize_plain_text};
 use crate::store::{
     ClaimSendError, InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_currency,
 };
@@ -71,6 +71,7 @@ pub struct InvoiceAppState {
 impl InvoiceAppState {
     pub fn new(ledger: InvoiceLedger, config: InvoiceServiceConfig) -> Self {
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .expect("build invoice webhook HTTP client");
@@ -418,10 +419,14 @@ fn handle_create_draft(
         );
     }
 
-    let summary = if memo.is_empty() {
-        format!("Invoice {draft_id} for {client}: {total:.2} {currency}")
+    let safe_client = sanitize_plain_text(client);
+    let safe_memo = sanitize_plain_text(&memo);
+    let safe_draft_id = sanitize_plain_text(&draft_id);
+    let safe_currency = sanitize_plain_text(&currency);
+    let summary = if safe_memo.is_empty() {
+        format!("Invoice {safe_draft_id} for {safe_client}: {total:.2} {safe_currency}")
     } else {
-        format!("Invoice {draft_id} for {client}: {total:.2} {currency} ({memo})")
+        format!("Invoice {safe_draft_id} for {safe_client}: {total:.2} {safe_currency} ({safe_memo})")
     };
     let preview_text = render_preview_text(&record);
     let preview_markdown = render_receipt_markdown(&record);
@@ -787,7 +792,7 @@ fn is_plausible_email(email: &str) -> bool {
     !local.is_empty()
         && !domain.is_empty()
         && domain.contains('.')
-        && !email.chars().any(char::is_whitespace)
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[cfg(test)]
@@ -804,6 +809,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/invoke")
+                    .header("host", "127.0.0.1:7830")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                     .unwrap(),
@@ -1070,6 +1076,10 @@ mod tests {
         assert!(!md.contains("[Click](https://phish.test)"));
         assert!(!md.contains("<script>"));
         assert!(!md.contains("\n# Fake Heading"));
+        let summary = result["summary"].as_str().unwrap();
+        assert!(!summary.contains('\n') && !summary.contains('\r'));
+        let preview_text = result["preview_text"].as_str().unwrap();
+        assert!(!preview_text.contains("\n# Fake Heading"));
         let draft_id = result["draft_id"].as_str().unwrap().to_string();
 
         let payload = json!({
