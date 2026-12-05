@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -7,6 +7,10 @@ import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
+import {
+  resolveActiveTerminalTheme,
+  terminalContrastRatioForMode,
+} from '@/utils/terminalTheme';
 import {
   listenNativeSshData,
   listenNativeSshExit,
@@ -68,29 +72,20 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-const TERM_THEME = {
-  background: '#111318',
-  foreground: '#F0F2F7',
-  cursor: '#8B7DFF',
-  cursorAccent: '#111318',
-  selectionBackground: 'rgba(139, 125, 255, 0.32)',
-  black: '#3A4152',
-  red: '#FF756B',
-  green: '#34D399',
-  yellow: '#F7C24E',
-  blue: '#5BAEFF',
-  magenta: '#B09EFF',
-  cyan: '#4CC9F0',
-  white: '#E6EAF2',
-  brightBlack: '#8A94A8',
-  brightRed: '#FFA8B0',
-  brightGreen: '#6EE7B7',
-  brightYellow: '#FDE047',
-  brightBlue: '#8CC4FF',
-  brightMagenta: '#CFC3FF',
-  brightCyan: '#8CE0FF',
-  brightWhite: '#FFFFFF',
-};
+function currentVmTerminalTheme() {
+  return resolveActiveTerminalTheme(settings.theme, settings.themePreset);
+}
+
+function applyVmTerminalTheme() {
+  if (disposed || !term) return;
+  term.options.theme = currentVmTerminalTheme();
+  term.options.minimumContrastRatio = terminalContrastRatioForMode(settings.theme);
+  try {
+    term.refresh(0, Math.max(0, term.rows - 1));
+  } catch {
+    // ignore refresh errors when hidden
+  }
+}
 
 const transportBadge = computed(() => {
   switch (props.terminal.transport) {
@@ -560,13 +555,13 @@ onMounted(() => {
   if (!hostEl.value) return;
 
   term = new Terminal({
-    theme: TERM_THEME,
+    theme: currentVmTerminalTheme(),
     fontFamily: settings.resolvedMonoFontStack,
     fontSize: fontSize.value,
     lineHeight: isMobile.value ? 1.26 : 1.3,
     fontWeight: '500',
     fontWeightBold: '700',
-    minimumContrastRatio: 7,
+    minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
     cursorBlink: true,
     cursorStyle: 'block',
     scrollback: 5000,
@@ -623,6 +618,17 @@ watch(
         term?.focus();
       });
     }
+  }
+);
+
+watch(
+  () => [settings.theme, settings.themePreset] as const,
+  () => {
+    void nextTick(() => {
+      requestAnimationFrame(() => {
+        applyVmTerminalTheme();
+      });
+    });
   }
 );
 
@@ -797,14 +803,15 @@ onUnmounted(() => {
   min-height: 0;
   width: 100%;
   height: 100%;
-  background: #111318;
+  background: var(--ae-term-bg);
+  color: var(--ae-term-fg);
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
   overflow: hidden;
 }
 
 .vm-term-pane--active {
-  border-color: rgba(0, 111, 255, 0.55);
+  border-color: var(--ae-accent-border);
 }
 
 .vm-term-bar {
@@ -813,8 +820,8 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 10px;
-  background: #101319;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--ae-bg-rail);
+  border-bottom: 1px solid var(--ae-border-subtle);
   flex-shrink: 0;
 }
 
@@ -883,12 +890,18 @@ onUnmounted(() => {
   flex: 1 1 auto;
   min-height: 0;
   padding: 6px 8px;
-  background: #111318;
+  background: var(--ae-term-bg);
   overflow: hidden;
 }
 
 .vm-term-canvas :deep(.xterm) {
   height: 100%;
+  background-color: transparent !important;
+}
+
+.vm-term-canvas :deep(.xterm-viewport),
+.vm-term-canvas :deep(.xterm-screen) {
+  background-color: transparent !important;
 }
 
 .vm-term-canvas :deep(.xterm-viewport) {
@@ -933,21 +946,21 @@ onUnmounted(() => {
   height: 28px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.05);
-  color: #cbd5e1;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-secondary);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .vm-term-mini-btn:active {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--ae-bg-active);
 }
 
 .vm-term-mini-btn--close {
   font-size: 16px;
-  color: #f87171;
+  color: var(--ae-rose-fg);
 }
 
 .vm-term-keys {
@@ -955,8 +968,8 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   padding: 6px 8px;
-  background: #10131a;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--ae-bg-rail);
+  border-top: 1px solid var(--ae-border-subtle);
   overflow-x: auto;
   flex-shrink: 0;
   -webkit-overflow-scrolling: touch;
@@ -973,10 +986,10 @@ onUnmounted(() => {
   height: 34px;
   padding: 0 10px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #191e2a;
-  color: #e2e8f0;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-family: var(--ae-font-mono);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -987,7 +1000,7 @@ onUnmounted(() => {
 }
 
 .vm-key:active {
-  background: #283145;
+  background: var(--ae-bg-elevated);
   transform: scale(0.96);
 }
 
