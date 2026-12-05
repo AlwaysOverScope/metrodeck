@@ -322,12 +322,16 @@ export class DurableSyncEngine {
   private handleVisibilityChange = () => {
     if (typeof document === 'undefined') return;
     if (document.visibilityState === 'visible') {
+      if (this.started && !this.livenessTimer) {
+        this.startLivenessWatchdog();
+      }
       this.handleResume(this.needsReconnectOnVisible);
     } else {
-      // Suspend SSE stream, idle watchdog, and reconnect timers while backgrounded/minimized
-      // so mobile radios and desktop CPUs can enter deep sleep with zero periodic wakeups.
+      // Suspend SSE stream, idle watchdog, liveness timer, and reconnect timers while
+      // backgrounded/minimized so mobile radios and CPUs enter deep sleep with zero periodic wakeups.
       this.stopSse();
       this.clearTimers();
+      this.stopLivenessWatchdog();
       this.needsReconnectOnVisible = true;
     }
   };

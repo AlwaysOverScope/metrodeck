@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ChatScrollStore,
   shouldAutoScrollOnUpdate,
+  shouldIgnoreProgrammaticScrollEvent,
 } from '../src/utils/chatScroll.ts';
 
 test('ChatScrollStore defaults unseen sessions to bottom on first visit', () => {
@@ -145,6 +146,105 @@ test('shouldAutoScrollOnUpdate allows tall incoming messages when pinned, blocks
       hasActiveSelection: true,
       nowMs: 5000,
       userScrolledUpAtMs: 4999,
+    }),
+    true
+  );
+
+  // Finger is currently touching the stream -> never auto-scroll on background updates
+  assert.equal(
+    shouldAutoScrollOnUpdate({
+      force: false,
+      isUserNearBottom: true,
+      hasActiveSelection: false,
+      nowMs: 5000,
+      userScrolledUpAtMs: 0,
+      isTouching: true,
+    }),
+    false
+  );
+
+  // Just lifted finger (within 500ms Android fling momentum window) -> do not yank back down
+  assert.equal(
+    shouldAutoScrollOnUpdate({
+      force: false,
+      isUserNearBottom: true,
+      hasActiveSelection: false,
+      nowMs: 5000,
+      userScrolledUpAtMs: 0,
+      isTouching: false,
+      lastTouchEndAtMs: 4700,
+    }),
+    false
+  );
+
+  // After touch momentum cooldown expires and user is still pinned at bottom -> auto-scroll allowed
+  assert.equal(
+    shouldAutoScrollOnUpdate({
+      force: false,
+      isUserNearBottom: true,
+      hasActiveSelection: false,
+      nowMs: 5600,
+      userScrolledUpAtMs: 0,
+      isTouching: false,
+      lastTouchEndAtMs: 4700,
+    }),
+    true
+  );
+});
+
+test('shouldIgnoreProgrammaticScrollEvent filters synthetic echoes without dropping real upward scrolls', () => {
+  // Synthetic echo right at the programmatic target within ignore window -> ignore
+  assert.equal(
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: 1050,
+      ignoreUntilMonoMs: 1120,
+      hasPendingRestore: false,
+      isTouching: false,
+      currentScrollTop: 5000,
+      lastScrollTop: 5000,
+      programmaticTargetTop: 5000,
+    }),
+    true
+  );
+
+  // Finger is touching the stream -> NEVER drop scroll event even inside ignore window
+  assert.equal(
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: 1050,
+      ignoreUntilMonoMs: 1120,
+      hasPendingRestore: true,
+      isTouching: true,
+      currentScrollTop: 4998,
+      lastScrollTop: 5000,
+      programmaticTargetTop: 5000,
+    }),
+    false
+  );
+
+  // Upward fling momentum inside the ignore window -> NEVER drop
+  assert.equal(
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: 1050,
+      ignoreUntilMonoMs: 1120,
+      hasPendingRestore: false,
+      isTouching: false,
+      currentScrollTop: 4940,
+      lastScrollTop: 5000,
+      programmaticTargetTop: 5000,
+    }),
+    false
+  );
+
+  // Session switch restore still pending and user not touching -> ignore browser clamp
+  assert.equal(
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: 1500,
+      ignoreUntilMonoMs: 1120,
+      hasPendingRestore: true,
+      isTouching: false,
+      currentScrollTop: 0,
+      lastScrollTop: 5000,
+      programmaticTargetTop: null,
     }),
     true
   );
