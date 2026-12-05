@@ -939,9 +939,12 @@ jobs:
           set -euo pipefail
           rm -rf src-tauri/gen/android
           npx tauri android init --ci
-          # Allow cleartext HTTP for LAN / Tailscale homelab daemons (e.g. http://100.x.x.x:8420)
+          # Generate Android launcher & adaptive mipmap icons from MetroDeck's real 512x512 logo
+          npx tauri icon src-tauri/icons/icon.png
+          # Set obsidian adaptive icon background + pin targetSdk to stable Android 15 (API 35)
+          # and allow cleartext HTTP for LAN / Tailscale homelab daemons (e.g. http://100.x.x.x:8420)
           python3 - <<'PY'
-          import pathlib
+          import pathlib, re
           p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
           t = p.read_text(encoding="utf-8")
           t = t.replace(
@@ -949,7 +952,14 @@ jobs:
               'manifestPlaceholders["usesCleartextTraffic"] = "true"',
               1,
           )
+          t = re.sub(r'targetSdk\s*=\s*\d+', 'targetSdk = 35', t, count=1)
           p.write_text(t, encoding="utf-8")
+
+          bg = pathlib.Path("src-tauri/gen/android/app/src/main/res/values/ic_launcher_background.xml")
+          if bg.is_file():
+              bg_text = bg.read_text(encoding="utf-8")
+              bg_text = re.sub(r'#[0-9A-Fa-f]{6,8}', '#111218', bg_text)
+              bg.write_text(bg_text, encoding="utf-8")
           PY
           npx tauri android build --apk --target aarch64
 
@@ -977,13 +987,14 @@ jobs:
           KS_PATH="/tmp/metrodeck-release.jks"
           trap 'rm -f "${ALIGNED}" "${KS_PATH}"' EXIT
 
-          "${BUILD_TOOLS}/zipalign" -p -f 4 "${UNSIGNED}" "${ALIGNED}"
+          "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${UNSIGNED}" "${ALIGNED}"
 
           if [[ -n "${MD_ANDROID_KEYSTORE_B64}" && -n "${MD_ANDROID_KEYSTORE_PASS}" && -n "${MD_ANDROID_KEY_ALIAS}" ]]; then
             echo "Signing APK with configured release keystore"
             printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
             KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
             "${BUILD_TOOLS}/apksigner" sign \
+              --v4-signing-enabled false \
               --ks "${KS_PATH}" \
               --ks-pass "pass:${MD_ANDROID_KEYSTORE_PASS}" \
               --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
@@ -1002,6 +1013,7 @@ jobs:
               -validity 10000 \
               -dname "CN=MetroDeck Alpha, OU=Release, O=AlwaysOverScope, C=US" >/dev/null 2>&1
             "${BUILD_TOOLS}/apksigner" sign \
+              --v4-signing-enabled false \
               --ks "${KS_PATH}" \
               --ks-pass pass:android \
               --ks-key-alias metrodeck \
@@ -1009,6 +1021,7 @@ jobs:
               --out "${SIGNED}" \
               "${ALIGNED}"
           fi
+          rm -f "${SIGNED}.idsig"
 
           "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
           ls -lh "${SIGNED}"
