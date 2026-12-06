@@ -2375,6 +2375,19 @@ export const useAppStore = defineStore('app', () => {
     return resp.agent;
   }
 
+  async function setAgentPermissionMode(
+    agentId: string,
+    permissionMode: string
+  ): Promise<{ agent: AgentSessionSpec; appliesNow: boolean }> {
+    const res = await api.setAgentPermissionMode(agentId, permissionMode);
+    const target = agents.value.find((a) => a.entity_id === agentId);
+    if (target) {
+      target.permission_mode = res.agent?.permission_mode ?? permissionMode;
+      target.yolo = res.agent?.yolo ?? permissionMode === 'yolo';
+    }
+    return { agent: res.agent, appliesNow: res.permission_mode_applies_now !== false };
+  }
+
   async function interruptAgent(agentId: string) {
     // Optimistically clear working status right away for snappy UX
     const ag = agents.value.find((a) => a.entity_id === agentId);
@@ -5541,6 +5554,7 @@ export const useAppStore = defineStore('app', () => {
     shutdownAgent,
     forkAgent,
     renameAgent,
+    setAgentPermissionMode,
     interruptAgent,
     setAgentQueue,
     getQueueMutationSeq,

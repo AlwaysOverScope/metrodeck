@@ -1111,10 +1111,22 @@ pub async fn list_agents(
 pub struct UpdateAgentBody {
     #[serde(default)]
     pub name: Option<String>,
+    /// Security profile for the session: `default` (Isolated), `auto` (Guarded), `plan`,
+    /// or `yolo` (Spicy). Applied to the live ACP child on its next turn.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
-/// `PATCH /api/v1/agents/{id}` — Rename or update an agent session's display metadata without
-/// changing its unique `entity_id` or disrupting its running tmux session.
+/// Permission modes accepted by `PATCH /api/v1/agents/{id}` and honoured by the ACP spawner.
+const AGENT_PERMISSION_MODES: [&str; 4] = ["default", "auto", "plan", "yolo"];
+
+/// `PATCH /api/v1/agents/{id}` — Rename or update an agent session's display metadata and
+/// security profile without changing its unique `entity_id`.
+///
+/// Changing `permission_mode` on an ACP session closes the live structured child so the next
+/// turn respawns it with the new permission flags (the `conversation_id` is preserved, so the
+/// conversation resumes seamlessly). tmux sessions keep running with the flags they were
+/// launched with; the new mode applies the next time that session is (re)launched.
 pub async fn update_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1146,6 +1158,23 @@ pub async fn update_agent(
         spec.name = trimmed.to_string();
     }
 
+    let mut permission_mode_changed = false;
+    if let Some(mode) = body.permission_mode {
+        let trimmed = mode.trim().to_ascii_lowercase();
+        if !AGENT_PERMISSION_MODES.contains(&trimmed.as_str()) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unknown permission mode `{trimmed}` (expected one of {})",
+                    AGENT_PERMISSION_MODES.join(", ")
+                ),
+            ));
+        }
+        permission_mode_changed = spec.permission_mode.as_deref() != Some(trimmed.as_str());
+        spec.permission_mode = Some(trimmed.clone());
+        spec.yolo = trimmed == "yolo";
+    }
+
     spec.updated_at = chrono::Utc::now();
     state
         .store
@@ -1153,6 +1182,13 @@ pub async fn update_agent(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = state.store.update_entity_name(&id, &spec.name);
     crate::storage_sync::mark_storage_dirty("agent_rename");
+
+    // ACP children bake their permission flags into argv at spawn time, so drop the live child;
+    // `ensure_session` re-reads the stored spec (and resumes `conversation_id`) on the next turn.
+    let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
+    if permission_mode_changed && is_acp {
+        state.acp.close_session(&id).await;
+    }
 
     let ev = state
         .store
@@ -1163,6 +1199,7 @@ pub async fn update_agent(
             json!({
                 "agent_id": id,
                 "name": spec.name,
+                "permission_mode": spec.permission_mode,
                 "agent": spec,
             }),
         )
@@ -1171,6 +1208,8 @@ pub async fn update_agent(
     Ok(Json(json!({
         "ok": true,
         "agent": spec,
+        // `false` means the session keeps its launch-time flags until it is restarted.
+        "permission_mode_applies_now": !permission_mode_changed || is_acp,
         "seq": ev.seq,
     })))
 }

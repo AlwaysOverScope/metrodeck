@@ -375,6 +375,26 @@ export class AeApiClient {
     );
   }
 
+  /**
+   * Convert a live session to a different security profile. ACP sessions pick the new
+   * permission flags up on their next turn; tmux sessions keep their launch-time flags until
+   * they are restarted (the daemon reports which happened via `permission_mode_applies_now`).
+   */
+  async setAgentPermissionMode(
+    id: string,
+    permissionMode: string
+  ): Promise<{
+    ok: boolean;
+    agent: AgentSessionSpec;
+    permission_mode_applies_now?: boolean;
+    seq?: number;
+  }> {
+    return this.request(`/api/v1/agents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ permission_mode: permissionMode }),
+    });
+  }
+
   async forkAgent(id: string): Promise<{ ok: boolean; agent: AgentSessionSpec; forked_from: string }> {
     return this.request<{ ok: boolean; agent: AgentSessionSpec; forked_from: string }>(
       `/api/v1/agents/${encodeURIComponent(id)}/fork`,

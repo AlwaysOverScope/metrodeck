@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { prefetchAllRouteChunks, prefetchRoutePath } from '@/router';
 import { useAppStore } from '@/stores/app';
 import { THEME_PRESET_OPTIONS, useSettingsStore } from '@/stores/settings';
 import AeWindowTitlebar, { type FocusArea } from '@/components/AeWindowTitlebar.vue';
@@ -435,6 +436,8 @@ onMounted(async () => {
   if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
     startDriveAutoSyncTimer();
   }
+  // Warm every lazy view once the first paint has settled so tab switches never block on a chunk.
+  setTimeout(() => prefetchAllRouteChunks(), 1200);
   const activePreset =
     THEME_PRESET_OPTIONS.find((p) => p.id === settings.themePreset) ?? THEME_PRESET_OPTIONS[0];
   syncAndroidStatusBar(
@@ -1105,6 +1108,27 @@ const isFullBleedWork = computed(
     route.name === 'code'
 );
 
+// --- Instant nav feedback ---
+// Lazy routes only change `route.path` once their chunk has resolved, so without this the
+// highlight lags a click behind. Track the click target and treat it as active right away.
+const pendingNavPath = ref<string | null>(null);
+
+function isNavItemActive(path: string): boolean {
+  return pendingNavPath.value ? pendingNavPath.value === path : route.path === path;
+}
+
+function beginNav(path: string) {
+  pendingNavPath.value = path;
+  prefetchRoutePath(path);
+}
+
+watch(
+  () => route.path,
+  () => {
+    pendingNavPath.value = null;
+  }
+);
+
 function switchArea(target: FocusArea) {
   if (activeArea.value === 'work') {
     lastWorkPath.value = route.path;
@@ -1475,9 +1499,11 @@ function cancelOAuthFlow() {
           :key="item.path"
           :to="item.path"
           class="icon-rail-link"
-          :class="{ 'icon-rail-link--active': route.path === item.path }"
+          :class="{ 'icon-rail-link--active': isNavItemActive(item.path) }"
           :title="item.label"
           :aria-label="item.label"
+          @pointerenter="prefetchRoutePath(item.path)"
+          @click="beginNav(item.path)"
         >
           <!-- Workspace / Terminal -->
           <svg v-if="item.key === 'work'" viewBox="0 0 20 20" width="18" height="18" fill="none">
@@ -1584,8 +1610,10 @@ function cancelOAuthFlow() {
             :key="item.path"
             :to="item.path"
             class="nav-link"
-            :class="{ 'nav-link--active': route.path === item.path }"
+            :class="{ 'nav-link--active': isNavItemActive(item.path) }"
             :title="settings.sidebarCollapsed ? item.label : undefined"
+            @pointerenter="prefetchRoutePath(item.path)"
+            @click="beginNav(item.path)"
           >
             <span class="nav-icon" aria-hidden="true">
               <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">

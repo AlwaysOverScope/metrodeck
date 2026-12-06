@@ -167,3 +167,56 @@ export const router = createRouter({
     },
   ],
 });
+
+// ---------------------------------------------------------------------------
+// Route chunk prefetching
+//
+// Secondary views are lazy-loaded, so the first click on a nav item otherwise waits on a chunk
+// fetch + parse before the route (and therefore the active highlight) changes at all. Warming
+// the chunks while the app is idle makes every subsequent tab switch a synchronous swap.
+// ---------------------------------------------------------------------------
+
+const prefetchedPaths = new Set<string>();
+
+/** Kick off the dynamic import backing `path` (no-op once its chunk is in the module registry). */
+export function prefetchRoutePath(path: string): void {
+  if (prefetchedPaths.has(path)) return;
+  prefetchedPaths.add(path);
+  try {
+    for (const record of router.resolve(path).matched) {
+      for (const component of Object.values(record.components ?? {})) {
+        if (typeof component === 'function') {
+          void (component as () => Promise<unknown>)().catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // An unresolvable path just means nothing to warm.
+  }
+}
+
+/**
+ * Warm every lazy route chunk, one per idle slice so a cold boot on WebView2/Android never
+ * competes with the first paint.
+ */
+export function prefetchAllRouteChunks(): void {
+  const paths = router
+    .getRoutes()
+    .map((r) => r.path)
+    .filter((p) => !p.includes(':') && !prefetchedPaths.has(p));
+
+  const schedule = (fn: () => void) => {
+    const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => void })
+      .requestIdleCallback;
+    if (idle) idle(fn);
+    else setTimeout(fn, 60);
+  };
+
+  let i = 0;
+  const step = () => {
+    if (i >= paths.length) return;
+    prefetchRoutePath(paths[i++]);
+    schedule(step);
+  };
+  schedule(step);
+}
