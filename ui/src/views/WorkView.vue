@@ -1135,6 +1135,52 @@ const activeSession = computed(
   () => sessions.value.find((s) => s.key === selectedKey.value) ?? null
 );
 
+const activeSessionSpec = computed(() => {
+  const aid = activeSession.value?.entityId;
+  if (!aid) return null;
+  return app.agents.find((a) => a.entity_id === aid) ?? null;
+});
+
+const activeSessionTransport = computed<'acp' | 'tmux'>(() =>
+  activeSessionSpec.value?.transport === 'acp' ? 'acp' : 'tmux'
+);
+
+const activeSessionSupportsAcp = computed(() => Boolean(activeSessionSpec.value));
+
+const switchingTransport = ref(false);
+
+async function toggleActiveSessionTransport() {
+  const spec = activeSessionSpec.value;
+  if (!spec || switchingTransport.value || !activeSessionSupportsAcp.value) return;
+  const next: 'acp' | 'tmux' = spec.transport === 'acp' ? 'tmux' : 'acp';
+  switchingTransport.value = true;
+  try {
+    await app.setAgentTransport(spec.entity_id, next);
+    if (next === 'acp') {
+      workMode.value = 'chat';
+    }
+    void fetchLiveTranscript(spec.entity_id, false);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Transport switch failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    switchingTransport.value = false;
+  }
+}
+
+watch(
+  () => [activeSession.value?.entityId, activeSessionTransport.value] as const,
+  ([, transport]) => {
+    if (transport === 'acp' && workMode.value === 'tmux') {
+      workMode.value = 'chat';
+    }
+  },
+  { immediate: true }
+);
+
 const activeSessionNeedsAuth = computed(() => {
   const s = activeSession.value;
   if (!s) return false;
@@ -2581,6 +2627,8 @@ async function ensureProjectTmuxSessions(agentIds: string[]) {
   if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
 
   for (const agentId of agentIds) {
+    const spec = app.agents.find((a) => a.entity_id === agentId);
+    if (spec?.transport === 'acp') continue;
     const prev = ensuredTmuxAt.get(agentId) ?? 0;
     if (now - prev < 15000) continue;
     ensuredTmuxAt.set(agentId, now);
@@ -7309,6 +7357,7 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
           : null,
       model: chosenModel,
       effort: chosenEffort,
+      transport: (settings.useAcpMode ? 'acp' : 'tmux') as 'acp' | 'tmux',
     };
     await app.spawnAgent(spawnPayload as Parameters<typeof app.spawnAgent>[0]);
 
@@ -8202,9 +8251,17 @@ async function quickApproveSessionReview(approvalId: string) {
             </span>
           </button>
 
-          <!-- Desktop: 2-button Chat | Tmux switch -->
+          <!-- Desktop: ACP badge (for ACP sessions) OR 2-button Chat | Tmux switch -->
           <div
-            v-if="activeSession?.entityId"
+            v-if="activeSession?.entityId && activeSessionTransport === 'acp'"
+            class="stage-acp-pill mono"
+            title="Running over native Agent Client Protocol (JSON-RPC streaming, no tmux)"
+          >
+            <span class="stage-acp-pill__dot" aria-hidden="true" />
+            <span>ACP</span>
+          </div>
+          <div
+            v-else-if="activeSession?.entityId"
             class="ae-segmented stage-desktop-only"
             role="tablist"
             aria-label="Session Mode"
@@ -8229,9 +8286,9 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
 
-          <!-- Mobile: compact single-word Chat / Tmux mode swap button -->
+          <!-- Mobile: compact single-word Chat / Tmux mode swap button (hidden for ACP sessions) -->
           <button
-            v-if="activeSession?.entityId"
+            v-if="activeSession?.entityId && activeSessionTransport !== 'acp'"
             type="button"
             class="stage-mode-swap-btn stage-mobile-only"
             :class="{ 'stage-mode-swap-btn--tmux': workMode === 'tmux' }"
@@ -8312,6 +8369,32 @@ async function quickApproveSessionReview(approvalId: string) {
                   </option>
                 </select>
               </div>
+
+              <button
+                v-if="activeSession?.entityId && activeSessionSupportsAcp"
+                type="button"
+                class="stage-more-item"
+                :class="{ 'stage-more-item--active': activeSessionTransport === 'acp' }"
+                :disabled="switchingTransport"
+                role="menuitemcheckbox"
+                :aria-checked="activeSessionTransport === 'acp'"
+                :title="
+                  activeSessionTransport === 'acp'
+                    ? 'ACP Mode active: click to hand off this conversation to tmux'
+                    : 'Tmux Mode active: click to hand off this conversation to native ACP'
+                "
+                @click="toggleActiveSessionTransport"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M2.5 5.5h7.5M10 5.5 7.8 3.3M10 5.5 7.8 7.7M13.5 10.5H6M6 10.5l2.2-2.2M6 10.5l2.2 2.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">
+                  {{ switchingTransport ? 'Switching…' : 'ACP Mode' }}
+                </span>
+                <span class="stage-more-badge mono">
+                  {{ activeSessionTransport === 'acp' ? 'ON' : 'OFF' }}
+                </span>
+              </button>
 
               <button
                 v-if="activeProject"
@@ -8768,16 +8851,16 @@ async function quickApproveSessionReview(approvalId: string) {
         >
         <AeTmuxTerminal
           class="stage-layer"
-          :class="{ 'stage-layer--active': Boolean(activeSession?.entityId && workMode === 'tmux') }"
-          :agent-id="activeSession?.entityId ?? ''"
+          :class="{ 'stage-layer--active': Boolean(activeSession?.entityId && activeSessionTransport !== 'acp' && workMode === 'tmux') }"
+          :agent-id="activeSessionTransport === 'acp' ? '' : (activeSession?.entityId ?? '')"
           :session-label="activeSession?.label"
-          :visible="Boolean(activeSession?.entityId && workMode === 'tmux')"
+          :visible="Boolean(activeSession?.entityId && activeSessionTransport !== 'acp' && workMode === 'tmux')"
         />
 
         <div
           v-if="activeSession"
           class="chat-pane stage-layer"
-          :class="{ 'stage-layer--active': workMode !== 'tmux' || !activeSession.entityId }"
+          :class="{ 'stage-layer--active': activeSessionTransport === 'acp' || workMode !== 'tmux' || !activeSession.entityId }"
         >
         <div
           ref="streamEl"
@@ -10591,6 +10674,31 @@ async function quickApproveSessionReview(approvalId: string) {
                 projectOrchestrator
                   ? `Project Orchestrator “${projectOrchestrator.name}” is already running — Start will create an additional orchestrator session.`
                   : 'Opt-in coordinator session — routes prompts, spawns workers, and delegates tasks across this project.'
+              }}
+            </div>
+
+            <div class="spawn-env-row spawn-acp-row">
+              <div class="spawn-acp-label-wrap">
+                <span class="spawn-env-label">ACP Mode</span>
+                <span class="spawn-acp-tag mono">AGY · Claude · Codex</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                class="ae-bool-switch"
+                :class="{ 'ae-bool-switch--on': settings.useAcpMode }"
+                :aria-checked="settings.useAcpMode"
+                aria-label="Enable ACP Mode for new sessions"
+                @click="settings.toggleUseAcpMode()"
+              >
+                <span class="ae-bool-switch__thumb" />
+              </button>
+            </div>
+            <div class="spawn-env-hint mono">
+              {{
+                settings.useAcpMode
+                  ? 'Direct structured streaming & native permissions for AGY, Claude, Codex & custom ACP (no tmux)'
+                  : 'Classic tmux PTY mode (toggle on to test ACP across AGY, Claude & Codex)'
               }}
             </div>
           </div>
@@ -15990,6 +16098,84 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.stage-acp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ae-radius-full);
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.stage-acp-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ae-emerald-fg);
+}
+
+.spawn-acp-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.spawn-acp-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spawn-acp-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-muted);
+}
+
+.ae-bool-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  flex-shrink: 0;
+}
+
+.ae-bool-switch--on {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+}
+
+.ae-bool-switch__thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ae-text-primary);
+  transform: translateX(0);
+  transition: transform 150ms ease, background-color 150ms ease;
+}
+
+.ae-bool-switch--on .ae-bool-switch__thumb {
+  transform: translateX(16px);
+  background: var(--ae-text-inverse);
 }
 
 .spawn-mode-box {

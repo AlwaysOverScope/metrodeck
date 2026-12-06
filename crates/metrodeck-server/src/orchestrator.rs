@@ -323,6 +323,7 @@ pub async fn spawn_project_orchestrator(
             execution_distro: None,
             model: None,
             effort: None,
+            transport: Default::default(),
         },
     )
     .await?;
@@ -578,6 +579,7 @@ pub async fn orchestrator_spawn_worker(
             execution_distro: None,
             model: None,
             effort: None,
+            transport: Default::default(),
         },
     )
     .await?;
@@ -605,6 +607,7 @@ mod tests {
             entity_id: id.into(),
             name: name.into(),
             runtime: AgentRuntime::Claude,
+            transport: Default::default(),
             role: role.into(),
             host_id: "local-default".into(),
             infra_id: None,

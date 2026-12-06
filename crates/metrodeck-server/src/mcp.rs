@@ -32,8 +32,160 @@ use crate::state::AppState;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+fn compute_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "compute_catalog",
+            "description": "Inspect the permission-gated MetroDeck Compute Infrastructure Catalog: available remote VMs, homelab servers, shared hosts, live CPU/RAM/disk headroom, detected build toolchains (rust, node, docker, android-sdk, etc.), host availability mode (active / idle_only / draining / paused), emergency kill switch state, supported isolation tiers (isolated_vm, container, sandbox_dir, direct_ssh), and your current authorization level. Use this before offloading heavy compiles, tests, or builds to choose the best host.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "toolchain": {
+                        "type": "string",
+                        "description": "Optional preferred build toolchain filter (e.g. 'rust', 'node', 'docker', 'android-sdk', 'python3', 'go')."
+                    },
+                    "min_memory_mb": {
+                        "type": "integer",
+                        "description": "Optional minimum free RAM in MiB needed for the compile/workload."
+                    },
+                    "include_paused": {
+                        "type": "boolean",
+                        "description": "Include hosts currently paused, draining, or in owner-present mode (default true)."
+                    },
+                    "project_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "compute_request_access",
+            "description": "Prompt the operator via MetroDeck Inbox for permission to access compute infrastructure. Supports three least-privilege tiers: 'catalog' (browse gated hosts & specs), 'isolated_build' (offload compiles/tests into an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into a host box, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "access_tier": {
+                        "type": "string",
+                        "enum": ["catalog", "isolated_build", "direct_ssh"],
+                        "description": "Requested compute access tier ('isolated_build' recommended for compiles; 'direct_ssh' only when direct box shell is truly required)."
+                    },
+                    "infra_id": {
+                        "type": "string",
+                        "description": "Target station/host ID (from compute_catalog). Optional when access_tier='catalog' to request full catalog browsing."
+                    },
+                    "isolation": {
+                        "type": "string",
+                        "enum": ["auto", "vm", "container", "sandbox_dir", "direct_ssh"],
+                        "description": "Preferred isolation mechanism (default 'auto' for isolated_build)."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Clear justification explaining what workload/compile you need to run and why this host/tier is needed."
+                    },
+                    "ttl_seconds": {
+                        "type": "integer",
+                        "description": "Requested grant duration in seconds (default 3600 for isolated_build, capped at host max_direct_ssh_ttl_secs for direct_ssh)."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["access_tier", "reason"]
+            }
+        }),
+        json!({
+            "name": "compute_run",
+            "description": "Run a compile, build, test suite, or authorized command on a remote VM, homelab server, shared host, or isolated local sandbox via MetroDeck's hardened compute broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). If denied with permission_required, call compute_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "infra_id": {
+                        "type": "string",
+                        "description": "Target compute host ID from compute_catalog (e.g. 'homelab-1' or 'local-pc')."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Build, test, or shell command to execute (e.g. 'cargo test --workspace')."
+                    },
+                    "access_tier": {
+                        "type": "string",
+                        "enum": ["isolated_build", "direct_ssh"],
+                        "description": "Execution tier (default 'isolated_build'; use 'direct_ssh' only when explicitly approved)."
+                    },
+                    "isolation": {
+                        "type": "string",
+                        "enum": ["auto", "vm", "container", "sandbox_dir", "direct_ssh"],
+                        "description": "Isolation strategy (default 'auto')."
+                    },
+                    "sync_workspace": {
+                        "type": "string",
+                        "enum": ["none", "git_patch", "archive"],
+                        "description": "Optional workspace sync mode before executing (default 'none')."
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "Optional working directory on the remote host (used in direct_ssh tier)."
+                    },
+                    "container_image": {
+                        "type": "string",
+                        "description": "Optional OCI container image when using container isolation (e.g. 'rust:1.85-slim')."
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "description": "Max execution timeout in seconds (5..=3600, default 600)."
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional non-secret build environment variables (dangerous/secret vars are automatically stripped)."
+                    },
+                    "fetch_artifacts": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional relative build artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll compute_job_status)."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["infra_id", "command"]
+            }
+        }),
+        json!({
+            "name": "compute_job_status",
+            "description": "Inspect the status, exit code, stdout/stderr tail, artifacts, or kill-switch reason of an offloaded compute job (or list recent compute jobs for this project).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Specific compute job ID returned by compute_run. Omit to list recent jobs."
+                    },
+                    "infra_id": {
+                        "type": "string",
+                        "description": "Optional infra_id filter when listing jobs."
+                    },
+                    "project_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "compute_cancel_job",
+            "description": "Immediately cancel and kill an active offloaded compute job started by this session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "Active compute job ID to terminate."
+                    }
+                },
+                "required": ["job_id"]
+            }
+        }),
+    ]
+}
+
 pub fn mcp_tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "list_sessions",
             "description": "List all MetroDeck sessions in the current project (or all projects), including each session's entity_id, name, role, runtime, status, tmux_session, and recent terminal preview. Use this to see what other sessions are running and what they are working on before sending messages.",
@@ -720,7 +872,11 @@ pub fn mcp_tool_definitions() -> Value {
                 "required": ["query"]
             }
         }
-    ])
+    ]);
+    if let Some(arr) = tools.as_array_mut() {
+        arr.extend(compute_mcp_tool_definitions());
+    }
+    tools
 }
 
 fn initialize_result() -> Value {
@@ -733,7 +889,7 @@ fn initialize_result() -> Value {
             "name": "metrodeck",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Git resource, Desktop Browser Preview, and Code Review MCP server. Git delivery policy: projects default to PR (Approval) mode (AE_GIT_PIPELINE_MODE=branch_approval) unless explicitly switched to 'direct'. In PR (Approval) mode, NEVER run `git push` directly to main and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on a feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View. Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "instructions": "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Compute Infrastructure Offload, Git resource, Desktop Browser Preview, and Code Review MCP server. Git delivery policy: projects default to PR (Approval) mode (AE_GIT_PIPELINE_MODE=branch_approval) unless explicitly switched to 'direct'. In PR (Approval) mode, NEVER run `git push` directly to main and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on a feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View. Compute offload policy: for heavy compiles, builds, tests, or OOM-prone tasks, call `compute_catalog` to discover available remote VMs/homelab/shared hosts, request least-privilege access via `compute_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `compute_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     })
 }
 
@@ -1965,6 +2121,299 @@ async fn execute_mcp_tool_direct(
             )
             .await;
             mcp_tool_ok(topology)
+        }
+        "compute_catalog" => {
+            let pid = resolve_pid().ok();
+            let toolchain = args
+                .get("toolchain")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let min_memory_mb = args.get("min_memory_mb").and_then(|v| v.as_u64());
+            let include_paused = args
+                .get("include_paused")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let catalog = crate::compute::build_compute_catalog(
+                state,
+                &crate::compute::CatalogQueryOptions {
+                    requester_entity_id: ctx.agent_id.clone(),
+                    project_id: pid,
+                    toolchain,
+                    min_memory_mb,
+                    include_paused,
+                    operator_mode: false,
+                },
+            )
+            .await;
+            mcp_tool_ok(serde_json::to_value(catalog).unwrap_or_else(|_| json!({ "ok": true })))
+        }
+        "compute_request_access" => {
+            let tier_str = args
+                .get("access_tier")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let access_tier = match tier_str {
+                "catalog" => metrodeck_protocol::ComputeAccessTier::Catalog,
+                "isolated_build" => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
+                "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
+                _ => {
+                    return mcp_tool_err(
+                        "access_tier must be one of: 'catalog', 'isolated_build', 'direct_ssh'",
+                    );
+                }
+            };
+            let infra_id = args
+                .get("infra_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if reason.is_empty() {
+                return mcp_tool_err("reason is required");
+            }
+            if access_tier != metrodeck_protocol::ComputeAccessTier::Catalog && infra_id.is_none() {
+                return mcp_tool_err(
+                    "infra_id is required when requesting 'isolated_build' or 'direct_ssh' access",
+                );
+            }
+            let isolation = args
+                .get("isolation")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeIsolationMode>(v.clone()).ok())
+                .unwrap_or_else(|| {
+                    if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
+                        metrodeck_protocol::ComputeIsolationMode::DirectSsh
+                    } else {
+                        metrodeck_protocol::ComputeIsolationMode::Auto
+                    }
+                });
+            let ttl_seconds = args.get("ttl_seconds").and_then(|v| v.as_u64());
+            let pid = resolve_pid().ok();
+
+            let mut host_name = infra_id
+                .clone()
+                .unwrap_or_else(|| "All Machines".into());
+            let mut host_allow_direct_ssh = false;
+            let mut host_kill_switch = false;
+            if let Some(ref iid) = infra_id {
+                if iid == "local-pc" {
+                    let cfg = crate::infra_registry::get_local_infra_config(state);
+                    host_name = "This Machine".into();
+                    host_allow_direct_ssh = cfg.compute_policy.allow_direct_ssh;
+                    host_kill_switch = cfg.compute_policy.kill_switch_engaged;
+                } else if let Ok(spec) = state.store.get_managed_infra(iid) {
+                    host_name = spec.name;
+                    host_allow_direct_ssh = spec.compute_policy.allow_direct_ssh;
+                    host_kill_switch = spec.compute_policy.kill_switch_engaged;
+                }
+            }
+
+            let risk_level = match access_tier {
+                metrodeck_protocol::ComputeAccessTier::Catalog => "low",
+                metrodeck_protocol::ComputeAccessTier::IsolatedBuild => "medium",
+                metrodeck_protocol::ComputeAccessTier::DirectSsh => "high",
+            };
+            let title = match access_tier {
+                metrodeck_protocol::ComputeAccessTier::Catalog => {
+                    format!("Browse Machines: {host_name}")
+                }
+                metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
+                    format!("Isolated Build on {host_name}")
+                }
+                metrodeck_protocol::ComputeAccessTier::DirectSsh => {
+                    format!("Elevated Direct SSH: {host_name}")
+                }
+            };
+            let now = chrono::Utc::now();
+            let item = metrodeck_protocol::ApprovalItem {
+                id: format!("apr_cmp_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                kind: metrodeck_protocol::ApprovalKind::ComputeAccess,
+                title,
+                summary: reason.to_string(),
+                status: metrodeck_protocol::ApprovalStatus::Pending,
+                requester_entity_id: ctx.agent_id.clone(),
+                project_id: pid,
+                target: Some(
+                    infra_id
+                        .clone()
+                        .unwrap_or_else(|| "compute.catalog".to_string()),
+                ),
+                preview: json!({
+                    "access_tier": access_tier,
+                    "infra_id": infra_id,
+                    "infra_name": host_name,
+                    "isolation": isolation,
+                    "reason": reason,
+                    "ttl_seconds": ttl_seconds,
+                    "risk_level": risk_level,
+                    "host_allow_direct_ssh": host_allow_direct_ssh,
+                    "host_kill_switch_engaged": host_kill_switch,
+                    "requester_name": sender_label,
+                    "security_note": if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
+                        "SSH private keys remain strictly in MetroDeck's Host-Brokered Vault and are never shown to the agent. Access is time-bounded and can be terminated instantaneously via the host Kill Switch."
+                    } else if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild {
+                        "Command runs inside an isolated VM/container/sandbox with scrubbed credentials and resource caps. Host Kill Switch can abort immediately."
+                    } else {
+                        "Read-only discovery of compute host specs, toolchains, and availability modes (no credentials exposed)."
+                    },
+                }),
+                on_approve_action: Some(
+                    metrodeck_protocol::ApprovalContinuation::GrantComputeAccess {
+                        access_tier,
+                        infra_id,
+                        isolation: Some(isolation),
+                        ttl_seconds,
+                    },
+                ),
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: ttl_seconds
+                    .map(|s| now + chrono::Duration::seconds(s.min(86_400 * 7) as i64)),
+            };
+            match state.store.create_approval(item) {
+                Ok((saved, seq)) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "approval_id": saved.id,
+                    "status": "pending",
+                    "access_tier": access_tier,
+                    "risk_level": risk_level,
+                    "seq": seq,
+                    "note": "Compute access request sent to operator Inbox; poll get_approval_status to check approval.",
+                })),
+                Err(e) => mcp_tool_err(format!("failed to create compute access approval: {e}")),
+            }
+        }
+        "compute_run" => {
+            let infra_id = args
+                .get("infra_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let command = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if infra_id.is_empty() || command.is_empty() {
+                return mcp_tool_err("infra_id and command are required");
+            }
+            let access_tier = match args
+                .get("access_tier")
+                .and_then(|v| v.as_str())
+                .unwrap_or("isolated_build")
+            {
+                "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
+                _ => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
+            };
+            let isolation = args
+                .get("isolation")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeIsolationMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let sync_workspace = args
+                .get("sync_workspace")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeWorkspaceSyncMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let workdir = args
+                .get("workdir")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let container_image = args
+                .get("container_image")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let env: std::collections::BTreeMap<String, String> = args
+                .get("env")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let fetch_artifacts: Vec<String> = args
+                .get("fetch_artifacts")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
+            let pid = resolve_pid().ok();
+
+            let req = metrodeck_protocol::ComputeExecRequest {
+                infra_id,
+                command,
+                access_tier,
+                isolation,
+                sync_workspace,
+                workdir,
+                container_image,
+                timeout_secs,
+                env,
+                fetch_artifacts,
+                project_id: pid,
+                requester_entity_id: ctx.agent_id.clone(),
+                workspace_patch: None,
+                wait,
+            };
+            match crate::compute::start_compute_job(state, req, false).await {
+                Ok(job) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "job": job,
+                })),
+                Err((status, err)) => mcp_tool_ok(json!({
+                    "ok": false,
+                    "status_code": status.as_u16(),
+                    "error": err,
+                })),
+            }
+        }
+        "compute_job_status" => {
+            if let Some(jid) = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match state.compute.get_job(jid) {
+                    Some(job) => mcp_tool_ok(json!({ "ok": true, "job": job })),
+                    None => mcp_tool_err(format!("compute job '{jid}' not found")),
+                }
+            } else {
+                let infra_filter = args.get("infra_id").and_then(|v| v.as_str());
+                let pid = resolve_pid().ok();
+                let jobs = state.compute.list_jobs(infra_filter, pid.as_deref());
+                mcp_tool_ok(json!({
+                    "ok": true,
+                    "jobs": jobs,
+                }))
+            }
+        }
+        "compute_cancel_job" => {
+            let jid = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if jid.is_empty() {
+                return mcp_tool_err("job_id is required");
+            }
+            match state
+                .compute
+                .cancel_job(jid, ctx.agent_id.as_deref(), "Cancelled by agent session")
+            {
+                Ok(cancelled) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "job_id": jid,
+                    "cancelled": cancelled,
+                })),
+                Err(e) => mcp_tool_err(e),
+            }
         }
         "browser_open" | "browser_reload" | "browser_close" | "browser_list" => {
             let ext_action = match tool_name {

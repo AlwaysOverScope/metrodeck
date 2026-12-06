@@ -1,0 +1,2774 @@
+//! Unified Structured Agent Protocol (ACP) stdio transport for MetroDeck.
+//!
+//! Replaces tmux screen-scraping across all supported coding-agent runtimes with structured
+//! bidirectional NDJSON/JSON-RPC stdio protocols:
+//! - **AGY** (`agy acp --stdio`) & custom ACP CLIs (`gemini --experimental-acp`, `opencode acp`, etc.):
+//!   Native Agent Client Protocol (`initialize`, `session/new|load`, `session/prompt`, `session/update`,
+//!   `session/request_permission`, `session/cancel`, `session/close`).
+//! - **Claude Code** (`claude --print --verbose --input-format=stream-json --output-format=stream-json
+//!   --include-partial-messages --permission-prompts=host`, or an optional `METRODECK_CLAUDE_ACP_BIN`
+//!   standard ACP adapter):
+//!   Native streaming `text_delta`/`thinking_delta`/`tool_use` and native `control_request`
+//!   (`can_use_tool`) -> `control_response` approvals.
+//! - **Codex** (`codex app-server`, or an optional `METRODECK_CODEX_ACP_BIN` standard ACP adapter):
+//!   Native JSON-RPC 2.0 (`initialize`, `thread/start|resume`, `turn/start`, `turn/interrupt`,
+//!   `item/agentMessage/delta`, `item/reasoning/*Delta`, `item/commandExecution|fileChange/requestApproval`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use chrono::Utc;
+use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, EntityStatus, InteractivePromptInfo};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex, RwLock};
+
+use crate::state::AppState;
+use crate::transcript::{TranscriptMessage, TranscriptToolCall};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpProtocolKind {
+    /// Standard ACP JSON-RPC stdio (`agy acp --stdio`, `gemini --experimental-acp`, custom ACP).
+    StandardAcp,
+    /// Native Claude Code bidirectional `stream-json` stdio (`--permission-prompts=host`).
+    ClaudeStreamJson,
+    /// Native Codex `app-server` JSON-RPC 2.0 stdio.
+    CodexAppServer,
+}
+
+impl AcpProtocolKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AcpProtocolKind::StandardAcp => "acp",
+            AcpProtocolKind::ClaudeStreamJson => "claude_stream_json",
+            AcpProtocolKind::CodexAppServer => "codex_app_server",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingPermissionPayload {
+    StandardAcp {
+        rpc_id: Value,
+        options: Vec<AcpPermissionOption>,
+    },
+    ClaudeControl {
+        request_id: String,
+        tool_input: Value,
+    },
+    CodexApproval {
+        rpc_id: Value,
+        method: String,
+        requested_permissions: Option<Value>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingAcpPermission {
+    pub payload: PendingPermissionPayload,
+    pub info: InteractivePromptInfo,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AcpLiveState {
+    pub acp_session_id: Option<String>,
+    pub active_turn_id: Option<String>,
+    pub messages: Vec<TranscriptMessage>,
+    pub active_assistant_idx: Option<usize>,
+    pub tool_call_indices: HashMap<String, usize>,
+    pub pending_permission: Option<PendingAcpPermission>,
+    pub status: Option<EntityStatus>,
+}
+
+pub struct AcpLiveSnapshot {
+    pub session_id: Option<String>,
+    pub messages: Vec<TranscriptMessage>,
+    pub interactive_prompt: Option<InteractivePromptInfo>,
+    pub status: Option<EntityStatus>,
+}
+
+pub struct AcpSessionHandle {
+    pub agent_id: String,
+    pub project_id: Option<String>,
+    pub protocol: AcpProtocolKind,
+    pub yolo: bool,
+    pub session_id: RwLock<String>,
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    next_rpc_id: AtomicU64,
+    pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    /// Used by event-driven turn protocols (`ClaudeStreamJson` and `CodexAppServer`) to signal
+    /// when the current turn finishes (`result` / `turn/completed`).
+    turn_waiter: Mutex<Option<oneshot::Sender<Result<(String, String), String>>>>,
+    live: Mutex<AcpLiveState>,
+    closed: AtomicBool,
+}
+
+impl AcpSessionHandle {
+    async fn write_json_line(&self, value: &Value) -> Result<(), String> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err("ACP session is closed".into());
+        }
+        let mut line = serde_json::to_string(value).map_err(|e| format!("encode rpc: {e}"))?;
+        line.push('\n');
+        let mut stdin = self.stdin.lock().await;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("write ACP stdin: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("flush ACP stdin: {e}"))?;
+        Ok(())
+    }
+
+    async fn call_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending_rpcs.lock().await;
+            map.insert(id, tx);
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(e) = self.write_json_line(&req).await {
+            self.pending_rpcs.lock().await.remove(&id);
+            return Err(e);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
+            Err(_) => {
+                self.pending_rpcs.lock().await.remove(&id);
+                Err(format!("ACP `{method}` timed out after {}s", timeout.as_secs()))
+            }
+        }
+    }
+
+    async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.write_json_line(&notif).await
+    }
+
+    async fn send_response(&self, rpc_id: Value, result: Value) -> Result<(), String> {
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": result,
+        });
+        self.write_json_line(&resp).await
+    }
+
+    async fn fail_all_pending(&self, reason: &str) {
+        let mut map = self.pending_rpcs.lock().await;
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        if let Some(tx) = self.turn_waiter.lock().await.take() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+}
+
+/// Manages live ACP / structured stdio sessions keyed by MetroDeck `agent_id`.
+#[derive(Default)]
+pub struct AcpManager {
+    sessions: RwLock<HashMap<String, Arc<AcpSessionHandle>>>,
+    bin_override: RwLock<Option<String>>,
+}
+
+impl AcpManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+            bin_override: RwLock::new(None),
+        }
+    }
+
+    /// Override the spawned binary path (useful for deterministic integration tests).
+    pub async fn set_bin_override(&self, bin: Option<String>) {
+        *self.bin_override.write().await = bin;
+    }
+
+    /// ACP mode supports AGY, Claude, Codex, and custom ACP-compatible CLIs.
+    pub fn supports_runtime(_runtime: &AgentRuntime) -> bool {
+        true
+    }
+
+    pub async fn has_pending_permission(&self, agent_id: &str) -> bool {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle.live.lock().await.pending_permission.is_some()
+    }
+
+    pub async fn live_snapshot(&self, agent_id: &str) -> Option<AcpLiveSnapshot> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() }?;
+        if handle.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = handle.live.lock().await;
+        Some(AcpLiveSnapshot {
+            session_id: guard.acp_session_id.clone(),
+            messages: guard.messages.clone(),
+            interactive_prompt: guard.pending_permission.as_ref().map(|p| p.info.clone()),
+            status: guard.status,
+        })
+    }
+
+    /// Ensure an active structured stdio child process exists for `agent_id` across AGY,
+    /// Claude, Codex, or custom ACP CLIs, persisting `conversation_id` on `spec`.
+    pub async fn ensure_session(
+        &self,
+        state: &AppState,
+        agent_id: &str,
+    ) -> Result<Arc<AcpSessionHandle>, String> {
+        if let Some(existing) = self.sessions.read().await.get(agent_id).cloned() {
+            if !existing.closed.load(Ordering::Relaxed) {
+                return Ok(existing);
+            }
+        }
+
+        let spec = state
+            .store
+            .get_agent_session(agent_id)
+            .map_err(|e| format!("agent session not found: {e}"))?;
+
+        let override_bin = self.bin_override.read().await.clone();
+        let spawn_cfg = build_acp_spawn_config(state, &spec, override_bin.as_deref()).await?;
+
+        let mut cmd = Command::new(&spawn_cfg.bin);
+        cmd.args(&spawn_cfg.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(ref dir) = spawn_cfg.cwd {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in &spawn_cfg.env_map {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to spawn `{}` ({}) in ACP mode: {e}",
+                spawn_cfg.bin,
+                spawn_cfg.protocol.as_str()
+            )
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ACP child missing stdin pipe".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ACP child missing stdout pipe".to_string())?;
+
+        let initial_cid = spec
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let handle = Arc::new(AcpSessionHandle {
+            agent_id: agent_id.to_string(),
+            project_id: spec.project_id.clone(),
+            protocol: spawn_cfg.protocol,
+            yolo: spawn_cfg.yolo_enabled,
+            session_id: RwLock::new(initial_cid.clone().unwrap_or_default()),
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            next_rpc_id: AtomicU64::new(1),
+            pending_rpcs: Mutex::new(HashMap::new()),
+            turn_waiter: Mutex::new(None),
+            live: Mutex::new(AcpLiveState {
+                acp_session_id: initial_cid.clone(),
+                status: Some(spec.status),
+                ..Default::default()
+            }),
+            closed: AtomicBool::new(false),
+        });
+
+        let reader_handle = Arc::clone(&handle);
+        let reader_state = state.clone();
+        tokio::spawn(async move {
+            acp_stdout_reader_loop(reader_state, reader_handle, stdout).await;
+        });
+
+        let effective_cwd = spawn_cfg.cwd.unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/tmp".into())
+        });
+
+        match spawn_cfg.protocol {
+            AcpProtocolKind::StandardAcp => {
+                if let Err(e) =
+                    init_standard_acp_session(state, &spec, &handle, &effective_cwd, initial_cid)
+                        .await
+                {
+                    handle.closed.store(true, Ordering::Relaxed);
+                    let _ = handle.child.lock().await.kill().await;
+                    return Err(e);
+                }
+            }
+            AcpProtocolKind::ClaudeStreamJson => {
+                // Claude Code `stream-json` initializes lazily on the first user NDJSON turn
+                // (emitting `{"type":"system","subtype":"init","session_id":...}`) — no separate
+                // RPC handshake is required.
+            }
+            AcpProtocolKind::CodexAppServer => {
+                if let Err(e) =
+                    init_codex_app_server_session(state, &spec, &handle, &effective_cwd, initial_cid)
+                        .await
+                {
+                    handle.closed.store(true, Ordering::Relaxed);
+                    let _ = handle.child.lock().await.kill().await;
+                    return Err(e);
+                }
+            }
+        }
+
+        self.sessions
+            .write()
+            .await
+            .insert(agent_id.to_string(), Arc::clone(&handle));
+
+        Ok(handle)
+    }
+
+    /// Execute one full prompt turn over the session's structured protocol, streaming chunks
+    /// into live state & SSE. Returns `(assistant_reply_text, stop_reason)`.
+    pub async fn run_prompt(
+        &self,
+        state: &AppState,
+        agent_id: &str,
+        prompt_text: &str,
+    ) -> Result<(String, String), String> {
+        let handle = self.ensure_session(state, agent_id).await?;
+        let parsed = parse_prompt_with_images(prompt_text);
+
+        // Append user message and prepare an active assistant accumulator slot.
+        let assistant_idx = {
+            let mut live = handle.live.lock().await;
+            live.status = Some(EntityStatus::Working);
+            live.pending_permission = None;
+            let now_iso = Utc::now().to_rfc3339();
+            let msg_num = live.messages.len() + 1;
+            live.messages.push(TranscriptMessage {
+                id: format!("acp-u-{msg_num}-{}", Utc::now().timestamp_millis()),
+                role: "user".into(),
+                text: parsed.clean_text.clone(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                created_at: Some(now_iso.clone()),
+                queued: false,
+                images: parsed.image_paths.clone(),
+            });
+            let a_idx = live.messages.len();
+            live.messages.push(TranscriptMessage {
+                id: format!("acp-a-{a_idx}-{}", Utc::now().timestamp_millis()),
+                role: "assistant".into(),
+                text: String::new(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                created_at: Some(now_iso),
+                queued: false,
+                images: Vec::new(),
+            });
+            live.active_assistant_idx = Some(a_idx);
+            live.tool_call_indices.clear();
+            a_idx
+        };
+
+        let _ = state.store.append_event(
+            "agent.transcript_updated",
+            Some(agent_id.to_string()),
+            handle.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "streaming": true,
+                "transport": "acp",
+                "protocol": handle.protocol.as_str(),
+            }),
+        );
+
+        let turn_res: Result<String, String> = match handle.protocol {
+            AcpProtocolKind::StandardAcp => {
+                let sid = handle.session_id.read().await.clone();
+                let blocks = parsed.to_standard_acp_blocks();
+                handle
+                    .call_rpc(
+                        "session/prompt",
+                        json!({
+                            "sessionId": sid,
+                            "prompt": blocks,
+                        }),
+                        Duration::from_secs(1800),
+                    )
+                    .await
+                    .map(|result| {
+                        result
+                            .get("stopReason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("end_turn")
+                            .to_string()
+                    })
+            }
+            AcpProtocolKind::ClaudeStreamJson => {
+                let (tx, rx) = oneshot::channel();
+                {
+                    *handle.turn_waiter.lock().await = Some(tx);
+                }
+                let content = parsed.to_claude_content_blocks();
+                let user_msg = json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": content,
+                    }
+                });
+                if let Err(e) = handle.write_json_line(&user_msg).await {
+                    handle.turn_waiter.lock().await.take();
+                    Err(e)
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(1800), rx).await {
+                        Ok(Ok(Ok((result_text, subtype)))) => {
+                            if !result_text.is_empty() {
+                                let mut live = handle.live.lock().await;
+                                if let Some(msg) = live.messages.get_mut(assistant_idx) {
+                                    if msg.text.trim().is_empty() {
+                                        msg.text = result_text;
+                                    }
+                                }
+                            }
+                            Ok(subtype)
+                        }
+                        Ok(Ok(Err(e))) => Err(e),
+                        Ok(Err(_)) => Err("Claude stream-json process exited mid-turn".into()),
+                        Err(_) => {
+                            handle.turn_waiter.lock().await.take();
+                            Err("Claude stream-json turn timed out".into())
+                        }
+                    }
+                }
+            }
+            AcpProtocolKind::CodexAppServer => {
+                let thread_id = handle.session_id.read().await.clone();
+                let (tx, rx) = oneshot::channel();
+                {
+                    *handle.turn_waiter.lock().await = Some(tx);
+                }
+                let input = parsed.to_codex_input_items();
+                let start_res = handle
+                    .call_rpc(
+                        "turn/start",
+                        json!({
+                            "threadId": thread_id,
+                            "input": input,
+                        }),
+                        Duration::from_secs(30),
+                    )
+                    .await;
+                match start_res {
+                    Err(e) => {
+                        handle.turn_waiter.lock().await.take();
+                        Err(e)
+                    }
+                    Ok(started) => {
+                        let turn_id = started
+                            .get("turn")
+                            .and_then(|t| t.get("id"))
+                            .or_else(|| started.get("turnId"))
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        {
+                            handle.live.lock().await.active_turn_id = turn_id;
+                        }
+                        match tokio::time::timeout(Duration::from_secs(1800), rx).await {
+                            Ok(Ok(Ok((_, stop_reason)))) => Ok(stop_reason),
+                            Ok(Ok(Err(e))) => Err(e),
+                            Ok(Err(_)) => Err("Codex app-server exited mid-turn".into()),
+                            Err(_) => {
+                                handle.turn_waiter.lock().await.take();
+                                Err("Codex app-server turn timed out".into())
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match turn_res {
+            Ok(stop_reason) => {
+                let final_text = {
+                    let mut live = handle.live.lock().await;
+                    live.active_assistant_idx = None;
+                    live.active_turn_id = None;
+                    live.pending_permission = None;
+                    live.status = Some(EntityStatus::Idle);
+                    if let Some(msg) = live.messages.get(assistant_idx) {
+                        if msg.text.trim().is_empty()
+                            && msg.thinking.as_deref().unwrap_or("").trim().is_empty()
+                            && msg.tool_calls.is_empty()
+                        {
+                            live.messages.remove(assistant_idx);
+                            String::new()
+                        } else {
+                            msg.text.clone()
+                        }
+                    } else {
+                        String::new()
+                    }
+                };
+                Ok((final_text, stop_reason))
+            }
+            Err(err_msg) => {
+                let mut live = handle.live.lock().await;
+                live.active_assistant_idx = None;
+                live.active_turn_id = None;
+                live.pending_permission = None;
+                live.status = Some(EntityStatus::Idle);
+                if let Some(msg) = live.messages.get_mut(assistant_idx) {
+                    if msg.text.trim().is_empty() && msg.tool_calls.is_empty() {
+                        msg.role = "error".into();
+                        msg.text = format!("ACP turn error: {err_msg}");
+                    }
+                }
+                Err(err_msg)
+            }
+        }
+    }
+
+    /// Answer an in-flight native permission prompt across AGY ACP, Claude `control_request`,
+    /// or Codex `requestApproval`.
+    pub async fn respond_permission(
+        &self,
+        state: &AppState,
+        agent_id: &str,
+        choice: &str,
+        always_allow: bool,
+    ) -> Result<bool, String> {
+        let handle = {
+            self.sessions
+                .read()
+                .await
+                .get(agent_id)
+                .cloned()
+                .ok_or_else(|| "no active ACP session for agent".to_string())?
+        };
+
+        let pending = {
+            let mut live = handle.live.lock().await;
+            live.pending_permission.take()
+        };
+
+        let Some(pending) = pending else {
+            return Ok(false);
+        };
+
+        match pending.payload {
+            PendingPermissionPayload::StandardAcp { rpc_id, options } => {
+                let response_payload =
+                    match select_acp_permission_option(&options, choice, always_allow) {
+                        Some(option_id) => json!({
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id,
+                            }
+                        }),
+                        None => json!({
+                            "outcome": {
+                                "outcome": "cancelled",
+                            }
+                        }),
+                    };
+                handle.send_response(rpc_id, response_payload).await?;
+            }
+            PendingPermissionPayload::ClaudeControl {
+                request_id,
+                tool_input,
+            } => {
+                let intent = classify_approval_intent(choice, always_allow);
+                let inner = match intent {
+                    ApprovalIntent::AllowOnce | ApprovalIntent::AllowAlways => json!({
+                        "behavior": "allow",
+                        "updatedInput": tool_input,
+                    }),
+                    ApprovalIntent::Deny => json!({
+                        "behavior": "deny",
+                        "message": "Denied by MetroDeck operator",
+                    }),
+                };
+                let resp = json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": request_id,
+                        "response": inner,
+                    }
+                });
+                handle.write_json_line(&resp).await?;
+            }
+            PendingPermissionPayload::CodexApproval {
+                rpc_id,
+                method,
+                requested_permissions,
+            } => {
+                let intent = classify_approval_intent(choice, always_allow);
+                let result = build_codex_approval_result(
+                    &method,
+                    intent,
+                    requested_permissions.as_ref(),
+                );
+                handle.send_response(rpc_id, result).await?;
+            }
+        }
+
+        {
+            let mut live = handle.live.lock().await;
+            live.status = Some(EntityStatus::Working);
+        }
+
+        if let Ok(mut spec) = state.store.get_agent_session(agent_id) {
+            spec.status = EntityStatus::Working;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec.clone());
+            let _ = state
+                .store
+                .update_entity_status(agent_id, EntityStatus::Working);
+            let _ = state.store.append_event(
+                "agent.interactive_prompt_cleared",
+                Some(agent_id.to_string()),
+                spec.project_id.clone(),
+                json!({ "agent_id": agent_id, "transport": "acp" }),
+            );
+            let _ = state.store.append_event(
+                "agent.approval_responded",
+                Some(agent_id.to_string()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": agent_id,
+                    "choice": choice,
+                    "transport": "acp",
+                }),
+            );
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(agent_id.to_string()),
+                spec.project_id,
+                json!({
+                    "agent_id": agent_id,
+                    "status": EntityStatus::Working,
+                    "approval_response": choice,
+                }),
+            );
+        }
+
+        Ok(true)
+    }
+
+    /// Gracefully interrupt an in-flight turn (`session/cancel`, Claude `control_request`
+    /// interrupt, or Codex `turn/interrupt`).
+    pub async fn cancel_turn(&self, agent_id: &str) -> Result<bool, String> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let Some(handle) = handle else {
+            return Ok(false);
+        };
+        if handle.closed.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+
+        // Unblock any pending permission request first so the turn unwinds cleanly.
+        let (pending, active_turn_id) = {
+            let mut live = handle.live.lock().await;
+            (live.pending_permission.take(), live.active_turn_id.clone())
+        };
+        if let Some(p) = pending {
+            match p.payload {
+                PendingPermissionPayload::StandardAcp { rpc_id, .. } => {
+                    let _ = handle
+                        .send_response(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                        .await;
+                }
+                PendingPermissionPayload::ClaudeControl { request_id, .. } => {
+                    let _ = handle
+                        .write_json_line(&json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": request_id,
+                                "response": { "behavior": "deny", "message": "Interrupted by operator" },
+                            }
+                        }))
+                        .await;
+                }
+                PendingPermissionPayload::CodexApproval {
+                    rpc_id,
+                    method,
+                    requested_permissions,
+                } => {
+                    let res = build_codex_approval_result(
+                        &method,
+                        ApprovalIntent::Deny,
+                        requested_permissions.as_ref(),
+                    );
+                    let _ = handle.send_response(rpc_id, res).await;
+                }
+            }
+        }
+
+        let sid = handle.session_id.read().await.clone();
+        match handle.protocol {
+            AcpProtocolKind::StandardAcp => {
+                if !sid.is_empty() {
+                    handle
+                        .send_notification("session/cancel", json!({ "sessionId": sid }))
+                        .await?;
+                }
+            }
+            AcpProtocolKind::ClaudeStreamJson => {
+                let req_id = format!("int-{}", Utc::now().timestamp_millis());
+                let _ = handle
+                    .write_json_line(&json!({
+                        "type": "control_request",
+                        "request_id": req_id,
+                        "request": { "subtype": "interrupt" }
+                    }))
+                    .await;
+                if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                    let _ = tx.send(Ok((String::new(), "cancelled".into())));
+                }
+            }
+            AcpProtocolKind::CodexAppServer => {
+                if !sid.is_empty() {
+                    if let Some(tid) = active_turn_id {
+                        let _ = handle
+                            .call_rpc(
+                                "turn/interrupt",
+                                json!({ "threadId": sid, "turnId": tid }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
+                if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                    let _ = tx.send(Ok((String::new(), "cancelled".into())));
+                }
+            }
+        }
+
+        handle.live.lock().await.status = Some(EntityStatus::Idle);
+        Ok(true)
+    }
+
+    /// Close and terminate a live ACP/structured session cleanly (used on shutdown or handoff).
+    pub async fn close_session(&self, agent_id: &str) {
+        let removed = { self.sessions.write().await.remove(agent_id) };
+        let Some(handle) = removed else {
+            return;
+        };
+        let sid = handle.session_id.read().await.clone();
+        if !sid.is_empty()
+            && !handle.closed.load(Ordering::Relaxed)
+            && handle.protocol == AcpProtocolKind::StandardAcp
+        {
+            let _ = handle
+                .call_rpc(
+                    "session/close",
+                    json!({ "sessionId": sid }),
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
+        handle.closed.store(true, Ordering::Relaxed);
+        handle.fail_all_pending("ACP session closed").await;
+        let _ = handle.child.lock().await.kill().await;
+    }
+}
+
+async fn init_standard_acp_session(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    handle: &Arc<AcpSessionHandle>,
+    effective_cwd: &str,
+    existing_cid: Option<String>,
+) -> Result<(), String> {
+    handle
+        .call_rpc(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "metrodeck",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            }),
+            Duration::from_secs(20),
+        )
+        .await
+        .map_err(|e| format!("ACP initialize failed: {e}"))?;
+
+    let acp_session_id = if let Some(cid) = existing_cid {
+        match handle
+            .call_rpc(
+                "session/load",
+                json!({
+                    "sessionId": cid,
+                    "cwd": effective_cwd,
+                    "mcpServers": [],
+                }),
+                Duration::from_secs(25),
+            )
+            .await
+        {
+            Ok(_) => cid,
+            Err(load_err) => {
+                tracing::warn!(
+                    agent_id = %spec.entity_id,
+                    conversation_id = %cid,
+                    error = %load_err,
+                    "ACP session/load failed; creating a fresh ACP session"
+                );
+                let created = handle
+                    .call_rpc(
+                        "session/new",
+                        json!({
+                            "cwd": effective_cwd,
+                            "mcpServers": [],
+                        }),
+                        Duration::from_secs(25),
+                    )
+                    .await?;
+                created
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .ok_or_else(|| "ACP session/new returned no sessionId".to_string())?
+            }
+        }
+    } else {
+        let created = handle
+            .call_rpc(
+                "session/new",
+                json!({
+                    "cwd": effective_cwd,
+                    "mcpServers": [],
+                }),
+                Duration::from_secs(25),
+            )
+            .await?;
+        created
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or_else(|| "ACP session/new returned no sessionId".to_string())?
+    };
+
+    persist_session_conversation_id(state, spec, handle, &acp_session_id).await;
+
+    if let Some(model) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = handle
+            .call_rpc(
+                "session/set_model",
+                json!({
+                    "sessionId": acp_session_id,
+                    "modelId": model.trim(),
+                }),
+                Duration::from_secs(8),
+            )
+            .await;
+    }
+    if !handle.yolo {
+        if let Some(mode) = spec
+            .permission_mode
+            .as_deref()
+            .filter(|m| matches!(*m, "auto" | "plan"))
+        {
+            let _ = handle
+                .call_rpc(
+                    "session/set_mode",
+                    json!({
+                        "sessionId": acp_session_id,
+                        "modeId": mode,
+                    }),
+                    Duration::from_secs(8),
+                )
+                .await;
+        }
+    }
+    Ok(())
+}
+
+async fn init_codex_app_server_session(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    handle: &Arc<AcpSessionHandle>,
+    effective_cwd: &str,
+    existing_cid: Option<String>,
+) -> Result<(), String> {
+    handle
+        .call_rpc(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "metrodeck",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            }),
+            Duration::from_secs(20),
+        )
+        .await
+        .map_err(|e| format!("Codex app-server initialize failed: {e}"))?;
+
+    let _ = handle.send_notification("initialized", json!({})).await;
+
+    let approval_policy = if handle.yolo { "never" } else { "on-request" };
+    let sandbox = if handle.yolo {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    };
+
+    let mut base_params = json!({
+        "cwd": effective_cwd,
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox,
+    });
+    if let Some(model) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        base_params["model"] = Value::String(model.trim().to_string());
+    }
+
+    let thread_id = if let Some(cid) = existing_cid {
+        let mut resume_params = base_params.clone();
+        resume_params["threadId"] = Value::String(cid.clone());
+        match handle
+            .call_rpc("thread/resume", resume_params, Duration::from_secs(25))
+            .await
+        {
+            Ok(res) => extract_codex_thread_id(&res).unwrap_or(cid),
+            Err(resume_err) => {
+                tracing::warn!(
+                    agent_id = %spec.entity_id,
+                    conversation_id = %cid,
+                    error = %resume_err,
+                    "Codex thread/resume failed; starting fresh thread"
+                );
+                let started = handle
+                    .call_rpc("thread/start", base_params, Duration::from_secs(25))
+                    .await?;
+                extract_codex_thread_id(&started)
+                    .ok_or_else(|| "Codex thread/start returned no thread id".to_string())?
+            }
+        }
+    } else {
+        let started = handle
+            .call_rpc("thread/start", base_params, Duration::from_secs(25))
+            .await?;
+        extract_codex_thread_id(&started)
+            .ok_or_else(|| "Codex thread/start returned no thread id".to_string())?
+    };
+
+    persist_session_conversation_id(state, spec, handle, &thread_id).await;
+    Ok(())
+}
+
+fn extract_codex_thread_id(val: &Value) -> Option<String> {
+    val.get("thread")
+        .and_then(|t| t.get("id"))
+        .or_else(|| val.get("threadId"))
+        .or_else(|| val.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+async fn persist_session_conversation_id(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    handle: &Arc<AcpSessionHandle>,
+    cid: &str,
+) {
+    *handle.session_id.write().await = cid.to_string();
+    {
+        handle.live.lock().await.acp_session_id = Some(cid.to_string());
+    }
+    if spec.conversation_id.as_deref() != Some(cid) {
+        if let Ok(mut fresh) = state.store.get_agent_session(&spec.entity_id) {
+            fresh.conversation_id = Some(cid.to_string());
+            fresh.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(fresh);
+        }
+    }
+}
+
+async fn acp_stdout_reader_loop(
+    state: AppState,
+    handle: Arc<AcpSessionHandle>,
+    stdout: tokio::process::ChildStdout,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    let mut last_sse_emit = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    while let Ok(Some(raw_line)) = lines.next_line().await {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        match handle.protocol {
+            AcpProtocolKind::StandardAcp => {
+                let changed = handle_standard_acp_frame(&state, &handle, &msg).await;
+                maybe_emit_stream_sse(&state, &handle, changed, &mut last_sse_emit);
+            }
+            AcpProtocolKind::ClaudeStreamJson => {
+                let changed = handle_claude_stream_frame(&state, &handle, &msg).await;
+                maybe_emit_stream_sse(&state, &handle, changed, &mut last_sse_emit);
+            }
+            AcpProtocolKind::CodexAppServer => {
+                let changed = handle_codex_app_server_frame(&state, &handle, &msg).await;
+                maybe_emit_stream_sse(&state, &handle, changed, &mut last_sse_emit);
+            }
+        }
+    }
+
+    handle.closed.store(true, Ordering::Relaxed);
+    handle.fail_all_pending("ACP stdio stream closed").await;
+    let mut sessions = state.acp.sessions.write().await;
+    if let Some(cur) = sessions.get(&handle.agent_id) {
+        if Arc::ptr_eq(cur, &handle) {
+            sessions.remove(&handle.agent_id);
+        }
+    }
+}
+
+fn maybe_emit_stream_sse(
+    state: &AppState,
+    handle: &Arc<AcpSessionHandle>,
+    changed: bool,
+    last_sse_emit: &mut Instant,
+) {
+    if changed && last_sse_emit.elapsed() >= Duration::from_millis(180) {
+        *last_sse_emit = Instant::now();
+        let _ = state.store.append_event(
+            "agent.transcript_updated",
+            Some(handle.agent_id.clone()),
+            handle.project_id.clone(),
+            json!({
+                "agent_id": handle.agent_id,
+                "streaming": true,
+                "transport": "acp",
+                "protocol": handle.protocol.as_str(),
+            }),
+        );
+    }
+}
+
+async fn resolve_jsonrpc_response(handle: &Arc<AcpSessionHandle>, msg: &Value) -> bool {
+    let has_id = msg.get("id").is_some();
+    let method = msg.get("method").and_then(|v| v.as_str());
+    if !(has_id && method.is_none()) {
+        return false;
+    }
+    if let Some(id_num) = msg.get("id").and_then(|v| v.as_u64()) {
+        let tx = handle.pending_rpcs.lock().await.remove(&id_num);
+        if let Some(tx) = tx {
+            if let Some(err_obj) = msg.get("error") {
+                let emsg = err_obj
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown JSON-RPC error")
+                    .to_string();
+                let _ = tx.send(Err(emsg));
+            } else {
+                let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+            }
+        }
+    }
+    true
+}
+
+async fn handle_standard_acp_frame(
+    state: &AppState,
+    handle: &Arc<AcpSessionHandle>,
+    msg: &Value,
+) -> bool {
+    if resolve_jsonrpc_response(handle, msg).await {
+        return false;
+    }
+    let has_id = msg.get("id").is_some();
+    let method = msg.get("method").and_then(|v| v.as_str());
+
+    if has_id && method == Some("session/request_permission") {
+        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        handle_incoming_acp_permission(state, handle, rpc_id, &params).await;
+        return false;
+    }
+
+    if method == Some("session/update") {
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        return apply_standard_acp_update(handle, &params).await;
+    }
+    false
+}
+
+async fn handle_claude_stream_frame(
+    state: &AppState,
+    handle: &Arc<AcpSessionHandle>,
+    msg: &Value,
+) -> bool {
+    let frame_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match frame_type {
+        "system" => {
+            if let Some(sid) = msg
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(spec) = state.store.get_agent_session(&handle.agent_id) {
+                    persist_session_conversation_id(state, &spec, handle, sid).await;
+                }
+            }
+            false
+        }
+        "stream_event" => {
+            let Some(ev) = msg.get("event") else {
+                return false;
+            };
+            if ev.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
+                if let Some(delta) = ev.get("delta") {
+                    match delta.get("type").and_then(|v| v.as_str()) {
+                        Some("text_delta") => {
+                            if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
+                                if !text.is_empty() {
+                                    append_assistant_text(handle, text).await;
+                                    return true;
+                                }
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(th) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                if !th.is_empty() {
+                                    append_assistant_thinking(handle, th).await;
+                                    return true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        "assistant" => {
+            let Some(blocks) = msg
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            else {
+                return false;
+            };
+            let mut changed = false;
+            for block in blocks {
+                match block.get("type").and_then(|v| v.as_str()) {
+                    Some("tool_use") => {
+                        let tc_id = block
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let input = block.get("input").cloned();
+                        let summary = input
+                            .as_ref()
+                            .and_then(format_tool_input_preview)
+                            .unwrap_or_else(|| name.clone());
+                        upsert_assistant_tool_call(handle, &tc_id, name, summary, input).await;
+                        changed = true;
+                    }
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                            let mut live = handle.live.lock().await;
+                            let idx = ensure_assistant_idx_locked(&mut live);
+                            if live.messages[idx].text.is_empty() && !text.is_empty() {
+                                live.messages[idx].text.push_str(text);
+                                changed = true;
+                            }
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(th) = block.get("thinking").and_then(|v| v.as_str()) {
+                            let mut live = handle.live.lock().await;
+                            let idx = ensure_assistant_idx_locked(&mut live);
+                            if live.messages[idx].thinking.is_none() && !th.is_empty() {
+                                live.messages[idx].thinking = Some(th.to_string());
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        }
+        "control_request" => {
+            let request_id = msg
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let req = msg.get("request").cloned().unwrap_or(Value::Null);
+            if req.get("subtype").and_then(|v| v.as_str()) == Some("can_use_tool")
+                && !request_id.is_empty()
+            {
+                let tool_name = req
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+                let tool_input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+
+                if handle.yolo {
+                    let _ = handle
+                        .write_json_line(&json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": request_id,
+                                "response": {
+                                    "behavior": "allow",
+                                    "updatedInput": tool_input,
+                                }
+                            }
+                        }))
+                        .await;
+                    return false;
+                }
+
+                let preview = format_tool_input_preview(&tool_input);
+                let prompt_text = match preview {
+                    Some(p) => format!("{tool_name}\n{p}"),
+                    None => format!("Allow {tool_name}?"),
+                };
+                let info = InteractivePromptInfo {
+                    kind: "permission".into(),
+                    prompt_text,
+                    options: vec!["Allow once".into(), "Always allow".into(), "Deny".into()],
+                    tool_name: Some(tool_name),
+                };
+                publish_pending_permission(
+                    state,
+                    handle,
+                    PendingAcpPermission {
+                        payload: PendingPermissionPayload::ClaudeControl {
+                            request_id,
+                            tool_input,
+                        },
+                        info,
+                    },
+                )
+                .await;
+            }
+            false
+        }
+        "result" => {
+            let subtype = msg
+                .get("subtype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("end_turn")
+                .to_string();
+            let is_error = msg
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let result_text = msg
+                .get("result")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                if is_error {
+                    let _ = tx.send(Err(if result_text.is_empty() {
+                        format!("Claude returned error ({subtype})")
+                    } else {
+                        result_text
+                    }));
+                } else {
+                    let _ = tx.send(Ok((result_text, subtype)));
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+async fn handle_codex_app_server_frame(
+    state: &AppState,
+    handle: &Arc<AcpSessionHandle>,
+    msg: &Value,
+) -> bool {
+    if resolve_jsonrpc_response(handle, msg).await {
+        return false;
+    }
+
+    let has_id = msg.get("id").is_some();
+    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+    // Server-to-client approval requests
+    if has_id
+        && matches!(
+            method,
+            "item/commandExecution/requestApproval"
+                | "item/fileChange/requestApproval"
+                | "item/permissions/requestApproval"
+                | "execCommandApproval"
+        )
+    {
+        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let requested_permissions = params.get("permissions").cloned();
+
+        if handle.yolo {
+            let res = build_codex_approval_result(
+                method,
+                ApprovalIntent::AllowOnce,
+                requested_permissions.as_ref(),
+            );
+            let _ = handle.send_response(rpc_id, res).await;
+            return false;
+        }
+
+        let (tool_name, prompt_text) = match method {
+            "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                let cmd_str = params
+                    .get("command")
+                    .and_then(|v| {
+                        v.as_str().map(String::from).or_else(|| {
+                            v.as_array().map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                        })
+                    })
+                    .unwrap_or_else(|| "Run command".into());
+                let reason = params.get("reason").and_then(|v| v.as_str());
+                let text = match reason {
+                    Some(r) if !r.trim().is_empty() => format!("{cmd_str}\n{r}"),
+                    _ => cmd_str,
+                };
+                ("Command".to_string(), text)
+            }
+            "item/fileChange/requestApproval" => {
+                let reason = params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Approve file edits");
+                let root = params.get("grantRoot").and_then(|v| v.as_str());
+                let text = match root {
+                    Some(r) if !r.trim().is_empty() => format!("{reason}\n{r}"),
+                    _ => reason.to_string(),
+                };
+                ("File Change".to_string(), text)
+            }
+            _ => {
+                let reason = params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Approve Codex tool permissions");
+                ("Permissions".to_string(), reason.to_string())
+            }
+        };
+
+        let info = InteractivePromptInfo {
+            kind: "permission".into(),
+            prompt_text,
+            options: vec!["Allow once".into(), "Allow for session".into(), "Deny".into()],
+            tool_name: Some(tool_name),
+        };
+        publish_pending_permission(
+            state,
+            handle,
+            PendingAcpPermission {
+                payload: PendingPermissionPayload::CodexApproval {
+                    rpc_id,
+                    method: method.to_string(),
+                    requested_permissions,
+                },
+                info,
+            },
+        )
+        .await;
+        return false;
+    }
+
+    match method {
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
+                if !delta.is_empty() {
+                    append_assistant_text(handle, delta).await;
+                    return true;
+                }
+            }
+            false
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
+                if !delta.is_empty() {
+                    append_assistant_thinking(handle, delta).await;
+                    return true;
+                }
+            }
+            false
+        }
+        "item/started" | "item/completed" => {
+            let Some(item) = params.get("item") else {
+                return false;
+            };
+            let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let item_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match item_type {
+                "commandExecution" => {
+                    let cmd = item
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("command")
+                        .to_string();
+                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let summary = if !status.is_empty() && method == "item/completed" {
+                        format!("{} ({status})", truncate_chars(&cmd, 200))
+                    } else {
+                        truncate_chars(&cmd, 200)
+                    };
+                    upsert_assistant_tool_call(
+                        handle,
+                        &item_id,
+                        "Bash".into(),
+                        summary,
+                        Some(json!({ "command": cmd })),
+                    )
+                    .await;
+                    true
+                }
+                "fileChange" => {
+                    let count = item
+                        .get("changes")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let summary = if count > 0 {
+                        format!("Edited {count} file(s)")
+                    } else {
+                        "File changes".into()
+                    };
+                    upsert_assistant_tool_call(
+                        handle,
+                        &item_id,
+                        "Edit".into(),
+                        summary,
+                        item.get("changes").cloned(),
+                    )
+                    .await;
+                    true
+                }
+                "mcpToolCall" => {
+                    let tool = item
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("mcp")
+                        .to_string();
+                    let args = item.get("arguments").cloned();
+                    let summary = args
+                        .as_ref()
+                        .and_then(format_tool_input_preview)
+                        .unwrap_or_else(|| tool.clone());
+                    upsert_assistant_tool_call(handle, &item_id, tool, summary, args).await;
+                    true
+                }
+                "agentMessage" if method == "item/completed" => {
+                    if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                        let mut live = handle.live.lock().await;
+                        let idx = ensure_assistant_idx_locked(&mut live);
+                        if live.messages[idx].text.is_empty() && !text.is_empty() {
+                            live.messages[idx].text.push_str(text);
+                            return true;
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+        "turn/completed" => {
+            let status = params
+                .get("turn")
+                .and_then(|t| t.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("completed")
+                .to_string();
+            let err_msg = params
+                .get("turn")
+                .and_then(|t| t.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                if status == "failed" {
+                    let _ = tx.send(Err(err_msg.unwrap_or_else(|| "Codex turn failed".into())));
+                } else {
+                    let stop = if status == "interrupted" {
+                        "cancelled".into()
+                    } else {
+                        "end_turn".into()
+                    };
+                    let _ = tx.send(Ok((String::new(), stop)));
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+async fn handle_incoming_acp_permission(
+    state: &AppState,
+    handle: &Arc<AcpSessionHandle>,
+    rpc_id: Value,
+    params: &Value,
+) {
+    let parsed_options: Vec<AcpPermissionOption> = params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    let option_id = o
+                        .get("optionId")
+                        .or_else(|| o.get("id"))
+                        .and_then(|v| v.as_str())?
+                        .to_string();
+                    let name = o
+                        .get("name")
+                        .or_else(|| o.get("label"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&option_id)
+                        .to_string();
+                    let kind = o
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("allow_once")
+                        .to_string();
+                    Some(AcpPermissionOption {
+                        option_id,
+                        name,
+                        kind,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if handle.yolo {
+        let opt_id = select_acp_permission_option(&parsed_options, "allow", false)
+            .or_else(|| parsed_options.first().map(|o| o.option_id.clone()));
+        let payload = match opt_id {
+            Some(oid) => json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        };
+        let _ = handle.send_response(rpc_id, payload).await;
+        return;
+    }
+
+    let tool_call = params.get("toolCall");
+    let tool_name = tool_call
+        .and_then(|tc| tc.get("title").or_else(|| tc.get("kind")).and_then(|v| v.as_str()))
+        .map(String::from);
+    let raw_input_preview = tool_call
+        .and_then(|tc| tc.get("rawInput"))
+        .and_then(format_tool_input_preview);
+    let prompt_text = match (&tool_name, &raw_input_preview) {
+        (Some(title), Some(preview)) => format!("{title}\n{preview}"),
+        (Some(title), None) => format!("Allow {title}?"),
+        (None, Some(preview)) => preview.clone(),
+        (None, None) => "Agent requested tool execution permission".into(),
+    };
+    let option_labels: Vec<String> = if parsed_options.is_empty() {
+        vec!["Allow once".into(), "Deny".into()]
+    } else {
+        parsed_options.iter().map(|o| o.name.clone()).collect()
+    };
+
+    let info = InteractivePromptInfo {
+        kind: "permission".into(),
+        prompt_text,
+        options: option_labels,
+        tool_name,
+    };
+
+    publish_pending_permission(
+        state,
+        handle,
+        PendingAcpPermission {
+            payload: PendingPermissionPayload::StandardAcp {
+                rpc_id,
+                options: parsed_options,
+            },
+            info,
+        },
+    )
+    .await;
+}
+
+async fn publish_pending_permission(
+    state: &AppState,
+    handle: &Arc<AcpSessionHandle>,
+    pending: PendingAcpPermission,
+) {
+    let info = pending.info.clone();
+    {
+        let mut live = handle.live.lock().await;
+        live.pending_permission = Some(pending);
+        live.status = Some(EntityStatus::NeedsInput);
+    }
+
+    if let Ok(mut spec) = state.store.get_agent_session(&handle.agent_id) {
+        spec.status = EntityStatus::NeedsInput;
+        spec.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(spec.clone());
+        let _ = state
+            .store
+            .update_entity_status(&handle.agent_id, EntityStatus::NeedsInput);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(handle.agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": handle.agent_id,
+                "status": EntityStatus::NeedsInput,
+                "transport": "acp",
+            }),
+        );
+        let _ = state.store.append_event(
+            "agent.interactive_prompt",
+            Some(handle.agent_id.clone()),
+            spec.project_id,
+            json!({
+                "agent_id": handle.agent_id,
+                "prompt": info,
+                "transport": "acp",
+            }),
+        );
+    }
+}
+
+fn ensure_assistant_idx_locked(state: &mut AcpLiveState) -> usize {
+    if let Some(idx) = state.active_assistant_idx {
+        if idx < state.messages.len() {
+            return idx;
+        }
+    }
+    let idx = state.messages.len();
+    state.messages.push(TranscriptMessage {
+        id: format!("acp-a-{idx}-{}", Utc::now().timestamp_millis()),
+        role: "assistant".into(),
+        text: String::new(),
+        thinking: None,
+        tool_calls: Vec::new(),
+        model: None,
+        created_at: Some(Utc::now().to_rfc3339()),
+        queued: false,
+        images: Vec::new(),
+    });
+    state.active_assistant_idx = Some(idx);
+    idx
+}
+
+async fn append_assistant_text(handle: &Arc<AcpSessionHandle>, text: &str) {
+    let mut live = handle.live.lock().await;
+    let idx = ensure_assistant_idx_locked(&mut live);
+    live.messages[idx].text.push_str(text);
+}
+
+async fn append_assistant_thinking(handle: &Arc<AcpSessionHandle>, text: &str) {
+    let mut live = handle.live.lock().await;
+    let idx = ensure_assistant_idx_locked(&mut live);
+    let entry = live.messages[idx].thinking.get_or_insert_with(String::new);
+    entry.push_str(text);
+}
+
+async fn upsert_assistant_tool_call(
+    handle: &Arc<AcpSessionHandle>,
+    tc_id: &str,
+    name: String,
+    summary: String,
+    args: Option<Value>,
+) {
+    let mut live = handle.live.lock().await;
+    let idx = ensure_assistant_idx_locked(&mut live);
+    if !tc_id.is_empty() {
+        if let Some(&existing_idx) = live.tool_call_indices.get(tc_id) {
+            if let Some(existing) = live.messages[idx].tool_calls.get_mut(existing_idx) {
+                existing.name = name;
+                existing.summary = summary;
+                if args.is_some() {
+                    existing.args = args;
+                }
+                return;
+            }
+        }
+    }
+    let new_idx = live.messages[idx].tool_calls.len();
+    live.messages[idx].tool_calls.push(TranscriptToolCall {
+        name,
+        summary,
+        args,
+    });
+    if !tc_id.is_empty() {
+        live.tool_call_indices.insert(tc_id.to_string(), new_idx);
+    }
+}
+
+async fn apply_standard_acp_update(handle: &Arc<AcpSessionHandle>, params: &Value) -> bool {
+    let Some(update) = params.get("update") else {
+        return false;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+            {
+                if !text.is_empty() {
+                    append_assistant_text(handle, text).await;
+                    return true;
+                }
+            }
+            false
+        }
+        "agent_thought_chunk" => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+            {
+                if !text.is_empty() {
+                    append_assistant_thinking(handle, text).await;
+                    return true;
+                }
+            }
+            false
+        }
+        "tool_call" | "tool_call_update" => {
+            let tc_id = update
+                .get("toolCallId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = update
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let tc_kind = update
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let status = update
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let raw_input = update.get("rawInput").cloned();
+
+            let name = title
+                .clone()
+                .or_else(|| tc_kind.clone())
+                .unwrap_or_else(|| "tool".into());
+            let mut summary = raw_input
+                .as_ref()
+                .and_then(format_tool_input_preview)
+                .or_else(|| title.clone())
+                .unwrap_or_else(|| name.clone());
+            if let Some(ref st) = status {
+                if !st.is_empty() && st != "in_progress" && st != "pending" {
+                    summary = format!("{summary} ({st})");
+                }
+            }
+            upsert_assistant_tool_call(handle, tc_id, name, summary, raw_input).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalIntent {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+}
+
+fn classify_approval_intent(choice: &str, always_allow: bool) -> ApprovalIntent {
+    let norm = choice.trim().to_ascii_lowercase();
+    if always_allow
+        || matches!(
+            norm.as_str(),
+            "2" | "always" | "allow_always" | "always_allow" | "allow for session" | "always allow"
+        )
+    {
+        return ApprovalIntent::AllowAlways;
+    }
+    if matches!(
+        norm.as_str(),
+        "3" | "deny" | "no" | "n" | "reject" | "cancel" | "decline" | "reject_once" | "reject_always"
+    ) {
+        return ApprovalIntent::Deny;
+    }
+    ApprovalIntent::AllowOnce
+}
+
+fn build_codex_approval_result(
+    method: &str,
+    intent: ApprovalIntent,
+    requested_permissions: Option<&Value>,
+) -> Value {
+    match method {
+        "execCommandApproval" => {
+            let decision = match intent {
+                ApprovalIntent::AllowOnce => "approved",
+                ApprovalIntent::AllowAlways => "approved_for_session",
+                ApprovalIntent::Deny => "denied",
+            };
+            json!({ "decision": decision })
+        }
+        "item/permissions/requestApproval" => match intent {
+            ApprovalIntent::AllowOnce => json!({
+                "permissions": requested_permissions.cloned().unwrap_or_else(|| json!({})),
+                "scope": "turn",
+            }),
+            ApprovalIntent::AllowAlways => json!({
+                "permissions": requested_permissions.cloned().unwrap_or_else(|| json!({})),
+                "scope": "session",
+            }),
+            ApprovalIntent::Deny => json!({
+                "permissions": {},
+                "scope": "turn",
+            }),
+        },
+        _ => {
+            let decision = match intent {
+                ApprovalIntent::AllowOnce => "accept",
+                ApprovalIntent::AllowAlways => "acceptForSession",
+                ApprovalIntent::Deny => "decline",
+            };
+            json!({ "decision": decision })
+        }
+    }
+}
+
+fn format_tool_input_preview(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(truncate_chars(trimmed, 240));
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        for key in ["command", "CommandLine", "path", "Path", "file_path", "url", "query"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(truncate_chars(trimmed, 240));
+                }
+            }
+        }
+        let compact = serde_json::to_string(obj).ok()?;
+        if compact != "{}" {
+            return Some(truncate_chars(&compact, 240));
+        }
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Select the best matching ACP permission `optionId` for an operator's choice.
+pub fn select_acp_permission_option(
+    options: &[AcpPermissionOption],
+    choice: &str,
+    always_allow: bool,
+) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    let norm = choice.trim().to_ascii_lowercase();
+
+    if let Ok(idx) = norm.parse::<usize>() {
+        if idx >= 1 && idx <= options.len() {
+            return Some(options[idx - 1].option_id.clone());
+        }
+    }
+
+    if let Some(found) = options.iter().find(|o| {
+        o.option_id.eq_ignore_ascii_case(choice.trim())
+            || o.name.eq_ignore_ascii_case(choice.trim())
+    }) {
+        return Some(found.option_id.clone());
+    }
+
+    if always_allow || matches!(norm.as_str(), "always" | "allow_always" | "always_allow") {
+        return options
+            .iter()
+            .find(|o| o.kind == "allow_always")
+            .or_else(|| options.iter().find(|o| o.kind == "allow_once"))
+            .map(|o| o.option_id.clone());
+    }
+
+    if matches!(norm.as_str(), "allow" | "yes" | "y" | "ok" | "approve" | "allow_once") {
+        return options
+            .iter()
+            .find(|o| o.kind == "allow_once")
+            .or_else(|| options.iter().find(|o| o.kind == "allow_always"))
+            .map(|o| o.option_id.clone());
+    }
+
+    if matches!(
+        norm.as_str(),
+        "deny" | "no" | "n" | "reject" | "cancel" | "reject_once" | "reject_always"
+    ) {
+        return options
+            .iter()
+            .find(|o| o.kind == "reject_once")
+            .or_else(|| options.iter().find(|o| o.kind == "reject_always"))
+            .map(|o| o.option_id.clone());
+    }
+
+    options.first().map(|o| o.option_id.clone())
+}
+
+struct ParsedPrompt {
+    clean_text: String,
+    effective_text: String,
+    image_paths: Vec<String>,
+    image_entries: Vec<(String, String, String)>, // (path, mime, base64)
+}
+
+impl ParsedPrompt {
+    fn to_standard_acp_blocks(&self) -> Vec<Value> {
+        let mut blocks = vec![json!({ "type": "text", "text": self.effective_text })];
+        for (_, mime, data) in &self.image_entries {
+            blocks.push(json!({
+                "type": "image",
+                "mimeType": mime,
+                "data": data,
+            }));
+        }
+        blocks
+    }
+
+    fn to_claude_content_blocks(&self) -> Vec<Value> {
+        let mut blocks = vec![json!({ "type": "text", "text": self.effective_text })];
+        for (_, mime, data) in &self.image_entries {
+            blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": data,
+                }
+            }));
+        }
+        blocks
+    }
+
+    fn to_codex_input_items(&self) -> Vec<Value> {
+        let mut items = vec![json!({ "type": "text", "text": self.effective_text })];
+        for (path, _, _) in &self.image_entries {
+            items.push(json!({
+                "type": "localImage",
+                "path": path,
+            }));
+        }
+        items
+    }
+}
+
+fn parse_prompt_with_images(prompt_text: &str) -> ParsedPrompt {
+    let mut text_lines = Vec::new();
+    let mut image_paths = Vec::new();
+    let mut image_entries = Vec::new();
+
+    for line in prompt_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("[attached image:")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let path_str = rest.trim();
+            if !path_str.is_empty() && Path::new(path_str).is_file() {
+                if let Ok(bytes) = std::fs::read(path_str) {
+                    let mime = match Path::new(path_str)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("jpg") | Some("jpeg") => "image/jpeg",
+                        Some("webp") => "image/webp",
+                        Some("gif") => "image/gif",
+                        _ => "image/png",
+                    };
+                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    image_paths.push(path_str.to_string());
+                    image_entries.push((path_str.to_string(), mime.to_string(), data));
+                    continue;
+                }
+            }
+        }
+        text_lines.push(line);
+    }
+
+    let clean_text = text_lines.join("\n").trim().to_string();
+    let effective_text = if clean_text.is_empty() && !image_entries.is_empty() {
+        "Please examine the attached image(s).".to_string()
+    } else {
+        clean_text.clone()
+    };
+
+    ParsedPrompt {
+        clean_text,
+        effective_text,
+        image_paths,
+        image_entries,
+    }
+}
+
+struct AcpSpawnConfig {
+    protocol: AcpProtocolKind,
+    bin: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env_map: BTreeMap<String, String>,
+    yolo_enabled: bool,
+}
+
+fn claude_conversation_exists_on_disk(env_map: &BTreeMap<String, String>, cid: &str) -> bool {
+    let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") else {
+        return false;
+    };
+    let projects_dir = PathBuf::from(claude_dir).join("projects");
+    let Ok(entries) = std::fs::read_dir(projects_dir) else {
+        return false;
+    };
+    let target_file = format!("{cid}.jsonl");
+    for entry in entries.flatten() {
+        if entry.path().join(&target_file).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn build_acp_spawn_config(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    bin_override: Option<&str>,
+) -> Result<AcpSpawnConfig, String> {
+    let linked_project = spec
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.store.get_project(pid).ok());
+    let cwd = linked_project
+        .as_ref()
+        .and_then(|p| p.workspace_seed.clone())
+        .filter(|p| Path::new(p).is_dir())
+        .or_else(|| {
+            state
+                .store
+                .get_entity(&spec.entity_id)
+                .ok()
+                .and_then(|e| {
+                    e.attributes
+                        .get("workspace_seed")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .filter(|p| Path::new(p).is_dir())
+        });
+
+    let preferred_git_int = linked_project
+        .as_ref()
+        .and_then(|p| p.metadata.get("git_integration_id").map(|s| s.as_str()));
+    state
+        .integrations
+        .warm_git_secrets(state, preferred_git_int)
+        .await;
+    let git_bundle = state
+        .integrations
+        .resolve_git_credentials(preferred_git_int, false)
+        .ok()
+        .flatten();
+
+    let mut env_map = match state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+    {
+        Ok((_, m)) => {
+            crate::tmux::seed_runtime_onboarding_defaults(state, spec, &m, cwd.as_deref());
+            let _ = crate::tmux::seed_session_mcp_config(state, spec, &m);
+            m
+        }
+        Err(_) => BTreeMap::new(),
+    };
+
+    if let Some(ref gb) = git_bundle {
+        env_map.extend(gb.env.clone());
+    }
+
+    let daemon_url = crate::tmux::local_daemon_http_url(state);
+    let pipeline_mode = linked_project
+        .as_ref()
+        .map(crate::code_review::project_git_pipeline_mode)
+        .unwrap_or(crate::code_review::PIPELINE_MODE_BRANCH_APPROVAL);
+    let pipeline_mode_file = spec.project_id.as_deref().and_then(|pid| {
+        crate::code_review::write_pipeline_mode_file(
+            &state.config.credentials_dir,
+            pid,
+            pipeline_mode,
+        )
+        .ok()
+    });
+    let shim_root = state
+        .config
+        .credentials_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state.config.credentials_dir.clone())
+        .join("_pipeline_shim");
+    let git_shim_bin_dir = crate::code_review::ensure_git_pipeline_shim(&shim_root).ok();
+    let real_git_bin = crate::code_review::find_real_git_binary();
+    let base_path_env = std::env::var("PATH")
+        .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+
+    env_map.insert("AE_DAEMON_URL".into(), daemon_url);
+    env_map.insert("AE_AGENT_ID".into(), spec.entity_id.clone());
+    env_map.insert("AE_AGENT_NAME".into(), spec.name.clone());
+    env_map.insert("AE_AGENT_ROLE".into(), spec.role.clone());
+    env_map.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
+    env_map.insert("AE_REAL_GIT".into(), real_git_bin);
+    if let Some(ref mode_file) = pipeline_mode_file {
+        env_map.insert(
+            "AE_PIPELINE_MODE_FILE".into(),
+            mode_file.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(ref pid) = spec.project_id {
+        env_map.insert("AE_PROJECT_ID".into(), pid.clone());
+    }
+    if let Some(ref bin_dir) = git_shim_bin_dir {
+        let cur_path = env_map
+            .get("PATH")
+            .cloned()
+            .unwrap_or_else(|| base_path_env.clone());
+        let bin_str = bin_dir.to_string_lossy();
+        if !cur_path.split(':').any(|p| p == bin_str.as_ref()) {
+            env_map.insert("PATH".into(), format!("{bin_str}:{cur_path}"));
+        }
+    }
+
+    let yolo_enabled = spec.yolo || spec.permission_mode.as_deref() == Some("yolo");
+    let uploads_dir = crate::routes::api::uploads_root_dir(state);
+    let _ = std::fs::create_dir_all(&uploads_dir);
+    let uploads_arg = uploads_dir.to_string_lossy().into_owned();
+
+    let env_bin = |key: &str| -> Option<String> {
+        std::env::var(key)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let (protocol, bin, args) = match &spec.runtime {
+        AgentRuntime::Agy => {
+            let bin = bin_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| env_bin("METRODECK_ACP_BIN"))
+                .unwrap_or_else(|| "agy".to_string());
+            let mut args = vec!["acp".to_string(), "--stdio".to_string()];
+            if yolo_enabled {
+                args.push("--dangerously-skip-permissions".to_string());
+            } else {
+                args.push("--sandbox".to_string());
+            }
+            args.push("--add-dir".to_string());
+            args.push(uploads_arg);
+            (AcpProtocolKind::StandardAcp, bin, args)
+        }
+        AgentRuntime::Claude => {
+            if let Some(ext_acp) = env_bin("METRODECK_CLAUDE_ACP_BIN") {
+                (AcpProtocolKind::StandardAcp, ext_acp, Vec::new())
+            } else {
+                let bin = bin_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| "claude".to_string());
+                let mut args = vec![
+                    "--print".into(),
+                    "--verbose".into(),
+                    "--input-format=stream-json".into(),
+                    "--output-format=stream-json".into(),
+                    "--include-partial-messages".into(),
+                    "--permission-prompts=host".into(),
+                    "--add-dir".into(),
+                    uploads_arg,
+                ];
+                if yolo_enabled {
+                    args.push("--dangerously-skip-permissions".into());
+                } else if let Some(mode) = spec.permission_mode.as_deref() {
+                    match mode {
+                        "auto" => args.extend(["--permission-mode".into(), "auto".into()]),
+                        "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
+                        _ => {}
+                    }
+                }
+                if let Some(model) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    args.extend(["--model".into(), model.trim().to_string()]);
+                }
+                if let Some(cid) = spec
+                    .conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if claude_conversation_exists_on_disk(&env_map, cid) {
+                        args.extend(["--resume".into(), cid.to_string()]);
+                    } else {
+                        args.extend(["--session-id".into(), cid.to_string()]);
+                    }
+                }
+                (AcpProtocolKind::ClaudeStreamJson, bin, args)
+            }
+        }
+        AgentRuntime::Codex => {
+            if let Some(ext_acp) = env_bin("METRODECK_CODEX_ACP_BIN") {
+                (AcpProtocolKind::StandardAcp, ext_acp, Vec::new())
+            } else {
+                let bin = bin_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| "codex".to_string());
+                let args = vec!["app-server".to_string()];
+                (AcpProtocolKind::CodexAppServer, bin, args)
+            }
+        }
+        AgentRuntime::Custom(raw_cmd) => {
+            if let Some(ov) = bin_override.map(str::trim).filter(|s| !s.is_empty()) {
+                (
+                    AcpProtocolKind::StandardAcp,
+                    ov.to_string(),
+                    vec!["acp".into(), "--stdio".into()],
+                )
+            } else {
+                let parts: Vec<String> = raw_cmd
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                let bin = parts
+                    .first()
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "agy".into());
+                let mut args: Vec<String> = parts.into_iter().skip(1).collect();
+                let already_acp = args.iter().any(|a| a.contains("acp")) || bin.contains("acp");
+                if !already_acp {
+                    if bin == "gemini" {
+                        args.push("--experimental-acp".into());
+                    } else {
+                        args.push("acp".into());
+                        args.push("--stdio".into());
+                    }
+                }
+                (AcpProtocolKind::StandardAcp, bin, args)
+            }
+        }
+    };
+
+    Ok(AcpSpawnConfig {
+        protocol,
+        bin,
+        args,
+        cwd,
+        env_map,
+        yolo_enabled,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrodeck_protocol::{AgentTransport, SessionExecutionTarget};
+    use metrodeck_store::Store;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, script).expect("write mock script");
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    }
+
+    fn make_acp_spec(agent_id: &str, runtime: AgentRuntime) -> AgentSessionSpec {
+        AgentSessionSpec {
+            entity_id: agent_id.into(),
+            name: format!("test-{agent_id}"),
+            runtime,
+            transport: AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local-default".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx_test".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            clawtree_session: Some(agent_id.into()),
+            execution_target: SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: Some("default".into()),
+            active_goal: None,
+            status: EntityStatus::Idle,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn select_acp_permission_option_handles_intents_indices_and_names() {
+        let opts = vec![
+            AcpPermissionOption {
+                option_id: "allow_once".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            },
+            AcpPermissionOption {
+                option_id: "allow_always".into(),
+                name: "Always allow".into(),
+                kind: "allow_always".into(),
+            },
+            AcpPermissionOption {
+                option_id: "reject_once".into(),
+                name: "Deny".into(),
+                kind: "reject_once".into(),
+            },
+        ];
+
+        assert_eq!(
+            select_acp_permission_option(&opts, "allow", false).as_deref(),
+            Some("allow_once")
+        );
+        assert_eq!(
+            select_acp_permission_option(&opts, "allow", true).as_deref(),
+            Some("allow_always")
+        );
+        assert_eq!(
+            select_acp_permission_option(&opts, "deny", false).as_deref(),
+            Some("reject_once")
+        );
+        assert_eq!(
+            select_acp_permission_option(&opts, "2", false).as_deref(),
+            Some("allow_always")
+        );
+        assert_eq!(
+            select_acp_permission_option(&opts, "Deny", false).as_deref(),
+            Some("reject_once")
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_streaming_and_native_permission_roundtrip_with_mock_server() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-agy-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-acp-test-001"}})
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Checking files..."}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "Bash", "kind": "execute", "rawInput": {"command": "git status"}}}})
+        send({
+            "jsonrpc": "2.0",
+            "id": 999,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": sid,
+                "toolCall": {"toolCallId": "tc1", "title": "Bash", "kind": "execute", "rawInput": {"command": "git status"}},
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Deny", "kind": "reject_once"}
+                ]
+            }
+        })
+        ans = json.loads(sys.stdin.readline())
+        selected = ans.get("result", {}).get("outcome", {}).get("optionId", "")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"Approved via {selected}!"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif m == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        break
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_agy_1";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let state_prompt = state.clone();
+        let prompt_task = tokio::spawn(async move {
+            state_prompt
+                .acp
+                .run_prompt(&state_prompt, agent_id, "Run git status")
+                .await
+        });
+
+        let mut saw_prompt = None;
+        for _ in 0..40 {
+            if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                if let Some(p) = snap.interactive_prompt {
+                    saw_prompt = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let prompt_info = saw_prompt.expect("expected native AGY ACP permission prompt");
+        assert_eq!(prompt_info.tool_name.as_deref(), Some("Bash"));
+        assert!(state
+            .acp
+            .respond_permission(&state, agent_id, "allow", false)
+            .await
+            .unwrap());
+
+        let (reply, stop_reason) = prompt_task.await.unwrap().expect("prompt completed");
+        assert_eq!(stop_reason, "end_turn");
+        assert_eq!(reply, "Approved via allow_once!");
+        assert_eq!(
+            state
+                .store
+                .get_agent_session(agent_id)
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some("conv-acp-test-001")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn claude_stream_json_acp_streaming_and_control_permission_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-claude-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        send({"type": "system", "subtype": "init", "session_id": "claude-sess-007"})
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Inspecting repo..."}}})
+        send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "cargo test"}}]}})
+        send({"type": "control_request", "request_id": "req_42", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "cargo test"}}})
+        ans = json.loads(sys.stdin.readline())
+        behavior = ans["response"]["response"]["behavior"]
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"Claude permission={behavior}"}}})
+        send({"type": "result", "subtype": "success", "is_error": False, "result": f"Claude permission={behavior}"})
+        break
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_claude_1";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let state_prompt = state.clone();
+        let prompt_task = tokio::spawn(async move {
+            state_prompt
+                .acp
+                .run_prompt(&state_prompt, agent_id, "Run tests")
+                .await
+        });
+
+        let mut saw_prompt = None;
+        for _ in 0..40 {
+            if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                if let Some(p) = snap.interactive_prompt {
+                    saw_prompt = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let prompt_info = saw_prompt.expect("expected Claude control_request permission prompt");
+        assert_eq!(prompt_info.tool_name.as_deref(), Some("Bash"));
+        assert!(prompt_info.prompt_text.contains("cargo test"));
+        assert!(state
+            .acp
+            .respond_permission(&state, agent_id, "allow", false)
+            .await
+            .unwrap());
+
+        let (reply, subtype) = prompt_task.await.unwrap().expect("claude turn completed");
+        assert_eq!(subtype, "success");
+        assert_eq!(reply, "Claude permission=allow");
+        assert_eq!(
+            state
+                .store
+                .get_agent_session(agent_id)
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some("claude-sess-007")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn codex_app_server_acp_streaming_and_approval_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-codex-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-codex",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "codex-mock"}})
+    elif m == "thread/start":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": "codex-thread-99"}}})
+    elif m == "turn/start":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": "turn-1"}}})
+        send({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"delta": "Planning patch..."}})
+        send({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"id": "cmd-1", "type": "commandExecution", "command": "ls -la"}}})
+        send({
+            "jsonrpc": "2.0",
+            "id": 777,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "codex-thread-99", "turnId": "turn-1", "itemId": "cmd-1", "command": "ls -la", "reason": "Inspect workspace"}
+        })
+        ans = json.loads(sys.stdin.readline())
+        decision = ans["result"]["decision"]
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": f"Codex decision={decision}"}})
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}})
+        break
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_codex_1";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Codex))
+            .unwrap();
+
+        let state_prompt = state.clone();
+        let prompt_task = tokio::spawn(async move {
+            state_prompt
+                .acp
+                .run_prompt(&state_prompt, agent_id, "List workspace")
+                .await
+        });
+
+        let mut saw_prompt = None;
+        for _ in 0..40 {
+            if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                if let Some(p) = snap.interactive_prompt {
+                    saw_prompt = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let prompt_info = saw_prompt.expect("expected Codex command approval prompt");
+        assert_eq!(prompt_info.tool_name.as_deref(), Some("Command"));
+        assert!(prompt_info.prompt_text.contains("ls -la"));
+        assert!(state
+            .acp
+            .respond_permission(&state, agent_id, "allow", false)
+            .await
+            .unwrap());
+
+        let (reply, stop_reason) = prompt_task.await.unwrap().expect("codex turn completed");
+        assert_eq!(stop_reason, "end_turn");
+        assert_eq!(reply, "Codex decision=accept");
+        assert_eq!(
+            state
+                .store
+                .get_agent_session(agent_id)
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some("codex-thread-99")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

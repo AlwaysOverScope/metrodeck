@@ -711,6 +711,7 @@ async fn main() -> Result<()> {
                     execution_distro: None,
                     model: None,
                     effort: None,
+                    transport: Default::default(),
                 }),
             )
             .await?;
