@@ -3030,6 +3030,21 @@ onUnmounted(() => {
             </span>
           </div>
         </div>
+
+        <!-- Step 3: Agent Availability & Kill Switch -->
+        <div class="host-step-block">
+          <div class="host-step-label">
+            <span class="host-step-num">3</span>
+            <span>Agent Availability &amp; Kill Switch</span>
+          </div>
+          <AeComputePolicyPanel
+            infra-id="local-pc"
+            infra-name="This Machine"
+            :is-local="true"
+            :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+            @updated="app.refreshAll(true)"
+          />
+        </div>
           </div>
         </div>
       </div>
@@ -3093,6 +3108,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3206,6 +3245,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span

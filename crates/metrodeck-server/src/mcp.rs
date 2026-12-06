@@ -2074,13 +2074,13 @@ async fn execute_mcp_tool_direct(
 
             let mut host_name = infra_id
                 .clone()
-                .unwrap_or_else(|| "Compute Infrastructure Catalog".into());
+                .unwrap_or_else(|| "All Machines".into());
             let mut host_allow_direct_ssh = false;
             let mut host_kill_switch = false;
             if let Some(ref iid) = infra_id {
                 if iid == "local-pc" {
                     let cfg = crate::infra_registry::get_local_infra_config(state);
-                    host_name = "Local Host (This Machine)".into();
+                    host_name = "This Machine".into();
                     host_allow_direct_ssh = cfg.compute_policy.allow_direct_ssh;
                     host_kill_switch = cfg.compute_policy.kill_switch_engaged;
                 } else if let Ok(spec) = state.store.get_managed_infra(iid) {
@@ -2097,13 +2097,13 @@ async fn execute_mcp_tool_direct(
             };
             let title = match access_tier {
                 metrodeck_protocol::ComputeAccessTier::Catalog => {
-                    format!("Compute Catalog Access: {host_name}")
+                    format!("Browse Machines: {host_name}")
                 }
                 metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
-                    format!("Isolated Build Access: {host_name}")
+                    format!("Isolated Build on {host_name}")
                 }
                 metrodeck_protocol::ComputeAccessTier::DirectSsh => {
-                    format!("ELEVATED Direct SSH Access: {host_name}")
+                    format!("Elevated Direct SSH: {host_name}")
                 }
             };
             let now = chrono::Utc::now();
