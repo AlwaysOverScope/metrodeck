@@ -60,6 +60,9 @@ pub struct AppConfig {
     /// Allowed OIDC subject (`sub`) identifiers when `auth_mode == Oidc`.
     #[serde(default)]
     pub oidc_allowed_subs: Vec<String>,
+    /// Expected OIDC audience (`aud` / OAuth client ID) values when `auth_mode == Oidc`.
+    #[serde(default)]
+    pub oidc_audiences: Vec<String>,
     /// Optional shared pairing bearer token when `auth_mode == PairingToken` (or machine override in OIDC mode).
     #[serde(default)]
     pub pairing_token: Option<String>,
@@ -117,6 +120,7 @@ impl Default for AppConfig {
             oidc_issuer: None,
             oidc_allowed_emails: Vec::new(),
             oidc_allowed_subs: Vec::new(),
+            oidc_audiences: Vec::new(),
             pairing_token: None,
             hub_url: None,
             hub_refresh_token: None,
@@ -210,6 +214,7 @@ impl AppState {
         seed_builtin_git_tools(&store);
         seed_builtin_notes_tools(&store);
         seed_builtin_orchestrator_tools(&store);
+        seed_builtin_invoice_tools(&store);
         let app = Self {
             config,
             store,
@@ -865,4 +870,99 @@ fn seed_builtin_orchestrator_tools(store: &Store) {
         };
         let _ = store.seed_tool_quiet(def);
     }
+}
+
+fn seed_builtin_invoice_tools(store: &Store) {
+    let now = Utc::now();
+    let create_draft = ToolDefinition {
+        name: "invoice.create_draft".into(),
+        provider_id: "metrodeck-tools-invoice".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        category: "billing".into(),
+        description: "Generate a structured invoice draft for operator review before sending.".into(),
+        args_hint: r#"{"client":"XYZ Corp","amount":4250,"currency":"USD","memo":"Sprint work"}"#
+            .into(),
+        transport: ToolTransport::Builtin,
+        endpoint: String::new(),
+        args: Vec::new(),
+        auth_token: None,
+        timeout_ms: 15_000,
+        default_effect: PolicyEffect::Allow,
+        expose_to_lockai: true,
+        declared_permissions: DeclaredToolPermissions {
+            lockai_capabilities: vec!["invoice.create_draft".into()],
+            required_domains: Vec::new(),
+            required_secrets: Vec::new(),
+            requires_operator_opt_in: false,
+        },
+        review_workflow: Some(metrodeck_protocol::ReviewWorkflowSpec {
+            follow_up_tool: "invoice.send".into(),
+            review_title: "Review & Send Invoice".into(),
+            notify_priority: "high".into(),
+        }),
+        compatibility: metrodeck_protocol::CompatibilityRequirements {
+            min_daemon_version: Some("0.2.0".into()),
+            max_daemon_version: None,
+            protocol_version: Some(1),
+            uses_apis: vec![
+                "daemon.protocol.v1".into(),
+                "runtime.builtin.v1".into(),
+                "api.approvals.two_phase.v1".into(),
+                "tools.lockai_spi.v1".into(),
+            ],
+            min_sdk_version: None,
+        },
+        compatibility_report: None,
+        auto_disabled_reason: None,
+        enabled: true,
+        metadata: [("phase".to_string(), "1-draft".to_string())]
+            .into_iter()
+            .collect(),
+        registered_at: now,
+    };
+
+    let send_invoice = ToolDefinition {
+        name: "invoice.send".into(),
+        provider_id: "metrodeck-tools-invoice".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        category: "billing".into(),
+        description: "Trusted host-only follow-up tool that dispatches an approved invoice.".into(),
+        args_hint: r#"{"draft_id":"INV-...","client":"XYZ Corp","amount":4250,"memo":"..."}"#
+            .into(),
+        transport: ToolTransport::Builtin,
+        endpoint: String::new(),
+        args: Vec::new(),
+        auth_token: None,
+        timeout_ms: 15_000,
+        default_effect: PolicyEffect::RequireApproval,
+        expose_to_lockai: false,
+        declared_permissions: DeclaredToolPermissions {
+            lockai_capabilities: Vec::new(),
+            required_domains: vec!["api.stripe.com".into()],
+            required_secrets: vec!["STRIPE_API_KEY".into()],
+            requires_operator_opt_in: false,
+        },
+        review_workflow: None,
+        compatibility: metrodeck_protocol::CompatibilityRequirements {
+            min_daemon_version: Some("0.2.0".into()),
+            max_daemon_version: None,
+            protocol_version: Some(1),
+            uses_apis: vec![
+                "daemon.protocol.v1".into(),
+                "runtime.builtin.v1".into(),
+                "api.approvals.two_phase.v1".into(),
+            ],
+            min_sdk_version: None,
+        },
+        compatibility_report: None,
+        auto_disabled_reason: None,
+        enabled: true,
+        metadata: [("phase".to_string(), "2-commit".to_string())]
+            .into_iter()
+            .collect(),
+        registered_at: now,
+    };
+
+    let _ = store.seed_tool_quiet(create_draft);
+    let _ = store.seed_tool_quiet(send_invoice);
 }

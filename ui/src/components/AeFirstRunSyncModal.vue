@@ -229,6 +229,30 @@ function advanceToAiStep() {
   void app.refreshIntegrations().catch(() => {});
 }
 
+let oauthStartFingerprint = '';
+let oauthStartedWithAccount = false;
+
+function currentAccountFingerprint(
+  prof: { updated_at?: string; linked_accounts?: Array<{ id: string; linked_at?: string }> } | null | undefined
+): string {
+  if (!prof) return '';
+  const accts = (prof.linked_accounts ?? []).map((a) => `${a.id}@${a.linked_at ?? ''}`).join(',');
+  return `${prof.updated_at ?? ''}|${accts}`;
+}
+
+function hasFreshOAuthCompletion(
+  prof:
+    | { onboarding_completed?: boolean; updated_at?: string; linked_accounts?: Array<{ id: string; linked_at?: string }> }
+    | null
+    | undefined
+): boolean {
+  if (!prof?.onboarding_completed || (prof.linked_accounts?.length ?? 0) === 0) {
+    return false;
+  }
+  if (!oauthStartedWithAccount) return true;
+  return currentAccountFingerprint(prof) !== oauthStartFingerprint;
+}
+
 async function handleOAuthCompleted() {
   if (finishingOAuth) return;
   finishingOAuth = true;
@@ -237,7 +261,7 @@ async function handleOAuthCompleted() {
   localError.value = null;
   try {
     await app.syncSetupBundleNow(true).catch(() => {});
-    await app.refreshAll(true);
+    await app.refreshAll(true).catch(() => {});
     await app.refreshBitwardenStatus().catch(() => null);
     await app.refreshDefaultSecretVault().catch(() => null);
 
@@ -261,15 +285,18 @@ async function handleOAuthCompleted() {
     advanceToSecretsStep();
   } finally {
     syncingPostSignIn.value = false;
+    finishingOAuth = false;
   }
 }
 
 function startPollingForOAuthCompletion() {
   stopPolling();
+  oauthStartedWithAccount = (app.accountProfile?.linked_accounts.length ?? 0) > 0;
+  oauthStartFingerprint = currentAccountFingerprint(app.accountProfile);
   pollTimer = setInterval(async () => {
     try {
       const res = await app.refreshAccountProfile();
-      if (res?.profile.onboarding_completed && res.profile.linked_accounts.length > 0) {
+      if (hasFreshOAuthCompletion(res?.profile)) {
         await handleOAuthCompleted();
       }
     } catch {
@@ -311,14 +338,15 @@ watch(
     [
       props.open,
       app.accountProfile?.onboarding_completed,
+      app.accountProfile?.updated_at,
       app.accountProfile?.linked_accounts.length,
     ] as const,
-  ([isOpen, completed, count]) => {
+  ([isOpen]) => {
     if (!isOpen) {
       stopPolling();
       return;
     }
-    if (step.value === 'waiting' && completed && (count ?? 0) > 0) {
+    if (step.value === 'waiting' && hasFreshOAuthCompletion(app.accountProfile)) {
       void handleOAuthCompleted();
     }
   }
@@ -376,10 +404,15 @@ async function chooseLocalOnly() {
   busy.value = true;
   localError.value = null;
   try {
-    await app.completeOnboarding({
-      storage_mode: 'local_only',
-      auto_sync_android: true,
-    });
+    if (!isLocalhostUrl(settings.serverUrl)) {
+      await app.switchToLocalWorkspace();
+    }
+    await app
+      .completeOnboarding({
+        storage_mode: 'local_only',
+        auto_sync_android: true,
+      })
+      .catch(() => {});
     localOnlyChosen.value = true;
     await app.refreshBitwardenStatus().catch(() => null);
     await app.refreshDefaultSecretVault().catch(() => null);
