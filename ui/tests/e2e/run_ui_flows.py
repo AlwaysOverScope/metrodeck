@@ -1517,6 +1517,57 @@ def test_18_acp_mode_boolean_toggle_and_transport_handoff(page: Page, h: FlowHar
     h.assert_no_runtime_errors("acp_mode_boolean_toggle_and_transport_handoff")
 
 
+def test_20_config_sidebar_no_collapse_and_host_machine_modal(
+    page: Page, h: FlowHarness
+) -> None:
+    """Verify Configuration sidebar has no collapse button and Host This Machine opens as a real simplified modal."""
+    h.goto_hash(page, "/infra")
+    expect(page.locator(".ae-sidebar")).to_be_visible(timeout=10_000)
+
+    # 1. Configuration sidebar must stay expanded with no collapse button.
+    assert page.locator(".rail-toggle-btn").count() == 0, (
+        "Configuration sidebar must not render a collapse toggle button"
+    )
+    assert page.locator(".config-shell--collapsed").count() == 0, (
+        "Configuration shell must not be collapsible"
+    )
+    expect(page.locator(".ae-sidebar .nav-label").first).to_be_visible(timeout=5_000)
+
+    # 2. Clicking 'Host This Machine' must open a real teleported modal scrim (position: fixed) on document.body.
+    host_btn = page.get_by_role("button", name="Host This Machine").first
+    expect(host_btn).to_be_visible(timeout=10_000)
+    host_btn.click()
+
+    modal = page.locator("body > .ae-scrim .ae-modal.local-host-modal[role='dialog']")
+    expect(modal).to_be_visible(timeout=5_000)
+    expect(modal.get_by_role("heading", name="Host This Machine")).to_be_visible(timeout=5_000)
+
+    scrim_pos = page.locator("body > .ae-scrim").first.evaluate(
+        "el => window.getComputedStyle(el).position"
+    )
+    assert scrim_pos == "fixed", f"Expected teleported modal scrim position 'fixed', got {scrim_pos!r}"
+
+    # Simplified sections: Network & Access visible, Advanced paths disclosure collapsed by default.
+    expect(modal.get_by_text("Network", exact=True)).to_be_visible(timeout=3_000)
+    expect(modal.get_by_text("Access", exact=True)).to_be_visible(timeout=3_000)
+    advanced_details = modal.locator("details.host-disclosure--section")
+    expect(advanced_details).to_be_visible(timeout=3_000)
+    assert advanced_details.get_attribute("open") is None, (
+        "Advanced workspace/VM paths disclosure should be collapsed by default"
+    )
+
+    # 3. Escape closes the modal cleanly, and Close button closes it cleanly too.
+    page.keyboard.press("Escape")
+    expect(modal).to_be_hidden(timeout=5_000)
+
+    host_btn.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.get_by_role("button", name="Close").click()
+    expect(modal).to_be_hidden(timeout=5_000)
+
+    h.assert_no_runtime_errors("config_sidebar_no_collapse_and_host_machine_modal")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1537,6 +1588,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("17_tmux_theme_no_black_bar_and_desktop_cleanliness", test_17_tmux_theme_no_black_bar_and_desktop_cleanliness),
     ("18_acp_mode_boolean_toggle_and_transport_handoff", test_18_acp_mode_boolean_toggle_and_transport_handoff),
     ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
+    ("20_config_sidebar_no_collapse_and_host_machine_modal", test_20_config_sidebar_no_collapse_and_host_machine_modal),
 ]
 
 
