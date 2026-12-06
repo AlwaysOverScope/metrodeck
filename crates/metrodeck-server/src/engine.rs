@@ -4055,6 +4055,173 @@ pub async fn decide_approval(
                     }
                 }
             }
+            ApprovalContinuation::GrantComputeAccess {
+                access_tier,
+                infra_id,
+                isolation,
+                ttl_seconds,
+            } => {
+                let target_id = infra_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // Enforce host-level opt-in & TTL ceiling for elevated Direct SSH
+                let mut host_policy_opt: Option<metrodeck_protocol::ComputeHostPolicy> = None;
+                if let Some(tid) = target_id {
+                    if tid == "local-pc" {
+                        host_policy_opt = Some(
+                            crate::infra_registry::get_local_infra_config(state).compute_policy,
+                        );
+                    } else if let Ok(spec) = state.store.get_managed_infra(tid) {
+                        host_policy_opt = Some(spec.compute_policy);
+                    }
+                }
+
+                let override_ttl = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("ttl_seconds"))
+                    .and_then(|v| v.as_u64());
+                let override_enable_ssh = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("enable_direct_ssh"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
+                    if let Some(tid) = target_id {
+                        let ssh_enabled = host_policy_opt
+                            .as_ref()
+                            .map(|p| p.allow_direct_ssh)
+                            .unwrap_or(false);
+                        if !ssh_enabled {
+                            if override_enable_ssh && tid != "local-pc" {
+                                if let Ok(mut spec) = state.store.get_managed_infra(tid) {
+                                    spec.compute_policy.allow_direct_ssh = true;
+                                    spec.compute_policy.updated_at = Some(Utc::now());
+                                    spec.updated_at = Utc::now();
+                                    let _ = state.store.upsert_managed_infra(spec);
+                                }
+                            } else {
+                                item.execution_result = Some(json!({
+                                    "ok": false,
+                                    "error": format!("Host '{tid}' has allow_direct_ssh=false. Enable Direct SSH on the station or confirm enable_direct_ssh=true to grant."),
+                                }));
+                                let seq = state.store.update_approval(&item).map_err(|e| e.to_string())?;
+                                return Ok((item, seq));
+                            }
+                        }
+                    }
+                }
+
+                let max_ssh_ttl = host_policy_opt
+                    .as_ref()
+                    .map(|p| p.max_direct_ssh_ttl_secs)
+                    .unwrap_or(1800)
+                    .clamp(60, 86_400);
+                let default_iso_ttl = host_policy_opt
+                    .as_ref()
+                    .map(|p| p.default_grant_ttl_secs)
+                    .unwrap_or(3600);
+
+                // Direct SSH is ALWAYS time-bounded (never permanent).
+                let effective_ttl: Option<u64> = match access_tier {
+                    metrodeck_protocol::ComputeAccessTier::DirectSsh => {
+                        let raw = override_ttl.or(ttl_seconds).unwrap_or(max_ssh_ttl);
+                        Some(raw.clamp(60, 86_400).min(max_ssh_ttl.max(override_ttl.unwrap_or(max_ssh_ttl).min(86_400))))
+                    }
+                    metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
+                        override_ttl.or(ttl_seconds).or(Some(default_iso_ttl))
+                    }
+                    metrodeck_protocol::ComputeAccessTier::Catalog => {
+                        override_ttl.or(ttl_seconds).or(Some(3600))
+                    }
+                };
+
+                let subject = item
+                    .requester_entity_id
+                    .as_deref()
+                    .map(|eid| format!("entity:{eid}"))
+                    .or_else(|| item.project_id.as_ref().map(|p| format!("project:{p}")))
+                    .unwrap_or_else(|| "*".to_string());
+                let capability = access_tier.capability_for(target_id);
+                let expires_at =
+                    effective_ttl.map(|s| Utc::now() + Duration::seconds(s as i64));
+
+                let perm_rule = PermissionRule {
+                    id: format!("rule_cmp_{}", &Uuid::now_v7().simple().to_string()[..12]),
+                    subject: subject.clone(),
+                    capability: capability.clone(),
+                    effect: PolicyEffect::Allow,
+                    expires_at,
+                    reason: format!(
+                        "approved compute {} access via {}",
+                        access_tier.as_str(),
+                        item.id
+                    ),
+                };
+                let _ = state.store.upsert_permission_rule(perm_rule.clone());
+
+                let _ = state.store.append_event(
+                    "compute.access_granted",
+                    target_id.map(String::from),
+                    item.project_id.clone(),
+                    json!({
+                        "approval_id": item.id,
+                        "access_tier": access_tier,
+                        "infra_id": target_id,
+                        "isolation": isolation,
+                        "capability": capability,
+                        "subject": subject,
+                        "ttl_seconds": effective_ttl,
+                        "expires_at": expires_at,
+                    }),
+                );
+
+                let mut notified = false;
+                if let Some(ref req_agent_id) = item.requester_entity_id {
+                    let note_suffix = req
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!(" Operator note: {n}"))
+                        .unwrap_or_default();
+                    let ttl_desc = effective_ttl
+                        .map(|s| format!(" for {}s", s))
+                        .unwrap_or_else(|| " (session)".into());
+                    let target_desc = target_id.unwrap_or("compute catalog");
+                    let msg = format!(
+                        "[MetroDeck Compute Access Granted] Your request for {} access to '{}' (capability: {}){} was APPROVED.{note_suffix} You may now proceed with compute_catalog / compute_run.",
+                        access_tier.as_str(),
+                        target_desc,
+                        capability,
+                        ttl_desc
+                    );
+                    notified = deliver_approval_message_to_agent(
+                        state,
+                        req_agent_id,
+                        &msg,
+                        "approval_compute_granted",
+                    )
+                    .await;
+                }
+
+                item.status = ApprovalStatus::Fulfilled;
+                item.execution_result = Some(json!({
+                    "ok": true,
+                    "access_tier": access_tier,
+                    "infra_id": target_id,
+                    "isolation": isolation,
+                    "capability": capability,
+                    "ttl_seconds": effective_ttl,
+                    "expires_at": expires_at,
+                    "permission_rule": perm_rule,
+                    "requester_notified": notified,
+                }));
+            }
         }
     }
 

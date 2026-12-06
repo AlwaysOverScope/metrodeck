@@ -20,6 +20,7 @@ import {
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
 import AeInfraLeasesPanel from '@/components/AeInfraLeasesPanel.vue';
+import AeComputePolicyPanel from '@/components/AeComputePolicyPanel.vue';
 import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
@@ -2481,6 +2482,16 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div style="margin-top: 10px">
+        <AeComputePolicyPanel
+          infra-id="local-pc"
+          infra-name="This Machine"
+          :is-local="true"
+          :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+          @updated="app.refreshAll(true)"
+        />
+      </div>
+
       <div
         v-if="isLocalMachineHosted && (app.localInfra?.endpoints?.length ?? 0) > 0"
         class="local-infra-endpoints"
@@ -3710,6 +3721,15 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
+
+            <!-- Compute Hosting Mode, Resource Quotas & Emergency Kill Switch -->
+            <AeComputePolicyPanel
+              :infra-id="inspectingInfra.id"
+              :infra-name="inspectingInfra.name"
+              :is-local="inspectingInfra.id === 'local-pc'"
+              :initial-policy="inspectingInfra.compute_policy ?? null"
+              @updated="app.refreshAll(true)"
+            />
 
             <!-- Strict Mode Security Toggle -->
             <div class="settings-subcard strict-mode-row">
