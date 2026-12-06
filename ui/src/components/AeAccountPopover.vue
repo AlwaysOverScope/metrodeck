@@ -19,6 +19,7 @@ const settings = useSettingsStore();
 const router = useRouter();
 
 const syncing = ref(false);
+const signingOut = ref(false);
 const pairQrOpen = ref(false);
 const confirmSignOut = ref(false);
 let confirmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -27,6 +28,9 @@ const profile = computed(() => app.accountProfile);
 const linkedAccounts = computed(() => profile.value?.linked_accounts ?? []);
 const primaryAccount = computed(
   () => linkedAccounts.value.find((a) => a.is_primary) ?? linkedAccounts.value[0] ?? null
+);
+const canSignOut = computed(() =>
+  Boolean(primaryAccount.value || app.cloudSession || settings.authToken?.trim())
 );
 
 const displayName = computed(() => {
@@ -129,7 +133,16 @@ async function handleSyncNow() {
   syncing.value = true;
   try {
     await app.syncStorageNow();
-    await app.refreshAccountProfile();
+    await app.refreshAccountProfile().catch(() => null);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    app.addToast(
+      'warning',
+      'Sync failed',
+      /401|unauthenticated|expired|invalid.*token/i.test(msg)
+        ? 'Your session expired — sign in again to refresh sync.'
+        : msg
+    );
   } finally {
     syncing.value = false;
   }
@@ -151,6 +164,7 @@ function handleOpenPairQr() {
 }
 
 async function handleSignOut() {
+  if (signingOut.value) return;
   if (!confirmSignOut.value) {
     confirmSignOut.value = true;
     if (confirmTimer) clearTimeout(confirmTimer);
@@ -160,9 +174,18 @@ async function handleSignOut() {
     return;
   }
   confirmSignOut.value = false;
-  await app.signOutAccount();
-  await app.refreshStorageStatus();
-  emit('close');
+  if (confirmTimer) {
+    clearTimeout(confirmTimer);
+    confirmTimer = null;
+  }
+  signingOut.value = true;
+  try {
+    await app.signOutAccount();
+    await app.refreshStorageStatus().catch(() => null);
+  } finally {
+    signingOut.value = false;
+    emit('close');
+  }
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -180,6 +203,12 @@ watch(
       void app.refreshAccountProfile();
       void app.refreshStorageStatus();
       void app.refreshBitwardenStatus().catch(() => null);
+    } else {
+      confirmSignOut.value = false;
+      if (confirmTimer) {
+        clearTimeout(confirmTimer);
+        confirmTimer = null;
+      }
     }
   }
 );
@@ -263,12 +292,15 @@ onUnmounted(() => {
             <span class="acct-chevron">→</span>
           </button>
           <button
-            v-if="primaryAccount"
+            v-if="canSignOut"
             type="button"
             class="acct-item acct-item--danger"
+            :disabled="signingOut"
             @click="handleSignOut"
           >
-            <span>{{ confirmSignOut ? 'Click again to sign out' : 'Sign out' }}</span>
+            <span>
+              {{ signingOut ? 'Signing out…' : confirmSignOut ? 'Click again to sign out' : 'Sign out' }}
+            </span>
           </button>
         </div>
       </section>

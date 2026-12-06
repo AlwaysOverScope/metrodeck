@@ -3926,9 +3926,47 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function signOutAccount() {
-    const res = await api.signOutAccount();
-    await refreshAccountProfile();
-    addToast('info', 'Signed out to Local Only', 'All local projects & data remain safe.');
+    let res: Awaited<ReturnType<typeof api.signOutAccount>> | null = null;
+    try {
+      res = await api.signOutAccount();
+    } catch {
+      // Best-effort server sign-out: if the token is already expired (HTTP 401) or the daemon
+      // is unreachable, still wipe all local credentials so the user is never trapped signed in.
+    }
+
+    clearCloudSyncSession();
+    clearPendingPkce();
+    clearPendingOAuthCallbackState();
+    clearSavedInfraTokens();
+    cloudSession.value = null;
+    desktopSetupMissing.value = false;
+    syncAuthExpired.value = false;
+    settings.clearAuthToken();
+
+    if (res?.profile) {
+      if (accountProfileRes.value) {
+        accountProfileRes.value = { ...accountProfileRes.value, profile: res.profile };
+      }
+      await refreshAccountProfile().catch(() => null);
+    } else {
+      accountProfileRes.value = null;
+    }
+
+    if (isAndroidNativeApp()) {
+      settings.setupComplete = false;
+      settings.setServerUrl('http://127.0.0.1:8420');
+      syncEngine.stop();
+    } else if (!isLocalhostUrl(settings.serverUrl)) {
+      syncEngine.stop();
+    }
+
+    addToast(
+      'info',
+      res ? 'Signed out to Local Only' : 'Signed out locally',
+      res
+        ? 'All local projects & data remain safe.'
+        : 'Cleared local credentials. Sign in again to reconnect.'
+    );
     return res;
   }
 
