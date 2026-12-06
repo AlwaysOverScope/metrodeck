@@ -2248,7 +2248,6 @@ function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false
 // response block right underneath the prompt (handles both Gemini AGY & Claude multi-step turns).
 const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const items: CorrelatedTurnItem[] = [];
-  const queuedNorms = buildQueuedPromptNormSet(activeQueuedPrompts.value);
   let pending: CorrelatedTurnItem | null = null;
   let pendingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null = null;
 
@@ -2259,14 +2258,10 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
     }
   };
 
-  const activeQueueNorms = new Set<string>(queuedNorms);
   const curEntityId = activeSession.value?.entityId;
-  if (curEntityId) {
-    for (const q of app.agentQueues[curEntityId] ?? []) {
-      const n = normalizePromptText(q.prompt);
-      if (n) activeQueueNorms.add(n);
-    }
-  }
+  const activeQueueNorms = buildQueuedPromptNormSet(
+    curEntityId ? app.agentQueues[curEntityId] ?? [] : []
+  );
   for (const e of app.outbox) {
     if (e.status === 'failed') continue;
     if (
@@ -3161,7 +3156,7 @@ const pendingPrompts = computed(() => {
   const localTexts = new Set(
     (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
   );
-  const queuedNorms = buildQueuedPromptNormSet(activeQueuedPrompts.value);
+  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
   const recentDeliveredTexts = new Set(
     displayMessages.value
       .slice(-6)
