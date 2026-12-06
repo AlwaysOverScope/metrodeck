@@ -54,6 +54,18 @@ export interface SyncEngineCallbacks {
 const BACKOFF_SCHEDULE_SEC = [1, 2, 3, 5, 8, 10];
 const AUTH_BACKOFF_SCHEDULE_SEC = [12, 20, 30];
 
+function formatUnauthorizedError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const clean = raw
+    .replace(/^HTTP\s+401\s*:?\s*/i, '')
+    .replace(/^SSE\s+HTTP\s+401\s*:?\s*/i, '')
+    .trim();
+  if (!clean || /^unauthorized$/i.test(clean)) {
+    return 'Authentication required (HTTP 401)';
+  }
+  return `Authentication required (HTTP 401): ${clean}`;
+}
+
 function isUnauthorizedError(err: unknown): boolean {
   if (err instanceof ApiHttpError && err.status === 401) {
     return true;
@@ -662,7 +674,7 @@ export class DurableSyncEngine {
       this.authExpired = isAuth;
       this.consecutiveFailures += 1;
       this.lastError = isAuth
-        ? 'Authentication required (HTTP 401)'
+        ? formatUnauthorizedError(err)
         : err instanceof Error
           ? err.message
           : String(err);
@@ -993,7 +1005,7 @@ export class DurableSyncEngine {
           if (!wasAborted) {
             this.authExpired = isAuth;
             this.lastError = isAuth
-              ? 'Authentication required (HTTP 401)'
+              ? formatUnauthorizedError(err)
               : err instanceof Error
                 ? err.message
                 : String(err);

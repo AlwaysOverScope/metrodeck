@@ -121,20 +121,26 @@ class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
         return
 
 
-def start_static_server(dist_dir: Path) -> tuple[socketserver.TCPServer, int]:
-    port = pick_free_port()
+def start_static_server(dist_dir: Path, exclude_port: int | None = None) -> tuple[socketserver.TCPServer, int]:
     handler = functools.partial(QuietStaticHandler, directory=str(dist_dir))
     socketserver.TCPServer.allow_reuse_address = True
-    httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
+    while True:
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+        port = int(httpd.server_address[1])
+        if exclude_port is not None and port == exclude_port:
+            httpd.server_close()
+            continue
+        break
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     return httpd, port
 
 
 class FlowHarness:
-    def __init__(self, daemon_url: str, ui_url: str) -> None:
+    def __init__(self, daemon_url: str, ui_url: str, daemon_bin: Path | None = None) -> None:
         self.daemon_url = daemon_url
         self.ui_url = ui_url
+        self.daemon_bin = daemon_bin
         self.pw: Any = None
         self.page_errors: list[str] = []
         self.console_errors: list[str] = []
@@ -1157,6 +1163,279 @@ def test_17_tmux_theme_no_black_bar_and_desktop_cleanliness(page: Page, h: FlowH
     h.assert_no_runtime_errors("tmux_theme_no_black_bar")
 
 
+def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHarness) -> None:
+    """Full end-to-end regression guard for daemon auth startup, live connect, 401 UX & sign-out:
+    1. Google OIDC daemon boots with NO METRODECK_OIDC_AUDIENCE env and reports
+       `oidc_audience_configured: true` on /health while enforcing HTTP 401 on unauthenticated browser sync.
+    2. Custom non-Google OIDC IdP with no audience env fails closed (`oidc_audience_configured: false`).
+    3. Real Chromium connects to an auth-protected daemon with a valid bearer token and reaches `Online`
+       (live SSE, never stuck on `Syncing`).
+    4. With an invalid/expired token, the UI surfaces the real HTTP 401 detail, switches the top pill
+       to `Sign in` (clicking it opens the login/local-mode modal), shows `Sign in / Switch Mode` in
+       the Sync & Outbox drawer, and lets the user Sign Out cleanly even while getting HTTP 401.
+    """
+    daemon_bin = h.daemon_bin or locate_daemon_bin()
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("METRODECK_OIDC_AUDIENCE", "AE_OIDC_AUDIENCE", "GOOGLE_OAUTH_CLIENT_ID")
+    }
+
+    # --- 1. Google OIDC daemon boots ready out of the box without manual env vars ---
+    oidc_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-oidc-"))
+    oidc_port = pick_free_port()
+    oidc_url = f"http://127.0.0.1:{oidc_port}"
+    oidc_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{oidc_port}",
+            "--db",
+            str(oidc_dir / "oidc.db"),
+            "--credentials-dir",
+            str(oidc_dir / "credentials"),
+            "--workspaces-dir",
+            str(oidc_dir / "workspaces"),
+            "--auth-mode",
+            "oidc",
+            "--oidc-issuer",
+            "https://accounts.google.com",
+            "--oidc-allowed-sub",
+            "111711769917431407201",
+        ],
+        env=clean_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        oidc_health = wait_daemon_healthy(oidc_url)
+        assert oidc_health.get("auth_mode") == "oidc", f"Expected oidc auth_mode, got {oidc_health}"
+        assert oidc_health.get("auth_required") is True, f"Expected auth_required=true, got {oidc_health}"
+        assert oidc_health.get("oidc_audience_configured") is True, (
+            f"Google OIDC daemon must report oidc_audience_configured=true out of the box: {oidc_health}"
+        )
+
+        # Unauthenticated browser-origin sync request must be rejected with HTTP 401
+        req = urllib.request.Request(
+            f"{oidc_url}/api/v1/sync",
+            data=json.dumps({"client_id": "e2e", "after_seq": 0, "limit": 10, "commands": []}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": h.ui_url,
+                "Sec-Fetch-Mode": "cors",
+            },
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("Expected HTTP 401 for unauthenticated browser-origin OIDC sync")
+        except urllib.error.HTTPError as err:
+            assert err.code == 401, f"Expected HTTP 401, got {err.code}"
+    finally:
+        oidc_proc.terminate()
+        try:
+            oidc_proc.wait(timeout=5)
+        except Exception:
+            oidc_proc.kill()
+        shutil.rmtree(oidc_dir, ignore_errors=True)
+
+    # --- 2. Custom non-Google OIDC IdP stays fail-closed when audience is unconfigured ---
+    custom_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-custom-oidc-"))
+    custom_port = pick_free_port()
+    custom_url = f"http://127.0.0.1:{custom_port}"
+    custom_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{custom_port}",
+            "--db",
+            str(custom_dir / "custom.db"),
+            "--credentials-dir",
+            str(custom_dir / "credentials"),
+            "--workspaces-dir",
+            str(custom_dir / "workspaces"),
+            "--auth-mode",
+            "oidc",
+            "--oidc-issuer",
+            "https://idp.corp.example",
+            "--oidc-allowed-sub",
+            "corp-user-1",
+        ],
+        env=clean_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        custom_health = wait_daemon_healthy(custom_url)
+        assert custom_health.get("auth_mode") == "oidc", custom_health
+        assert custom_health.get("oidc_audience_configured") is False, (
+            f"Custom non-Google IdP without audience must remain fail-closed: {custom_health}"
+        )
+    finally:
+        custom_proc.terminate()
+        try:
+            custom_proc.wait(timeout=5)
+        except Exception:
+            custom_proc.kill()
+        shutil.rmtree(custom_dir, ignore_errors=True)
+
+    # --- 3. Real browser startup -> authenticated connect -> 401 recovery -> Sign Out ---
+    auth_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-auth-"))
+    auth_port = pick_free_port()
+    auth_url = f"http://127.0.0.1:{auth_port}"
+    valid_token = "e2e-valid-bearer-token-9876"
+    auth_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{auth_port}",
+            "--db",
+            str(auth_dir / "auth.db"),
+            "--credentials-dir",
+            str(auth_dir / "credentials"),
+            "--workspaces-dir",
+            str(auth_dir / "workspaces"),
+            "--auth-mode",
+            "pairing_token",
+            "--pairing-token",
+            valid_token,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        auth_health = wait_daemon_healthy(auth_url)
+        assert auth_health.get("auth_required") is True, auth_health
+
+        # Pre-complete onboarding on the auth daemon using the valid bearer token
+        onboard_req = urllib.request.Request(
+            f"{auth_url}/api/v1/account/onboarding",
+            data=json.dumps({"storage_mode": "local_only", "display_name": "E2E Auth Operator"}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {valid_token}",
+            },
+        )
+        with urllib.request.urlopen(onboard_req, timeout=5) as resp:
+            assert resp.status == 200
+
+        b2 = launch_chromium(h.pw)
+        try:
+            ctx = b2.new_context(viewport={"width": 1360, "height": 880})
+            p2 = ctx.new_page()
+            p2_page_errors: list[str] = []
+            p2.on("pageerror", lambda exc: p2_page_errors.append(str(exc)))
+
+            # Step A: Boot connected with valid token -> reaches Online (live SSE)
+            p2.goto(f"{h.ui_url}/#/", wait_until="domcontentloaded")
+            p2.evaluate(
+                """([daemonUrl, token]) => {
+                    localStorage.setItem('metrodeck_settings_v1', JSON.stringify({
+                        schemaVersion: 2,
+                        serverUrl: daemonUrl,
+                        authToken: token,
+                        theme: 'dark',
+                        themePreference: 'dark',
+                        themePreset: 'oled-ink',
+                        setupComplete: true,
+                        simulatedOffline: false,
+                        developerMode: false
+                    }));
+                    localStorage.setItem('md_desktop_core_setup_done_v1', '1');
+                    sessionStorage.setItem('ae_first_run_dismissed', '1');
+                }""",
+                [auth_url, valid_token],
+            )
+            p2.reload(wait_until="domcontentloaded")
+            status_btn = p2.locator("button.status-btn").first
+            expect(status_btn).to_be_visible(timeout=10_000)
+            expect(status_btn).to_contain_text("Online", timeout=10_000)
+            assert not p2_page_errors, f"Page errors during authenticated startup: {p2_page_errors}"
+
+            # Step B: Corrupt/expire token -> UI shows `Sign in` (NOT stuck Syncing) + real 401 detail
+            p2.evaluate(
+                """([daemonUrl]) => {
+                    localStorage.setItem('metrodeck_settings_v1', JSON.stringify({
+                        schemaVersion: 2,
+                        serverUrl: daemonUrl,
+                        authToken: 'expired-invalid-token',
+                        theme: 'dark',
+                        themePreference: 'dark',
+                        themePreset: 'oled-ink',
+                        setupComplete: true,
+                        simulatedOffline: false,
+                        developerMode: false
+                    }));
+                    localStorage.setItem('ae_cloud_sync_session_v1', JSON.stringify({
+                        schemaVersion: 2,
+                        provider: 'google',
+                        accessToken: 'stale-access',
+                        idToken: 'expired-invalid-token',
+                        expiresAt: Date.now() + 3600000,
+                        email: 'e2e@example.com',
+                        displayName: 'E2E User'
+                    }));
+                    sessionStorage.setItem('ae_first_run_dismissed', '1');
+                }""",
+                [auth_url],
+            )
+            p2.reload(wait_until="domcontentloaded")
+            expect(status_btn).to_contain_text("Sign in", timeout=10_000)
+
+            # Open Sync & Outbox drawer with Ctrl+. and verify real server 401 error + recovery button
+            p2.keyboard.press("Control+.")
+            expect(p2.locator(".sync-error-strip")).to_contain_text(
+                "Authentication required (HTTP 401): invalid pairing token",
+                timeout=8_000,
+            )
+            sign_in_drawer_btn = p2.get_by_role("button", name="Sign in / Switch Mode").first
+            expect(sign_in_drawer_btn).to_be_visible(timeout=5_000)
+            sign_in_drawer_btn.click()
+            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
+
+            # Close modal and verify clicking the top `Sign in` pill also opens the modal directly
+            p2.keyboard.press("Escape")
+            p2.wait_for_timeout(250)
+            status_btn.click()
+            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
+            p2.keyboard.press("Escape")
+            p2.wait_for_timeout(250)
+
+            # Step C: Sign Out while daemon returns 401 -> clears local credentials & opens login picker
+            account_pill = p2.locator("button.account-pill").first
+            expect(account_pill).to_be_visible(timeout=5_000)
+            account_pill.click()
+            sign_out_btn = p2.get_by_role("button", name="Sign out").first
+            expect(sign_out_btn).to_be_visible(timeout=5_000)
+            sign_out_btn.click()
+            confirm_btn = p2.get_by_role("button", name="Click again to sign out").first
+            expect(confirm_btn).to_be_visible(timeout=5_000)
+            confirm_btn.click()
+
+            # Modal opens automatically and local auth/cloud credentials are completely wiped
+            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
+            cleared = p2.evaluate(
+                """() => {
+                    const cloud = localStorage.getItem('ae_cloud_sync_session_v1');
+                    const settings = JSON.parse(localStorage.getItem('metrodeck_settings_v1') || '{}');
+                    return { cloud, authToken: settings.authToken || '' };
+                }"""
+            )
+            assert cleared["cloud"] is None, f"Expected cloud session cleared on sign-out, got {cleared}"
+            assert cleared["authToken"] == "", f"Expected authToken cleared on sign-out, got {cleared}"
+            assert not p2_page_errors, f"Page errors during 401 recovery / sign-out: {p2_page_errors}"
+        finally:
+            b2.close()
+    finally:
+        auth_proc.terminate()
+        try:
+            auth_proc.wait(timeout=5)
+        except Exception:
+            auth_proc.kill()
+        shutil.rmtree(auth_dir, ignore_errors=True)
+
+
 def test_18_acp_mode_boolean_toggle_and_transport_handoff(page: Page, h: FlowHarness) -> None:
     """Verify the global ACP Mode boolean toggle persists, supports AGY, Claude, and Codex
     with transport='acp' (showing ACP badge instead of Tmux tab), and supports live
@@ -1257,6 +1536,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("16_git_push_mode_defaults_to_pr_and_toggles", test_16_git_push_mode_defaults_to_pr_and_toggles),
     ("17_tmux_theme_no_black_bar_and_desktop_cleanliness", test_17_tmux_theme_no_black_bar_and_desktop_cleanliness),
     ("18_acp_mode_boolean_toggle_and_transport_handoff", test_18_acp_mode_boolean_toggle_and_transport_handoff),
+    ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
 ]
 
 
@@ -1311,7 +1591,7 @@ def main() -> int:
         stderr=subprocess.STDOUT,
     )
 
-    httpd, ui_port = start_static_server(ui_dist)
+    httpd, ui_port = start_static_server(ui_dist, exclude_port=daemon_port)
     ui_url = f"http://127.0.0.1:{ui_port}"
     print(f"==> Serving {ui_dist} on {ui_url}")
 
@@ -1332,7 +1612,7 @@ def main() -> int:
         except Exception:
             pass
 
-        harness = FlowHarness(daemon_url=daemon_url, ui_url=ui_url)
+        harness = FlowHarness(daemon_url=daemon_url, ui_url=ui_url, daemon_bin=daemon_bin)
         with sync_playwright() as pw:
             harness.pw = pw
             browser = launch_chromium(pw)

@@ -774,7 +774,21 @@ fn file_mtime(p: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// Locate THIS agent's AGY `transcript.jsonl` inside `<home>/.gemini/antigravity-cli/brain/`.
+fn resolve_agy_transcript_file(logs_dir: &Path) -> Option<PathBuf> {
+    let full = logs_dir.join("transcript_full.jsonl");
+    if full.is_file() {
+        return Some(full);
+    }
+    let compact = logs_dir.join("transcript.jsonl");
+    if compact.is_file() {
+        return Some(compact);
+    }
+    None
+}
+
+/// Locate THIS agent's AGY transcript (`transcript_full.jsonl` preferred so long assistant
+/// messages never display compact `<truncated N bytes>` placeholders; falls back to
+/// `transcript.jsonl`) inside `<home>/.gemini/antigravity-cli/brain/`.
 /// Strictly respects `pinned_conv_id` when present; otherwise only binds to an UNCLAIMED
 /// transcript created/modified at or after this agent was spawned so two sessions never collide.
 fn find_agy_transcript(
@@ -786,12 +800,11 @@ fn find_agy_transcript(
     let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
-        let p = brain_dir
+        let logs_dir = brain_dir
             .join(cid)
             .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        if p.is_file() {
+            .join("logs");
+        if let Some(p) = resolve_agy_transcript_file(&logs_dir) {
             return Some((cid.to_string(), p));
         }
         // Dedicated pinned conversation hasn't written its transcript yet — NEVER fall through
@@ -806,12 +819,11 @@ fn find_agy_transcript(
             if claimed_by_others.contains(&cid) {
                 continue;
             }
-            let p = entry
+            let logs_dir = entry
                 .path()
                 .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if p.is_file() {
+                .join("logs");
+            if let Some(p) = resolve_agy_transcript_file(&logs_dir) {
                 let mtime = file_mtime(&p);
                 if let Some(cutoff) = created_cutoff {
                     if mtime < cutoff {
@@ -2763,5 +2775,47 @@ mod tests {
         assert_eq!(full_total, 100);
         assert_eq!(full_start, 0);
         assert!(!full_more);
+    }
+
+    #[test]
+    fn find_agy_transcript_prefers_full_untruncated_jsonl_over_compact() {
+        let dir = std::env::temp_dir().join(format!("ae-tr-agy-full-{}", uuid::Uuid::new_v4()));
+        let logs = dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-full-test")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+        std::fs::write(
+            &compact,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"<truncated 1055 bytes>\"}\n",
+        )
+        .unwrap();
+
+        // Falls back to transcript.jsonl when transcript_full.jsonl does not exist
+        let (_, p_compact) = find_agy_transcript(&dir, Some("conv-full-test"), &HashSet::new(), None)
+            .expect("should find compact transcript");
+        assert_eq!(p_compact, compact);
+
+        // Prefers transcript_full.jsonl once present so messages are never truncated
+        std::fs::write(
+            &full,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"Complete untruncated response\"}\n",
+        )
+        .unwrap();
+        let (_, p_full) = find_agy_transcript(&dir, Some("conv-full-test"), &HashSet::new(), None)
+            .expect("should find full transcript");
+        assert_eq!(p_full, full);
+
+        let msgs = parse_agy_transcript(&p_full, "agent-1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Complete untruncated response");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

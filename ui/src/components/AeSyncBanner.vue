@@ -93,6 +93,14 @@ const stateMeta = computed(() => {
   }
 });
 
+function handleStatusClick() {
+  if (app.syncAuthExpired && app.syncState !== 'live_sse') {
+    app.requestLoginModal();
+    return;
+  }
+  app.outboxDrawerOpen = true;
+}
+
 const outboxTotal = computed(() => app.outbox.length);
 </script>
 
@@ -102,8 +110,12 @@ const outboxTotal = computed(() => app.outbox.length);
       type="button"
       class="status-btn"
       :class="stateMeta.pillClass"
-      title="Connection, Sync & Offline Outbox (Ctrl/Cmd + .)"
-      @click="app.outboxDrawerOpen = true"
+      :title="
+        app.syncAuthExpired && app.syncState !== 'live_sse'
+          ? 'Sign in or switch to Local Mode'
+          : 'Connection, Sync & Offline Outbox (Ctrl/Cmd + .)'
+      "
+      @click="handleStatusClick"
     >
       <span
         class="ae-beacon"
