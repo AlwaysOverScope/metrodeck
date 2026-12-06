@@ -10,8 +10,12 @@ import { classifyExternalExtensionSource } from '../src/utils/extensionSource.ts
 import { renderMarkdown } from '../src/utils/markdown.ts';
 import {
   formatServerSwitchConfirmMessage,
+  isExpectedOAuthCallbackOrigin,
   safeHttpUrl,
   safePreviewIframeUrl,
+  safeVsCodeIframeUrl,
+  safeVsCodeUri,
+  sanitizeShellHostName,
   stripAnsiControlSequences,
 } from '../src/utils/urlSafety.ts';
 import { isSafeBearerEndpoint } from '../src/services/endpointRace.ts';
@@ -262,6 +266,102 @@ test('formatServerSwitchConfirmMessage shows target origin and warns on plaintex
   assert.ok(httpsMsg && !httpsMsg.includes('unencrypted http://'));
 
   assert.equal(formatServerSwitchConfirmMessage('javascript:alert(1)', 'Pairing Deep Link'), null);
+});
+
+test('safePreviewIframeUrl and safeVsCodeIframeUrl block local daemon ports and untrusted origins', () => {
+  // Local daemon loopback ports (:8420 and :8429) must always be blocked even from a different UI origin
+  for (const blocked of [
+    'http://127.0.0.1:8420/api/v1/projects',
+    'http://localhost:8420/settings',
+    'http://[::1]:8420/',
+    'http://0.0.0.0:8420/',
+    'http://127.0.0.1:8429/health',
+    'https://localhost:8420/',
+  ]) {
+    assert.equal(
+      safePreviewIframeUrl(blocked, 'http://localhost:5173'),
+      null,
+      `expected preview iframe block for ${blocked}`
+    );
+    assert.equal(
+      safeVsCodeIframeUrl(blocked, 'http://localhost:5173'),
+      null,
+      `expected VS Code iframe block for ${blocked}`
+    );
+  }
+
+  // VS Code iframe allows loopback HTTP (non-daemon port) and HTTPS, rejects non-loopback plaintext HTTP and same-origin
+  assert.equal(
+    safeVsCodeIframeUrl('http://127.0.0.1:8080/?folder=/work', 'http://localhost:5173'),
+    'http://127.0.0.1:8080/?folder=/work'
+  );
+  assert.equal(
+    safeVsCodeIframeUrl('https://code.metrodeck.app/?folder=/work', 'https://app.metrodeck.app'),
+    'https://code.metrodeck.app/?folder=/work'
+  );
+  assert.equal(
+    safeVsCodeIframeUrl('http://192.168.1.50:8080/?folder=/work', 'http://localhost:5173'),
+    null
+  );
+  assert.equal(
+    safeVsCodeIframeUrl('https://app.metrodeck.app/vscode', 'https://app.metrodeck.app'),
+    null
+  );
+});
+
+test('safeVsCodeUri, isExpectedOAuthCallbackOrigin, and sanitizeShellHostName enforce strict invariants', () => {
+  assert.equal(safeVsCodeUri('vscode://file/home/user/repo'), 'vscode://file/home/user/repo');
+  assert.equal(
+    safeVsCodeUri('vscode-insiders://vscode-remote/ssh-remote+box/work'),
+    'vscode-insiders://vscode-remote/ssh-remote+box/work'
+  );
+  for (const bad of [
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'https://evil.example.com',
+    'vscode://file/a\n/b',
+    '',
+  ]) {
+    assert.equal(safeVsCodeUri(bad), null, `expected rejection for VS Code URI: ${bad}`);
+  }
+
+  assert.equal(
+    isExpectedOAuthCallbackOrigin('https://deck.example.com/api', 'https://deck.example.com'),
+    true
+  );
+  assert.equal(
+    isExpectedOAuthCallbackOrigin('https://evil.example.com/api', 'https://deck.example.com'),
+    false
+  );
+  assert.equal(
+    isExpectedOAuthCallbackOrigin('http://deck.example.com', 'https://deck.example.com'),
+    false
+  );
+  assert.equal(
+    isExpectedOAuthCallbackOrigin('javascript:alert(1)', 'https://deck.example.com'),
+    false
+  );
+
+  assert.equal(sanitizeShellHostName('homelab-01.lan'), 'homelab-01.lan');
+  assert.equal(sanitizeShellHostName('my box"; rm -rf / #'), 'my-box-rm-rf');
+  assert.equal(sanitizeShellHostName('$(whoami)`id`'), 'whoami-id');
+  assert.equal(sanitizeShellHostName('---leading-dash'), 'leading-dash');
+  assert.equal(sanitizeShellHostName('   '), 'my-machine');
+});
+
+test('renderMarkdown preserves underscores and asterisks inside link hrefs without corrupting HTML', () => {
+  const md = renderMarkdown(
+    'See [**docs**](https://example.com/a__b__c/*star*/path?x=1&y=2) and `code`.'
+  );
+  assert.ok(
+    md.includes(
+      '<a class="md-link" href="https://example.com/a__b__c/*star*/path?x=1&amp;y=2" target="_blank" rel="noopener noreferrer"><strong>docs</strong></a>'
+    ),
+    `link href was corrupted by emphasis regexes: ${md}`
+  );
+  assert.ok(!md.includes('href="https://example.com/a<strong>'), `strong tag leaked into href: ${md}`);
+  assert.ok(!md.includes('href="https://example.com/a__b__c/<em>'), `em tag leaked into href: ${md}`);
+  assert.ok(md.includes('<code class="md-inline-code">code</code>'));
 });
 
 test('isSafeBearerEndpoint allows HTTPS, loopback, WireGuard mesh, and RFC1918 LAN while blocking public HTTP and metadata IPs', () => {

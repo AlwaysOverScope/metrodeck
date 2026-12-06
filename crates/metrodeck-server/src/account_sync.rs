@@ -144,12 +144,8 @@ fn save_account_vault_bundle(
         "saved_at": Utc::now().to_rfc3339(),
     }))
     .map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("write account vault: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write account vault: {e}"))?;
     Ok(())
 }
 
@@ -172,17 +168,20 @@ fn save_oauth_client_secret(
     let mut map = load_oauth_client_secrets(state);
     map.insert(provider_key.to_string(), secret.to_string());
     let path = oauth_client_secrets_path(state);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir vault: {e}"))?;
-    }
     let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("write oauth client secrets: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write oauth client secrets: {e}"))?;
     Ok(())
+}
+
+fn delete_oauth_client_secret(state: &AppState, provider_key: &str) {
+    let mut map = load_oauth_client_secrets(state);
+    if map.remove(provider_key).is_some() {
+        let path = oauth_client_secrets_path(state);
+        if let Ok(body) = serde_json::to_string_pretty(&map) {
+            let _ = crate::net_security::write_secret_file_atomic(&path, body.as_bytes());
+        }
+    }
 }
 
 fn load_oauth_client_config(state: &AppState) -> OAuthClientPublicConfig {
@@ -227,8 +226,14 @@ fn persist_oauth_client_config(
     auth_broker_url: Option<&str>,
 ) -> Result<OAuthClientPublicConfig, String> {
     let mut cfg = load_oauth_client_config(state);
+    let old_broker = cfg.auth_broker_url.clone();
+    let old_issuer = cfg.oidc_issuer_url.clone();
     if let Some(broker) = auth_broker_url {
         let trimmed = broker.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            crate::extensions::validate_outbound_http_url(&trimmed, &[])
+                .map_err(|e| format!("invalid auth_broker_url: {e}"))?;
+        }
         cfg.auth_broker_url = if trimmed.is_empty() { None } else { Some(trimmed) };
     }
     let cid = client_id.trim().to_string();
@@ -240,6 +245,8 @@ fn persist_oauth_client_config(
             SyncIdentityProvider::Oidc => {
                 cfg.oidc_client_id = Some(cid);
                 if let Some(iss) = oidc_issuer_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    crate::extensions::validate_outbound_http_url(iss, &[])
+                        .map_err(|e| format!("invalid oidc_issuer_url: {e}"))?;
                     cfg.oidc_issuer_url = Some(iss.trim_end_matches('/').to_string());
                 }
             }
@@ -250,11 +257,24 @@ fn persist_oauth_client_config(
     } else if cfg.auth_broker_url.is_none() {
         return Err("client_id or auth_broker_url is required".into());
     }
+    let broker_changed = crate::net_security::endpoint_origin_changed(
+        old_broker.as_deref(),
+        cfg.auth_broker_url.as_deref(),
+    );
+    let issuer_changed = provider == SyncIdentityProvider::Oidc
+        && crate::net_security::endpoint_origin_changed(
+            old_issuer.as_deref(),
+            cfg.oidc_issuer_url.as_deref(),
+        );
+    let provided_secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
+    if (broker_changed || issuer_changed) && provided_secret.is_none() {
+        delete_oauth_client_secret(state, provider.as_str());
+    }
     state
         .store
         .set_system_setting(OAUTH_CLIENT_CONFIG_KEY, &cfg)
         .map_err(|e| e.to_string())?;
-    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sec) = provided_secret {
         save_oauth_client_secret(state, provider.as_str(), sec)?;
     }
     Ok(cfg)
@@ -511,10 +531,9 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
 
         if is_stale {
             if let Some(ref_tok) = refresh_token.as_deref() {
-                if let Ok(client) = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(12))
-                    .build()
-                {
+                if let Ok(client) = crate::net_security::build_remote_http_client(
+                    std::time::Duration::from_secs(12),
+                ) {
                     let refresh_resp = if let Some(cid) =
                         resolve_provider_client_id(state, SyncIdentityProvider::Google, None)
                     {
@@ -1296,9 +1315,8 @@ async fn discover_oidc_endpoints(
 ) -> (String, String, Option<String>) {
     let base = issuer.trim_end_matches('/');
     let well_known = format!("{base}/.well-known/openid-configuration");
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
+    if let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
     {
         if let Ok(resp) = client.get(&well_known).send().await {
             if let Ok(doc) = resp.json::<Value>().await {
@@ -1331,10 +1349,9 @@ async fn exchange_oauth_code_for_tokens(
     pending: &PendingOAuthState,
     code: &str,
 ) -> Result<OAuthTokenBundle, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http client init: {e}"))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+            .map_err(|e| format!("http client init: {e}"))?;
 
     let resp = if let Some(ref broker) = pending.broker_url {
         client
@@ -1439,9 +1456,8 @@ async fn fetch_verified_oauth_identity(
         }
     }
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
     else {
         return id;
     };

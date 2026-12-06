@@ -40,7 +40,7 @@ const PATH_ENV_KEYS: &[&str] = &[
 /// Non-path environment variables forwarded **bidirectionally** across WSL ↔ Windows
 /// (omitting `/w` and `/u` in `WSLENV`) so nested `WSL -> Windows -> wsl.exe` calls
 /// (such as Windows `git.exe` calling `wsl.exe -- git-credential-ae`) receive them too!
-const BIDIR_ENV_KEYS: &[&str] = &["AE_DAEMON_URL", "AE_GIT_BROKER_TOKEN"];
+const BIDIR_ENV_KEYS: &[&str] = &["AE_DAEMON_URL", "AE_GIT_BROKER_TOKEN", "AE_MCP_TOKEN"];
 
 /// Non-path environment variables safe & useful to forward into Windows `.exe` processes
 /// (never forwards Linux `PATH`, `HOME`, or Linux `#!/bin/sh` git credential helper paths!).

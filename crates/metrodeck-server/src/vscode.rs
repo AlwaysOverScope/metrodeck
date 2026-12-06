@@ -30,6 +30,19 @@ struct ManagedWebServer {
     backend: String,
     is_windows_binary: bool,
     pid: Option<u32>,
+    connection_token: String,
+}
+
+fn generate_vscode_connection_token() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 24];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        bytes[..16].copy_from_slice(u1.as_bytes());
+        bytes[16..].copy_from_slice(&u2.as_bytes()[..8]);
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn web_server_state() -> &'static Mutex<Option<ManagedWebServer>> {
@@ -159,10 +172,10 @@ async fn is_port_listening(port: u16) -> bool {
 /// plain-white `"The latest version of the Visual Studio Code Server is downloading..."`
 /// placeholder page from the ready VS Code workbench HTML.
 async fn probe_web_readiness(port: u16) -> (bool, Option<String>) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(1500))
-        .build()
-    {
+    let client = match crate::net_security::build_lan_http_client(
+        Duration::from_millis(1500),
+        false,
+    ) {
         Ok(c) => c,
         Err(_) => return (true, None),
     };
@@ -227,6 +240,8 @@ async fn build_folder_url(
     base_url: &str,
     local_path: Option<&str>,
     is_windows_binary: bool,
+    connection_token: Option<&str>,
+    backend_kind: Option<&str>,
 ) -> Option<String> {
     let p = local_path?.trim();
     if p.is_empty() {
@@ -237,11 +252,21 @@ async fn build_folder_url(
     } else {
         p.to_string()
     };
-    Some(format!("{base_url}/?folder={}", percent_encode_query(&effective)))
+    let mut url = format!("{base_url}/?folder={}", percent_encode_query(&effective));
+    if let Some(tok) = connection_token.filter(|s| !s.is_empty()) {
+        if backend_kind != Some("code-server") {
+            url.push_str("&tkn=");
+            url.push_str(&percent_encode_query(tok));
+        }
+    }
+    Some(url)
 }
 
 fn resolve_project_path(state: &AppState, project_id: Option<&str>, explicit_path: Option<&str>) -> Option<String> {
     if let Some(ep) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if crate::routes::api::validate_workspace_seed(state, ep).is_err() {
+            return None;
+        }
         if Path::new(ep).exists() {
             return Some(
                 std::fs::canonicalize(ep)
@@ -444,9 +469,19 @@ async fn build_status_payload(
         .or_else(|| web_bin.as_ref().map(|b| b.kind.to_string()));
 
     let project_path = resolve_project_path(state, project_id, explicit_path);
+    let conn_token = managed.as_ref().map(|m| m.connection_token.as_str());
     let web_url = web_running.then(|| format!("http://127.0.0.1:{port}"));
     let folder_url = match &web_url {
-        Some(base) => build_folder_url(base, project_path.as_deref(), is_windows_binary).await,
+        Some(base) => {
+            build_folder_url(
+                base,
+                project_path.as_deref(),
+                is_windows_binary,
+                conn_token,
+                backend_name.as_deref(),
+            )
+            .await
+        }
         None => None,
     };
     let vscode_uri = project_path.as_deref().map(build_vscode_uri);
@@ -515,14 +550,16 @@ pub async fn api_vscode_web_start(
             data_dir.to_string_lossy().into_owned()
         };
 
+        let connection_token = generate_vscode_connection_token();
         let mut cmd = Command::new(&web_bin.path);
         match web_bin.kind {
             "code-server" => {
+                cmd.env("PASSWORD", &connection_token);
                 cmd.args([
                     "--bind-addr",
                     &format!("127.0.0.1:{port}"),
                     "--auth",
-                    "none",
+                    "password",
                     "--user-data-dir",
                     &effective_data_dir,
                     "--disable-telemetry",
@@ -534,7 +571,8 @@ pub async fn api_vscode_web_start(
                     "127.0.0.1",
                     "--port",
                     &port.to_string(),
-                    "--without-connection-token",
+                    "--connection-token",
+                    &connection_token,
                     "--server-data-dir",
                     &effective_data_dir,
                     "--telemetry-level",
@@ -549,7 +587,8 @@ pub async fn api_vscode_web_start(
                     "127.0.0.1",
                     "--port",
                     &port.to_string(),
-                    "--without-connection-token",
+                    "--connection-token",
+                    &connection_token,
                     "--accept-server-license-terms",
                     "--server-data-dir",
                     &effective_data_dir,
@@ -578,6 +617,7 @@ pub async fn api_vscode_web_start(
                 backend: web_bin.kind.to_string(),
                 is_windows_binary: web_bin.is_windows_binary,
                 pid,
+                connection_token,
             });
         }
         // Detach child handle so VS Code Web stays running across requests
@@ -652,28 +692,85 @@ pub async fn api_vscode_open(
         ));
     };
 
+    let canon_base = std::fs::canonicalize(&base_path).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("invalid base path: {e}") })),
+        )
+    })?;
+
     let mut cmd = Command::new(&bin);
     if req.reuse_window {
         cmd.arg("--reuse-window");
     }
-    cmd.arg(&base_path);
 
-    let mut opened_target = base_path.clone();
+    let mut opened_target = canon_base.to_string_lossy().into_owned();
+    let mut goto_arg: Option<String> = None;
     if let Some(rel) = req.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        // Prevent path traversal outside base_path
-        let safe_rel = rel.trim_start_matches('/').replace("..", "");
-        let full_file = Path::new(&base_path).join(&safe_rel);
-        if full_file.exists() {
-            let file_str = full_file.to_string_lossy().into_owned();
+        if rel.contains('\0') {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid file path" })),
+            ));
+        }
+        // Validate relative file path strictly via Path::components() + canonical containment
+        let mut clean_rel = PathBuf::new();
+        for comp in Path::new(rel).components() {
+            match comp {
+                std::path::Component::Normal(seg) => clean_rel.push(seg),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "ok": false,
+                            "error": "file path traversal outside project root is not permitted"
+                        })),
+                    ));
+                }
+            }
+        }
+        if !clean_rel.as_os_str().is_empty() {
+            let full_file = canon_base.join(&clean_rel);
+            let canon_file = std::fs::canonicalize(&full_file).map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "requested file does not exist" })),
+                )
+            })?;
+            if !canon_file.starts_with(&canon_base) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "error": "file path escaped project directory via symlink"
+                    })),
+                ));
+            }
+            let file_str = canon_file.to_string_lossy().into_owned();
+            if file_str.starts_with('-') {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "invalid file path" })),
+                ));
+            }
             let goto = if let Some(ln) = req.line.filter(|&n| n > 0) {
                 format!("{file_str}:{ln}")
             } else {
-                file_str.clone()
+                file_str
             };
-            cmd.args(["--goto", &goto]);
+            goto_arg = Some(goto.clone());
             opened_target = goto;
         }
     }
+
+    if let Some(ref goto) = goto_arg {
+        cmd.args(["--goto", goto]);
+    }
+    // Always terminate options with `--` before positional path arguments.
+    cmd.arg("--").arg(&canon_base);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

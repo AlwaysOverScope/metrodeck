@@ -6,10 +6,14 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::validate::{
-    validate_https_endpoint, validate_pve_node, validate_pve_vm_type, validate_pve_vmid,
-    validate_secret_env_name, verify_endpoint_dns,
+    read_response_json_capped, read_response_text_capped, validate_https_endpoint,
+    validate_pve_node, validate_pve_vm_type, validate_pve_vmid,
+    validate_secret_env_name_with_prefixes, verify_endpoint_dns, SafeDnsResolver,
+    MAX_ERROR_BODY_BYTES, MAX_HTTP_BODY_BYTES,
 };
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
+
+const PVE_SECRET_ENV_PREFIXES: &[&str] = &["PVE_", "PROXMOX_"];
 
 /// Proxmox VE REST API host provider for spinning up and spinning down `lock-ai` KVM VMs or LXCs.
 ///
@@ -37,6 +41,7 @@ impl ProxmoxProvider {
 
     fn build_pve_client(insecure_tls: bool) -> HostResult<reqwest::Client> {
         reqwest::Client::builder()
+            .dns_resolver(SafeDnsResolver::arc())
             .danger_accept_invalid_certs(insecure_tls)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
@@ -93,7 +98,8 @@ impl ProxmoxProvider {
             .filter(|s| !s.is_empty())
         {
             Some(env_name) => {
-                let valid_env = validate_secret_env_name(env_name)?;
+                let valid_env =
+                    validate_secret_env_name_with_prefixes(env_name, PVE_SECRET_ENV_PREFIXES)?;
                 std::env::var(valid_env).unwrap_or_default()
             }
             None => String::new(),
@@ -177,7 +183,7 @@ impl HostProvider for ProxmoxProvider {
                     .await
                     .map_err(|e| HostError::Http(format!("proxmox clone: {e}")))?;
                 if !resp.status().is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
                     return Err(HostError::Http(format!("proxmox clone failed: {body}")));
                 }
             }
@@ -197,7 +203,7 @@ impl HostProvider for ProxmoxProvider {
             .await
             .map_err(|e| HostError::Http(format!("proxmox start: {e}")))?;
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(HostError::Http(format!("proxmox start failed: {body}")));
         }
 
@@ -222,7 +228,7 @@ impl HostProvider for ProxmoxProvider {
             .await
             .map_err(|e| HostError::Http(format!("proxmox shutdown: {e}")))?;
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(HostError::Http(format!("proxmox shutdown failed: {body}")));
         }
 
@@ -245,7 +251,7 @@ impl HostProvider for ProxmoxProvider {
 
         let (vm_running, vm_state_str) = match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                let body: Value = resp.json().await.unwrap_or(Value::Null);
+                let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
                 let st = body
                     .pointer("/data/status")
                     .and_then(|v| v.as_str())

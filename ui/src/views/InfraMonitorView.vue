@@ -20,10 +20,12 @@ import {
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
 import AeInfraLeasesPanel from '@/components/AeInfraLeasesPanel.vue';
+import AeComputePolicyPanel from '@/components/AeComputePolicyPanel.vue';
 import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -104,7 +106,7 @@ const simpleForm = reactive({
 });
 
 const simpleManualInstallCmd = computed(() => {
-  const hostName = simpleForm.name.trim() || 'my-machine';
+  const hostName = sanitizeShellHostName(simpleForm.name);
   const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
   const netFlag =
     simpleForm.network === 'netbird'
@@ -114,7 +116,7 @@ const simpleManualInstallCmd = computed(() => {
         : simpleForm.network === 'wireguard'
           ? '--connectivity lan'
           : '--connectivity public-port';
-  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
+  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name '${hostName}' ${modeFlag} ${netFlag} --auth oidc`;
 });
 
 // Host This Station Step 2: Workspace & Local VM Paths
@@ -366,10 +368,14 @@ function formatAuditTime(ts: string): string {
 }
 
 function openExternalLink(url?: string | null, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -2481,6 +2487,16 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div style="margin-top: 10px">
+        <AeComputePolicyPanel
+          infra-id="local-pc"
+          infra-name="This Machine"
+          :is-local="true"
+          :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+          @updated="app.refreshAll(true)"
+        />
+      </div>
+
       <div
         v-if="isLocalMachineHosted && (app.localInfra?.endpoints?.length ?? 0) > 0"
         class="local-infra-endpoints"
@@ -2774,10 +2790,12 @@ onUnmounted(() => {
             <div v-if="localTsResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <strong style="font-size: 12px; color: var(--ae-emerald-fg)">Authorize this machine →</strong>
               <a
-                :href="localTsResult.auth_url"
+                v-if="safeHttpUrl(localTsResult.auth_url)"
+                :href="safeHttpUrl(localTsResult.auth_url) ?? undefined"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="ae-btn ae-btn--primary ae-btn--sm"
+                @click="openExternalLink(localTsResult.auth_url, $event)"
               >
                 Open Tailscale Login ↗
               </a>
@@ -2848,7 +2866,8 @@ onUnmounted(() => {
             <div v-if="localNbResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird →</strong>
               <a
-                :href="localNbResult.auth_url"
+                v-if="safeHttpUrl(localNbResult.auth_url)"
+                :href="safeHttpUrl(localNbResult.auth_url) ?? undefined"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="ae-btn ae-btn--primary ae-btn--sm"
@@ -3019,6 +3038,21 @@ onUnmounted(() => {
             </span>
           </div>
         </div>
+
+        <!-- Step 3: Agent Availability & Kill Switch -->
+        <div class="host-step-block">
+          <div class="host-step-label">
+            <span class="host-step-num">3</span>
+            <span>Agent Availability &amp; Kill Switch</span>
+          </div>
+          <AeComputePolicyPanel
+            infra-id="local-pc"
+            infra-name="This Machine"
+            :is-local="true"
+            :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+            @updated="app.refreshAll(true)"
+          />
+        </div>
           </div>
         </div>
       </div>
@@ -3082,6 +3116,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3195,6 +3253,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3711,6 +3793,15 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <!-- Compute Hosting Mode, Resource Quotas & Emergency Kill Switch -->
+            <AeComputePolicyPanel
+              :infra-id="inspectingInfra.id"
+              :infra-name="inspectingInfra.name"
+              :is-local="inspectingInfra.id === 'local-pc'"
+              :initial-policy="inspectingInfra.compute_policy ?? null"
+              @updated="app.refreshAll(true)"
+            />
+
             <!-- Strict Mode Security Toggle -->
             <div class="settings-subcard strict-mode-row">
               <div style="flex: 1; min-width: 0">
@@ -4018,7 +4109,8 @@ onUnmounted(() => {
                     <strong style="font-size: 12px; color: #34d399">Authorize this machine in Tailscale:</strong>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap">
                       <a
-                        :href="infraTsResult.auth_url"
+                        v-if="safeHttpUrl(infraTsResult.auth_url)"
+                        :href="safeHttpUrl(infraTsResult.auth_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4027,8 +4119,8 @@ onUnmounted(() => {
                         Open Tailscale Login ↗
                       </a>
                       <a
-                        v-if="infraTsResult.advertised_subnet"
-                        :href="infraTsResult.admin_console_url"
+                        v-if="infraTsResult.advertised_subnet && safeHttpUrl(infraTsResult.admin_console_url)"
+                        :href="safeHttpUrl(infraTsResult.admin_console_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--sm"
@@ -4044,7 +4136,8 @@ onUnmounted(() => {
                   </div>
                   <div v-if="infraTsResult.advertised_subnet && !infraTsResult.auth_url" style="font-size: 11.5px">
                     <a
-                      :href="infraTsResult.admin_console_url"
+                      v-if="safeHttpUrl(infraTsResult.admin_console_url)"
+                      :href="safeHttpUrl(infraTsResult.admin_console_url) ?? undefined"
                       target="_blank"
                       rel="noopener noreferrer"
                       style="color: var(--ae-accent-primary)"
@@ -4107,7 +4200,8 @@ onUnmounted(() => {
                     <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird:</strong>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap">
                       <a
-                        :href="infraNbResult.auth_url"
+                        v-if="safeHttpUrl(infraNbResult.auth_url)"
+                        :href="safeHttpUrl(infraNbResult.auth_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4116,7 +4210,8 @@ onUnmounted(() => {
                         Open NetBird Login ↗
                       </a>
                       <a
-                        :href="infraNbResult.admin_console_url"
+                        v-if="safeHttpUrl(infraNbResult.admin_console_url)"
+                        :href="safeHttpUrl(infraNbResult.admin_console_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--sm"
@@ -5723,7 +5818,8 @@ onUnmounted(() => {
               <strong style="font-size: 12px; color: #34d399">Tailscale Authorization Link Ready:</strong>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
                 <a
-                  :href="addInfraOutput.tailscaleAuthUrl"
+                  v-if="safeHttpUrl(addInfraOutput.tailscaleAuthUrl)"
+                  :href="safeHttpUrl(addInfraOutput.tailscaleAuthUrl) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="ae-btn ae-btn--primary ae-btn--sm"
@@ -5752,7 +5848,8 @@ onUnmounted(() => {
               <strong style="font-size: 12px; color: var(--ae-cyan-fg)">NetBird Authorization Link Ready:</strong>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
                 <a
-                  :href="addInfraOutput.netbirdAuthUrl"
+                  v-if="safeHttpUrl(addInfraOutput.netbirdAuthUrl)"
+                  :href="safeHttpUrl(addInfraOutput.netbirdAuthUrl) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="ae-btn ae-btn--primary ae-btn--sm"

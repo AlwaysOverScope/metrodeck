@@ -738,9 +738,7 @@ impl HubLeaseClient {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(|h| PathBuf::from(h).join(".config").join("metrodeck").join("hub-lease.json"));
 
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
+        let http = crate::net_security::build_lan_http_client(Duration::from_secs(15), false)
             .unwrap_or_else(|_| reqwest::Client::new());
 
         let client = Self {

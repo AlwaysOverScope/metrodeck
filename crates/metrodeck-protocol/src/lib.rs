@@ -5,6 +5,7 @@
 
 pub mod account_sync;
 pub mod clawtree;
+pub mod compute;
 pub mod entity;
 pub mod extensions;
 pub mod git;
@@ -23,6 +24,7 @@ pub mod vm_terminal;
 
 pub use account_sync::*;
 pub use clawtree::*;
+pub use compute::*;
 pub use entity::*;
 pub use extensions::*;
 pub use git::*;

@@ -157,18 +157,35 @@ fn unauthorized() -> (StatusCode, Json<Value>) {
 
 /// Verify an `Authorization: Bearer <token>` header using constant-time byte comparison.
 ///
+/// Strongly prefer configuring an explicit `expected_token` (or calling
+/// [`verify_bearer_token_strict`]) for all production deployments.
+///
 /// - When `expected_token` is `Some(tok)`:
 ///   - A blank/empty token fails closed (`401 Unauthorized`).
 ///   - Otherwise requires exact constant-time match against `Bearer <tok>`.
-/// - When `expected_token` is `None`:
+/// - When `expected_token` is `None` (local loopback-only fallback):
 ///   - Fails closed (`401 Unauthorized`) unless a valid UTF-8 loopback `Host` header
 ///     (`localhost`, `127.0.0.0/8`, `[::1]`, with optional `:port`) is present.
+///   - Rejects browser cross-site / CORS requests carrying an `Origin` header or a
+///     `Sec-Fetch-Site` header other than `"none"` (defense-in-depth against browser
+///     CSRF and DNS-rebinding attacks against unauthenticated loopback daemons).
 pub fn verify_bearer_token(
     headers: &HeaderMap,
     expected_token: Option<&str>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     let expected = match expected_token {
         None => {
+            if headers.contains_key(axum::http::header::ORIGIN) {
+                return Err(unauthorized());
+            }
+            if let Some(sfs) = headers.get("sec-fetch-site") {
+                let Ok(val) = sfs.to_str() else {
+                    return Err(unauthorized());
+                };
+                if !val.trim().eq_ignore_ascii_case("none") {
+                    return Err(unauthorized());
+                }
+            }
             let Some(raw_host) = headers.get(axum::http::header::HOST) else {
                 return Err(unauthorized());
             };
@@ -302,6 +319,17 @@ mod tests {
             local_headers.insert(axum::http::header::HOST, valid.parse().unwrap());
             assert!(verify_bearer_token(&local_headers, None).is_ok(), "expected '{valid}' to be allowed");
         }
+
+        // Cross-site browser requests (Origin / Sec-Fetch-Site) are rejected when auth_token is None
+        let mut with_origin = HeaderMap::new();
+        with_origin.insert(axum::http::header::HOST, "127.0.0.1:7830".parse().unwrap());
+        with_origin.insert(axum::http::header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(verify_bearer_token(&with_origin, None).is_err());
+
+        let mut with_sfs = HeaderMap::new();
+        with_sfs.insert(axum::http::header::HOST, "127.0.0.1:7830".parse().unwrap());
+        with_sfs.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(verify_bearer_token(&with_sfs, None).is_err());
 
         assert!(require_auth_for_bind("127.0.0.1:7830", None).is_ok());
         assert!(require_auth_for_bind("[::1]:7830", None).is_ok());

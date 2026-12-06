@@ -1163,7 +1163,7 @@ def test_17_tmux_theme_no_black_bar_and_desktop_cleanliness(page: Page, h: FlowH
     h.assert_no_runtime_errors("tmux_theme_no_black_bar")
 
 
-def test_18_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHarness) -> None:
+def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHarness) -> None:
     """Full end-to-end regression guard for daemon auth startup, live connect, 401 UX & sign-out:
     1. Google OIDC daemon boots with NO METRODECK_OIDC_AUDIENCE env and reports
        `oidc_audience_configured: true` on /health while enforcing HTTP 401 on unauthenticated browser sync.
@@ -1436,6 +1436,87 @@ def test_18_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHa
         shutil.rmtree(auth_dir, ignore_errors=True)
 
 
+def test_18_acp_mode_boolean_toggle_and_transport_handoff(page: Page, h: FlowHarness) -> None:
+    """Verify the global ACP Mode boolean toggle persists, supports AGY, Claude, and Codex
+    with transport='acp' (showing ACP badge instead of Tmux tab), and supports live
+    ACP <-> Tmux handoff via /api/v1/agents/{id}/transport.
+    """
+    # 1. Toggle global ACP Mode ON in Settings -> Agents (/config/agents) and confirm persistence
+    h.goto_hash(page, "/config/agents")
+    acp_switch = page.get_by_role("switch", name="Enable ACP Mode globally for new sessions").first
+    expect(acp_switch).to_be_visible(timeout=10_000)
+    assert acp_switch.get_attribute("aria-checked") == "false"
+    acp_switch.click()
+    page.wait_for_timeout(200)
+    assert acp_switch.get_attribute("aria-checked") == "true"
+
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(500)
+    expect(acp_switch).to_be_visible(timeout=10_000)
+    assert acp_switch.get_attribute("aria-checked") == "true", "ACP Mode toggle did not persist across reload"
+
+    # 2. Spawn AGY, Claude, and Codex sessions with transport='acp' and verify all 3 succeed
+    projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    proj_id = projects[0]["id"] if projects else None
+    spawned_ids: list[str] = []
+    for rt in ("agy", "claude", "codex"):
+        spawn_resp = http_json(
+            f"{h.daemon_url}/api/v1/agents",
+            method="POST",
+            body={
+                "name": f"e2e-acp-{rt}",
+                "runtime": rt,
+                "role": "worker",
+                "project_id": proj_id,
+                "transport": "acp",
+            },
+        )
+        agent = spawn_resp.get("agent") or {}
+        aid = agent.get("entity_id")
+        assert aid, f"Expected spawned ACP {rt} agent id, got {spawn_resp}"
+        assert agent.get("transport") == "acp", f"Expected transport='acp' for {rt}, got {agent}"
+        tr_resp = http_json(f"{h.daemon_url}/api/v1/agents/{aid}/transcript")
+        assert tr_resp.get("ok") is True and tr_resp.get("source") == "acp", (
+            f"Unexpected ACP transcript for {rt}: {tr_resp}"
+        )
+        spawned_ids.append(aid)
+
+    claude_id = spawned_ids[1]
+
+    # Open WorkView targeting the Claude ACP session -> ACP pill visible, no Tmux tab
+    h.goto_hash(page, f"/?agent={claude_id}")
+    acp_pill = page.locator(".stage-acp-pill").first
+    expect(acp_pill).to_be_visible(timeout=10_000)
+    assert "ACP" in (acp_pill.inner_text() or "")
+
+    # 3. Hand off live to Tmux via the overflow menu ACP Mode toggle and verify backend persists
+    more_btn = page.locator("button.stage-more-btn").first
+    expect(more_btn).to_be_visible(timeout=5_000)
+    more_btn.click()
+    acp_menu_toggle = page.get_by_role("menuitemcheckbox", name="ACP Mode").first
+    expect(acp_menu_toggle).to_be_visible(timeout=5_000)
+    assert acp_menu_toggle.get_attribute("aria-checked") == "true"
+    acp_menu_toggle.click()
+    page.wait_for_timeout(500)
+
+    # Backend should now report transport='tmux' and WorkView shows the Tmux button
+    agents_after = http_json(f"{h.daemon_url}/api/v1/agents").get("agents", [])
+    updated_agent = next((a for a in agents_after if a.get("entity_id") == claude_id), None)
+    assert updated_agent and updated_agent.get("transport") == "tmux", f"Expected tmux handoff, got {updated_agent}"
+    expect(page.get_by_role("button", name="Tmux", exact=True).first).to_be_visible(timeout=5_000)
+
+    # Navigate away from WorkView first so live transcript polling stops before test cleanup
+    h.goto_hash(page, "/config/agents")
+    acp_switch = page.get_by_role("switch", name="Enable ACP Mode globally for new sessions").first
+    expect(acp_switch).to_be_visible(timeout=10_000)
+    if acp_switch.get_attribute("aria-checked") == "true":
+        acp_switch.click()
+        page.wait_for_timeout(200)
+    for aid in spawned_ids:
+        http_json(f"{h.daemon_url}/api/v1/agents/{aid}/shutdown", method="POST")
+    h.assert_no_runtime_errors("acp_mode_boolean_toggle_and_transport_handoff")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1454,7 +1535,8 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("15_nyc_subway_tunnel_and_bedside_mobile_ux", test_15_nyc_subway_tunnel_and_bedside_mobile_ux),
     ("16_git_push_mode_defaults_to_pr_and_toggles", test_16_git_push_mode_defaults_to_pr_and_toggles),
     ("17_tmux_theme_no_black_bar_and_desktop_cleanliness", test_17_tmux_theme_no_black_bar_and_desktop_cleanliness),
-    ("18_oidc_startup_connect_401_recovery_and_sign_out", test_18_oidc_startup_connect_401_recovery_and_sign_out),
+    ("18_acp_mode_boolean_toggle_and_transport_handoff", test_18_acp_mode_boolean_toggle_and_transport_handoff),
+    ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
 ]
 
 

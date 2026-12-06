@@ -18,10 +18,22 @@ export function safeHttpUrl(raw: string | undefined | null): string | null {
   }
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+function isBlockedLocalDaemonOrigin(parsed: URL): boolean {
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLoop = isLoopbackHost(host) || host === '0.0.0.0';
+  if (!isLoop) return false;
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  return port === '8420' || port === '8429';
+}
+
 /**
- * Validates an iframe preview URL: must be `http:` or `https:` AND must not share
- * `currentOrigin` (prevents `sandbox="allow-scripts allow-same-origin"` from reading
- * parent `localStorage` tokens or DOM state).
+ * Validates an iframe preview URL: must be `http:` or `https:`, must not share
+ * `currentOrigin`, and must not target local MetroDeck daemon loopback ports (:8420 / :8429).
  */
 export function safePreviewIframeUrl(
   raw: string | undefined | null,
@@ -35,10 +47,79 @@ export function safePreviewIframeUrl(
     if (origin && origin !== 'null' && parsed.origin === origin) {
       return null;
     }
+    if (isBlockedLocalDaemonOrigin(parsed)) {
+      return null;
+    }
     return parsed.href;
   } catch {
     return null;
   }
+}
+
+/**
+ * Validates an integrated VS Code Web iframe URL: must be HTTPS or loopback HTTP,
+ * must not share `currentOrigin`, and must not target local MetroDeck daemon ports.
+ */
+export function safeVsCodeIframeUrl(
+  raw: string | undefined | null,
+  currentOrigin?: string | null
+): string | null {
+  const safe = safePreviewIframeUrl(raw, currentOrigin);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    if (parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    if (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)) {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates a desktop VS Code protocol URI (`vscode://...` or `vscode-insiders://...`).
+ */
+export function safeVsCodeUri(raw: string | undefined | null): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (!/^vscode(?:-insiders)?:\/\//i.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Verifies a daemon-mediated OAuth callback URL origin strictly matches the expected target server origin.
+ */
+export function isExpectedOAuthCallbackOrigin(
+  callbackUrl: string | undefined | null,
+  expectedTargetUrl: string | undefined | null
+): boolean {
+  const safeCb = safeHttpUrl(callbackUrl);
+  const safeExpected = safeHttpUrl(expectedTargetUrl);
+  if (!safeCb || !safeExpected) return false;
+  try {
+    return new URL(safeCb).origin.toLowerCase() === new URL(safeExpected).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sanitizes a user-supplied machine name to shell-safe `[A-Za-z0-9._-]` characters
+ * (never starting with `-` so it cannot inject CLI flags).
+ */
+export function sanitizeShellHostName(raw: string | undefined | null): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned || 'my-machine';
 }
 
 /**

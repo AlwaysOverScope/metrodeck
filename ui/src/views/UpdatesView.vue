@@ -6,6 +6,7 @@ import { APP_BUILD_TIME, APP_GIT_SHA, APP_VERSION, formatShortVersion } from '@/
 import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/services/tauriBridge';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import { safeHttpUrl } from '@/utils/urlSafety';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import type { UpdateChannel } from '@/types/protocol';
 
@@ -15,10 +16,14 @@ const isAndroid = isAndroidNativeApp();
 const inTauri = isTauriRuntime() && !isAndroid;
 
 function openReleaseNotes(url?: string | null, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -388,12 +393,12 @@ function formatDate(iso?: string | null): string {
             }}
           </button>
           <a
-            v-if="check?.release_url"
-            :href="check.release_url"
+            v-if="safeHttpUrl(check?.release_url)"
+            :href="safeHttpUrl(check?.release_url) ?? undefined"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="ae-btn ae-btn--ghost"
-            @click="openReleaseNotes(check.release_url, $event)"
+            @click="openReleaseNotes(check?.release_url, $event)"
           >
             Release Notes ↗
           </a>
@@ -607,10 +612,10 @@ function formatDate(iso?: string | null): string {
                   Latest {{ formatShortVersion(tool.latest_version) }}
                 </span>
                 <a
-                  v-if="tool.download_url"
-                  :href="tool.download_url"
+                  v-if="safeHttpUrl(tool.download_url)"
+                  :href="safeHttpUrl(tool.download_url) ?? undefined"
                   target="_blank"
-                  rel="noopener"
+                  rel="noopener noreferrer"
                   class="ae-btn ae-btn--ghost ae-btn--sm"
                   @click="openReleaseNotes(tool.download_url, $event)"
                 >

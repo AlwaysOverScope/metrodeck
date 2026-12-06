@@ -1,0 +1,818 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import type {
+  ComputeCapabilities,
+  ComputeHostPolicy,
+  ComputeIsolationMode,
+  ComputeJobRecord,
+  ComputeJobStatus,
+  HostComputeMode,
+} from '@/types/protocol';
+
+const props = defineProps<{
+  infraId: string;
+  infraName: string;
+  isLocal?: boolean;
+  initialPolicy?: ComputeHostPolicy | null;
+}>();
+
+const emit = defineEmits<{
+  (e: 'updated'): void;
+}>();
+
+const app = useAppStore();
+const settings = useSettingsStore();
+
+function apiBase(): string {
+  return (settings.serverUrl || 'http://127.0.0.1:8420').replace(/\/+$/, '');
+}
+
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (settings.authToken?.trim()) {
+    headers.Authorization = `Bearer ${settings.authToken.trim()}`;
+  }
+  return headers;
+}
+
+const defaultPolicy = (): ComputeHostPolicy => ({
+  compute_mode: 'active',
+  kill_switch_engaged: false,
+  kill_switch_reason: null,
+  kill_switch_engaged_at: null,
+  owner_present: false,
+  reclaim_on_owner_active: true,
+  catalog_visible: true,
+  catalog_requires_approval: true,
+  allow_isolated_builds: true,
+  allow_direct_ssh: false,
+  allow_container_network: false,
+  max_cpu_pct: 75,
+  max_memory_mb: null,
+  max_concurrent_jobs: 2,
+  default_grant_ttl_secs: 3600,
+  max_direct_ssh_ttl_secs: 1800,
+  allowed_toolchains: [],
+  default_container_image: null,
+  updated_at: null,
+});
+
+const policy = reactive<ComputeHostPolicy>({
+  ...defaultPolicy(),
+  ...(props.initialPolicy ?? {}),
+});
+const capabilities = ref<ComputeCapabilities | null>(null);
+const jobs = ref<ComputeJobRecord[]>([]);
+const loading = ref(false);
+const busy = ref(false);
+const showAdvanced = ref(false);
+const maxMemoryInput = ref<string>(
+  props.initialPolicy?.max_memory_mb != null ? String(props.initialPolicy.max_memory_mb) : ''
+);
+
+function applyPolicy(next: Partial<ComputeHostPolicy> | null | undefined) {
+  if (!next) return;
+  Object.assign(policy, defaultPolicy(), next);
+  maxMemoryInput.value = policy.max_memory_mb != null ? String(policy.max_memory_mb) : '';
+}
+
+watch(
+  () => props.initialPolicy,
+  (val) => {
+    if (val) applyPolicy(val);
+  },
+  { deep: true }
+);
+
+watch(
+  () => props.infraId,
+  () => {
+    void refreshComputeState();
+  }
+);
+
+const activeJobs = computed(() =>
+  jobs.value.filter((j) => j.status === 'queued' || j.status === 'syncing' || j.status === 'running')
+);
+
+const statusSummary = computed<{ label: string; cls: string }>(() => {
+  if (policy.kill_switch_engaged) {
+    return { label: 'Cut Off', cls: 'ae-pill--rose' };
+  }
+  if (policy.compute_mode === 'paused') {
+    return { label: 'Paused', cls: 'ae-pill--rose' };
+  }
+  if (policy.compute_mode === 'draining') {
+    return { label: 'Finishing Builds', cls: 'ae-pill--amber' };
+  }
+  if (policy.compute_mode === 'idle_only') {
+    return policy.owner_present
+      ? { label: "You're Active · Blocked", cls: 'ae-pill--amber' }
+      : { label: 'Away · Lending Machine', cls: 'ae-pill--cyan' };
+  }
+  return { label: 'Available for Agents', cls: 'ae-pill--emerald' };
+});
+
+function formatModeName(mode: HostComputeMode): string {
+  if (mode === 'active') return 'Always Available';
+  if (mode === 'idle_only') return 'When Away';
+  if (mode === 'draining') return 'Finish & Stop';
+  return 'Cut Off';
+}
+
+function formatJobStatus(status: ComputeJobStatus): string {
+  switch (status) {
+    case 'queued':
+      return 'Queued';
+    case 'syncing':
+      return 'Syncing';
+    case 'running':
+      return 'Running';
+    case 'succeeded':
+      return 'Done';
+    case 'failed':
+      return 'Failed';
+    case 'timed_out':
+      return 'Timed Out';
+    case 'killed_by_switch':
+      return 'Cut Off';
+    case 'cancelled':
+      return 'Stopped';
+  }
+}
+
+function formatIsolation(mode: ComputeIsolationMode): string {
+  switch (mode) {
+    case 'vm':
+      return 'Isolated VM';
+    case 'container':
+      return 'Container';
+    case 'sandbox_dir':
+      return 'Sandbox';
+    case 'direct_ssh':
+      return 'Direct SSH';
+    default:
+      return 'Isolated';
+  }
+}
+
+async function refreshComputeState() {
+  loading.value = true;
+  try {
+    if (props.isLocal || props.infraId === 'local-pc') {
+      const resp = await fetch(`${apiBase()}/api/v1/local-infra/compute-policy`, {
+        headers: authHeaders(),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          policy?: ComputeHostPolicy;
+          capabilities?: ComputeCapabilities;
+        };
+        if (data.policy) applyPolicy(data.policy);
+        if (data.capabilities) capabilities.value = data.capabilities;
+      }
+    } else {
+      const catResp = await fetch(`${apiBase()}/api/v1/compute/catalog?include_paused=true`, {
+        headers: authHeaders(),
+      });
+      if (catResp.ok) {
+        const cat = (await catResp.json()) as {
+          entries?: Array<{ infra_id: string; capabilities?: ComputeCapabilities | null }>;
+        };
+        const match = cat.entries?.find((e) => e.infra_id === props.infraId);
+        if (match?.capabilities) capabilities.value = match.capabilities;
+      }
+    }
+
+    const jobsResp = await fetch(
+      `${apiBase()}/api/v1/compute/jobs?infra_id=${encodeURIComponent(props.infraId)}`,
+      { headers: authHeaders() }
+    );
+    if (jobsResp.ok) {
+      const jData = (await jobsResp.json()) as { jobs?: ComputeJobRecord[] };
+      jobs.value = Array.isArray(jData.jobs) ? jData.jobs.slice(0, 8) : [];
+    }
+  } catch {
+    // Non-fatal background refresh
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function patchPolicy(patch: Record<string, unknown>, toastTitle?: string) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const url =
+      props.isLocal || props.infraId === 'local-pc'
+        ? `${apiBase()}/api/v1/local-infra/compute-policy`
+        : `${apiBase()}/api/v1/infras/${encodeURIComponent(props.infraId)}/compute-policy`;
+    const resp = await fetch(url, {
+      method: 'PUT',
+      headers: authHeaders(),
+      body: JSON.stringify(patch),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    if (data.policy) applyPolicy(data.policy);
+    if (toastTitle) {
+      const killed = Number(data.jobs_terminated ?? 0);
+      app.addToast(
+        'success',
+        toastTitle,
+        killed > 0 ? `Stopped ${killed} active agent build(s) on this machine.` : undefined
+      );
+    }
+    emit('updated');
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to update machine policy', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function setComputeMode(mode: HostComputeMode) {
+  await patchPolicy({ compute_mode: mode }, `${props.infraName}: ${formatModeName(mode)}`);
+}
+
+async function setOwnerPresent(present: boolean) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const url =
+      props.isLocal || props.infraId === 'local-pc'
+        ? `${apiBase()}/api/v1/local-infra/owner-activity`
+        : `${apiBase()}/api/v1/infras/${encodeURIComponent(props.infraId)}/compute-policy`;
+    const method = props.isLocal || props.infraId === 'local-pc' ? 'POST' : 'PUT';
+    const resp = await fetch(url, {
+      method,
+      headers: authHeaders(),
+      body: JSON.stringify({ owner_present: present }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    if (data.policy) applyPolicy(data.policy);
+    const killed = Number(data.jobs_terminated ?? 0);
+    app.addToast(
+      present ? 'info' : 'success',
+      present ? 'Machine reclaimed for your use' : 'Stepped away — lending idle machine to agents',
+      killed > 0 ? `Cut off ${killed} running agent build(s).` : undefined
+    );
+    emit('updated');
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to update machine presence', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function triggerKillSwitch(engage: boolean, resumeMode: HostComputeMode = 'active') {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const url =
+      props.isLocal || props.infraId === 'local-pc'
+        ? `${apiBase()}/api/v1/local-infra/kill-switch`
+        : `${apiBase()}/api/v1/infras/${encodeURIComponent(props.infraId)}/kill-switch`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        engage,
+        revoke_grants: true,
+        resume_mode: resumeMode,
+        reason: engage ? `Owner cut off agents on ${props.infraName}` : null,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    if (data.policy) applyPolicy(data.policy);
+    if (engage) {
+      app.addToast(
+        'warning',
+        `Agents cut off on ${props.infraName}`,
+        `Stopped ${data.jobs_terminated ?? 0} build(s) and revoked ${data.grants_revoked ?? 0} active grant(s).`
+      );
+    } else {
+      app.addToast('success', `${props.infraName}: ${formatModeName(resumeMode)}`);
+    }
+    emit('updated');
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Kill switch request failed', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function killSingleJob(jobId: string) {
+  try {
+    const resp = await fetch(`${apiBase()}/api/v1/compute/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    app.addToast('info', 'Agent build stopped', jobId);
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to stop build', String(err));
+  }
+}
+
+async function saveAdvancedQuotas() {
+  const parsedMem = maxMemoryInput.value.trim() ? Number(maxMemoryInput.value.trim()) : null;
+  await patchPolicy(
+    {
+      catalog_visible: policy.catalog_visible,
+      catalog_requires_approval: policy.catalog_requires_approval,
+      allow_isolated_builds: policy.allow_isolated_builds,
+      allow_direct_ssh: policy.allow_direct_ssh,
+      allow_container_network: policy.allow_container_network,
+      reclaim_on_owner_active: policy.reclaim_on_owner_active,
+      max_cpu_pct: Number(policy.max_cpu_pct) || 75,
+      max_concurrent_jobs: Number(policy.max_concurrent_jobs) || 2,
+      max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
+    },
+    'Machine access & limits saved'
+  );
+}
+
+const modeOptions: Array<{ id: HostComputeMode; label: string; hint: string }> = [
+  { id: 'active', label: 'Always', hint: 'Agents with permission can use this machine anytime' },
+  {
+    id: 'idle_only',
+    label: 'When Away',
+    hint: 'Lend this machine to agents while you are away; stop them when you return',
+  },
+  { id: 'draining', label: 'Finish & Stop', hint: 'Let running builds finish, block new ones' },
+  { id: 'paused', label: 'Cut Off', hint: 'Immediately stop agents from using this machine' },
+];
+
+onMounted(() => {
+  void refreshComputeState();
+});
+</script>
+
+<template>
+  <div class="ae-card compute-panel" :class="{ 'compute-panel--killed': policy.kill_switch_engaged }">
+    <div class="compute-panel__head">
+      <div class="compute-panel__title-row">
+        <svg class="compute-panel__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="4" y="4" width="16" height="16" rx="2.5" />
+          <path d="M9 9h6v6H9z" />
+          <path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2" stroke-linecap="round" />
+        </svg>
+        <div>
+          <div class="compute-panel__title">Machine Availability &amp; Agent Access</div>
+          <div class="compute-panel__sub">
+            {{
+              isLocal
+                ? 'Choose when agents can borrow this machine for builds — or cut them off in one click.'
+                : `Choose when and how agents can use ${infraName} for isolated compiles, VMs, or direct SSH.`
+            }}
+          </div>
+        </div>
+      </div>
+
+      <div class="compute-panel__head-actions">
+        <span class="ae-pill" :class="statusSummary.cls">{{ statusSummary.label }}</span>
+        <button
+          v-if="!policy.kill_switch_engaged"
+          type="button"
+          class="ae-btn ae-btn--sm compute-kill-btn"
+          :disabled="busy"
+          @click="triggerKillSwitch(true)"
+        >
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 2v10" stroke-linecap="round" />
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0" stroke-linecap="round" />
+          </svg>
+          Cut Off Agents
+        </button>
+        <button
+          v-else
+          type="button"
+          class="ae-btn ae-btn--primary ae-btn--sm"
+          :disabled="busy"
+          @click="triggerKillSwitch(false, 'active')"
+        >
+          Allow Agents Again
+        </button>
+      </div>
+    </div>
+
+    <!-- Engaged Kill Switch Alert Banner -->
+    <div v-if="policy.kill_switch_engaged" class="compute-kill-banner">
+      <div>
+        <strong>Agents Cut Off</strong> — No agent builds or elevated SSH sessions can run on this machine until you allow them again.
+        <span v-if="policy.kill_switch_reason" class="muted"> ({{ policy.kill_switch_reason }})</span>
+      </div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap">
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="busy"
+          @click="triggerKillSwitch(false, 'idle_only')"
+        >
+          Only When Away
+        </button>
+      </div>
+    </div>
+
+    <!-- Availability Switcher & Away/Present Controls -->
+    <div class="compute-controls-row">
+      <div class="ae-segmented" role="group" aria-label="Machine availability for agents">
+        <button
+          v-for="opt in modeOptions"
+          :key="opt.id"
+          type="button"
+          class="ae-segmented__btn"
+          :class="{ 'ae-segmented__btn--active': policy.compute_mode === opt.id && !policy.kill_switch_engaged }"
+          :title="opt.hint"
+          :disabled="busy"
+          @click="setComputeMode(opt.id)"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+
+      <div v-if="policy.compute_mode === 'idle_only' && !policy.kill_switch_engaged" class="compute-away-row">
+        <button
+          v-if="!policy.owner_present"
+          type="button"
+          class="ae-btn ae-btn--sm compute-reclaim-btn"
+          :disabled="busy"
+          @click="setOwnerPresent(true)"
+        >
+          I'm Back · Reclaim Machine
+        </button>
+        <button
+          v-else
+          type="button"
+          class="ae-btn ae-btn--primary ae-btn--sm"
+          :disabled="busy"
+          @click="setOwnerPresent(false)"
+        >
+          Step Away · Lend Machine
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="ae-btn ae-btn--ghost ae-btn--sm"
+        @click="showAdvanced = !showAdvanced"
+      >
+        {{ showAdvanced ? 'Hide Access & Limits' : 'Access & Limits' }}
+      </button>
+    </div>
+
+    <!-- Machine Capabilities & Access Summary Strip -->
+    <div class="compute-caps-strip mono">
+      <span class="ae-pill" :class="policy.allow_direct_ssh ? 'ae-pill--rose' : 'ae-pill--cyan'">
+        {{ policy.allow_direct_ssh ? 'Direct SSH Allowed (Approval)' : 'Resources Only (Isolated)' }}
+      </span>
+      <span v-if="policy.catalog_requires_approval" class="ae-pill">
+        Catalog Prompt Required
+      </span>
+      <template v-if="capabilities">
+        <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
+        <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
+        <span v-if="capabilities.gpu_name" class="ae-pill ae-pill--violet">
+          {{ capabilities.gpu_name }}
+        </span>
+        <span
+          v-for="tc in capabilities.toolchains.slice(0, 8)"
+          :key="tc"
+          class="ae-pill compute-tc-pill"
+        >
+          {{ tc }}
+        </span>
+      </template>
+    </div>
+
+    <!-- Collapsible Machine Access & Resource Limits -->
+    <div v-if="showAdvanced" class="compute-advanced">
+      <div class="overline">How Agents Can Use This Machine</div>
+      <div class="compute-toggles-grid">
+        <label class="compute-check">
+          <input v-model="policy.catalog_visible" type="checkbox" />
+          <span>Show this machine in the agent machine catalog</span>
+        </label>
+        <label class="compute-check">
+          <input v-model="policy.catalog_requires_approval" type="checkbox" />
+          <span>Ask my permission before agents browse my machines</span>
+        </label>
+        <label class="compute-check">
+          <input v-model="policy.allow_isolated_builds" type="checkbox" />
+          <span>Allow isolated builds (VM / container — resources only, no host shell)</span>
+        </label>
+        <label class="compute-check">
+          <input v-model="policy.allow_direct_ssh" type="checkbox" />
+          <span>Allow elevated Direct SSH requests (time-limited, Vault-brokered — keys stay hidden)</span>
+        </label>
+        <label class="compute-check">
+          <input v-model="policy.allow_container_network" type="checkbox" />
+          <span>Allow internet inside build containers (for cargo / npm fetch)</span>
+        </label>
+        <label class="compute-check">
+          <input v-model="policy.reclaim_on_owner_active" type="checkbox" />
+          <span>Cut off agent builds automatically when I return (in When Away mode)</span>
+        </label>
+      </div>
+
+      <div class="overline" style="margin-top: 2px">Keep This Machine Responsive (Limits)</div>
+      <div class="compute-quotas-grid">
+        <div class="ae-field">
+          <label class="ae-label">Max CPU %</label>
+          <input
+            v-model.number="policy.max_cpu_pct"
+            type="number"
+            min="10"
+            max="100"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Max Simultaneous Builds</label>
+          <input
+            v-model.number="policy.max_concurrent_jobs"
+            type="number"
+            min="1"
+            max="32"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">RAM Cap (MiB, optional)</label>
+          <input
+            v-model="maxMemoryInput"
+            type="number"
+            min="256"
+            placeholder="e.g. 8192"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field" style="justify-content: flex-end">
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary ae-btn--sm"
+            :disabled="busy"
+            @click="saveAdvancedQuotas"
+          >
+            Save Machine Policy
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Active & Recent Agent Builds -->
+    <div v-if="jobs.length > 0" class="compute-jobs-list">
+      <div class="compute-jobs-head">
+        <span class="overline">
+          Agent Workloads ({{ activeJobs.length }} running · {{ jobs.length }} recent)
+        </span>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="loading"
+          @click="refreshComputeState"
+        >
+          Refresh
+        </button>
+      </div>
+      <div v-for="job in jobs.slice(0, 4)" :key="job.job_id" class="compute-job-row mono">
+        <div class="compute-job-row__main">
+          <span
+            class="ae-pill"
+            :class="
+              job.status === 'running'
+                ? 'ae-pill--cyan'
+                : job.status === 'succeeded'
+                  ? 'ae-pill--emerald'
+                  : job.status === 'killed_by_switch' || job.status === 'failed'
+                    ? 'ae-pill--rose'
+                    : ''
+            "
+          >
+            {{ formatJobStatus(job.status) }}
+          </span>
+          <span class="ae-pill">{{ formatIsolation(job.isolation_used) }}</span>
+          <span class="compute-job-cmd" :title="job.command">{{ job.command }}</span>
+        </div>
+        <div class="compute-job-row__actions">
+          <span v-if="job.duration_ms != null" class="muted" style="font-size: 11px">
+            {{ (job.duration_ms / 1000).toFixed(1) }}s
+          </span>
+          <button
+            v-if="job.status === 'running' || job.status === 'queued'"
+            type="button"
+            class="ae-btn ae-btn--sm compute-kill-btn"
+            @click="killSingleJob(job.job_id)"
+          >
+            Stop
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.compute-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.compute-panel--killed {
+  border-color: rgba(244, 63, 94, 0.45);
+}
+
+.compute-panel__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.compute-panel__title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.compute-panel__icon {
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  color: var(--ae-accent, #22d3ee);
+  flex-shrink: 0;
+}
+
+.compute-panel__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.compute-panel__sub {
+  font-size: 12px;
+  color: var(--ae-text-muted);
+  margin-top: 2px;
+}
+
+.compute-panel__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.compute-kill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-color: rgba(244, 63, 94, 0.5);
+  color: var(--ae-rose, #f43f5e);
+  background: rgba(244, 63, 94, 0.08);
+}
+
+.compute-kill-btn:hover {
+  background: rgba(244, 63, 94, 0.16);
+}
+
+.compute-reclaim-btn {
+  border-color: rgba(245, 158, 11, 0.5);
+  color: var(--ae-amber, #f59e0b);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.compute-kill-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(244, 63, 94, 0.1);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  font-size: 12px;
+  color: var(--ae-text-primary);
+}
+
+.compute-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.compute-away-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compute-caps-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.compute-tc-pill {
+  opacity: 0.88;
+}
+
+.compute-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border);
+}
+
+.compute-toggles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 8px;
+}
+
+.compute-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ae-text-primary);
+  cursor: pointer;
+}
+
+.compute-quotas-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.compute-jobs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border);
+}
+
+.compute-jobs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.compute-job-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--ae-surface-2, rgba(255, 255, 255, 0.03));
+  font-size: 11.5px;
+}
+
+.compute-job-row__main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.compute-job-cmd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ae-text-primary);
+}
+
+.compute-job-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+</style>

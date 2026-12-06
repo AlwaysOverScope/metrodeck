@@ -324,7 +324,7 @@ jobs:
         run: cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
 
   test-ui:
-    name: Typecheck, Unit Test & Build UI (ui/)
+    name: Typecheck & Build UI (ui/)
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
@@ -1560,8 +1560,12 @@ jobs:
             site/package-lock.json
 
           GIT_AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${GIT_AUTH_B64}"
           git_push_authed() {
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${GIT_AUTH_B64}" push "$@"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH_B64}" \
+              git push "$@"
           }
 
           # 1. If a bypass token (RELEASE_SYNC_TOKEN) is configured, push directly to main.

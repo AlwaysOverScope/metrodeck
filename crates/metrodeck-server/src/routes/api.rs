@@ -700,8 +700,32 @@ pub async fn list_hosts(State(state): State<AppState>) -> ApiResult<Value> {
 
 pub async fn upsert_host(
     State(state): State<AppState>,
-    Json(spec): Json<HostSpec>,
+    Json(mut spec): Json<HostSpec>,
 ) -> ApiResult<Value> {
+    if !spec.lockai_endpoint.trim().is_empty() {
+        crate::extensions::validate_outbound_http_url(&spec.lockai_endpoint, &[])
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid lockai_endpoint: {e}")))?;
+    }
+    // Security (SRV-R3-H1): If an existing host's endpoint origin changes, never reuse
+    // previously stored credentials unless explicitly rotated in the request.
+    if !spec.id.trim().is_empty() {
+        if let Ok(existing) = state.store.get_host(&spec.id) {
+            if crate::net_security::endpoint_origin_changed(
+                Some(&existing.lockai_endpoint),
+                Some(&spec.lockai_endpoint),
+            ) {
+                let prev_tok = existing.resolved_api_token().map(String::from);
+                if prev_tok.is_some()
+                    && spec.resolved_api_token().map(String::from) == prev_tok
+                {
+                    spec.api_token = None;
+                    if let Some(obj) = spec.config.as_object_mut() {
+                        obj.remove("api_token");
+                    }
+                }
+            }
+        }
+    }
     let saved = state
         .store
         .upsert_host(spec)
@@ -775,7 +799,12 @@ pub async fn register_lockai_plugin(
         .register_plugin_with_token(&spec.lockai_endpoint, &manifest, spec.resolved_api_token())
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({ "ok": true, "manifest": manifest, "lockai_response": resp })))
+    // Security (SRV-R3-H1): Never echo `manifest.auth_token` back to HTTP clients.
+    let mut redacted_manifest = manifest;
+    if !redacted_manifest.auth_token.is_empty() {
+        redacted_manifest.auth_token = "<redacted>".to_string();
+    }
+    Ok(Json(json!({ "ok": true, "manifest": redacted_manifest, "lockai_response": resp })))
 }
 
 // -----------------------------------------------------------------------------
@@ -899,7 +928,8 @@ pub async fn shutdown_agent(
         }
     }
 
-    // Kill any live persistent tmux session for this agent
+    // Close any live ACP session and kill any live persistent tmux session for this agent
+    state.acp.close_session(&id).await;
     let sess_name = crate::tmux::tmux_session_name(&id, None);
     let _ = crate::tmux::tmux_command()
         .args(["kill-session", "-t", &format!("={sess_name}")])
@@ -1072,6 +1102,7 @@ pub async fn fork_agent(
         entity_id: new_entity_id.clone(),
         name: display_name,
         runtime: source.runtime,
+        transport: source.transport,
         role: source.role,
         host_id: source.host_id,
         infra_id: source.infra_id,
@@ -1528,14 +1559,29 @@ pub async fn send_agent_approval_response(
         return Ok(Json(res));
     }
 
-    let delivered = crate::tmux::send_approval_response_to_tmux(
-        &state,
-        &id,
-        &req.choice,
-        req.expected_prompt_text.as_deref(),
-    )
-    .await
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let is_acp = state
+        .store
+        .get_agent_session(&id)
+        .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
+        .unwrap_or(false)
+        || state.acp.has_pending_permission(&id).await;
+
+    let delivered = if is_acp {
+        state
+            .acp
+            .respond_permission(&state, &id, &req.choice, req.always_allow)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?
+    } else {
+        crate::tmux::send_approval_response_to_tmux(
+            &state,
+            &id,
+            &req.choice,
+            req.expected_prompt_text.as_deref(),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?
+    };
 
     let mut saved_rule: Option<ToolAllowRule> = None;
     if delivered && req.always_allow {
@@ -1600,6 +1646,7 @@ pub async fn send_agent_approval_response(
         "choice": req.choice,
         "delivered": delivered,
         "already_resolved": !delivered,
+        "transport": if is_acp { "acp" } else { "tmux" },
         "saved_rule": saved_rule,
     })))
 }
@@ -1824,7 +1871,14 @@ pub(crate) fn validate_local_path_not_sensitive(
             std::path::PathBuf::from(trimmed)
         }
     } else {
-        std::path::PathBuf::from(trimmed)
+        let p = std::path::PathBuf::from(trimmed);
+        if p.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&p))
+                .unwrap_or(p)
+        } else {
+            p
+        }
     };
 
     if expanded
@@ -1889,7 +1943,8 @@ pub(crate) fn validate_local_path_not_sensitive(
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        let home_path = std::fs::canonicalize(&home).unwrap_or_else(|_| std::path::PathBuf::from(&home));
+        let home_path =
+            std::fs::canonicalize(&home).unwrap_or_else(|_| std::path::PathBuf::from(&home));
         for sensitive in [
             ".ssh",
             ".aws",
@@ -1900,24 +1955,44 @@ pub(crate) fn validate_local_path_not_sensitive(
             ".config/gcloud",
         ] {
             let sp = home_path.join(sensitive);
-            if resolved == sp || resolved.starts_with(&sp) {
+            // Reject BOTH descendants of sensitive dirs AND ancestors that wrap them (e.g. `~` or `/home`).
+            if resolved == sp || resolved.starts_with(&sp) || sp.starts_with(&resolved) {
                 return Err(format!(
-                    "workspace_seed cannot target sensitive user directory '~/{sensitive}'"
+                    "workspace_seed cannot target or enclose sensitive user directory '~/{sensitive}'"
                 ));
             }
         }
     }
 
+    let normalize_sensitive = |p: &std::path::Path| -> std::path::PathBuf {
+        let abs = if p.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        } else {
+            p.to_path_buf()
+        };
+        std::fs::canonicalize(&abs).unwrap_or(abs)
+    };
+
     if let Some(cd) = creds_dir {
-        let creds_canon = std::fs::canonicalize(cd).unwrap_or_else(|_| cd.to_path_buf());
-        if resolved == creds_canon || resolved.starts_with(&creds_canon) {
-            return Err("workspace_seed cannot target the daemon credentials directory".into());
+        let creds_canon = normalize_sensitive(cd);
+        if resolved == creds_canon
+            || resolved.starts_with(&creds_canon)
+            || creds_canon.starts_with(&resolved)
+        {
+            return Err(
+                "workspace_seed cannot target or enclose the daemon credentials directory".into(),
+            );
         }
     }
     if let Some(vd) = vault_dir {
-        let vault_canon = std::fs::canonicalize(vd).unwrap_or_else(|_| vd.to_path_buf());
-        if resolved == vault_canon || resolved.starts_with(&vault_canon) {
-            return Err("workspace_seed cannot target the daemon vault directory".into());
+        let vault_canon = normalize_sensitive(vd);
+        if resolved == vault_canon
+            || resolved.starts_with(&vault_canon)
+            || vault_canon.starts_with(&resolved)
+        {
+            return Err("workspace_seed cannot target or enclose the daemon vault directory".into());
         }
     }
 
@@ -1926,11 +2001,50 @@ pub(crate) fn validate_local_path_not_sensitive(
 
 pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<String, String> {
     let vault_dir = crate::infra_registry::vault_root_dir(state);
-    validate_local_path_not_sensitive(
+    let validated = validate_local_path_not_sensitive(
         raw,
         Some(state.integrations.credentials_dir()),
         Some(&vault_dir),
-    )
+    )?;
+    // Also ensure the path does not target or enclose the daemon's SQLite DB path.
+    let trimmed = validated.trim();
+    if !trimmed.is_empty()
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && !trimmed.starts_with("ssh://")
+        && !trimmed.starts_with("git@")
+    {
+        let db_abs = if state.config.db_path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&state.config.db_path))
+                .unwrap_or_else(|_| state.config.db_path.clone())
+        } else {
+            state.config.db_path.clone()
+        };
+        let db_canon = std::fs::canonicalize(&db_abs).unwrap_or(db_abs);
+        let candidate = if let Some(rest) = trimmed.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(rest))
+                .unwrap_or_else(|_| std::path::PathBuf::from(trimmed))
+        } else {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .unwrap_or(p)
+            } else {
+                p
+            }
+        };
+        let cand_canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        if cand_canon == db_canon
+            || cand_canon.starts_with(&db_canon)
+            || db_canon.starts_with(&cand_canon)
+        {
+            return Err("workspace_seed cannot target or enclose the daemon database path".into());
+        }
+    }
+    Ok(validated)
 }
 
 fn build_attachment_response(
@@ -2008,8 +2122,28 @@ pub async fn get_agent_attachment(
         return Err(err(StatusCode::BAD_REQUEST, "invalid attachment path"));
     }
 
-    let path = uploads_root_dir(&state).join(&safe_agent).join(&safe_file);
-    let bytes = tokio::fs::read(&path)
+    let uploads_root = uploads_root_dir(&state);
+    let agent_dir = uploads_root.join(&safe_agent);
+    let path = agent_dir.join(&safe_file);
+
+    // Security (SRV-R3-H7): Reject symlinks at any segment and verify canonical containment
+    // inside `uploads_root_dir` before reading.
+    for check_path in [&uploads_root, &agent_dir, &path] {
+        if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+            if meta.file_type().is_symlink() {
+                return Err(err(StatusCode::FORBIDDEN, "symlinks are not permitted in attachments"));
+            }
+        }
+    }
+    let canon_root = std::fs::canonicalize(&uploads_root)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
+    let canon_path = std::fs::canonicalize(&path)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
+    if !canon_path.starts_with(&canon_root) || !canon_path.is_file() {
+        return Err(err(StatusCode::FORBIDDEN, "attachment path escaped uploads root"));
+    }
+
+    let bytes = tokio::fs::read(&canon_path)
         .await
         .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
 
@@ -2086,9 +2220,13 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
 
     engine::cancel_watcher(&id);
-    let sent_to_tmux = crate::tmux::interrupt_tmux_session(&state, &id)
-        .await
-        .unwrap_or(false);
+    let sent_to_transport = if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        state.acp.cancel_turn(&id).await.unwrap_or(false)
+    } else {
+        crate::tmux::interrupt_tmux_session(&state, &id)
+            .await
+            .unwrap_or(false)
+    };
 
     spec.status = metrodeck_protocol::EntityStatus::Idle;
     spec.updated_at = chrono::Utc::now();
@@ -2115,7 +2253,112 @@ pub async fn interrupt_agent(
         "ok": true,
         "agent_id": id,
         "interrupted": true,
-        "sent_to_tmux": sent_to_tmux,
+        "sent_to_tmux": sent_to_transport,
+        "transport": spec.transport.as_str(),
+        "seq": ev.seq,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentTransportBody {
+    pub transport: metrodeck_protocol::AgentTransport,
+}
+
+/// `POST /api/v1/agents/{id}/transport` — Hand off an agent session cleanly between
+/// `acp` (`agy acp --stdio`) and `tmux` (`agy --resume <conversation_id>`), preserving
+/// the shared conversation ID on disk.
+pub async fn set_agent_transport(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAgentTransportBody>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({ "transport": req.transport });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/transport"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let mut spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    if req.transport == metrodeck_protocol::AgentTransport::Acp
+        && !crate::acp::AcpManager::supports_runtime(&spec.runtime)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "ACP mode is currently supported for AGY sessions (this session uses `{}`)",
+                spec.runtime.default_command()
+            ),
+        ));
+    }
+
+    if spec.transport != req.transport {
+        engine::cancel_watcher(&id);
+        match req.transport {
+            metrodeck_protocol::AgentTransport::Acp => {
+                // Capture canonical AGY conversation_id before parking tmux so ACP resumes seamlessly.
+                if spec.conversation_id.is_none() {
+                    if let Ok((_, env_map)) = state
+                        .integrations
+                        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                    {
+                        if let Some(cid) =
+                            crate::transcript::discover_conversation_id_for_agent(&state, &spec, &env_map)
+                        {
+                            spec.conversation_id = Some(cid);
+                        }
+                    }
+                }
+                let sess_name =
+                    crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &format!("={sess_name}")])
+                    .output()
+                    .await;
+            }
+            metrodeck_protocol::AgentTransport::Tmux => {
+                state.acp.close_session(&id).await;
+            }
+        }
+        spec.transport = req.transport;
+        spec.status = metrodeck_protocol::EntityStatus::Idle;
+        spec.updated_at = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(spec.clone())
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = state
+            .store
+            .update_entity_status(&id, metrodeck_protocol::EntityStatus::Idle);
+    }
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.transport_updated",
+            Some(id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": id,
+                "transport": spec.transport,
+                "conversation_id": spec.conversation_id,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent": spec,
         "seq": ev.seq,
     })))
 }
@@ -2786,6 +3029,7 @@ mod security_tests {
                 environment_id: None,
                 sandbox_id: "local".into(),
                 runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
                 model: None,
                 effort: None,
                 role: "worker".into(),

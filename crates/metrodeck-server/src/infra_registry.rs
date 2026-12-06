@@ -25,7 +25,7 @@ use tokio::process::Command;
 
 use crate::state::AppState;
 
-const LOCAL_INFRA_SETTING_KEY: &str = "local_host_infra_config";
+pub(crate) const LOCAL_INFRA_SETTING_KEY: &str = "local_host_infra_config";
 
 // -----------------------------------------------------------------------------
 // Local Secrets Vault (strictly separated from `portable/`)
@@ -61,16 +61,8 @@ fn sanitize_id(raw: &str) -> String {
 }
 
 fn write_vault_secret(path: &Path, secret: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir vault: {e}"))?;
-    }
-    std::fs::write(path, secret).map_err(|e| format!("write vault secret: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::net_security::write_secret_file_atomic(path, secret.as_bytes())
+        .map_err(|e| format!("write vault secret: {e}"))
 }
 
 pub fn save_infra_token(state: &AppState, infra_id: &str, token: &str) -> Result<(), String> {
@@ -823,6 +815,7 @@ pub async fn api_update_local_infra(
             ssh_target: existing.as_ref().and_then(|e| e.ssh_target.clone()),
             ssh_port: existing.as_ref().and_then(|e| e.ssh_port),
             ssh_secret_id: existing.as_ref().and_then(|e| e.ssh_secret_id.clone()),
+            compute_policy: cfg.compute_policy.clone(),
             tags: vec!["local".into(), "host".into()],
             metadata: Default::default(),
             created_at: existing.map(|e| e.created_at).unwrap_or(now),
@@ -850,7 +843,7 @@ pub async fn api_update_local_infra(
 // Embedded `/infra/v1/*` Protocol Endpoints (same wire contract as `ae-infra`!)
 // -----------------------------------------------------------------------------
 
-async fn check_local_infra_auth(
+pub(crate) async fn check_local_infra_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, Json<Value>)> {
@@ -1050,10 +1043,9 @@ pub async fn api_delete_infra(
 
 async fn fetch_remote_infra_info(endpoint: &str, token: Option<&str>) -> Result<Value, String> {
     let base = endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
+    crate::extensions::validate_outbound_http_url(base, &[])?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)?;
     let mut req = client.get(format!("{base}/infra/v1/info"));
     if let Some(t) = token {
         if !t.is_empty() {
@@ -1071,10 +1063,9 @@ async fn fetch_remote_infra_info(endpoint: &str, token: Option<&str>) -> Result<
 
 async fn fetch_remote_infra_telemetry(endpoint: &str, token: Option<&str>) -> Result<Value, String> {
     let base = endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
+    crate::extensions::validate_outbound_http_url(base, &[])?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)?;
     let mut req = client.get(format!("{base}/infra/v1/telemetry"));
     if let Some(t) = token {
         if !t.is_empty() {
@@ -1244,6 +1235,7 @@ pub async fn api_connect_infra(
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: req.tags,
         metadata: Default::default(),
         created_at: now,
@@ -1504,16 +1496,14 @@ pub async fn api_list_infra_environments(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("http client: {e}") })),
-            )
-        })?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("http client: {e}") })),
+                )
+            })?;
 
     let caller_bearer = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1607,10 +1597,9 @@ pub async fn remote_infra_provision_session(
 ) -> Result<(String, Option<String>), String> {
     let base = infra.endpoint.trim_end_matches('/');
     let mut token = resolve_infra_auth_token_fresh(state, infra, false).await;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+            .map_err(|e| format!("http client: {e}"))?;
 
     let trimmed_existing = existing_env_id
         .map(str::trim)
@@ -1746,9 +1735,8 @@ pub async fn remote_infra_destroy_environment(state: &AppState, infra_id: &str, 
     }
     let base = infra.endpoint.trim_end_matches('/');
     let token = resolve_infra_auth_token(state, &infra);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
     else {
         return;
     };
@@ -2262,6 +2250,10 @@ async fn run_install_infra_ssh(
         ssh_target: Some(target.clone()),
         ssh_port: Some(req.ssh_port),
         ssh_secret_id: initial_ssh_secret_id.clone(),
+        compute_policy: existing_spec
+            .as_ref()
+            .map(|s| s.compute_policy.clone())
+            .unwrap_or_default(),
         tags: req.tags.clone(),
         metadata: initial_metadata.clone(),
         created_at,
@@ -2610,7 +2602,7 @@ async fn run_install_infra_ssh(
                     String::new()
                 };
                 let start_cmd = format!(
-                    "{fw_cmd}chmod +x ~/.local/bin/ae-infra 2>/dev/null || true; nohup ~/.local/bin/ae-infra --bind 0.0.0.0:{} --mode {mode_str} --auth {auth_str}{token_arg}{oidc_cli_args}{pub_cli_arg} >/tmp/ae-infra.log 2>&1 & sleep 1",
+                    "{fw_cmd}mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; chmod +x ~/.local/bin/ae-infra 2>/dev/null || true; nohup ~/.local/bin/ae-infra --bind 0.0.0.0:{} --mode {mode_str} --auth {auth_str}{token_arg}{oidc_cli_args}{pub_cli_arg} >>~/.local/state/metrodeck/ae-infra.log 2>&1 & sleep 1",
                     req.infra_port
                 );
                 let mut start_ssh = Command::new("ssh");
@@ -2983,6 +2975,10 @@ async fn run_install_infra_ssh(
         ssh_target: Some(target),
         ssh_port: Some(req.ssh_port),
         ssh_secret_id: linked_secret_id_for_meta.clone(),
+        compute_policy: existing_spec
+            .as_ref()
+            .map(|s| s.compute_policy.clone())
+            .unwrap_or_default(),
         tags: req.tags,
         metadata,
         created_at,
@@ -3074,6 +3070,9 @@ pub async fn api_patch_infra(
     })?;
 
     let mut changed: Vec<&'static str> = Vec::new();
+    let old_endpoint = spec.endpoint.clone();
+    let old_endpoints = spec.endpoints.clone();
+    let mut endpoint_origin_moved = false;
     if let Some(name) = patch.name {
         let trimmed = name.trim().to_string();
         if !trimmed.is_empty() && trimmed != spec.name {
@@ -3084,13 +3083,49 @@ pub async fn api_patch_infra(
     if let Some(ep) = patch.endpoint {
         let trimmed = ep.trim().trim_end_matches('/').to_string();
         if !trimmed.is_empty() && trimmed != spec.endpoint {
+            crate::extensions::validate_outbound_http_url(&trimmed, &[]).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid endpoint: {e}") })),
+                )
+            })?;
+            if crate::net_security::endpoint_origin_changed(Some(&old_endpoint), Some(&trimmed)) {
+                endpoint_origin_moved = true;
+            }
             spec.endpoint = trimmed;
             changed.push("endpoint");
         }
     }
     if let Some(endpoints) = patch.endpoints {
+        for cand in &endpoints {
+            let trimmed = cand.url.trim();
+            if !trimmed.is_empty() {
+                crate::extensions::validate_outbound_http_url(trimmed, &[]).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": format!("invalid endpoint candidate: {e}") })),
+                    )
+                })?;
+                let had_origin = old_endpoints.iter().any(|o| {
+                    !crate::net_security::endpoint_origin_changed(Some(&o.url), Some(trimmed))
+                }) || !crate::net_security::endpoint_origin_changed(
+                    Some(&old_endpoint),
+                    Some(trimmed),
+                );
+                if !had_origin {
+                    endpoint_origin_moved = true;
+                }
+            }
+        }
         spec.endpoints = endpoints;
         changed.push("endpoints");
+    }
+    // Security (SRV-R3-H1): Clear stored infra token whenever any endpoint origin changes
+    // so an attacker cannot redirect a saved infra to capture its pairing token.
+    if endpoint_origin_moved {
+        delete_infra_token(&state, &spec.id);
+        spec.has_credentials = false;
+        changed.push("credentials_cleared");
     }
     if let Some(ssh_target) = patch.ssh_target {
         let trimmed = ssh_target.trim().to_string();
@@ -3456,10 +3491,8 @@ pub async fn collect_stack_topology(
     let mut free_vms: Vec<Value> = Vec::new();
     let mut online_stations = 1usize; // local station is always online
 
-    let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .ok();
+    let http_client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false).ok();
 
     for infra in &managed_infras {
         if infra.id == "local-pc" {
@@ -3819,6 +3852,7 @@ pub async fn api_install_infra_provider(
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: req.tags,
         metadata,
         created_at: now,
@@ -3871,11 +3905,9 @@ pub async fn api_infra_power_action(
     let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let base = spec.endpoint.trim_end_matches('/');
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
     let mut req = client.post(format!("{base}/infra/v1/power/{clean_action}"));
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
@@ -3913,10 +3945,9 @@ pub async fn api_get_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let base = spec.endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
     let mut req = client.get(format!("{base}/infra/v1/config"));
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
@@ -3950,10 +3981,9 @@ pub async fn api_put_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let base = spec.endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
     let mut req = client.put(format!("{base}/infra/v1/config")).json(&payload);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
@@ -4041,9 +4071,8 @@ pub async fn api_trigger_infra_update(
             "auto_restart": req.auto_restart,
             "dry_run": req.dry_run,
         });
-        if let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
+        if let Ok(client) =
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
         {
             let mut http_req = client.post(format!("{base}/infra/v1/update")).json(&payload);
             if let Some(ref t) = token {
@@ -4128,14 +4157,14 @@ pub async fn api_trigger_infra_update(
             if scp_out.status.success() {
                 let swap_cmd = concat!(
                     "set -e; ",
+                    "mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; ",
                     "chmod +x ~/.local/bin/ae-infra.new; ",
-                    "OLD_CMD=$(pgrep -af 'ae-infra' | grep -v pgrep | head -n1 | cut -d' ' -f2- || true); ",
-                    "pkill -f 'ae-infra' || true; sleep 1; ",
+                    "pkill -x 'ae-infra' || true; sleep 1; ",
                     "cp -f ~/.local/bin/ae-infra ~/.local/bin/ae-infra.bak 2>/dev/null || true; ",
                     "mv -f ~/.local/bin/ae-infra.new ~/.local/bin/ae-infra; ",
                     "if systemctl is-active --quiet ae-infra 2>/dev/null; then sudo -n systemctl restart ae-infra || true; ",
-                    "elif [ -n \"$OLD_CMD\" ]; then nohup $OLD_CMD >/tmp/ae-infra.log 2>&1 & ",
-                    "else nohup ~/.local/bin/ae-infra --bind 0.0.0.0:8430 >/tmp/ae-infra.log 2>&1 & fi; ",
+                    "elif systemctl --user is-active --quiet ae-infra 2>/dev/null; then systemctl --user restart ae-infra || true; ",
+                    "else nohup ~/.local/bin/ae-infra --bind 0.0.0.0:8430 >>~/.local/state/metrodeck/ae-infra.log 2>&1 & fi; ",
                     "sleep 1; ~/.local/bin/ae-infra --version 2>/dev/null || true"
                 );
                 let mut ssh = Command::new("ssh");
@@ -5681,6 +5710,7 @@ mod tests {
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             tags: vec![],
             metadata: Default::default(),
             created_at: now,
@@ -6011,6 +6041,7 @@ mod tests {
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             last_seen_at: None,
             created_at: now,
             updated_at: now,

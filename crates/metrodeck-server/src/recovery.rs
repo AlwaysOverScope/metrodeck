@@ -2147,6 +2147,7 @@ mod tests {
             entity_id: id.into(),
             name: id.into(),
             runtime,
+            transport: Default::default(),
             role: "coder".into(),
             host_id: "local".into(),
             infra_id: None,
