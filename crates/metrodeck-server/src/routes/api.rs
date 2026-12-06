@@ -890,7 +890,8 @@ pub async fn shutdown_agent(
         }
     }
 
-    // Kill any live persistent tmux session for this agent
+    // Close any live ACP session and kill any live persistent tmux session for this agent
+    state.acp.close_session(&id).await;
     let sess_name = crate::tmux::tmux_session_name(&id, None);
     let _ = crate::tmux::tmux_command()
         .args(["kill-session", "-t", &format!("={sess_name}")])
@@ -1063,6 +1064,7 @@ pub async fn fork_agent(
         entity_id: new_entity_id.clone(),
         name: display_name,
         runtime: source.runtime,
+        transport: source.transport,
         role: source.role,
         host_id: source.host_id,
         infra_id: source.infra_id,
@@ -1519,14 +1521,29 @@ pub async fn send_agent_approval_response(
         return Ok(Json(res));
     }
 
-    let delivered = crate::tmux::send_approval_response_to_tmux(
-        &state,
-        &id,
-        &req.choice,
-        req.expected_prompt_text.as_deref(),
-    )
-    .await
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let is_acp = state
+        .store
+        .get_agent_session(&id)
+        .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
+        .unwrap_or(false)
+        || state.acp.has_pending_permission(&id).await;
+
+    let delivered = if is_acp {
+        state
+            .acp
+            .respond_permission(&state, &id, &req.choice, req.always_allow)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?
+    } else {
+        crate::tmux::send_approval_response_to_tmux(
+            &state,
+            &id,
+            &req.choice,
+            req.expected_prompt_text.as_deref(),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?
+    };
 
     let mut saved_rule: Option<ToolAllowRule> = None;
     if delivered && req.always_allow {
@@ -1591,6 +1608,7 @@ pub async fn send_agent_approval_response(
         "choice": req.choice,
         "delivered": delivered,
         "already_resolved": !delivered,
+        "transport": if is_acp { "acp" } else { "tmux" },
         "saved_rule": saved_rule,
     })))
 }
@@ -2077,9 +2095,13 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
 
     engine::cancel_watcher(&id);
-    let sent_to_tmux = crate::tmux::interrupt_tmux_session(&state, &id)
-        .await
-        .unwrap_or(false);
+    let sent_to_transport = if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        state.acp.cancel_turn(&id).await.unwrap_or(false)
+    } else {
+        crate::tmux::interrupt_tmux_session(&state, &id)
+            .await
+            .unwrap_or(false)
+    };
 
     spec.status = metrodeck_protocol::EntityStatus::Idle;
     spec.updated_at = chrono::Utc::now();
@@ -2106,7 +2128,112 @@ pub async fn interrupt_agent(
         "ok": true,
         "agent_id": id,
         "interrupted": true,
-        "sent_to_tmux": sent_to_tmux,
+        "sent_to_tmux": sent_to_transport,
+        "transport": spec.transport.as_str(),
+        "seq": ev.seq,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentTransportBody {
+    pub transport: metrodeck_protocol::AgentTransport,
+}
+
+/// `POST /api/v1/agents/{id}/transport` — Hand off an agent session cleanly between
+/// `acp` (`agy acp --stdio`) and `tmux` (`agy --resume <conversation_id>`), preserving
+/// the shared conversation ID on disk.
+pub async fn set_agent_transport(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAgentTransportBody>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({ "transport": req.transport });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/transport"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let mut spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    if req.transport == metrodeck_protocol::AgentTransport::Acp
+        && !crate::acp::AcpManager::supports_runtime(&spec.runtime)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "ACP mode is currently supported for AGY sessions (this session uses `{}`)",
+                spec.runtime.default_command()
+            ),
+        ));
+    }
+
+    if spec.transport != req.transport {
+        engine::cancel_watcher(&id);
+        match req.transport {
+            metrodeck_protocol::AgentTransport::Acp => {
+                // Capture canonical AGY conversation_id before parking tmux so ACP resumes seamlessly.
+                if spec.conversation_id.is_none() {
+                    if let Ok((_, env_map)) = state
+                        .integrations
+                        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                    {
+                        if let Some(cid) =
+                            crate::transcript::discover_conversation_id_for_agent(&state, &spec, &env_map)
+                        {
+                            spec.conversation_id = Some(cid);
+                        }
+                    }
+                }
+                let sess_name =
+                    crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &format!("={sess_name}")])
+                    .output()
+                    .await;
+            }
+            metrodeck_protocol::AgentTransport::Tmux => {
+                state.acp.close_session(&id).await;
+            }
+        }
+        spec.transport = req.transport;
+        spec.status = metrodeck_protocol::EntityStatus::Idle;
+        spec.updated_at = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(spec.clone())
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = state
+            .store
+            .update_entity_status(&id, metrodeck_protocol::EntityStatus::Idle);
+    }
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.transport_updated",
+            Some(id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": id,
+                "transport": spec.transport,
+                "conversation_id": spec.conversation_id,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent": spec,
         "seq": ev.seq,
     })))
 }
@@ -2777,6 +2904,7 @@ mod security_tests {
                 environment_id: None,
                 sandbox_id: "local".into(),
                 runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
                 model: None,
                 effort: None,
                 role: "worker".into(),

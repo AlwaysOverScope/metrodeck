@@ -287,6 +287,26 @@ pub struct InteractivePromptInfo {
     pub tool_name: Option<String>,
 }
 
+/// Execution transport used to drive a local/managed coding agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTransport {
+    /// Traditional interactive PTY hosted inside detached `tmux`.
+    #[default]
+    Tmux,
+    /// Structured Agent Client Protocol (ACP) JSON-RPC stdio transport (e.g. `agy acp`).
+    Acp,
+}
+
+impl AgentTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentTransport::Tmux => "tmux",
+            AgentTransport::Acp => "acp",
+        }
+    }
+}
+
 /// Metadata describing an active or managed AI Agent shell entity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSessionSpec {
@@ -295,6 +315,9 @@ pub struct AgentSessionSpec {
     #[serde(default)]
     pub name: String,
     pub runtime: AgentRuntime,
+    /// Underlying agent transport (`tmux` default, or `acp` for direct JSON-RPC streaming).
+    #[serde(default)]
+    pub transport: AgentTransport,
     pub role: String,
     pub host_id: String,
     /// Optional target Managed Infra ID (when running on a specific bound Infra).
@@ -386,6 +409,9 @@ pub struct SpawnAgentRequest {
     /// Optional reasoning effort level (`low`, `medium`, `high`, `xhigh`, `max`).
     #[serde(default)]
     pub effort: Option<String>,
+    /// Optional agent execution transport (`tmux` default, or `acp` for AGY ACP mode).
+    #[serde(default)]
+    pub transport: AgentTransport,
 }
 
 fn default_role() -> String {
