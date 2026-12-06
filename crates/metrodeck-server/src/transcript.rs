@@ -238,6 +238,145 @@ pub async fn api_agent_transcript(
         )
     })?;
 
+    // Fast path for native ACP sessions: never touch tmux! Merge canonical AGY disk transcript
+    // (when present) with live streaming ACP chunks, tool calls, and native permission prompts.
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        let queued_prompts = crate::engine::list_queued_prompts(&id);
+        let live_snap = state.acp.live_snapshot(&id).await;
+        let effective_cid = live_snap
+            .as_ref()
+            .and_then(|s| s.session_id.clone())
+            .or_else(|| spec.conversation_id.clone());
+
+        let resolved_env = state
+            .integrations
+            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+            .ok()
+            .map(|(_, m)| m);
+
+        let mut disk_messages: Vec<TranscriptMessage> = Vec::new();
+        if let Some(ref cid) = effective_cid {
+            let claimed = HashSet::new();
+            let disk_path = match &spec.runtime {
+                AgentRuntime::Agy => resolved_env
+                    .as_ref()
+                    .and_then(|m| m.get("HOME"))
+                    .and_then(|home| {
+                        find_agy_transcript(Path::new(home), Some(cid.as_str()), &claimed, None)
+                            .map(|(_, p)| p)
+                    })
+                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
+                AgentRuntime::Claude => resolved_env
+                    .as_ref()
+                    .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
+                    .and_then(|dir| {
+                        find_claude_transcript(Path::new(dir), Some(cid.as_str()), &claimed, None)
+                            .map(|(_, p)| p)
+                    })
+                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
+                AgentRuntime::Codex => resolved_env
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("CODEX_HOME")
+                            .map(PathBuf::from)
+                            .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
+                    })
+                    .and_then(|dir| {
+                        find_codex_transcript(&dir, Some(cid.as_str()), &claimed, None)
+                            .map(|(_, p)| p)
+                    })
+                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
+                AgentRuntime::Custom(_) => None,
+            };
+            if let Some(path) = disk_path {
+                let parsed = match &spec.runtime {
+                    AgentRuntime::Agy => parse_agy_transcript(&path, &id),
+                    AgentRuntime::Claude => parse_claude_transcript(&path),
+                    AgentRuntime::Codex => parse_codex_transcript(&path, &id),
+                    AgentRuntime::Custom(_) => Err("unsupported".into()),
+                };
+                if let Ok(msgs) = parsed {
+                    disk_messages = msgs;
+                }
+            }
+        }
+
+        let live_messages = live_snap
+            .as_ref()
+            .map(|s| s.messages.clone())
+            .unwrap_or_default();
+
+        // If the live ACP handle has messages (including active streaming turns), prefer live
+        // streaming tail when disk hasn't flushed yet, or combine historical disk messages with
+        // newer live ACP messages cleanly.
+        let mut messages = if disk_messages.is_empty() {
+            live_messages
+        } else if live_messages.is_empty() {
+            disk_messages
+        } else {
+            // Keep disk messages up to the last user turn that already appears in disk, and
+            // append any active/unflushed live ACP tail (streaming assistant text / tool calls).
+            let mut merged = disk_messages;
+            let last_disk_user = merged
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.text.trim().to_string());
+            let last_live_user = live_messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.text.trim().to_string());
+            if last_live_user != last_disk_user {
+                // New turn started in ACP that hasn't hit disk JSONL yet: append its user + assistant.
+                if let Some(u_idx) = live_messages.iter().rposition(|m| m.role == "user") {
+                    merged.extend_from_slice(&live_messages[u_idx..]);
+                }
+            } else if let Some(last_live) = live_messages.last() {
+                if last_live.role == "assistant"
+                    && (!last_live.text.is_empty()
+                        || last_live.thinking.is_some()
+                        || !last_live.tool_calls.is_empty())
+                {
+                    let disk_has_assistant_after_user = merged
+                        .last()
+                        .map(|m| m.role == "assistant")
+                        .unwrap_or(false);
+                    if disk_has_assistant_after_user {
+                        if let Some(last_disk) = merged.last_mut() {
+                            if last_live.text.len() > last_disk.text.len()
+                                || last_live.tool_calls.len() > last_disk.tool_calls.len()
+                            {
+                                *last_disk = last_live.clone();
+                            }
+                        }
+                    } else {
+                        merged.push(last_live.clone());
+                    }
+                }
+            }
+            merged
+        };
+
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+
+        let status = live_snap
+            .as_ref()
+            .and_then(|s| s.status)
+            .unwrap_or(spec.status);
+        let interactive_prompt = live_snap.and_then(|s| s.interactive_prompt);
+
+        return Ok(Json(TranscriptResponse {
+            ok: true,
+            source: "acp".into(),
+            conversation_id: effective_cid,
+            messages,
+            queued_prompts,
+            status: Some(status),
+            interactive_prompt,
+        }));
+    }
+
     // Reconcile status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`) and inspect
     // the live tmux pane for any active interactive permission dialog in one pass so Chat always
     // reflects live AGY/Claude activity (including after daemon restarts or subagent wakeups).

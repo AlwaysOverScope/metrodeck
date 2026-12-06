@@ -732,6 +732,19 @@ export class AeApiClient {
     );
   }
 
+  async setAgentTransport(
+    agentId: string,
+    transport: 'acp' | 'tmux'
+  ): Promise<{ ok: boolean; agent: AgentSessionSpec; seq: number }> {
+    return this.request<{ ok: boolean; agent: AgentSessionSpec; seq: number }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/transport`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ transport }),
+      }
+    );
+  }
+
   async syncIntegrationSessions(
     integrationId: string,
     setAsDefault = true,

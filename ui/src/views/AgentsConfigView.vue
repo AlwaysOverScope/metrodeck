@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
 import {
   formatKind,
   type AgentRuntime,
@@ -12,6 +13,7 @@ import {
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 
 const app = useAppStore();
+const settings = useSettingsStore();
 const router = useRouter();
 
 const inspectingAgentId = ref<string | null>(null);
@@ -253,6 +255,7 @@ async function submitSpawn() {
     role: spawnForm.role.trim() || 'worker',
     host_id: spawnForm.host_id || null,
     project_id: spawnForm.project_id || null,
+    transport: settings.useAcpMode ? 'acp' : 'tmux',
   });
 
   spawnForm.name = '';
@@ -276,6 +279,31 @@ async function submitSpawn() {
         </button>
       </div>
     </div>
+
+    <!-- Global ACP Transport Toggle -->
+    <section class="ae-card acp-toggle-card">
+      <div class="acp-toggle-card__copy">
+        <div class="acp-toggle-card__title">
+          <span>ACP Mode</span>
+          <span class="ae-pill ae-pill--accent mono">AGY · Claude · Codex</span>
+          <span class="ae-pill ae-pill--slate mono">{{ settings.useAcpMode ? 'ON' : 'OFF' }}</span>
+        </div>
+        <p class="acp-toggle-card__desc">
+          Run new sessions over structured stdio protocols (<span class="mono">agy acp</span>, Claude <span class="mono">stream-json</span>, Codex <span class="mono">app-server</span>, or custom ACP CLIs) for native streaming chat and permission popups without tmux.
+        </p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        class="acp-bool-switch"
+        :class="{ 'acp-bool-switch--on': settings.useAcpMode }"
+        :aria-checked="settings.useAcpMode"
+        aria-label="Enable ACP Mode globally for new sessions"
+        @click="settings.toggleUseAcpMode()"
+      >
+        <span class="acp-bool-switch__thumb" />
+      </button>
+    </section>
 
     <!-- Compact Placement Summary -->
     <section class="ae-grid-3 agents-summary-grid">
@@ -563,6 +591,71 @@ async function submitSpawn() {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.acp-toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.acp-toggle-card__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.acp-toggle-card__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ae-text-primary);
+}
+
+.acp-toggle-card__desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ae-text-muted);
+  line-height: 1.45;
+}
+
+.acp-bool-switch {
+  position: relative;
+  width: 42px;
+  height: 24px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  flex-shrink: 0;
+}
+
+.acp-bool-switch--on {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+}
+
+.acp-bool-switch__thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--ae-text-primary);
+  transform: translateX(0);
+  transition: transform 150ms ease, background-color 150ms ease;
+}
+
+.acp-bool-switch--on .acp-bool-switch__thumb {
+  transform: translateX(18px);
+  background: var(--ae-text-inverse);
 }
 
 .summary-tile {

@@ -736,10 +736,19 @@ pub async fn spawn_agent(
 
     let resolved_infra_id = target_infra_id.clone();
 
+    let effective_transport = if req.transport == metrodeck_protocol::AgentTransport::Acp
+        && crate::acp::AcpManager::supports_runtime(&req.runtime)
+    {
+        metrodeck_protocol::AgentTransport::Acp
+    } else {
+        metrodeck_protocol::AgentTransport::Tmux
+    };
+
     let spec = AgentSessionSpec {
         entity_id: entity_id.clone(),
         name: req.name.clone(),
         runtime: req.runtime,
+        transport: effective_transport,
         role: req.role,
         host_id,
         infra_id: resolved_infra_id,
@@ -1730,7 +1739,11 @@ pub async fn prompt_agent(
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     if interrupt_first {
         cancel_watcher(agent_id);
-        let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            let _ = state.acp.cancel_turn(agent_id).await;
+        } else {
+            let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+        }
     }
 
     record_recent_dispatched_prompt(agent_id, &req.prompt);
@@ -2719,15 +2732,157 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
     });
 }
 
+async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    let mut prompt = initial_prompt;
+
+    loop {
+        let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
+            return;
+        };
+        let gen_id = {
+            let mut guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(agent_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+
+        let started = std::time::Instant::now();
+        let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
+        let duration_seconds = started.elapsed().as_secs_f64();
+
+        if current_watcher_gen(&agent_id) != gen_id {
+            return;
+        }
+
+        let (reply_text, ok, stop_reason) = match acp_res {
+            Ok((text, reason)) => (text, true, reason),
+            Err(err_msg) => {
+                tracing::error!(
+                    agent_id = %agent_id,
+                    error = %err_msg,
+                    "ACP turn execution failed"
+                );
+                let _ = state.store.append_event(
+                    "agent.output",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "output": format!("ACP execution error: {err_msg}"),
+                        "ok": false,
+                        "mode": "acp",
+                    }),
+                );
+                (err_msg, false, "error".into())
+            }
+        };
+
+        if ok {
+            if let Some(int_id) = spec.integration_id.clone().or_else(|| {
+                state
+                    .store
+                    .resolve_default_integration_for_runtime(&spec.runtime)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.id)
+            }) {
+                let (_, in_tok, out_tok, _, _, _) =
+                    crate::usage::extract_usage_from_turn_output(None, &prompt, &reply_text);
+                let _ = crate::usage::record_usage(
+                    &state,
+                    metrodeck_protocol::RecordUsageRequest {
+                        integration_id: int_id,
+                        agent_id: Some(agent_id.clone()),
+                        project_id: spec.project_id.clone(),
+                        model: spec.model.clone(),
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        cost_usd: None,
+                        source: Some("acp_turn".into()),
+                    },
+                );
+            }
+        }
+
+        if let Ok(fresh) = state.store.get_agent_session(&agent_id) {
+            spec = fresh;
+        }
+        let next_status = if ok {
+            EntityStatus::Idle
+        } else {
+            EntityStatus::NeedsInput
+        };
+        spec.status = next_status;
+        spec.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(spec.clone());
+        let _ = state.store.update_entity_status(&agent_id, next_status);
+
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "status": next_status,
+                "transport": "acp",
+                "stop_reason": stop_reason,
+            }),
+        );
+        let _ = state.store.append_event(
+            "agent.transcript_updated",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "streaming": false,
+                "transport": "acp",
+                "duration_seconds": duration_seconds,
+            }),
+        );
+
+        if ok && stop_reason != "cancelled" {
+            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                let _ = state.store.append_event(
+                    "agent.prompted",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "sandbox_id": spec.sandbox_id,
+                        "prompt": next_item.prompt,
+                        "source": next_item.source,
+                        "forwarded_to_lockai": false,
+                        "local_exec_spawned": true,
+                        "dequeued_id": next_item.id,
+                    }),
+                );
+                prompt = next_item.prompt;
+                continue;
+            }
+        }
+        return;
+    }
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
 async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
     let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
-    let (init_target, init_distro) = state
-        .store
-        .get_agent_session(&agent_id)
+    let init_spec = state.store.get_agent_session(&agent_id).ok();
+    if init_spec
+        .as_ref()
+        .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
+        .unwrap_or(false)
+    {
+        run_acp_agent_turn(state, agent_id, initial_prompt).await;
+        return;
+    }
+    let (init_target, init_distro) = init_spec
         .map(|s| (s.execution_target, s.execution_distro))
         .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
     if !crate::tmux::tmux_available_for(init_target, init_distro.as_deref()).await {
@@ -5183,6 +5338,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
             environment_id: None,
             sandbox_id: "local".into(),
             runtime: AgentRuntime::Claude,
+            transport: Default::default(),
             model: None,
             effort: None,
             role: "worker".into(),
@@ -5316,6 +5472,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
                 entity_id: agent_id.clone(),
                 name: "queue-dedup-test".into(),
                 runtime: AgentRuntime::Agy,
+                transport: Default::default(),
                 role: "worker".into(),
                 host_id: "local".into(),
                 infra_id: None,
@@ -5449,6 +5606,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
                 environment_id: None,
                 sandbox_id: "local".into(),
                 runtime: AgentRuntime::Claude,
+                transport: Default::default(),
                 model: None,
                 effort: None,
                 role: "worker".into(),
