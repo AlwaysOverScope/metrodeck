@@ -324,6 +324,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
