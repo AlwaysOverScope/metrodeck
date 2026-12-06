@@ -875,8 +875,73 @@ pub fn mcp_tool_definitions() -> Value {
     ]);
     if let Some(arr) = tools.as_array_mut() {
         arr.extend(compute_mcp_tool_definitions());
+        arr.extend(specflow_mcp_tool_definitions());
     }
     tools
+}
+
+fn specflow_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "specflow_comment_open",
+            "description": "Open a Google Docs-style agent-owned comment card on a SpecFlow note (anchored to a specific quote or general) when you have a question or need a decision from the user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_path": { "type": "string", "description": "Relative path of the spec note in .metrodeck/notes/, e.g. 'VoiceNotes.md'." },
+                    "text": { "type": "string", "description": "Your question or note for the user." },
+                    "quote_exact": { "type": "string", "description": "Optional exact excerpt in the note to anchor the comment card to." },
+                    "line_hint": { "type": "integer", "description": "Optional 1-based line hint." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["spec_path", "text"]
+            }
+        }),
+        json!({
+            "name": "specflow_comment_reply",
+            "description": "Reply on an open SpecFlow comment card.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_path": { "type": "string" },
+                    "comment_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "needs_user": { "type": "boolean", "description": "Whether the card still needs a user reply." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["spec_path", "comment_id", "text"]
+            }
+        }),
+        json!({
+            "name": "specflow_comment_close",
+            "description": "Resolve and close an agent-owned SpecFlow comment card once you feel the question/work is complete.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_path": { "type": "string" },
+                    "comment_id": { "type": "string" },
+                    "text": { "type": "string", "description": "Optional closing note." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["spec_path", "comment_id"]
+            }
+        }),
+        json!({
+            "name": "specflow_memory_save",
+            "description": "Save a durable domain invariant or gotcha to SpecFlow Central ACP Memory (auto-deduped) so future agents never relearn it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Domain name, e.g. 'Core & Backend', 'UI & Client', 'Infra & CI'." },
+                    "item": { "type": "string", "description": "Concise durable rule or invariant." },
+                    "files": { "type": "string", "description": "Optional file glob scope." },
+                    "spec_path": { "type": "string", "description": "Optional originating spec path for attribution." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["domain", "item"]
+            }
+        }),
+    ]
 }
 
 fn initialize_result() -> Value {
@@ -1337,6 +1402,62 @@ async fn execute_mcp_tool_direct(
                 },
             ) {
                 Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_comment_open" | "specflow_comment_reply" | "specflow_comment_close" => {
+            let action = match tool_name {
+                "specflow_comment_open" => "open",
+                "specflow_comment_reply" => "reply",
+                _ => "close",
+            };
+            let req = crate::specflow::SpecFlowCommentMutationRequest {
+                project_id,
+                spec_path: args
+                    .get("spec_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                action: action.to_string(),
+                comment_id: args.get("comment_id").and_then(|v| v.as_str()).map(String::from),
+                agent_id: ctx.agent_id.clone(),
+                agent_name: Some(sender_label),
+                model: None,
+                machine: None,
+                role: Some("agent".to_string()),
+                text: args.get("text").and_then(|v| v.as_str()).map(String::from),
+                quote_exact: args.get("quote_exact").and_then(|v| v.as_str()).map(String::from),
+                prefix: args.get("prefix").and_then(|v| v.as_str()).map(String::from),
+                suffix: args.get("suffix").and_then(|v| v.as_str()).map(String::from),
+                line_hint: args
+                    .get("line_hint")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                needs_user: args.get("needs_user").and_then(|v| v.as_bool()),
+            };
+            match crate::specflow::mutate_specflow_comment(state, &req) {
+                Ok(card) => mcp_tool_ok(serde_json::to_value(card).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_memory_save" => {
+            let req = crate::specflow::SpecFlowMemorySaveRequest {
+                project_id,
+                domain: args
+                    .get("domain")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Core & Backend")
+                    .to_string(),
+                item: args
+                    .get("item")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                files: args.get("files").and_then(|v| v.as_str()).map(String::from),
+                spec_path: args.get("spec_path").and_then(|v| v.as_str()).map(String::from),
+            };
+            match crate::specflow::save_specflow_memory_item(state, &req) {
+                Ok(entry) => mcp_tool_ok(serde_json::to_value(entry).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
         }

@@ -1,0 +1,201 @@
+import type {
+  SpecChecklistGroup,
+  SpecDiffEntry,
+  SpecFlowCommentCard,
+  SpecFlowSpecMeta,
+  SpecFlowState,
+  SpecFlowStatus,
+} from '../types/specflow.ts';
+
+export const STATUS_META: Record<
+  SpecFlowStatus,
+  { label: string; priority: number }
+> = {
+  needs_input: { label: 'Needs Input', priority: 4 },
+  ready_review: { label: 'Ready for Review', priority: 3 },
+  chewing: { label: 'Chewing', priority: 2 },
+  draft: { label: 'Draft', priority: 1 },
+  completed: { label: 'Completed', priority: 0 },
+};
+
+export function defaultSpecMeta(): SpecFlowSpecMeta {
+  return {
+    status: 'draft',
+    archived: false,
+    shipped_at: null,
+    owned_globs: null,
+    verify_cmd: null,
+    last_verify: null,
+    last_explored_content: '',
+    last_explored_at: null,
+    last_explore_summary: null,
+    linked_agent_ids: [],
+    deterministic_tests: [],
+    comments: [],
+    auto_updates: [],
+  };
+}
+
+export function defaultSpecFlowState(): SpecFlowState {
+  return {
+    version: 1,
+    revision: 0,
+    routing_prefs: {
+      router_model: 'Gemini 2.5 Flash (fast team-matcher)',
+      policy: 'auto_warm',
+      pinned_agent_id: null,
+      explore_model: 'Gemini 2.5 Flash',
+      build_model: 'Auto (Match Agent Specialty)',
+    },
+    agent_meta: {},
+    domain_memory: [
+      {
+        id: 'mem-core',
+        domain: 'Core & Backend',
+        files: 'crates/**, src/**, server/**',
+        items: [],
+      },
+      {
+        id: 'mem-ui',
+        domain: 'UI & Client',
+        files: 'ui/**, web/**, app/**',
+        items: [],
+      },
+      {
+        id: 'mem-ops',
+        domain: 'Infra & CI',
+        files: '.github/**, scripts/**, deploy/**',
+        items: [],
+      },
+    ],
+    specs: {},
+  };
+}
+
+/** Real unified line diff: detects checked claims, reopened tasks, added lines, and deleted lines. */
+export function computeSpecDiff(prevContent: string, curContent: string): SpecDiffEntry[] {
+  const curLines = (curContent || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const prevLines = (prevContent || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const prevSet = new Set(prevLines);
+  const curSet = new Set(curLines);
+  const normTaskBody = (l: string) => l.replace(/^[-*]\s+\[[ xX]\]\s*/, '').trim();
+
+  const prevUnchecked = new Set(
+    prevLines.filter((l) => /^[-*]\s+\[ \]\s*/.test(l)).map(normTaskBody)
+  );
+  const prevChecked = new Set(
+    prevLines.filter((l) => /^[-*]\s+\[[xX]\]\s*/.test(l)).map(normTaskBody)
+  );
+  const curTaskBodies = new Set(
+    curLines.filter((l) => /^[-*]\s+\[[ xX]\]\s*/.test(l)).map(normTaskBody)
+  );
+
+  const entries: SpecDiffEntry[] = [];
+  for (const line of curLines) {
+    if (prevSet.has(line)) continue;
+    if (/^[-*]\s+\[[xX]\]\s*/.test(line)) {
+      const text = normTaskBody(line);
+      entries.push({
+        kind: prevUnchecked.has(text) ? 'checked' : 'checked_new',
+        raw: line,
+        text,
+      });
+    } else if (/^[-*]\s+\[ \]\s*/.test(line)) {
+      const text = normTaskBody(line);
+      entries.push({
+        kind: prevChecked.has(text) ? 'unchecked' : 'added',
+        raw: line,
+        text,
+      });
+    } else {
+      entries.push({ kind: 'added', raw: line, text: line });
+    }
+  }
+
+  // Also surface deleted lines (excluding task lines that simply flipped checked state)
+  for (const line of prevLines) {
+    if (curSet.has(line)) continue;
+    if (/^[-*]\s+\[[ xX]\]\s*/.test(line) && curTaskBodies.has(normTaskBody(line))) {
+      continue;
+    }
+    entries.push({ kind: 'removed', raw: line, text: line });
+  }
+
+  return entries;
+}
+
+/** Single-source-of-truth checklist extraction directly from Markdown `- [ ]` / `- [x]` lines. */
+export function extractChecklistGroups(markdown: string): SpecChecklistGroup[] {
+  const lines = (markdown || '').split('\n');
+  const groups: SpecChecklistGroup[] = [];
+  let currentHeading = 'Checklist';
+  let currentItems: SpecChecklistGroup['items'] = [];
+
+  const flush = () => {
+    if (currentItems.length > 0) {
+      groups.push({ heading: currentHeading, items: currentItems });
+      currentItems = [];
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hMatch = line.match(/^#{1,3}\s+(.+)$/);
+    if (hMatch) {
+      flush();
+      currentHeading = hMatch[1].trim();
+      continue;
+    }
+    const tMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s?(.*)$/);
+    if (tMatch) {
+      currentItems.push({
+        lineIndex: i,
+        checked: tMatch[1] !== ' ',
+        text: tMatch[2].trim(),
+        raw: line,
+      });
+    }
+  }
+  flush();
+  return groups;
+}
+
+/** W3C-style fuzzy anchor match against a markdown block line. */
+export function doesCommentMatchBlock(
+  comment: SpecFlowCommentCard,
+  blockText: string,
+  startLine: number
+): boolean {
+  const q = comment.anchor?.quote_exact?.trim();
+  if (!q) return false;
+  const hay = (blockText || '').toLowerCase();
+  const needle = q.toLowerCase();
+  if (hay.includes(needle)) return true;
+  if (
+    typeof comment.anchor.line_hint === 'number' &&
+    Math.abs(startLine - comment.anchor.line_hint) <= 2
+  ) {
+    const words = needle.split(/\s+/).filter((w) => w.length >= 4);
+    if (words.length >= 2) {
+      const hits = words.filter((w) => hay.includes(w)).length;
+      if (hits / words.length >= 0.6) return true;
+    }
+  }
+  return false;
+}
+
+export function isCommentAttachedToDoc(
+  comment: SpecFlowCommentCard,
+  content: string
+): boolean {
+  if (!comment.anchor?.quote_exact?.trim()) return true;
+  const lines = (content || '').split('\n');
+  return lines.some((line, idx) => doesCommentMatchBlock(comment, line, idx));
+}

@@ -5,6 +5,7 @@ import WorkView from '@/views/WorkView.vue';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 
 const DashboardView = () => import('@/views/DashboardView.vue');
+const SpecFlowView = () => import('@/views/SpecFlowView.vue');
 const MissionControlView = () => import('@/views/MissionControlView.vue');
 const SetupWizardView = () => import('@/views/SetupWizardView.vue');
 const InfraMonitorView = () => import('@/views/InfraMonitorView.vue');
@@ -33,6 +34,14 @@ export const router = createRouter({
       name: 'dashboard',
       component: DashboardView,
       meta: { title: 'Dashboard', area: 'dashboard' },
+    },
+
+    // ---- SPECFLOW FOCUS AREA ----
+    {
+      path: '/specflow',
+      name: 'specflow',
+      component: SpecFlowView,
+      meta: { title: 'SpecFlow', area: 'specflow' },
     },
 
     // ---- WORK FOCUS AREA ----

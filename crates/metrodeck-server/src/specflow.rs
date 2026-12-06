@@ -1,0 +1,888 @@
+//! Disk-backed SpecFlow Mode state (`<notes_root>/.specflow/state.json`).
+//!
+//! Human-readable specs (`*.md`) and spatial canvas boards (`*.board.json`) live
+//! natively in `.metrodeck/notes/` via [`crate::notes`]. This module stores the
+//! structured SpecFlow metadata beside them inside a dot-prefixed `.specflow/`
+//! directory (automatically hidden from the notes file tree, canonical/symlink-
+//! verified via `resolve_notes_root`, and synced by `storage_sync`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::notes::resolve_notes_root;
+use crate::state::AppState;
+
+const SPECFLOW_DIR_NAME: &str = ".specflow";
+const SPECFLOW_STATE_FILE: &str = "state.json";
+const MAX_MEMORY_ITEMS_PER_DOMAIN: usize = 30;
+const MAX_AUTO_UPDATES_PER_SPEC: usize = 40;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowRoutingPrefs {
+    pub router_model: String,
+    /// `"auto_warm"` | `"reuse_only"` | `"spawn_fresh"` | `"pinned"`
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_agent_id: Option<String>,
+    pub explore_model: String,
+    pub build_model: String,
+}
+
+impl Default for SpecFlowRoutingPrefs {
+    fn default() -> Self {
+        Self {
+            router_model: "Gemini 2.5 Flash (fast team-matcher)".to_string(),
+            policy: "auto_warm".to_string(),
+            pinned_agent_id: None,
+            explore_model: "Gemini 2.5 Flash".to_string(),
+            build_model: "Auto (Match Agent Specialty)".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowAgentMeta {
+    pub domain: String,
+    pub specialty: String,
+    pub auto_route: bool,
+}
+
+impl Default for SpecFlowAgentMeta {
+    fn default() -> Self {
+        Self {
+            domain: "General".to_string(),
+            specialty: String::new(),
+            auto_route: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowDomainMemory {
+    pub id: String,
+    pub domain: String,
+    pub files: String,
+    pub items: Vec<String>,
+}
+
+impl Default for SpecFlowDomainMemory {
+    fn default() -> Self {
+        Self {
+            id: format!("mem-{}", Uuid::new_v4().simple()),
+            domain: "General".to_string(),
+            files: "**".to_string(),
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowDeterministicTest {
+    pub id: String,
+    pub name: String,
+    pub cmd: String,
+    /// `"pass"` | `"fail"` | `"running"` | `"pending"`
+    pub status: String,
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+impl Default for SpecFlowDeterministicTest {
+    fn default() -> Self {
+        Self {
+            id: format!("dt-{}", Uuid::new_v4().simple()),
+            name: String::new(),
+            cmd: String::new(),
+            status: "pending".to_string(),
+            claim: String::new(),
+            last_output: None,
+            updated_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SpecFlowCommentAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_exact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_hint: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowCommentMessage {
+    /// `"agent"` | `"user"`
+    pub role: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+impl Default for SpecFlowCommentMessage {
+    fn default() -> Self {
+        Self {
+            role: "agent".to_string(),
+            text: String::new(),
+            author: None,
+            created_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowCommentCard {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub anchor: SpecFlowCommentAnchor,
+    pub anchor_label: String,
+    pub needs_user: bool,
+    pub resolved: bool,
+    /// `"waiting"` | `"deciding"` | `"acting"` | `"resolved"`
+    pub agent_state: String,
+    pub messages: Vec<SpecFlowCommentMessage>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl Default for SpecFlowCommentCard {
+    fn default() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            id: format!("cm-{}", Uuid::new_v4().simple()),
+            agent_id: None,
+            agent_name: "agent".to_string(),
+            model: None,
+            machine: None,
+            anchor: SpecFlowCommentAnchor::default(),
+            anchor_label: "General note".to_string(),
+            needs_user: true,
+            resolved: false,
+            agent_state: "waiting".to_string(),
+            messages: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowAutoUpdate {
+    pub id: String,
+    /// `"doc"` | `"memory"`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub summary: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_content: Option<String>,
+    pub at: String,
+}
+
+impl Default for SpecFlowAutoUpdate {
+    fn default() -> Self {
+        Self {
+            id: format!("au-{}", Uuid::new_v4().simple()),
+            kind: "doc".to_string(),
+            domain: None,
+            summary: String::new(),
+            detail: String::new(),
+            prev_content: None,
+            at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowSpecMeta {
+    /// `"draft"` | `"chewing"` | `"needs_input"` | `"ready_review"` | `"completed"`
+    pub status: String,
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shipped_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_globs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify: Option<String>,
+    #[serde(default)]
+    pub last_explored_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_explored_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_explore_summary: Option<String>,
+    #[serde(default)]
+    pub linked_agent_ids: Vec<String>,
+    #[serde(default)]
+    pub deterministic_tests: Vec<SpecFlowDeterministicTest>,
+    #[serde(default)]
+    pub comments: Vec<SpecFlowCommentCard>,
+    #[serde(default)]
+    pub auto_updates: Vec<SpecFlowAutoUpdate>,
+}
+
+impl Default for SpecFlowSpecMeta {
+    fn default() -> Self {
+        Self {
+            status: "draft".to_string(),
+            archived: false,
+            shipped_at: None,
+            owned_globs: None,
+            verify_cmd: None,
+            last_verify: None,
+            last_explored_content: String::new(),
+            last_explored_at: None,
+            last_explore_summary: None,
+            linked_agent_ids: Vec::new(),
+            deterministic_tests: Vec::new(),
+            comments: Vec::new(),
+            auto_updates: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowState {
+    pub version: u32,
+    pub revision: u64,
+    pub routing_prefs: SpecFlowRoutingPrefs,
+    pub agent_meta: BTreeMap<String, SpecFlowAgentMeta>,
+    pub domain_memory: Vec<SpecFlowDomainMemory>,
+    pub specs: BTreeMap<String, SpecFlowSpecMeta>,
+}
+
+impl Default for SpecFlowState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            revision: 0,
+            routing_prefs: SpecFlowRoutingPrefs::default(),
+            agent_meta: BTreeMap::new(),
+            domain_memory: vec![
+                SpecFlowDomainMemory {
+                    id: "mem-core".to_string(),
+                    domain: "Core & Backend".to_string(),
+                    files: "crates/**, src/**, server/**".to_string(),
+                    items: Vec::new(),
+                },
+                SpecFlowDomainMemory {
+                    id: "mem-ui".to_string(),
+                    domain: "UI & Client".to_string(),
+                    files: "ui/**, web/**, app/**".to_string(),
+                    items: Vec::new(),
+                },
+                SpecFlowDomainMemory {
+                    id: "mem-ops".to_string(),
+                    domain: "Infra & CI".to_string(),
+                    files: ".github/**, scripts/**, deploy/**".to_string(),
+                    items: Vec::new(),
+                },
+            ],
+            specs: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecFlowQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PutSpecFlowStateRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub state: SpecFlowState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpecFlowStateResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub root_dir: String,
+    pub revision: u64,
+    pub state: SpecFlowState,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecFlowCommentMutationRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub spec_path: String,
+    /// `"open"` | `"reply"` | `"close"`
+    pub action: String,
+    #[serde(default)]
+    pub comment_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub quote_exact: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub suffix: Option<String>,
+    #[serde(default)]
+    pub line_hint: Option<usize>,
+    #[serde(default)]
+    pub needs_user: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecFlowMemorySaveRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub domain: String,
+    pub item: String,
+    #[serde(default)]
+    pub files: Option<String>,
+    #[serde(default)]
+    pub spec_path: Option<String>,
+}
+
+fn specflow_state_path(notes_root: &Path) -> PathBuf {
+    notes_root.join(SPECFLOW_DIR_NAME).join(SPECFLOW_STATE_FILE)
+}
+
+fn read_state_from_path(path: &Path) -> Result<SpecFlowState, String> {
+    if !path.exists() {
+        return Ok(SpecFlowState::default());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read SpecFlow state: {e}"))?;
+    if raw.trim().is_empty() {
+        return Ok(SpecFlowState::default());
+    }
+    serde_json::from_str::<SpecFlowState>(&raw)
+        .map_err(|e| format!("failed to parse SpecFlow state: {e}"))
+}
+
+fn write_state_atomic(path: &Path, state: &SpecFlowState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create .specflow directory: {e}"))?;
+    }
+    let encoded = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("failed to serialize SpecFlow state: {e}"))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
+    fs::write(&tmp, encoded)
+        .map_err(|e| format!("failed to write temporary SpecFlow state: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to commit SpecFlow state atomically: {e}")
+    })
+}
+
+fn clamp_state_limits(sf: &mut SpecFlowState) {
+    for mem in &mut sf.domain_memory {
+        if mem.items.len() > MAX_MEMORY_ITEMS_PER_DOMAIN {
+            mem.items.truncate(MAX_MEMORY_ITEMS_PER_DOMAIN);
+        }
+    }
+    for spec in sf.specs.values_mut() {
+        if spec.auto_updates.len() > MAX_AUTO_UPDATES_PER_SPEC {
+            spec.auto_updates.truncate(MAX_AUTO_UPDATES_PER_SPEC);
+        }
+    }
+}
+
+pub fn load_specflow_state(
+    state: &AppState,
+    project_id: Option<&str>,
+) -> Result<(PathBuf, SpecFlowState), String> {
+    let notes_root = resolve_notes_root(state, project_id)?;
+    let path = specflow_state_path(&notes_root);
+    let sf = read_state_from_path(&path)?;
+    Ok((notes_root, sf))
+}
+
+pub fn save_specflow_state(
+    state: &AppState,
+    project_id: Option<&str>,
+    mut sf: SpecFlowState,
+) -> Result<(PathBuf, SpecFlowState), String> {
+    let notes_root = resolve_notes_root(state, project_id)?;
+    let path = specflow_state_path(&notes_root);
+    let current_rev = read_state_from_path(&path).map(|s| s.revision).unwrap_or(0);
+    sf.version = 1;
+    sf.revision = current_rev.saturating_add(1);
+    clamp_state_limits(&mut sf);
+    write_state_atomic(&path, &sf)?;
+    crate::storage_sync::mark_storage_dirty("specflow_write");
+    Ok((notes_root, sf))
+}
+
+pub fn mutate_specflow_comment(
+    state: &AppState,
+    req: &SpecFlowCommentMutationRequest,
+) -> Result<SpecFlowCommentCard, String> {
+    let spec_path = req.spec_path.trim();
+    if spec_path.is_empty() {
+        return Err("spec_path is required".to_string());
+    }
+    let (_, mut sf) = load_specflow_state(state, req.project_id.as_deref())?;
+    let spec = sf.specs.entry(spec_path.to_string()).or_default();
+    let now = Utc::now().to_rfc3339();
+
+    let result_card = match req.action.trim().to_lowercase().as_str() {
+        "open" => {
+            let text = req.text.as_deref().unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                return Err("text is required to open a comment card".to_string());
+            }
+            let quote = req
+                .quote_exact
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let anchor_label = quote
+                .clone()
+                .unwrap_or_else(|| "General note".to_string());
+            let role = req.role.clone().unwrap_or_else(|| "agent".to_string());
+            let author = req.agent_name.clone().unwrap_or_else(|| "agent".to_string());
+            let card = SpecFlowCommentCard {
+                id: req
+                    .comment_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("cm-{}", Uuid::new_v4().simple())),
+                agent_id: req.agent_id.clone(),
+                agent_name: author.clone(),
+                model: req.model.clone(),
+                machine: req.machine.clone(),
+                anchor: SpecFlowCommentAnchor {
+                    quote_exact: quote,
+                    prefix: req.prefix.clone(),
+                    suffix: req.suffix.clone(),
+                    line_hint: req.line_hint,
+                },
+                anchor_label,
+                needs_user: req.needs_user.unwrap_or(role == "agent"),
+                resolved: false,
+                agent_state: if role == "agent" {
+                    "waiting".to_string()
+                } else {
+                    "deciding".to_string()
+                },
+                messages: vec![SpecFlowCommentMessage {
+                    role,
+                    text,
+                    author: Some(author),
+                    created_at: Some(now.clone()),
+                }],
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            spec.comments.insert(0, card.clone());
+            if card.needs_user {
+                spec.status = "needs_input".to_string();
+            }
+            card
+        }
+        "reply" => {
+            let cid = req
+                .comment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "comment_id is required to reply".to_string())?;
+            let text = req.text.as_deref().unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                return Err("text is required to reply".to_string());
+            }
+            let card = spec
+                .comments
+                .iter_mut()
+                .find(|c| c.id == cid)
+                .ok_or_else(|| format!("comment card '{cid}' not found"))?;
+            let role = req.role.clone().unwrap_or_else(|| "agent".to_string());
+            card.messages.push(SpecFlowCommentMessage {
+                role: role.clone(),
+                text,
+                author: req.agent_name.clone(),
+                created_at: Some(now.clone()),
+            });
+            card.updated_at = now;
+            if let Some(nu) = req.needs_user {
+                card.needs_user = nu;
+            } else {
+                card.needs_user = role == "agent";
+            }
+            card.agent_state = if card.needs_user {
+                "waiting".to_string()
+            } else {
+                "deciding".to_string()
+            };
+            card.clone()
+        }
+        "close" | "resolve" => {
+            let cid = req
+                .comment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "comment_id is required to close".to_string())?;
+            let card = spec
+                .comments
+                .iter_mut()
+                .find(|c| c.id == cid)
+                .ok_or_else(|| format!("comment card '{cid}' not found"))?;
+            if let Some(note_text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                card.messages.push(SpecFlowCommentMessage {
+                    role: req.role.clone().unwrap_or_else(|| "agent".to_string()),
+                    text: note_text.to_string(),
+                    author: req.agent_name.clone(),
+                    created_at: Some(now.clone()),
+                });
+            }
+            card.resolved = true;
+            card.needs_user = false;
+            card.agent_state = "resolved".to_string();
+            card.updated_at = now;
+            let closed = card.clone();
+            if !spec.comments.iter().any(|c| !c.resolved && c.needs_user)
+                && spec.status == "needs_input"
+            {
+                spec.status = "ready_review".to_string();
+            }
+            closed
+        }
+        other => return Err(format!("unsupported comment action '{other}'")),
+    };
+
+    save_specflow_state(state, req.project_id.as_deref(), sf)?;
+    Ok(result_card)
+}
+
+pub fn save_specflow_memory_item(
+    state: &AppState,
+    req: &SpecFlowMemorySaveRequest,
+) -> Result<SpecFlowDomainMemory, String> {
+    let domain = req.domain.trim();
+    let item = req.item.trim();
+    if domain.is_empty() || item.is_empty() {
+        return Err("domain and item are required".to_string());
+    }
+    let (_, mut sf) = load_specflow_state(state, req.project_id.as_deref())?;
+    let entry = if let Some(existing) = sf
+        .domain_memory
+        .iter_mut()
+        .find(|m| m.domain.eq_ignore_ascii_case(domain))
+    {
+        if !existing
+            .items
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case(item))
+        {
+            existing.items.insert(0, item.to_string());
+        }
+        if let Some(files) = req.files.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            existing.files = files.to_string();
+        }
+        existing.clone()
+    } else {
+        let created = SpecFlowDomainMemory {
+            id: format!("mem-{}", Uuid::new_v4().simple()),
+            domain: domain.to_string(),
+            files: req
+                .files
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("**")
+                .to_string(),
+            items: vec![item.to_string()],
+        };
+        sf.domain_memory.push(created.clone());
+        created
+    };
+
+    if let Some(sp) = req.spec_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let spec = sf.specs.entry(sp.to_string()).or_default();
+        spec.auto_updates.insert(
+            0,
+            SpecFlowAutoUpdate {
+                id: format!("au-{}", Uuid::new_v4().simple()),
+                kind: "memory".to_string(),
+                domain: Some(entry.domain.clone()),
+                summary: format!("Saved to Central ACP Memory [{}]", entry.domain),
+                detail: item.to_string(),
+                prev_content: None,
+                at: Utc::now().to_rfc3339(),
+            },
+        );
+    }
+
+    save_specflow_state(state, req.project_id.as_deref(), sf)?;
+    Ok(entry)
+}
+
+pub async fn api_get_state(
+    State(state): State<AppState>,
+    Query(query): Query<SpecFlowQuery>,
+) -> Result<Json<SpecFlowStateResponse>, (StatusCode, Json<Value>)> {
+    let (root, sf) = load_specflow_state(&state, query.project_id.as_deref()).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    Ok(Json(SpecFlowStateResponse {
+        ok: true,
+        project_id: query.project_id,
+        root_dir: root.to_string_lossy().to_string(),
+        revision: sf.revision,
+        state: sf,
+    }))
+}
+
+pub async fn api_put_state(
+    State(state): State<AppState>,
+    Json(req): Json<PutSpecFlowStateRequest>,
+) -> Result<Json<SpecFlowStateResponse>, (StatusCode, Json<Value>)> {
+    let (root, sf) =
+        save_specflow_state(&state, req.project_id.as_deref(), req.state).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    Ok(Json(SpecFlowStateResponse {
+        ok: true,
+        project_id: req.project_id,
+        root_dir: root.to_string_lossy().to_string(),
+        revision: sf.revision,
+        state: sf,
+    }))
+}
+
+pub async fn api_mutate_comment(
+    State(state): State<AppState>,
+    Json(req): Json<SpecFlowCommentMutationRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let card = mutate_specflow_comment(&state, &req).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    Ok(Json(json!({ "ok": true, "comment": card })))
+}
+
+pub async fn api_save_memory(
+    State(state): State<AppState>,
+    Json(req): Json<SpecFlowMemorySaveRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let entry = save_specflow_memory_item(&state, &req).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    Ok(Json(json!({ "ok": true, "memory": entry })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppConfig;
+
+    fn test_state() -> (AppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mdt-specflow-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let store = metrodeck_store::Store::open(&db).expect("Store::open");
+        let cfg = AppConfig {
+            db_path: db,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        (state, dir)
+    }
+
+    #[test]
+    fn roundtrips_specflow_state_and_revisions() {
+        let (state, dir) = test_state();
+        let (_, initial) = load_specflow_state(&state, None).unwrap();
+        assert_eq!(initial.version, 1);
+        assert_eq!(initial.revision, 0);
+        assert_eq!(initial.domain_memory.len(), 3);
+
+        let mut next = initial;
+        next.routing_prefs.policy = "reuse_only".to_string();
+        let (_, saved) = save_specflow_state(&state, None, next).unwrap();
+        assert_eq!(saved.revision, 1);
+
+        let (_, reloaded) = load_specflow_state(&state, None).unwrap();
+        assert_eq!(reloaded.revision, 1);
+        assert_eq!(reloaded.routing_prefs.policy, "reuse_only");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_card_open_reply_close_updates_spec_status() {
+        let (state, dir) = test_state();
+        let card = mutate_specflow_comment(
+            &state,
+            &SpecFlowCommentMutationRequest {
+                project_id: None,
+                spec_path: "VoiceNotes.md".to_string(),
+                action: "open".to_string(),
+                comment_id: None,
+                agent_id: Some("ag-1".to_string()),
+                agent_name: Some("homelab-ops".to_string()),
+                model: Some("claude".to_string()),
+                machine: Some("homelab".to_string()),
+                role: Some("agent".to_string()),
+                text: Some("Route through homelab mdt-stt?".to_string()),
+                quote_exact: Some("should it route through mdt-stt".to_string()),
+                prefix: None,
+                suffix: None,
+                line_hint: Some(5),
+                needs_user: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(card.needs_user);
+        assert!(!card.resolved);
+
+        let (_, mid) = load_specflow_state(&state, None).unwrap();
+        assert_eq!(mid.specs["VoiceNotes.md"].status, "needs_input");
+
+        let replied = mutate_specflow_comment(
+            &state,
+            &SpecFlowCommentMutationRequest {
+                project_id: None,
+                spec_path: "VoiceNotes.md".to_string(),
+                action: "reply".to_string(),
+                comment_id: Some(card.id.clone()),
+                agent_id: None,
+                agent_name: Some("user".to_string()),
+                model: None,
+                machine: None,
+                role: Some("user".to_string()),
+                text: Some("Yes, use homelab mdt-stt.".to_string()),
+                quote_exact: None,
+                prefix: None,
+                suffix: None,
+                line_hint: None,
+                needs_user: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(replied.messages.len(), 2);
+
+        let closed = mutate_specflow_comment(
+            &state,
+            &SpecFlowCommentMutationRequest {
+                project_id: None,
+                spec_path: "VoiceNotes.md".to_string(),
+                action: "close".to_string(),
+                comment_id: Some(card.id.clone()),
+                agent_id: Some("ag-1".to_string()),
+                agent_name: Some("homelab-ops".to_string()),
+                model: None,
+                machine: None,
+                role: Some("agent".to_string()),
+                text: Some("Locked in homelab mdt-stt and verified.".to_string()),
+                quote_exact: None,
+                prefix: None,
+                suffix: None,
+                line_hint: None,
+                needs_user: None,
+            },
+        )
+        .unwrap();
+        assert!(closed.resolved);
+        let (_, done) = load_specflow_state(&state, None).unwrap();
+        assert_eq!(done.specs["VoiceNotes.md"].status, "ready_review");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_save_dedupes_and_caps_per_domain() {
+        let (state, dir) = test_state();
+        for i in 0..35 {
+            save_specflow_memory_item(
+                &state,
+                &SpecFlowMemorySaveRequest {
+                    project_id: None,
+                    domain: "Core & Backend".to_string(),
+                    item: format!("Rule #{i}"),
+                    files: None,
+                    spec_path: None,
+                },
+            )
+            .unwrap();
+        }
+        // Duplicate should not be inserted twice
+        save_specflow_memory_item(
+            &state,
+            &SpecFlowMemorySaveRequest {
+                project_id: None,
+                domain: "Core & Backend".to_string(),
+                item: "rule #34".to_string(),
+                files: None,
+                spec_path: None,
+            },
+        )
+        .unwrap();
+        let (_, sf) = load_specflow_state(&state, None).unwrap();
+        let core = sf
+            .domain_memory
+            .iter()
+            .find(|m| m.domain == "Core & Backend")
+            .unwrap();
+        assert_eq!(core.items.len(), MAX_MEMORY_ITEMS_PER_DOMAIN);
+        assert_eq!(core.items[0], "Rule #34");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -106,6 +106,19 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/notes/sync/google-drive",
             post(crate::notes::api_sync_notes_google_drive),
         )
+        // SpecFlow Mode disk-backed metadata, agent-owned comment cards & central ACP memory
+        .route(
+            "/api/v1/specflow/state",
+            get(crate::specflow::api_get_state).put(crate::specflow::api_put_state),
+        )
+        .route(
+            "/api/v1/specflow/comments",
+            post(crate::specflow::api_mutate_comment),
+        )
+        .route(
+            "/api/v1/specflow/memory",
+            post(crate::specflow::api_save_memory),
+        )
         // Project Orchestrator & Inter-Session Routing (Clawtree-style direct typing)
         .route(
             "/api/v1/projects/{id}/orchestrator/spawn",

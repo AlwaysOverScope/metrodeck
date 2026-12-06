@@ -30,6 +30,7 @@ pub mod extensions;
 pub mod git;
 pub mod notes;
 pub mod project_fs;
+pub mod specflow;
 
 // Provider integrations, host-side secrets, and multi-device encrypted sync
 pub mod account_sync;

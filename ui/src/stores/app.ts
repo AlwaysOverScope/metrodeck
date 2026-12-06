@@ -2358,6 +2358,44 @@ export const useAppStore = defineStore('app', () => {
     );
   }
 
+  async function spawnAgentDirect(req: SpawnAgentRequest): Promise<AgentSessionSpec> {
+    const resp = await api.spawnAgentDirect(req);
+    if (resp.agent && !agents.value.some((a) => a.entity_id === resp.agent.entity_id)) {
+      agents.value = [resp.agent, ...agents.value];
+    }
+    void refreshAll(true);
+    return resp.agent;
+  }
+
+  async function getSpecFlowState(projectId?: string | null) {
+    return api.getSpecFlowState(projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function putSpecFlowState(
+    sfState: import('@/types/specflow').SpecFlowState,
+    projectId?: string | null
+  ) {
+    return api.putSpecFlowState(sfState, projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function mutateSpecFlowComment(
+    req: import('@/types/specflow').SpecFlowCommentMutationRequest
+  ) {
+    return api.mutateSpecFlowComment({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
+  async function saveSpecFlowMemory(
+    req: import('@/types/specflow').SpecFlowMemorySaveRequest
+  ) {
+    return api.saveSpecFlowMemory({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
   async function promptAgent(agentId: string, request: PromptAgentRequest) {
     return queueCommand(
       { type: 'prompt_agent', agent_id: agentId, request },
@@ -5797,5 +5835,10 @@ export const useAppStore = defineStore('app', () => {
     hydrateFromCloudBundle,
     syncFromGoogleDrive,
     pushCloudBundleToDrive,
+    spawnAgentDirect,
+    getSpecFlowState,
+    putSpecFlowState,
+    mutateSpecFlowComment,
+    saveSpecFlowMemory,
   };
 });
