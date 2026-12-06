@@ -11,11 +11,13 @@ import {
 } from '@/utils/syncReconcile';
 import type {
   AccountProfileResponse,
+  ActivateBranchRequest,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentRuntime,
   AgentSessionSpec,
   ApprovalItem,
+  BranchesOverviewResponse,
   BrowserPreviewTab,
   ClawtreeSendRequest,
   ClawtreeSendResponse,
@@ -4642,6 +4644,8 @@ export const useAppStore = defineStore('app', () => {
 
   const systemUpdateStatus = ref<SystemUpdateStatusResponse | null>(null);
   const checkingUpdates = ref(false);
+  const branchesOverview = ref<BranchesOverviewResponse | null>(null);
+  const loadingBranches = ref(false);
 
   const daemonVersion = computed(
     () => systemUpdateStatus.value?.version_info.version ?? null
@@ -4749,6 +4753,106 @@ export const useAppStore = defineStore('app', () => {
       void refreshAll(true);
       void refreshUpdateStatus(true);
     }, 2200);
+    return res;
+  }
+
+  function buildUrlWithPort(baseUrl: string, port: number): string {
+    try {
+      const u = new URL(baseUrl);
+      u.port = String(port);
+      return u.origin;
+    } catch {
+      return `http://127.0.0.1:${port}`;
+    }
+  }
+
+  async function refreshBranches(refresh = false): Promise<BranchesOverviewResponse | null> {
+    loadingBranches.value = true;
+    try {
+      const res = await api.listBranches(refresh);
+      branchesOverview.value = res;
+      if (res.is_sandbox_daemon && res.sandbox_branch_name) {
+        settings.activeBranchName = res.sandbox_branch_name;
+        settings.activeBranchMode = 'sandbox';
+      } else if (res.active) {
+        settings.activeBranchName = res.active.branch;
+        settings.activeBranchMode = res.active.mode;
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      loadingBranches.value = false;
+    }
+  }
+
+  async function pollBranchStatus() {
+    try {
+      const res = await api.getBranchStatus();
+      if (branchesOverview.value) {
+        branchesOverview.value = {
+          ...branchesOverview.value,
+          is_sandbox_daemon: res.is_sandbox_daemon,
+          sandbox_branch_name: res.sandbox_branch_name,
+          alpha_fallback_available: res.alpha_fallback_available,
+          active: res.active ?? null,
+          job: res.job,
+        };
+      }
+      if (res.active) {
+        settings.activeBranchName = res.active.branch;
+        settings.activeBranchMode = res.active.mode;
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function activateBranch(req: ActivateBranchRequest) {
+    const res = await api.activateBranch(req);
+    if (branchesOverview.value) {
+      branchesOverview.value = {
+        ...branchesOverview.value,
+        job: res.job,
+      };
+    }
+    return res;
+  }
+
+  async function connectThisDesktopToSandbox(branchName: string, sandboxPort: number) {
+    const controlUrl = settings.branchReturnServerUrl || settings.serverUrl;
+    const sandboxUrl = buildUrlWithPort(controlUrl, sandboxPort);
+    if (!settings.branchReturnServerUrl) {
+      settings.branchReturnServerUrl = controlUrl;
+    }
+    settings.activeBranchName = branchName;
+    settings.activeBranchMode = 'sandbox';
+    settings.setServerUrl(sandboxUrl);
+    void syncEngine.forceReconnectNow();
+    await refreshAll(true);
+    await refreshBranches(false);
+  }
+
+  async function stopBranchAndReturnToAlpha(restoreLiveAlpha = false) {
+    const returnUrl = settings.branchReturnServerUrl;
+    if (returnUrl && returnUrl !== settings.serverUrl) {
+      settings.setServerUrl(returnUrl);
+      void syncEngine.forceReconnectNow();
+    }
+    const res = await api.stopBranch({ restore_live_alpha: restoreLiveAlpha });
+    settings.activeBranchName = null;
+    settings.activeBranchMode = null;
+    settings.branchReturnServerUrl = null;
+    try {
+      await saveUpdateConfig({ channel: 'alpha' });
+    } catch {
+      // non-fatal if daemon is mid-restart after restoring live Alpha
+    }
+    if (!res.restored_live_alpha) {
+      await refreshAll(true);
+      await refreshBranches(false);
+    }
     return res;
   }
 
@@ -5783,6 +5887,13 @@ export const useAppStore = defineStore('app', () => {
     applySystemUpdate,
     rollbackSystemUpdate,
     restartSystemDaemon,
+    branchesOverview,
+    loadingBranches,
+    refreshBranches,
+    pollBranchStatus,
+    activateBranch,
+    connectThisDesktopToSandbox,
+    stopBranchAndReturnToAlpha,
     refreshProjectSecrets,
     createProjectSecret,
     pushExternalSecret,
