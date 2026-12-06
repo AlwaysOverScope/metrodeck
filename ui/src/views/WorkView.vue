@@ -14582,7 +14582,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-quick-send-btn:hover {
   background: var(--ae-accent-primary);
   border-color: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
 }
 
 .t3-send-btn {
@@ -14591,7 +14591,7 @@ async function quickApproveSessionReview(approvalId: string) {
   border-radius: 99px;
   border: none;
   background: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
   display: inline-flex;
   align-items: center;
   justify-content: center;
