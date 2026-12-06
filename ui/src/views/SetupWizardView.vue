@@ -1316,7 +1316,7 @@ onMounted(() => {
                 type="button"
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 :disabled="accountBusy"
-                @click="app.signOutAccount().then(() => app.refreshStorageStatus())"
+                @click="app.signOutAccount().finally(() => app.refreshStorageStatus().catch(() => null))"
               >
                 Sign Out
               </button>
