@@ -1122,7 +1122,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mdt-cli"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1140,7 +1140,7 @@ dependencies = [
 
 [[package]]
 name = "mdt-invoice"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "mdt-sdk"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "mdt-stt"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "mdt-ups-collector"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-clawtree"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-cli"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-host"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-policy"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "metrodeck-protocol",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-protocol"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "serde",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-server"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-store"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-tools-bridge"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-vault"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "argon2",
  "async-trait",
