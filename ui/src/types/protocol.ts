@@ -1401,6 +1401,10 @@ export interface AgentTranscriptResponse {
   source: string;
   conversation_id?: string | null;
   messages: AgentTranscriptMessage[];
+  total_count?: number;
+  start_index?: number;
+  has_more?: boolean;
+  status?: AgentSessionSpec['status'];
   queued_prompts?: Array<{
     id: string;
     agent_id: string;

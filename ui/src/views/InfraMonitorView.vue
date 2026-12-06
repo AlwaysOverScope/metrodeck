@@ -24,6 +24,7 @@ import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -104,7 +105,7 @@ const simpleForm = reactive({
 });
 
 const simpleManualInstallCmd = computed(() => {
-  const hostName = simpleForm.name.trim() || 'my-machine';
+  const hostName = sanitizeShellHostName(simpleForm.name);
   const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
   const netFlag =
     simpleForm.network === 'netbird'
@@ -114,7 +115,7 @@ const simpleManualInstallCmd = computed(() => {
         : simpleForm.network === 'wireguard'
           ? '--connectivity lan'
           : '--connectivity public-port';
-  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
+  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name '${hostName}' ${modeFlag} ${netFlag} --auth oidc`;
 });
 
 // Host This Station Step 2: Workspace & Local VM Paths
@@ -366,10 +367,14 @@ function formatAuditTime(ts: string): string {
 }
 
 function openExternalLink(url?: string | null, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -2774,10 +2779,12 @@ onUnmounted(() => {
             <div v-if="localTsResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <strong style="font-size: 12px; color: var(--ae-emerald-fg)">Authorize this machine →</strong>
               <a
-                :href="localTsResult.auth_url"
+                v-if="safeHttpUrl(localTsResult.auth_url)"
+                :href="safeHttpUrl(localTsResult.auth_url) ?? undefined"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="ae-btn ae-btn--primary ae-btn--sm"
+                @click="openExternalLink(localTsResult.auth_url, $event)"
               >
                 Open Tailscale Login ↗
               </a>
@@ -2848,7 +2855,8 @@ onUnmounted(() => {
             <div v-if="localNbResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
               <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird →</strong>
               <a
-                :href="localNbResult.auth_url"
+                v-if="safeHttpUrl(localNbResult.auth_url)"
+                :href="safeHttpUrl(localNbResult.auth_url) ?? undefined"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4018,7 +4026,8 @@ onUnmounted(() => {
                     <strong style="font-size: 12px; color: #34d399">Authorize this machine in Tailscale:</strong>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap">
                       <a
-                        :href="infraTsResult.auth_url"
+                        v-if="safeHttpUrl(infraTsResult.auth_url)"
+                        :href="safeHttpUrl(infraTsResult.auth_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4027,8 +4036,8 @@ onUnmounted(() => {
                         Open Tailscale Login ↗
                       </a>
                       <a
-                        v-if="infraTsResult.advertised_subnet"
-                        :href="infraTsResult.admin_console_url"
+                        v-if="infraTsResult.advertised_subnet && safeHttpUrl(infraTsResult.admin_console_url)"
+                        :href="safeHttpUrl(infraTsResult.admin_console_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--sm"
@@ -4044,7 +4053,8 @@ onUnmounted(() => {
                   </div>
                   <div v-if="infraTsResult.advertised_subnet && !infraTsResult.auth_url" style="font-size: 11.5px">
                     <a
-                      :href="infraTsResult.admin_console_url"
+                      v-if="safeHttpUrl(infraTsResult.admin_console_url)"
+                      :href="safeHttpUrl(infraTsResult.admin_console_url) ?? undefined"
                       target="_blank"
                       rel="noopener noreferrer"
                       style="color: var(--ae-accent-primary)"
@@ -4107,7 +4117,8 @@ onUnmounted(() => {
                     <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird:</strong>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap">
                       <a
-                        :href="infraNbResult.auth_url"
+                        v-if="safeHttpUrl(infraNbResult.auth_url)"
+                        :href="safeHttpUrl(infraNbResult.auth_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4116,7 +4127,8 @@ onUnmounted(() => {
                         Open NetBird Login ↗
                       </a>
                       <a
-                        :href="infraNbResult.admin_console_url"
+                        v-if="safeHttpUrl(infraNbResult.admin_console_url)"
+                        :href="safeHttpUrl(infraNbResult.admin_console_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--sm"
@@ -5723,7 +5735,8 @@ onUnmounted(() => {
               <strong style="font-size: 12px; color: #34d399">Tailscale Authorization Link Ready:</strong>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
                 <a
-                  :href="addInfraOutput.tailscaleAuthUrl"
+                  v-if="safeHttpUrl(addInfraOutput.tailscaleAuthUrl)"
+                  :href="safeHttpUrl(addInfraOutput.tailscaleAuthUrl) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="ae-btn ae-btn--primary ae-btn--sm"
@@ -5752,7 +5765,8 @@ onUnmounted(() => {
               <strong style="font-size: 12px; color: var(--ae-cyan-fg)">NetBird Authorization Link Ready:</strong>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
                 <a
-                  :href="addInfraOutput.netbirdAuthUrl"
+                  v-if="safeHttpUrl(addInfraOutput.netbirdAuthUrl)"
+                  :href="safeHttpUrl(addInfraOutput.netbirdAuthUrl) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="ae-btn ae-btn--primary ae-btn--sm"

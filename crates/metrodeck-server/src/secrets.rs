@@ -212,6 +212,20 @@ async fn ensure_bws_installed(state: &AppState) -> Result<PathBuf, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .user_agent("metrodeck")
+        .dns_resolver(std::sync::Arc::new(
+            crate::net_security::SsrfBlockingResolver::remote(),
+        ))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if let Err(reason) =
+                crate::extensions::validate_outbound_remote_http_url(attempt.url().as_str(), &[])
+            {
+                return attempt.error(format!("blocked unsafe redirect: {reason}"));
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -250,54 +264,54 @@ async fn ensure_bws_installed(state: &AppState) -> Result<PathBuf, String> {
         format!("Could not find a bws release asset for {arch_triple} on bitwarden/sdk-sm")
     })?;
 
-    let bytes = client
+    crate::extensions::validate_outbound_remote_http_url(&url, &[])
+        .map_err(|e| format!("Blocked unsafe bws release URL: {e}"))?;
+    let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Failed to download bws archive: {e}"))?
-        .bytes()
+        .map_err(|e| format!("Failed to download bws archive: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Failed to download bws archive: HTTP {}",
+            resp.status()
+        ));
+    }
+    const MAX_BWS_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, MAX_BWS_ARCHIVE_BYTES)
         .await
         .map_err(|e| format!("Failed to read bws archive bytes: {e}"))?;
 
     let bin_dir = state.config.credentials_dir.join("bitwarden").join("bin");
     std::fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("mkdir {} failed: {e}", bin_dir.display()))?;
-    let zip_path = bin_dir.join("bws-download.zip");
+    let tmp_extract = bin_dir.join(format!("bws-extract-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&tmp_extract)
+        .map_err(|e| format!("mkdir {} failed: {e}", tmp_extract.display()))?;
+    let zip_path = tmp_extract.join("bws-download.zip");
     std::fs::write(&zip_path, &bytes).map_err(|e| format!("write zip failed: {e}"))?;
 
-    // Extract `bws` using `unzip` or `python3 -m zipfile` (whichever is present on host)
-    let target_bin = bin_dir.join("bws");
-    let extracted = if cli_available("unzip") {
-        let out = Command::new("unzip")
-            .args([
-                "-o",
-                "-q",
-                &zip_path.to_string_lossy(),
-                "-d",
-                &bin_dir.to_string_lossy(),
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("unzip failed: {e}"))?;
-        out.status.success()
-    } else if cli_available("python3") {
-        let out = Command::new("python3")
-            .args([
-                "-c",
-                "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])",
-                &zip_path.to_string_lossy(),
-                &bin_dir.to_string_lossy(),
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("python3 zipfile extract failed: {e}"))?;
-        out.status.success()
-    } else {
-        false
+    let extract_res = {
+        let bytes_owned = bytes;
+        let zp = zip_path.clone();
+        let td = tmp_extract.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::net_security::safe_extract_zip(&bytes_owned, &zp, &td, 128 * 1024 * 1024)
+        })
+        .await
+        .map_err(|e| format!("bws extract task failed: {e}"))
+        .and_then(|r| r)
     };
-    let _ = std::fs::remove_file(&zip_path);
+    let extracted_bin = tmp_extract.join("bws");
+    let target_bin = bin_dir.join("bws");
+    if extract_res.is_ok() && extracted_bin.is_file() {
+        let _ = std::fs::rename(&extracted_bin, &target_bin)
+            .or_else(|_| std::fs::copy(&extracted_bin, &target_bin).map(|_| ()));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_extract);
 
-    if !extracted || !target_bin.is_file() {
+    extract_res.map_err(|e| format!("Failed to safely extract `bws` archive: {e}"))?;
+    if !target_bin.is_file() {
         return Err("Failed to extract `bws` binary from downloaded zip (install `unzip` or place `bws` in PATH)".into());
     }
     #[cfg(unix)]
@@ -425,16 +439,8 @@ fn bw_vault_file(state: &AppState, name: &str) -> PathBuf {
 
 fn write_bw_vault_secret(state: &AppState, name: &str, value: &str) -> Result<(), String> {
     let path = bw_vault_file(state, name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir bitwarden vault failed: {e}"))?;
-    }
-    std::fs::write(&path, value.trim()).map_err(|e| format!("write bitwarden vault failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::net_security::write_secret_file_atomic(&path, value.trim().as_bytes())
+        .map_err(|e| format!("write bitwarden vault failed: {e}"))
 }
 
 fn read_bw_vault_secret(state: &AppState, name: &str) -> Option<String> {
@@ -2325,17 +2331,21 @@ pub async fn api_bitwarden_configure(
     Json(req): Json<ConfigureBitwardenRequest>,
 ) -> ApiResult<Value> {
     let mut cfg = load_bitwarden_config(&state);
+    let old_server_url = cfg.server_url.clone();
     if let Some(mode) = req.mode.as_deref().map(str::trim) {
         if mode == "vault" || mode == "secrets_manager" {
             cfg.mode = mode.to_string();
         }
     }
     if let Some(url) = req.server_url.as_deref().map(str::trim) {
-        cfg.server_url = if url.is_empty() {
+        let next_url = if url.is_empty() {
             default_bw_server_url()
         } else {
             url.trim_end_matches('/').to_string()
         };
+        crate::extensions::validate_outbound_http_url(&next_url, &[])
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid Bitwarden server_url: {e}")))?;
+        cfg.server_url = next_url;
     }
     if let Some(em) = req.email.as_deref().map(str::trim) {
         cfg.email = if em.is_empty() {
@@ -2343,6 +2353,25 @@ pub async fn api_bitwarden_configure(
         } else {
             Some(em.to_string())
         };
+    }
+    // Security (SRV-R3-H1): Clear stored Bitwarden credentials whenever the server origin changes
+    // unless explicitly re-submitted in this request.
+    let origin_changed = crate::net_security::endpoint_origin_changed(
+        Some(&old_server_url),
+        Some(&cfg.server_url),
+    );
+    if origin_changed {
+        let bw_dir = vault_root_dir(&state).join("bitwarden");
+        for (file, resubmitted) in [
+            ("client_id.token", req.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+            ("client_secret.token", req.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+            ("session.token", req.session_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+            ("bws.token", req.bws_access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+        ] {
+            if !resubmitted {
+                let _ = std::fs::remove_file(bw_dir.join(file));
+            }
+        }
     }
     cfg.updated_at = Some(Utc::now().to_rfc3339());
     save_bitwarden_config(&state, &cfg).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;

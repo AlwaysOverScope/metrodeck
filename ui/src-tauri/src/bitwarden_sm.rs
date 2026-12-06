@@ -630,20 +630,56 @@ fn device_key_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join(".bws_device_key"))
 }
 
+fn random_temp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 8];
+    if getrandom::getrandom(&mut rand_bytes).is_ok() {
+        let mut hex = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("{}.{hex}.{seq}", std::process::id())
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}.{nanos}.{seq}", std::process::id())
+    }
+}
+
+fn secure_delete_file(path: &std::path::Path) {
+    use std::io::Write;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+        let len = (meta.len() as usize).clamp(64, 1024 * 1024);
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; len];
+            let _ = f.write_all(&zeros);
+            let _ = f.sync_all();
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 fn write_file_0600_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("bws");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", random_temp_suffix()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp_path)
             .map_err(|e| format!("create temp file failed: {e}"))?;
@@ -656,8 +692,7 @@ fn write_file_0600_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), Str
     {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp_path)
             .map_err(|e| format!("create temp file failed: {e}"))?;
         f.write_all(data)
@@ -665,7 +700,7 @@ fn write_file_0600_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), Str
         let _ = f.sync_all();
     }
     std::fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
+        secure_delete_file(&tmp_path);
         format!("atomic commit failed: {e}")
     })?;
     Ok(())
@@ -732,7 +767,10 @@ fn save_stored_config(app: &AppHandle, cfg: &StoredBwsConfig) -> Result<(), Stri
 fn delete_stored_config(app: &AppHandle) {
     invalidate_secrets_cache();
     if let Ok(path) = config_file_path(app) {
-        let _ = std::fs::remove_file(path);
+        secure_delete_file(&path);
+    }
+    if let Ok(key_path) = device_key_file_path(app) {
+        secure_delete_file(&key_path);
     }
 }
 
@@ -1213,6 +1251,10 @@ mod tests {
             let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "expected 0600 mode, got {mode:o}");
         }
+        // Round-3 M-2: unique randomized temp suffixes and secure_delete_file removes key file
+        assert_ne!(random_temp_suffix(), random_temp_suffix());
+        secure_delete_file(&f);
+        assert!(!f.exists(), "secure_delete_file must remove .bws_device_key");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

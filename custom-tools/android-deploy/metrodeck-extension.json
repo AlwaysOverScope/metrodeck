@@ -122,7 +122,7 @@
     },
     {
       "name": "android.build_and_deploy",
-      "description": "Build an Android project (Tauri/Gradle/custom command), install on phone, launch, and check logcat.",
+      "description": "Build an Android project using an allowlisted Tauri/Gradle build script, install on phone, launch, and check logcat.",
       "args_hint": "{\"project_dir\": \"/path/to/repo/ui\", \"package_name\": \"dev.metrodeck.app\"}",
       "default_effect": "require_approval",
       "expose_to_lockai": true
@@ -131,8 +131,8 @@
       "name": "android.logcat",
       "description": "Read filtered recent crash/console logcat lines for a running Android app package.",
       "args_hint": "{\"package_name\": \"dev.metrodeck.app\", \"lines\": 40}",
-      "default_effect": "allow",
-      "expose_to_lockai": true
+      "default_effect": "require_approval",
+      "expose_to_lockai": false
     }
   ],
   "required_domains": [],

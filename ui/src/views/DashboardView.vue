@@ -676,7 +676,7 @@ async function fetchAgentSnippet(entityId: string, force = false) {
   };
   const startQueueSeq = app.getQueueMutationSeq(entityId);
   try {
-    const res = await app.getAgentTranscript(entityId);
+    const res = await app.getAgentTranscript(entityId, { limit: 12 });
     if (Array.isArray(res.queued_prompts) && app.getQueueMutationSeq(entityId) === startQueueSeq) {
       app.setAgentQueue(entityId, res.queued_prompts);
     }

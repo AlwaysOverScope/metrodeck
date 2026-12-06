@@ -231,6 +231,10 @@ async fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.sshCommand=false",
         ])
         .arg("-C")
         .arg(repo)
@@ -262,6 +266,10 @@ async fn run_git_with_creds(
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.sshCommand=false",
     ])
     .arg("-C")
     .arg(repo)
@@ -596,7 +604,12 @@ pub async fn submit_code_review(
     if dirty_before {
         run_git(&repo, &["add", "-A"]).await?;
         // Double-check something is staged
-        let has_staged = run_git(&repo, &["diff", "--cached", "--quiet"]).await.is_err();
+        let has_staged = run_git(
+            &repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"],
+        )
+        .await
+        .is_err();
         if has_staged {
             let has_name = run_git(&repo, &["config", "user.name"])
                 .await
@@ -1126,10 +1139,7 @@ async fn try_create_forge_pr(
 
     if let Some(intg) = matched {
         if let (Ok(http), Some(token)) = (
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(12))
-                .redirect(reqwest::redirect::Policy::none())
-                .build(),
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false),
             state.integrations.read_secret(&intg.id),
         ) {
             let api_base = git_api_base_url(&intg);
@@ -1229,6 +1239,7 @@ async fn try_create_forge_pr(
 
 /// Trusted host continuation executed by `engine::decide_approval` when the operator approves a
 /// `CodeReview` item.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_approved_code_review(
     state: &AppState,
     project_id: &str,
@@ -1239,7 +1250,10 @@ pub async fn execute_approved_code_review(
     title: &str,
     summary: &str,
     note: Option<&str>,
+    expected_head_sha: Option<&str>,
+    expected_remote_url: Option<&str>,
 ) -> Result<Value, String> {
+    crate::routes::api::validate_workspace_seed(state, repo_path)?;
     let repo = Path::new(repo_path);
     if !repo.is_dir() {
         return Err(format!("repository directory '{}' no longer exists", repo_path));
@@ -1267,6 +1281,52 @@ pub async fn execute_approved_code_review(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // Security (SRV-R3-H5): Verify the repository's origin remote URL and reviewed commit SHA
+    // have NOT been mutated between review submission and operator approval (defeats TOCTOU).
+    if let Some(exp_remote) = expected_remote_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if remote_url.as_deref() != Some(exp_remote) {
+            return Err(format!(
+                "origin remote URL changed after code review submission (expected '{}', found '{}'); resubmit for review",
+                exp_remote,
+                remote_url.as_deref().unwrap_or("<none>")
+            ));
+        }
+    }
+    let pinned_sha: Option<String> = match expected_head_sha.map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(exp) => {
+            if exp.len() < 7 || exp.len() > 40 || !exp.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("invalid expected_head_sha '{exp}' in approval record"));
+            }
+            let branch_ref = format!("refs/heads/{branch}");
+            let actual_branch_sha = run_git(repo, &["rev-parse", "--verify", &branch_ref])
+                .await
+                .map(|s| s.trim().to_string())
+                .map_err(|e| format!("failed to resolve branch '{branch}' for SHA verification: {e}"))?;
+            if !actual_branch_sha.eq_ignore_ascii_case(exp) {
+                return Err(format!(
+                    "code review commit SHA mismatch on branch '{branch}': reviewed {exp}, current {actual_branch_sha}; resubmit for review"
+                ));
+            }
+            // Also verify HEAD if the worktree currently has this branch checked out.
+            if let Ok(cur_branch) = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+                if cur_branch.trim() == branch {
+                    let cur_head = run_git(repo, &["rev-parse", "HEAD"])
+                        .await
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    if !cur_head.eq_ignore_ascii_case(exp) {
+                        return Err(format!(
+                            "code review HEAD SHA mismatch: reviewed {exp}, current HEAD {cur_head}; resubmit for review"
+                        ));
+                    }
+                }
+            }
+            Some(actual_branch_sha)
+        }
+        None => None,
+    };
+
     let effective_action = match action.trim().to_ascii_lowercase().as_str() {
         "create_pr" | "pr" => "create_pr",
         "merge_and_push" => "merge_and_push",
@@ -1281,6 +1341,12 @@ pub async fn execute_approved_code_review(
         }
     };
 
+    let push_refspec = match pinned_sha.as_deref() {
+        Some(sha) => format!("{sha}:refs/heads/{branch}"),
+        None => branch.to_string(),
+    };
+    let merge_target = pinned_sha.as_deref().unwrap_or(branch);
+
     let mut merged = false;
     let mut pushed = false;
     let mut pr_url: Option<String> = None;
@@ -1294,7 +1360,7 @@ pub async fn execute_approved_code_review(
             }
             run_git_with_creds(
                 repo,
-                &["push", "-u", "--", "origin", branch],
+                &["push", "-u", "--", "origin", &push_refspec],
                 git_bundle.as_ref(),
             )
             .await?;
@@ -1326,7 +1392,7 @@ pub async fn execute_approved_code_review(
             }
             run_git_with_creds(
                 repo,
-                &["push", "-u", "--", "origin", branch],
+                &["push", "-u", "--", "origin", &push_refspec],
                 git_bundle.as_ref(),
             )
             .await?;
@@ -1335,7 +1401,7 @@ pub async fn execute_approved_code_review(
         "merge_and_push" => {
             run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, branch]).await?;
+            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
             merged = true;
             if remote_url.is_some() {
                 run_git_with_creds(repo, &["push", "--", "origin", base_branch], git_bundle.as_ref())
@@ -1346,7 +1412,7 @@ pub async fn execute_approved_code_review(
         "merge_local" => {
             run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, branch]).await?;
+            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
             merged = true;
         }
         _ => {}
@@ -1475,13 +1541,35 @@ pub async fn api_approval_diff(
 
     let repo = Path::new(repo_path);
     let diff = if let Some(file) = q.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        run_git(repo, &["diff", "--no-color", diff_base, head_ref, "--", file])
-            .await
-            .unwrap_or_default()
+        run_git(
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                diff_base,
+                head_ref,
+                "--",
+                file,
+            ],
+        )
+        .await
+        .unwrap_or_default()
     } else {
-        run_git(repo, &["diff", "--no-color", diff_base, head_ref])
-            .await
-            .unwrap_or_default()
+        run_git(
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                diff_base,
+                head_ref,
+            ],
+        )
+        .await
+        .unwrap_or_default()
     };
 
     Ok(Json(json!({

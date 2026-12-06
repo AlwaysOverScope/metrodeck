@@ -404,11 +404,7 @@ async fn try_fetch_github_raw_manifest(
         Some(r) => vec![r.to_string()],
         None => vec!["main".into(), "master".into()],
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+    let client = crate::net_security::build_remote_http_client(Duration::from_secs(8)).ok()?;
     for branch in refs {
         let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{sub_str}");
         let Ok(resp) = client.get(&raw_url).send().await else {
@@ -425,6 +421,40 @@ async fn try_fetch_github_raw_manifest(
         }
     }
     None
+}
+
+/// Reject symlinks anywhere inside `root` (checked via `symlink_metadata`, never following
+/// symlinks) so malicious Git repositories cannot sneak symlinks into manifest reads or installs.
+fn reject_symlinks_recursive(root: &Path) -> Result<(), String> {
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|e| format!("failed to inspect extension directory {}: {e}", root.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!("symlink not permitted at extension root '{}'", root.display()));
+    }
+    if !root_meta.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("failed to scan directory {}: {e}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("failed to read directory entry: {e}"))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "extension archive/repository contains forbidden symlink '{}'",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn shallow_clone_git_repo(
@@ -588,6 +618,10 @@ pub async fn api_preview_extension_source(
             if let Err(e) = clone_res {
                 return Err(api_err(StatusCode::BAD_GATEWAY, e));
             }
+            if let Err(e) = reject_symlinks_recursive(&tmp) {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(api_err(StatusCode::BAD_REQUEST, e));
+            }
             let read_res = read_manifest_from_file(&tmp.join(&subpath));
             let _ = std::fs::remove_dir_all(&tmp);
             read_res.map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?
@@ -621,11 +655,8 @@ pub async fn api_preview_extension_source(
     {
         let parsed_url = validate_outbound_remote_http_url(url, &[])
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest_url: {e}")))?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let client = crate::net_security::build_remote_http_client(Duration::from_secs(12))
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let resp = client
             .get(parsed_url)
             .send()
@@ -715,6 +746,11 @@ pub async fn api_install_extension(
         shallow_clone_git_repo(&repo_url, git_ref.as_deref(), &tmp)
             .await
             .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+
+        if let Err(e) = reject_symlinks_recursive(&tmp) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(api_err(StatusCode::BAD_REQUEST, e));
+        }
 
         let mut fetched = match read_manifest_from_file(&tmp.join(&subpath)) {
             Ok(m) => m,
@@ -807,11 +843,8 @@ pub async fn api_install_extension(
     } else if let Some(url) = req.manifest_url.as_deref().filter(|s| !s.trim().is_empty()) {
         let parsed_manifest_url = validate_outbound_remote_http_url(url, &[])
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid manifest_url: {e}")))?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let client = crate::net_security::build_remote_http_client(Duration::from_secs(12))
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let resp = client
             .get(parsed_manifest_url)
             .send()
@@ -944,7 +977,7 @@ pub async fn api_install_extension(
     if !compat_ok {
         let reason = compat_reasons.join("; ");
         pkg.enabled = false;
-        pkg.auto_disabled_reason = Some(reason.clone());
+        pkg.auto_disabled_reason = Some(format!("{}{reason}", super::COMPAT_AUTO_DISABLED_PREFIX));
         pkg.health = HealthState::Warning;
         pkg.health_detail = Some(format!(
             "Auto-disabled on install (incompatible with daemon v{}): {reason}",
@@ -952,7 +985,7 @@ pub async fn api_install_extension(
         ));
     }
 
-    if let Some(fp) = compute_local_exec_fingerprint(&pkg) {
+    if let Some(fp) = compute_local_exec_fingerprint(&state, &pkg) {
         let _ = state
             .store
             .set_system_setting(&format!("ext_exec_fp:{}", pkg.id), &fp);
@@ -1086,6 +1119,9 @@ pub async fn api_update_extension(
     }
     if let Some(cfg) = req.config_values {
         for (k, v) in cfg {
+            if k == super::TRUST_PENDING_CONFIG_KEY {
+                continue;
+            }
             ext.config_values.insert(k, v);
         }
     }
@@ -1133,7 +1169,14 @@ pub async fn api_update_extension(
         ));
     }
     if compat_report.compatible {
-        ext.auto_disabled_reason = None;
+        if req.enabled == Some(true) {
+            super::clear_extension_trust_pending(&mut ext);
+            ext.auto_disabled_reason = None;
+        } else if !super::is_extension_trust_pending(&ext)
+            && super::is_compat_auto_disabled(ext.auto_disabled_reason.as_deref())
+        {
+            ext.auto_disabled_reason = None;
+        }
     }
 
     let (saved, seq) = state
@@ -1239,11 +1282,9 @@ pub async fn api_discover_extension(
                     ext.health_detail = Some(format!("Blocked URL: {e}"));
                 }
                 Ok(parsed_url) => {
-                    let client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(6))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    let client =
+                        crate::net_security::build_lan_http_client(Duration::from_secs(6), false)
+                            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
                     match client.get(parsed_url).send().await {
                         Ok(r) if r.status().is_success() => {
                             ext.health = HealthState::Healthy;
@@ -1352,7 +1393,57 @@ pub async fn api_test_extension_action(
     })))
 }
 
-fn compute_local_exec_fingerprint(ext: &ExtensionPackage) -> Option<String> {
+fn hash_directory_tree_into(ctx: &mut ring::digest::Context, root: &Path) {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                ctx.update(b"SYMLINK:");
+                ctx.update(rel.as_bytes());
+                ctx.update(b"\0");
+                continue;
+            }
+            if meta.is_dir() {
+                if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                    continue;
+                }
+                stack.push(p);
+            } else if meta.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((rel, p));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, path) in files {
+        ctx.update(b"TREEFILE:");
+        ctx.update(rel.as_bytes());
+        ctx.update(b"\0");
+        if let Ok(bytes) = std::fs::read(&path) {
+            ctx.update(&bytes);
+        }
+        ctx.update(b"\0");
+    }
+}
+
+fn compute_local_exec_fingerprint(state: &AppState, ext: &ExtensionPackage) -> Option<String> {
     if !matches!(
         ext.runtime,
         ExtensionRuntime::Script | ExtensionRuntime::McpStdio
@@ -1377,6 +1468,21 @@ fn compute_local_exec_fingerprint(ext: &ExtensionPackage) -> Option<String> {
             if let Ok(bytes) = std::fs::read(ap) {
                 ctx.update(b"ARGFILE:");
                 ctx.update(&bytes);
+            }
+        }
+    }
+    if let Ok(repo_dir) = extension_repo_dir(state, &ext.id) {
+        if repo_dir.is_dir() {
+            hash_directory_tree_into(&mut ctx, &repo_dir);
+        }
+    } else if let Some(file_src) = ext
+        .source_url
+        .as_deref()
+        .and_then(|u| u.trim().strip_prefix("file://"))
+    {
+        if let Some(dir) = Path::new(file_src).parent() {
+            if dir.is_dir() {
+                hash_directory_tree_into(&mut ctx, dir);
             }
         }
     }
@@ -1455,16 +1561,21 @@ async fn upgrade_extension_inner(
         let (compat_ok, compat_reasons, _) =
             crate::compat::evaluate_requirements(&ext.compatibility, &target_now);
         if compat_ok {
-            if ext.auto_disabled_reason.is_some() {
+            if !super::is_extension_trust_pending(&ext)
+                && super::is_compat_auto_disabled(ext.auto_disabled_reason.as_deref())
+            {
                 ext.enabled = true;
+                ext.auto_disabled_reason = None;
             }
-            ext.auto_disabled_reason = None;
             ext.health = HealthState::Healthy;
             ext.health_detail = Some(format!("Updated to v{}", ext.version));
         } else {
             let reason = compat_reasons.join("; ");
             ext.enabled = false;
-            ext.auto_disabled_reason = Some(reason.clone());
+            if !super::is_extension_trust_pending(&ext) {
+                ext.auto_disabled_reason =
+                    Some(format!("{}{reason}", super::COMPAT_AUTO_DISABLED_PREFIX));
+            }
             ext.health = HealthState::Warning;
             ext.health_detail = Some(format!("Auto-disabled (incompatible): {reason}"));
         }
@@ -1484,7 +1595,7 @@ async fn upgrade_extension_inner(
             .get_system_setting::<String>(&format!("ext_exec_fp:{}", ext.id))
             .ok()
             .flatten()
-            .or_else(|| compute_local_exec_fingerprint(&ext));
+            .or_else(|| compute_local_exec_fingerprint(state, &ext));
 
         let remote: ExtensionPackage = if let Some((repo_url, git_ref, subpath)) =
             decode_git_source_url(url.trim())
@@ -1549,11 +1660,23 @@ async fn upgrade_extension_inner(
                     .await
                     .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
             }
+            if let Err(e) = reject_symlinks_recursive(&dest) {
+                if let Some(ref old_sha) = prev_head {
+                    let _ = Command::new("git")
+                        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
+                        .arg("-C")
+                        .arg(&dest)
+                        .args(["reset", "--hard", old_sha])
+                        .output()
+                        .await;
+                }
+                return Err(api_err(StatusCode::BAD_REQUEST, e));
+            }
             let mut m = read_manifest_from_file(&dest.join(&subpath))
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             resolve_relative_extension_paths(&mut m, &dest)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-            let new_fp = compute_local_exec_fingerprint(&m);
+            let new_fp = compute_local_exec_fingerprint(state, &m);
             let exec_files_changed = matches!(
                 ext.runtime,
                 ExtensionRuntime::Script | ExtensionRuntime::McpStdio
@@ -1592,7 +1715,7 @@ async fn upgrade_extension_inner(
                 resolve_relative_extension_paths(&mut m, base_dir)
                     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             }
-            let new_fp = compute_local_exec_fingerprint(&m);
+            let new_fp = compute_local_exec_fingerprint(state, &m);
             let exec_files_changed = matches!(
                 ext.runtime,
                 ExtensionRuntime::Script | ExtensionRuntime::McpStdio
@@ -1612,11 +1735,8 @@ async fn upgrade_extension_inner(
         } else {
             let parsed_source_url = validate_outbound_remote_http_url(&url, &[])
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid source_url: {e}")))?;
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(12))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let client = crate::net_security::build_remote_http_client(Duration::from_secs(12))
+                .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let resp = client
                 .get(parsed_source_url)
                 .send()
@@ -1672,16 +1792,21 @@ async fn upgrade_extension_inner(
         let (compat_ok, compat_reasons, _) =
             crate::compat::evaluate_requirements(&eff, &target_now);
         if compat_ok {
-            if ext.auto_disabled_reason.is_some() {
+            if !super::is_extension_trust_pending(&ext)
+                && super::is_compat_auto_disabled(ext.auto_disabled_reason.as_deref())
+            {
                 ext.enabled = true;
+                ext.auto_disabled_reason = None;
             }
-            ext.auto_disabled_reason = None;
             ext.health = HealthState::Healthy;
             ext.health_detail = Some(format!("Updated to v{}", ext.version));
         } else {
             let reason = compat_reasons.join("; ");
             ext.enabled = false;
-            ext.auto_disabled_reason = Some(reason.clone());
+            if !super::is_extension_trust_pending(&ext) {
+                ext.auto_disabled_reason =
+                    Some(format!("{}{reason}", super::COMPAT_AUTO_DISABLED_PREFIX));
+            }
             ext.health = HealthState::Warning;
             ext.health_detail = Some(format!("Auto-disabled (incompatible): {reason}"));
         }

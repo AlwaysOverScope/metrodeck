@@ -291,6 +291,8 @@ pub struct CompanionToolStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_pq_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_result: Option<String>,
 }
 
@@ -942,6 +944,7 @@ async fn discover_companion_tools(
                 .or(Some(default_asset_name)),
             download_url: asset.map(|a| a.url.clone()),
             asset_sha256: asset.and_then(|a| a.sha256.clone()),
+            asset_pq_signature: asset.and_then(|a| a.pq_signature.clone()),
             last_update_result: None,
         });
     }
@@ -1006,7 +1009,10 @@ async fn fetch_release_manifest_json(
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<CustomManifest>().await.ok()
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 4 * 1024 * 1024)
+        .await
+        .ok()?;
+    serde_json::from_slice::<CustomManifest>(&bytes).ok()
 }
 
 /// Lowercase hex SHA-256 of `bytes` (in-process; no reliance on `sha256sum`, which macOS lacks).
@@ -1217,6 +1223,9 @@ fn build_safe_release_download_client(timeout_secs: u64) -> Result<reqwest::Clie
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .redirect(policy)
+        .dns_resolver(std::sync::Arc::new(
+            crate::net_security::SsrfBlockingResolver::remote(),
+        ))
         .build()
         .map_err(|e| format!("http client error: {e}"))
 }
@@ -1249,11 +1258,8 @@ fn write_unique_staged_file(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<Pa
 
 async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
     let validated_url = validate_custom_manifest_url(url)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
     let resp = client
         .get(validated_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
@@ -1263,9 +1269,8 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
     if !resp.status().is_success() {
         return Err(format!("manifest returned HTTP {}", resp.status()));
     }
-    let manifest: CustomManifest = resp
-        .json()
-        .await
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 4 * 1024 * 1024).await?;
+    let manifest: CustomManifest = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid manifest JSON: {e}"))?;
 
     let cur = SemVer::parse(DAEMON_VERSION);
@@ -1333,15 +1338,16 @@ async fn fetch_release_sha256(
             None
         }
     })?;
-    let body = client
+    let resp = client
         .get(&sums_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
-        .ok()?
-        .text()
+        .ok()?;
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 1024 * 1024)
         .await
         .ok()?;
+    let body = String::from_utf8_lossy(&bytes);
     sha256_from_sums(&body, asset_name)
 }
 
@@ -1351,10 +1357,8 @@ async fn check_github_releases(
     channel: &str,
 ) -> Result<UpdateCheckResult, String> {
     let repo = validate_github_repo_slug(repo)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
     let mut req = client
         .get(&url)
@@ -2170,64 +2174,20 @@ pub fn extract_and_swap_installed_companion_tools(
         std::fs::write(&archive_path, archive_bytes)
             .map_err(|e| format!("failed writing temp archive: {e}"))?;
 
+        const MAX_COMPANION_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
         if archive_name.ends_with(".zip") {
-            #[cfg(windows)]
-            let status = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!(
-                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                        archive_path.display(),
-                        extract_dir.display()
-                    ),
-                ])
-                .status()
-                .map_err(|e| format!("Expand-Archive failed: {e}"))?;
-            #[cfg(not(windows))]
-            let status = std::process::Command::new("unzip")
-                .args(["-q", "-o"])
-                .arg(&archive_path)
-                .arg("-d")
-                .arg(&extract_dir)
-                .status()
-                .map_err(|e| format!("unzip failed: {e}"))?;
-            if !status.success() {
-                return Err(format!("tools zip extraction failed (exit {status})"));
-            }
+            crate::net_security::safe_extract_zip(
+                archive_bytes,
+                &archive_path,
+                &extract_dir,
+                MAX_COMPANION_EXTRACT_BYTES,
+            )?;
         } else {
-            // Inspect tar entries first to block any absolute path or `..` traversal
-            let list_out = std::process::Command::new("tar")
-                .arg("-tzf")
-                .arg(&archive_path)
-                .output()
-                .map_err(|e| format!("tar -tzf failed: {e}"))?;
-            if !list_out.status.success() {
-                return Err(format!(
-                    "tar listing failed: {}",
-                    String::from_utf8_lossy(&list_out.stderr).trim()
-                ));
-            }
-            for entry in String::from_utf8_lossy(&list_out.stdout).lines() {
-                let clean = entry.trim();
-                if clean.starts_with('/')
-                    || clean.starts_with('\\')
-                    || clean.split(['/', '\\']).any(|seg| seg == "..")
-                {
-                    return Err(format!("refusing unsafe tar archive entry '{clean}'"));
-                }
-            }
-            let status = std::process::Command::new("tar")
-                .arg("-xzf")
-                .arg(&archive_path)
-                .arg("-C")
-                .arg(&extract_dir)
-                .status()
-                .map_err(|e| format!("tar -xzf failed: {e}"))?;
-            if !status.success() {
-                return Err(format!("tools tar.gz extraction failed (exit {status})"));
-            }
+            crate::net_security::safe_extract_tar_gz(
+                &archive_path,
+                &extract_dir,
+                MAX_COMPANION_EXTRACT_BYTES,
+            )?;
         }
 
         let canonical_root = std::fs::canonicalize(&extract_dir)
@@ -2276,11 +2236,14 @@ pub fn extract_and_swap_installed_companion_tools(
     result
 }
 
+const MAX_RELEASE_ASSET_BYTES: usize = 256 * 1024 * 1024;
+
 /// Auto-update any already-installed supplied companion tools (`metrodeck`, `mdt`, `mdt-invoice`,
 /// `mdt-stt`, `mdt-ups-collector`) from the verified release assets. Optional/non-fatal so a single
 /// tool failure never blocks the core daemon update.
 async fn update_installed_companion_tools_from_release(
     client: &reqwest::Client,
+    cfg: &UpdateConfig,
     check: &UpdateCheckResult,
 ) -> Vec<String> {
     let target_ver = check.available_version.as_deref().unwrap_or("latest");
@@ -2306,9 +2269,17 @@ async fn update_installed_companion_tools_from_release(
                     .send()
                     .await
                 {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(resp) if resp.status().is_success() => match crate::net_security::read_bounded_response_bytes(resp, MAX_RELEASE_ASSET_BYTES).await {
                         Ok(bytes) if !bytes.is_empty() => {
-                            match verify_release_sha256(&bytes, Some(sha)) {
+                            let verify_res = verify_release_sha256(&bytes, Some(sha)).and_then(|_| {
+                                verify_release_pq_signature(
+                                    &bytes,
+                                    cli.asset_pq_signature.as_deref(),
+                                    cfg.signing_public_key.as_deref(),
+                                    cfg.require_pq_signature,
+                                )
+                            });
+                            match verify_res {
                                 Ok(_) => {
                                     let dest = PathBuf::from(dest_str);
                                     let tmp_bin = std::env::temp_dir().join(format!(
@@ -2340,15 +2311,18 @@ async fn update_installed_companion_tools_from_release(
                                 }
                                 Err(e) => {
                                     push_job_log(format!(
-                                        "[tools] Warning: SHA-256 check failed for {}: {e}",
+                                        "[tools] Warning: integrity/PQ signature check failed for {}: {e}",
                                         cli.name
                                     ));
                                     per_tool_status.insert(cli.name.clone(), format!("failed: {e}"));
                                 }
                             }
                         }
-                        _ => {
+                        Ok(_) => {
                             per_tool_status.insert(cli.name.clone(), "failed: empty download".into());
+                        }
+                        Err(e) => {
+                            per_tool_status.insert(cli.name.clone(), format!("failed: {e}"));
                         }
                     },
                     Ok(resp) => {
@@ -2410,45 +2384,64 @@ async fn update_installed_companion_tools_from_release(
                     .send()
                     .await
                 {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(resp) if resp.status().is_success() => match crate::net_security::read_bounded_response_bytes(resp, MAX_RELEASE_ASSET_BYTES).await {
                         Ok(bytes) if !bytes.is_empty() => {
-                            let aname = archive_name.to_string();
-                            let esha = sha.to_string();
-                            let tclone = targets.clone();
-                            let swap_res = tokio::task::spawn_blocking(move || {
-                                extract_and_swap_installed_companion_tools(
-                                    &bytes,
-                                    &aname,
-                                    Some(&esha),
-                                    &tclone,
-                                )
-                            })
-                            .await
-                            .map_err(|e| format!("extract worker panicked: {e}"))
-                            .and_then(|r| r);
-                            match swap_res {
-                                Ok(swapped) => {
-                                    for name in &swapped {
-                                        push_job_log(format!(
-                                            "[tools] Auto-updated {name} → v{target_ver}"
-                                        ));
-                                        per_tool_status.insert(name.clone(), "updated".into());
-                                    }
-                                    updated_names.extend(swapped);
+                            if let Err(sig_err) = verify_release_pq_signature(
+                                &bytes,
+                                sample.asset_pq_signature.as_deref(),
+                                cfg.signing_public_key.as_deref(),
+                                cfg.require_pq_signature,
+                            ) {
+                                push_job_log(format!(
+                                    "[tools] Warning: PQ signature check failed for {archive_name}: {sig_err}"
+                                ));
+                                for (name, _) in &targets {
+                                    per_tool_status.insert(name.clone(), format!("failed: {sig_err}"));
                                 }
-                                Err(e) => {
-                                    push_job_log(format!(
-                                        "[tools] Warning: failed updating companion tools from {archive_name}: {e}"
-                                    ));
-                                    for (name, _) in &targets {
-                                        per_tool_status.insert(name.clone(), format!("failed: {e}"));
+                            } else {
+                                let aname = archive_name.to_string();
+                                let esha = sha.to_string();
+                                let tclone = targets.clone();
+                                let swap_res = tokio::task::spawn_blocking(move || {
+                                    extract_and_swap_installed_companion_tools(
+                                        &bytes,
+                                        &aname,
+                                        Some(&esha),
+                                        &tclone,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("extract worker panicked: {e}"))
+                                .and_then(|r| r);
+                                match swap_res {
+                                    Ok(swapped) => {
+                                        for name in &swapped {
+                                            push_job_log(format!(
+                                                "[tools] Auto-updated {name} → v{target_ver}"
+                                            ));
+                                            per_tool_status.insert(name.clone(), "updated".into());
+                                        }
+                                        updated_names.extend(swapped);
+                                    }
+                                    Err(e) => {
+                                        push_job_log(format!(
+                                            "[tools] Warning: failed updating companion tools from {archive_name}: {e}"
+                                        ));
+                                        for (name, _) in &targets {
+                                            per_tool_status.insert(name.clone(), format!("failed: {e}"));
+                                        }
                                     }
                                 }
                             }
                         }
-                        _ => {
+                        Ok(_) => {
                             for (name, _) in &targets {
                                 per_tool_status.insert(name.clone(), "failed: empty archive".into());
+                            }
+                        }
+                        Err(e) => {
+                            for (name, _) in &targets {
+                                per_tool_status.insert(name.clone(), format!("failed: {e}"));
                             }
                         }
                     },
@@ -2533,8 +2526,7 @@ async fn apply_release_binary_update(
     if !resp.status().is_success() {
         return Err(format!("asset download returned HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, MAX_RELEASE_ASSET_BYTES)
         .await
         .map_err(|e| format!("failed reading asset bytes: {e}"))?;
     if bytes.is_empty() {
@@ -2569,7 +2561,7 @@ async fn apply_release_binary_update(
         .map_err(|e| format!("failed replacing binary {}: {e}", exe.display()))?;
 
     // Auto-update any already-installed supplied companion tools (`metrodeck`, `mdt-*`) in lockstep
-    let updated_tools = update_installed_companion_tools_from_release(&client, check).await;
+    let updated_tools = update_installed_companion_tools_from_release(&client, cfg, check).await;
 
     let target_ver = check.available_version.as_deref().unwrap_or("latest");
     let tools_note = if updated_tools.is_empty() {

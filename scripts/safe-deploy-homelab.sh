@@ -40,10 +40,11 @@ if [[ ! -x "$NEW_BIN" ]]; then
   exit 1
 fi
 
-echo "==> [3/5] Staging smoke test on ephemeral port 18429..."
+SMOKE_PORT="${SMOKE_PORT:-18429}"
+echo "==> [3/5] Staging smoke test on ephemeral port ${SMOKE_PORT}..."
 SMOKE_DB="$(mktemp /tmp/mdt-smoke-XXXXXX.db)"
 SMOKE_LOG="$(mktemp /tmp/mdt-smoke-XXXXXX.log)"
-"$NEW_BIN" --bind 127.0.0.1:18429 --db "$SMOKE_DB" >"$SMOKE_LOG" 2>&1 &
+"$NEW_BIN" --bind "127.0.0.1:${SMOKE_PORT}" --db "$SMOKE_DB" >"$SMOKE_LOG" 2>&1 &
 SMOKE_PID=$!
 cleanup_smoke() {
   kill "$SMOKE_PID" 2>/dev/null || true
@@ -52,9 +53,28 @@ cleanup_smoke() {
 }
 trap cleanup_smoke EXIT
 
+smoke_pid_owns_port() {
+  if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
+    return 1
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnp 2>/dev/null | grep -E "127\.0\.0\.1:${SMOKE_PORT}[[:space:]]" | grep -q "pid=${SMOKE_PID},"
+    return $?
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${SMOKE_PORT}" -sTCP:LISTEN -a -p "$SMOKE_PID" >/dev/null 2>&1
+    return $?
+  fi
+  # Fallback: ensure the smoke process itself is still alive
+  kill -0 "$SMOKE_PID" 2>/dev/null
+}
+
 SMOKE_OK=0
 for _ in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:18429/healthz >/dev/null 2>&1 || curl -fsS http://127.0.0.1:18429/health >/dev/null 2>&1; then
+  if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
+    break
+  fi
+  if smoke_pid_owns_port && \
+     (curl -fsS "http://127.0.0.1:${SMOKE_PORT}/healthz" >/dev/null 2>&1 || curl -fsS "http://127.0.0.1:${SMOKE_PORT}/health" >/dev/null 2>&1); then
     SMOKE_OK=1
     break
   fi
@@ -73,17 +93,24 @@ trap - EXIT
 echo "    Staging smoke test PASSED."
 
 echo "==> [4/5] Atomic swap with automatic rollback protection..."
-mkdir -p "$(dirname "$LIVE_BIN")"
-if [[ -L "$LIVE_BIN" || -L "${LIVE_BIN}.new" || -L "${LIVE_BIN}.prev" ]]; then
+LIVE_DIR="$(dirname "$LIVE_BIN")"
+LIVE_NAME="$(basename "$LIVE_BIN")"
+mkdir -p "$LIVE_DIR"
+if [[ -L "$LIVE_BIN" || -L "${LIVE_BIN}.new" || -L "${LIVE_BIN}.prev" || -L "${LIVE_BIN}.rollback" ]]; then
   echo "ERROR: Refusing atomic swap because target or staging path is a symlink ($LIVE_BIN)." >&2
   exit 1
 fi
-cp -f "$NEW_BIN" "${LIVE_BIN}.new"
-chmod +x "${LIVE_BIN}.new"
+STAGED_NEW="$(mktemp "${LIVE_DIR}/.${LIVE_NAME}.new.XXXXXX")"
+chmod 755 "$STAGED_NEW"
+cp -f "$NEW_BIN" "$STAGED_NEW"
+chmod +x "$STAGED_NEW"
 if [[ -f "$LIVE_BIN" ]]; then
-  cp -f "$LIVE_BIN" "${LIVE_BIN}.prev"
+  STAGED_PREV="$(mktemp "${LIVE_DIR}/.${LIVE_NAME}.prev.XXXXXX")"
+  cp -f "$LIVE_BIN" "$STAGED_PREV"
+  chmod +x "$STAGED_PREV"
+  mv -f "$STAGED_PREV" "${LIVE_BIN}.prev"
 fi
-mv -f "${LIVE_BIN}.new" "$LIVE_BIN"
+mv -f "$STAGED_NEW" "$LIVE_BIN"
 systemctl --user restart "$SERVICE_NAME"
 
 echo "==> [5/5] Verifying live daemon health..."
@@ -99,9 +126,11 @@ done
 
 if [[ "$LIVE_OK" != "1" ]]; then
   echo "ERROR: Live daemon failed health check! Rolling back to ${LIVE_BIN}.prev..." >&2
-  if [[ -f "${LIVE_BIN}.prev" ]]; then
-    cp -f "${LIVE_BIN}.prev" "${LIVE_BIN}.rollback"
-    mv -f "${LIVE_BIN}.rollback" "$LIVE_BIN"
+  if [[ -f "${LIVE_BIN}.prev" && ! -L "${LIVE_BIN}.prev" && ! -L "${LIVE_BIN}.rollback" ]]; then
+    STAGED_ROLLBACK="$(mktemp "${LIVE_DIR}/.${LIVE_NAME}.rollback.XXXXXX")"
+    cp -f "${LIVE_BIN}.prev" "$STAGED_ROLLBACK"
+    chmod +x "$STAGED_ROLLBACK"
+    mv -f "$STAGED_ROLLBACK" "$LIVE_BIN"
     systemctl --user restart "$SERVICE_NAME"
   fi
   exit 1
