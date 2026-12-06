@@ -21,6 +21,11 @@ function formatTime(iso: string) {
   }
 }
 
+function openSignInFromDrawer() {
+  app.outboxDrawerOpen = false;
+  app.requestLoginModal();
+}
+
 function statusPillClass(status: string) {
   if (status === 'queued') return 'ae-pill--amber';
   if (status === 'in_flight') return 'ae-pill--cyan';
@@ -66,8 +71,18 @@ function statusPillClass(status: string) {
 
       <div class="sync-controls">
         <button
+          v-if="app.syncAuthExpired && app.syncState !== 'live_sse'"
           type="button"
           class="ae-btn ae-btn--primary ae-btn--sm"
+          @click="openSignInFromDrawer"
+        >
+          Sign in / Switch Mode
+        </button>
+
+        <button
+          type="button"
+          class="ae-btn ae-btn--sm"
+          :class="app.syncAuthExpired && app.syncState !== 'live_sse' ? 'ae-btn--ghost' : 'ae-btn--primary'"
           :disabled="app.syncState === 'syncing' || settings.simulatedOffline"
           @click="app.forceReconnect()"
         >
