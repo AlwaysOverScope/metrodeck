@@ -5,6 +5,8 @@
 
 mod outbox;
 
+use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,11 +16,81 @@ use metrodeck_protocol::{
     PromptAgentRequest, RecordUsageRequest, SetProviderCredentialsRequest, SpawnAgentRequest,
     StartProviderLoginRequest, SyncRequest, SyncResponse, TaskPriority, UpdateUsageConfigRequest,
 };
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
+use zeroize::Zeroize as _;
 
 use crate::outbox::LocalOutbox;
+
+fn default_outbox_db_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("metrodeck")
+                .join("cli-outbox.db");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("state")
+                .join("metrodeck")
+                .join("cli-outbox.db");
+        }
+    }
+    PathBuf::from(".metrodeck-cli-outbox.db")
+}
+
+/// Validate a URL path segment identifier (`project_id`, `integration_id`) against traversal
+/// and URL injection (`/`, `..`, `?`, `#`, whitespace, control chars).
+fn validate_path_id<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains("..") {
+        bail!("invalid {label}: empty, too long, or contains '..'");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("invalid {label}: must contain only ASCII alphanumeric, '.', '_' or '-'");
+    }
+    Ok(trimmed)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    unbracketed
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Require `https://` before transmitting secrets to any non-loopback daemon URL.
+fn ensure_https_for_non_loopback_secret(server_url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(server_url.trim()).context("invalid --server URL")?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("--server URL missing host"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) => Ok(()),
+        "http" => bail!(
+            "refusing to send credentials over plaintext http:// to non-loopback server '{host}'; use https://"
+        ),
+        other => bail!("unsupported --server URL scheme '{other}'"),
+    }
+}
 
 const CLI_LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -51,9 +123,9 @@ struct Cli {
     #[arg(long, env = "METRODECK_CLIENT_ID", default_value = "metrodeck-cli")]
     client_id: String,
 
-    /// Path to local SQLite offline outbox database.
-    #[arg(long, env = "METRODECK_OUTBOX_DB", default_value = ".metrodeck-cli-outbox.db")]
-    outbox_db: PathBuf,
+    /// Path to local SQLite offline outbox database (defaults to `$XDG_STATE_HOME/metrodeck/cli-outbox.db` or `~/.local/state/metrodeck/cli-outbox.db`).
+    #[arg(long, env = "METRODECK_OUTBOX_DB")]
+    outbox_db: Option<PathBuf>,
 
     /// Queue the command in the local outbox without contacting the server yet (offline mode).
     #[arg(long)]
@@ -198,7 +270,11 @@ enum Cmd {
     /// Store an explicit API key or Personal Access Token into an integration's isolated credential vault.
     IntegrationSetKey {
         integration_id: String,
-        secret: String,
+        /// Secret value (prefer `--secret-stdin` to avoid exposing credentials in process argv).
+        secret: Option<String>,
+        /// Read the secret from standard input (trimmed of trailing newlines).
+        #[arg(long)]
+        secret_stdin: bool,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -301,10 +377,11 @@ async fn main() -> Result<()> {
     let opts = ClientOpts {
         server,
         client_id,
-        outbox_db,
+        outbox_db: outbox_db.unwrap_or_else(default_outbox_db_path),
         offline,
     };
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .build()?;
     let outbox = LocalOutbox::open(&opts.outbox_db)?;
@@ -496,16 +573,18 @@ async fn main() -> Result<()> {
             .await?;
         }
         Cmd::ProjectGitStatus { project_id } => {
+            let pid = validate_path_id("project_id", &project_id)?;
             let url = format!(
-                "{}/api/v1/projects/{project_id}/git/status",
+                "{}/api/v1/projects/{pid}/git/status",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http.get(&url).send().await?.json().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::ProjectGitFetch { project_id, remote } => {
+            let pid = validate_path_id("project_id", &project_id)?;
             let url = format!(
-                "{}/api/v1/projects/{project_id}/git/fetch",
+                "{}/api/v1/projects/{pid}/git/fetch",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http
@@ -528,8 +607,9 @@ async fn main() -> Result<()> {
             branch,
             rebase,
         } => {
+            let pid = validate_path_id("project_id", &project_id)?;
             let url = format!(
-                "{}/api/v1/projects/{project_id}/git/pull",
+                "{}/api/v1/projects/{pid}/git/pull",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http
@@ -552,8 +632,9 @@ async fn main() -> Result<()> {
             remote,
             branch,
         } => {
+            let pid = validate_path_id("project_id", &project_id)?;
             let url = format!(
-                "{}/api/v1/projects/{project_id}/git/push",
+                "{}/api/v1/projects/{pid}/git/push",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http
@@ -661,8 +742,9 @@ async fn main() -> Result<()> {
             email,
             hostname,
         } => {
+            let iid = validate_path_id("integration_id", &integration_id)?;
             let url = format!(
-                "{}/api/v1/integrations/{integration_id}/login",
+                "{}/api/v1/integrations/{iid}/login",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http
@@ -682,27 +764,49 @@ async fn main() -> Result<()> {
         Cmd::IntegrationSetKey {
             integration_id,
             secret,
+            secret_stdin,
             label,
             model,
             hostname,
             git_name,
             git_email,
         } => {
+            let iid = validate_path_id("integration_id", &integration_id)?;
+            ensure_https_for_non_loopback_secret(&opts.server)?;
+            let mut secret_val = if secret_stdin {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("read secret from stdin")?;
+                let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
+                buf.zeroize();
+                trimmed
+            } else if let Some(s) = secret {
+                s
+            } else {
+                bail!("provide either a secret argument or --secret-stdin");
+            };
+            if secret_val.trim().is_empty() {
+                secret_val.zeroize();
+                bail!("secret must not be empty");
+            }
             let url = format!(
-                "{}/api/v1/integrations/{integration_id}/credentials",
+                "{}/api/v1/integrations/{iid}/credentials",
                 opts.server.trim_end_matches('/')
             );
+            let req_body = SetProviderCredentialsRequest {
+                secret: secret_val.clone(),
+                external_secret_ref: None,
+                account_label: label,
+                default_model: model,
+                hostname,
+                git_user_name: git_name,
+                git_user_email: git_email,
+            };
+            secret_val.zeroize();
             let v: Value = http
                 .post(&url)
-                .json(&SetProviderCredentialsRequest {
-                    secret,
-                    external_secret_ref: None,
-                    account_label: label,
-                    default_model: model,
-                    hostname,
-                    git_user_name: git_name,
-                    git_user_email: git_email,
-                })
+                .json(&req_body)
                 .send()
                 .await?
                 .json()
@@ -710,8 +814,9 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::IntegrationRepos { integration_id } => {
+            let iid = validate_path_id("integration_id", &integration_id)?;
             let url = format!(
-                "{}/api/v1/integrations/{integration_id}/repos",
+                "{}/api/v1/integrations/{iid}/repos",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http.get(&url).send().await?.json().await?;
@@ -765,16 +870,18 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::IntegrationVerify { integration_id } => {
+            let iid = validate_path_id("integration_id", &integration_id)?;
             let url = format!(
-                "{}/api/v1/integrations/{integration_id}/verify",
+                "{}/api/v1/integrations/{iid}/verify",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http.post(&url).send().await?.json().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::IntegrationLogout { integration_id } => {
+            let iid = validate_path_id("integration_id", &integration_id)?;
             let url = format!(
-                "{}/api/v1/integrations/{integration_id}/logout",
+                "{}/api/v1/integrations/{iid}/logout",
                 opts.server.trim_end_matches('/')
             );
             let v: Value = http.post(&url).send().await?.json().await?;
@@ -874,14 +981,16 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::PqcSign { file, key_file } => {
-            let key_raw = if let Some(path) = key_file {
+            let mut key_raw = if let Some(path) = key_file {
                 std::fs::read_to_string(&path)?
             } else if let Ok(env_key) = std::env::var("METRODECK_RELEASE_SIGNING_KEY") {
                 env_key
             } else {
                 anyhow::bail!("Provide --key-file or set METRODECK_RELEASE_SIGNING_KEY");
             };
-            let kp = metrodeck_vault::HybridSigningKeypair::from_encoded(&key_raw)?;
+            let kp_res = metrodeck_vault::HybridSigningKeypair::from_encoded(&key_raw);
+            key_raw.zeroize();
+            let kp = kp_res?;
             let bytes = std::fs::read(&file)?;
             let sig = kp.sign(&bytes)?;
             println!(
@@ -981,4 +1090,23 @@ async fn flush_and_sync(
 
     println!("{}", serde_json::to_string_pretty(&resp)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_path_id_and_https_secret_checks() {
+        assert!(validate_path_id("project_id", "proj_alpha-1.0").is_ok());
+        assert!(validate_path_id("project_id", "../admin").is_err());
+        assert!(validate_path_id("integration_id", "int_a/b").is_err());
+        assert!(validate_path_id("integration_id", "int_a?x=1").is_err());
+
+        assert!(ensure_https_for_non_loopback_secret("https://daemon.example.com:8420").is_ok());
+        assert!(ensure_https_for_non_loopback_secret("http://127.0.0.1:8420").is_ok());
+        assert!(ensure_https_for_non_loopback_secret("http://localhost:8420").is_ok());
+        assert!(ensure_https_for_non_loopback_secret("http://[::1]:8420").is_ok());
+        assert!(ensure_https_for_non_loopback_secret("http://10.0.0.5:8420").is_err());
+    }
 }

@@ -2049,10 +2049,13 @@ async fn list_github_repos_cli(
     state: &AppState,
     integration: &ProviderIntegration,
 ) -> Result<Vec<GitRepoSummary>, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("gh");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("gh"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args([
             "api",
             "--hostname",
@@ -2088,7 +2091,8 @@ async fn create_github_repo_http(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("{api_base}/orgs/{org}/repos")
+        let valid_org = crate::net_security::validate_url_path_segment("namespace", org)?;
+        format!("{api_base}/orgs/{valid_org}/repos")
     } else {
         format!("{api_base}/user/repos")
     };
@@ -2128,7 +2132,10 @@ async fn create_github_repo_cli(
     integration: &ProviderIntegration,
     req: &CreateRemoteRepoRequest,
 ) -> Result<GitRepoSummary, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("gh");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("gh"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
     let endpoint = if let Some(org) = req
@@ -2137,7 +2144,8 @@ async fn create_github_repo_cli(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("orgs/{org}/repos")
+        let valid_org = crate::net_security::validate_url_path_segment("namespace", org)?;
+        format!("orgs/{valid_org}/repos")
     } else {
         "user/repos".to_string()
     };
@@ -2159,7 +2167,7 @@ async fn create_github_repo_cli(
         args.push("-f".to_string());
         args.push(format!("description={}", req.description.trim()));
     }
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args(&args)
         .env_clear()
         .envs(&iso_env)
@@ -2212,10 +2220,13 @@ async fn list_gitlab_repos_cli(
     state: &AppState,
     integration: &ProviderIntegration,
 ) -> Result<Vec<GitRepoSummary>, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("glab");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("glab"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args([
             "api",
             "--hostname",
@@ -2261,32 +2272,36 @@ async fn create_gitlab_repo_http(
     {
         if let Ok(ns_id) = ns.parse::<u64>() {
             payload["namespace_id"] = json!(ns_id);
-        } else if let Ok(ns_resp) = client
-            .get(format!("{api_base}/namespaces?search={ns}"))
-            .header("PRIVATE-TOKEN", token)
-            .header("User-Agent", "metrodeck")
-            .send()
-            .await
-        {
-            if let Ok(arr) = ns_resp.json::<Value>().await {
-                if let Some(id) = arr
-                    .as_array()
-                    .and_then(|list| {
-                        list.iter().find(|n| {
-                            n.get("full_path")
-                                .and_then(|v| v.as_str())
-                                .map(|p| p.eq_ignore_ascii_case(ns))
-                                .unwrap_or(false)
-                                || n.get("path")
+        } else {
+            let valid_ns = crate::net_security::validate_url_subpath("namespace", ns)?;
+            if let Ok(ns_resp) = client
+                .get(format!("{api_base}/namespaces"))
+                .query(&[("search", valid_ns)])
+                .header("PRIVATE-TOKEN", token)
+                .header("User-Agent", "metrodeck")
+                .send()
+                .await
+            {
+                if let Ok(arr) = ns_resp.json::<Value>().await {
+                    if let Some(id) = arr
+                        .as_array()
+                        .and_then(|list| {
+                            list.iter().find(|n| {
+                                n.get("full_path")
                                     .and_then(|v| v.as_str())
-                                    .map(|p| p.eq_ignore_ascii_case(ns))
+                                    .map(|p| p.eq_ignore_ascii_case(valid_ns))
                                     .unwrap_or(false)
+                                    || n.get("path")
+                                        .and_then(|v| v.as_str())
+                                        .map(|p| p.eq_ignore_ascii_case(valid_ns))
+                                        .unwrap_or(false)
+                            })
                         })
-                    })
-                    .and_then(|n| n.get("id"))
-                    .and_then(|v| v.as_u64())
-                {
-                    payload["namespace_id"] = json!(id);
+                        .and_then(|n| n.get("id"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        payload["namespace_id"] = json!(id);
+                    }
                 }
             }
         }
@@ -2323,7 +2338,10 @@ async fn create_gitlab_repo_cli(
     integration: &ProviderIntegration,
     req: &CreateRemoteRepoRequest,
 ) -> Result<GitRepoSummary, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("glab");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("glab"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
     let slug = metrodeck_protocol::slugify_name(&req.name, "project");
@@ -2350,7 +2368,7 @@ async fn create_gitlab_repo_cli(
         args.push("-f".to_string());
         args.push(format!("description={}", req.description.trim()));
     }
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args(&args)
         .env_clear()
         .envs(&iso_env)
@@ -2470,10 +2488,7 @@ fn parse_gitlab_repo_item(v: &Value) -> Option<GitRepoSummary> {
 // -----------------------------------------------------------------------------
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    crate::net_security::build_lan_http_client(std::time::Duration::from_secs(15), false)
         .map_err(|e| format!("build http client: {e}"))
 }
 

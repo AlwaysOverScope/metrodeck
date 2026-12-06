@@ -479,6 +479,11 @@ pub async fn spawn_agent(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .or_else(|| linked_project.as_ref().and_then(|p| p.workspace_seed.clone()));
+        if let Some(ref raw_seed) = candidate {
+            if !looks_like_remote_repo_url(raw_seed) {
+                crate::routes::api::validate_workspace_seed(state, raw_seed)?;
+            }
+        }
         let exists_locally = candidate
             .as_deref()
             .map(|p| std::path::Path::new(p).is_dir())
@@ -3850,6 +3855,16 @@ pub async fn decide_approval(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(action.as_str());
+                let expected_head_sha = item
+                    .preview
+                    .get("head_sha")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let expected_remote_url = item
+                    .preview
+                    .get("remote_url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 match crate::code_review::execute_approved_code_review(
                     state,
                     &project_id,
@@ -3860,6 +3875,8 @@ pub async fn decide_approval(
                     &title,
                     &summary,
                     req.note.as_deref(),
+                    expected_head_sha.as_deref(),
+                    expected_remote_url.as_deref(),
                 )
                 .await
                 {
@@ -4598,6 +4615,11 @@ async fn try_create_github_suggestion_pr_or_issue(
     pr_branches: Option<(&str, &str)>,
 ) -> Option<String> {
     let (host, owner, repo_name) = parse_github_owner_repo(remote_url)?;
+    if crate::net_security::validate_url_path_segment("owner", &owner).is_err()
+        || crate::net_security::validate_url_path_segment("repo_name", &repo_name).is_err()
+    {
+        return None;
+    }
     if !host.to_ascii_lowercase().contains("github") {
         return None;
     }
@@ -4611,11 +4633,9 @@ async fn try_create_github_suggestion_pr_or_issue(
     })?;
     let token = state.integrations.read_secret(&intg.id)?;
     let api_base = crate::integrations::git_api_base_url(&intg);
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+    let http =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+            .ok()?;
 
     let (url, payload) = if let Some((head, base)) = pr_branches {
         (
@@ -4740,11 +4760,8 @@ async fn execute_approved_extension_install(
     } else if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
         let parsed_url = crate::extensions::validate_outbound_remote_http_url(url, &[])
             .map_err(|e| format!("invalid extension manifest_url: {e}"))?;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client =
+            crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
         let resp = client
             .get(parsed_url)
             .send()

@@ -156,7 +156,7 @@ impl PolicyProver {
 
 fn subject_matches(pattern: &str, ctx: &EvalContext<'_>) -> bool {
     let p = pattern.trim();
-    if p == "*" {
+    if !p.is_empty() && p.bytes().all(|b| b == b'*') {
         return true;
     }
     let lower = p.to_ascii_lowercase();
@@ -173,7 +173,7 @@ fn subject_matches(pattern: &str, ctx: &EvalContext<'_>) -> bool {
         return ctx.project_id.map(|v| glob_matches(target, v)).unwrap_or(false);
     }
     ctx.entity_id
-        .map(|v| v.trim().eq_ignore_ascii_case(p))
+        .map(|v| glob_matches(&lower, v))
         .unwrap_or(false)
 }
 
@@ -435,5 +435,52 @@ mod tests {
                 "subject '{subject}' should match case-insensitively"
             );
         }
+    }
+
+    #[test]
+    fn bare_entity_wildcards_use_glob_matching() {
+        let now = Utc::now();
+        let ctx = EvalContext {
+            entity_id: Some("agent-worker-42"),
+            entity_kind: Some("agent"),
+            role: Some("worker"),
+            project_id: None,
+            capability: "tool.exec",
+        };
+        for subject in ["agent-*", "*-42", "**"] {
+            let rules = vec![PermissionRule {
+                id: "r-glob".into(),
+                subject: subject.into(),
+                capability: "tool.exec".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "glob deny".into(),
+            }];
+            assert_eq!(
+                PolicyProver::evaluate(&ctx, &rules, None, now).effect,
+                PolicyEffect::Deny,
+                "bare wildcard subject '{subject}' should match"
+            );
+        }
+        // Double-star also matches when entity_id is None
+        let anon_ctx = EvalContext {
+            entity_id: None,
+            entity_kind: None,
+            role: None,
+            project_id: None,
+            capability: "tool.exec",
+        };
+        let rules = vec![PermissionRule {
+            id: "r-star".into(),
+            subject: "**".into(),
+            capability: "tool.exec".into(),
+            effect: PolicyEffect::Deny,
+            expires_at: None,
+            reason: "deny all".into(),
+        }];
+        assert_eq!(
+            PolicyProver::evaluate(&anon_ctx, &rules, None, now).effect,
+            PolicyEffect::Deny
+        );
     }
 }

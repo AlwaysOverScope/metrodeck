@@ -151,16 +151,55 @@ fn exact_tmux_pane_target(session_name: &str) -> String {
     format!("={bare}:")
 }
 
+fn configured_tmux_sessions_cache() -> &'static std::sync::Mutex<HashSet<String>> {
+    static CONFIGURED: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    CONFIGURED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mark_tmux_session_unconfigured(session_name: &str) {
+    if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+        guard.remove(session_name);
+    }
+}
+
 /// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `window-size latest`,
-/// `aggressive-resize on`, `history-limit 10000`) to a session. Uses the `=session:` target
-/// form so tmux 3.2a (Ubuntu 22.04) and newer accept it reliably (`set-option -t =name`
-/// without a trailing colon fails on tmux 3.2a).
+/// `aggressive-resize on`, `history-limit 10000`) to a session in a **single** batched `tmux`
+/// invocation (instead of 7 sequential subprocess spawns!). Uses the `=session:` target form so
+/// tmux 3.2a (Ubuntu 22.04) and newer accept it reliably, and caches already-configured live
+/// sessions in memory so subsequent WebSocket attaches skip the subprocess completely.
 async fn configure_tmux_session_options(
     session_name: &str,
     exec_target: SessionExecutionTarget,
     exec_distro: Option<&str>,
+    force: bool,
 ) {
+    if !force {
+        if let Ok(guard) = configured_tmux_sessions_cache().lock() {
+            if guard.contains(session_name) {
+                return;
+            }
+        }
+    }
     let opt_target = exact_tmux_pane_target(session_name);
+    let batched = tmux_command_for(exec_target, exec_distro)
+        .args([
+            "set-option", "-t", opt_target.as_str(), "status", "off", ";",
+            "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
+            "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
+            "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
+            "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
+            "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
+            "set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on",
+        ])
+        .output()
+        .await;
+    if batched.map(|o| o.status.success()).unwrap_or(false) {
+        if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+            guard.insert(session_name.to_string());
+        }
+        return;
+    }
+    // Fallback for older/unusual tmux builds where one option fails the batch
     for opt in [
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
@@ -174,6 +213,9 @@ async fn configure_tmux_session_options(
             .args(opt)
             .output()
             .await;
+    }
+    if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+        guard.insert(session_name.to_string());
     }
 }
 
@@ -1832,11 +1874,20 @@ fn seed_session_mcp_config(
         .unwrap_or_else(|| "ae-daemon".into());
     let daemon_url = local_daemon_http_url(state);
 
+    let mcp_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
+
     let mut mcp_env = serde_json::Map::new();
     mcp_env.insert("AE_DAEMON_URL".into(), json!(daemon_url));
     mcp_env.insert("AE_AGENT_ID".into(), json!(spec.entity_id));
     mcp_env.insert("AE_AGENT_NAME".into(), json!(spec.name));
     mcp_env.insert("AE_AGENT_ROLE".into(), json!(spec.role));
+    mcp_env.insert("AE_MCP_TOKEN".into(), json!(mcp_token));
     if let Some(ref pid) = spec.project_id {
         mcp_env.insert("AE_PROJECT_ID".into(), json!(pid));
     }
@@ -2140,24 +2191,35 @@ pub async fn ensure_tmux_session_detailed(
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref());
 
-    // Check if tmux session already exists (exact `=name` match like Clawtree to prevent prefix collisions)
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &exact_target])
+    // Single fast `display-message` probe replaces 3 sequential subprocesses
+    // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).
+    let pane_probe = tmux_command_for(exec_target, exec_distro)
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &exact_target,
+            "#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+        ])
         .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .await;
+    let exists = pane_probe.as_ref().map(|o| o.status.success()).unwrap_or(false);
 
     if exists {
-        // If the pane already exited (dead pane), kill & recreate it cleanly instead of attaching to `[exited]`.
-        let is_dead_pane = tmux_command_for(exec_target, exec_distro)
-            .args(["display-message", "-p", "-t", &exact_target, "#{pane_dead}"])
-            .output()
-            .await
-            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
-            .unwrap_or(false);
+        let probe_line = pane_probe
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let mut probe_parts = probe_line.split('\t');
+        let is_dead_pane = probe_parts.next().map(str::trim) == Some("1");
+        let pane_pid = probe_parts
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let pane_cmd = probe_parts.next().map(str::trim).unwrap_or("");
 
         if is_dead_pane {
+            mark_tmux_session_unconfigured(&sess_name);
             let _ = tmux_command_for(exec_target, exec_distro)
                 .args(["kill-session", "-t", &exact_target])
                 .output()
@@ -2172,6 +2234,7 @@ pub async fn ensure_tmux_session_detailed(
                 .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
                 .unwrap_or(false);
             if is_unauth_shell {
+                mark_tmux_session_unconfigured(&sess_name);
                 let _ = tmux_command_for(exec_target, exec_distro)
                     .args(["kill-session", "-t", &exact_target])
                     .output()
@@ -2179,56 +2242,27 @@ pub async fn ensure_tmux_session_detailed(
             } else {
                 // Also detect internal CLI crash where the tmux pane stayed alive but dropped
                 // back to a bare shell (`bash`/`sh`/`zsh`) with no running agent descendant!
-                let mut crashed_to_shell = false;
-                if matches!(
+                let crashed_to_shell = matches!(
                     spec.runtime,
                     AgentRuntime::Claude | AgentRuntime::Agy | AgentRuntime::Codex
                 ) && !cross_to_windows
                     && !cross_to_wsl
-                {
-                    if let Ok(info_out) = tmux_command_for(exec_target, exec_distro)
-                        .args([
-                            "display-message",
-                            "-p",
-                            "-t",
-                            &exact_target,
-                            "#{pane_pid}\t#{pane_current_command}",
-                        ])
-                        .output()
-                        .await
-                    {
-                        if info_out.status.success() {
-                            let line = String::from_utf8_lossy(&info_out.stdout);
-                            let mut parts = line.trim().split('\t');
-                            let pane_pid = parts
-                                .next()
-                                .and_then(|s| s.trim().parse::<u32>().ok())
-                                .unwrap_or(0);
-                            let cmd = parts.next().map(str::trim).unwrap_or("");
-                            if crate::recovery::is_bare_shell_command(cmd)
-                                && !crate::recovery::has_live_agent_descendant(
-                                    pane_pid,
-                                    &spec.runtime,
-                                )
-                            {
-                                crashed_to_shell = true;
-                            }
-                        }
-                    }
-                }
+                    && crate::recovery::is_bare_shell_command(pane_cmd)
+                    && !crate::recovery::has_live_agent_descendant(pane_pid, &spec.runtime);
                 if crashed_to_shell {
                     tracing::warn!(
                         agent_id = %agent_id,
                         tmux_session = %sess_name,
                         "detected agent CLI exited to bare shell inside live tmux pane; rebuilding to resume conversation"
                     );
+                    mark_tmux_session_unconfigured(&sess_name);
                     let _ = tmux_command_for(exec_target, exec_distro)
                         .args(["kill-session", "-t", &exact_target])
                         .output()
                         .await;
                 } else {
-                    // Ensure existing sessions always have mouse scrolling & embedded styling enabled
-                    configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
+                    // Ensure existing sessions have mouse scrolling & embedded styling (cached after first apply)
+                    configure_tmux_session_options(&sess_name, exec_target, exec_distro, false).await;
 
                     // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
                     if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
@@ -2370,16 +2404,24 @@ pub async fn ensure_tmux_session_detailed(
     let base_path_env = std::env::var("PATH")
         .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
 
+    let mcp_session_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
     let merge_with_git = |base: &std::collections::BTreeMap<String, String>| {
         let mut merged = base.clone();
         if let Some(ref gb) = git_bundle {
             merged.extend(gb.env.clone());
         }
-        // Inject MetroDeck session identity, daemon URL, and Branch-Approval Git push guard.
+        // Inject MetroDeck session identity, signed MCP token, daemon URL, and Branch-Approval Git push guard.
         merged.insert("AE_DAEMON_URL".into(), daemon_url.clone());
         merged.insert("AE_AGENT_ID".into(), spec.entity_id.clone());
         merged.insert("AE_AGENT_NAME".into(), spec.name.clone());
         merged.insert("AE_AGENT_ROLE".into(), spec.role.clone());
+        merged.insert("AE_MCP_TOKEN".into(), mcp_session_token.clone());
         merged.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
         merged.insert("AE_REAL_GIT".into(), real_git_bin.clone());
         if let Some(ref mode_file) = pipeline_mode_file {
@@ -2771,8 +2813,8 @@ pub async fn ensure_tmux_session_detailed(
         return Err(format!("tmux new-session failed: {stderr}"));
     }
 
-    // Configure sleek Clawtree-style embedded tmux options (no bottom green status bar, mouse scroll on)
-    configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
+    // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
+    configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
 
     // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
     // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt
@@ -4341,10 +4383,14 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
         .ok()
         .and_then(|s| s.execution_distro);
 
-    // Ensure `window-size latest` + `aggressive-resize on` are active on already-running sessions
-    // so an older/mobile client never forces a width mismatch that wraps Ink TUI horizontal rules.
-    configure_tmux_session_options(&session_name, ensured.execution_target, spec_distro.as_deref())
-        .await;
+    // `ensure_tmux_session_detailed` already configured & cached tmux options (0 extra spawns here).
+    configure_tmux_session_options(
+        &session_name,
+        ensured.execution_target,
+        spec_distro.as_deref(),
+        false,
+    )
+    .await;
 
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
@@ -4437,14 +4483,25 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     .to_string();
     let _ = ws_tx.send(Message::Text(meta_frame.into())).await;
 
-    // Coalesce immediately available PTY chunks into a single WebSocket binary frame (up to 64 KiB)
-    // so full-screen ANSI redraws paint atomically without mid-frame tearing/flicker.
+    // Coalesce bursty PTY chunks over a tiny 4ms window (up to 64 KiB) into a single WebSocket
+    // binary frame so full-screen ANSI redraws paint atomically with far fewer frames on mobile,
+    // while single-keystroke echo latency stays imperceptible (<4ms).
     let mut send_task = tokio::spawn(async move {
         while let Some(mut chunk) = out_rx.recv().await {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(4);
             while chunk.len() < 65536 {
                 match out_rx.try_recv() {
                     Ok(more) => chunk.extend_from_slice(&more),
-                    Err(_) => break,
+                    Err(_) => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, out_rx.recv()).await {
+                            Ok(Some(more)) => chunk.extend_from_slice(&more),
+                            _ => break,
+                        }
+                    }
                 }
             }
             if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {

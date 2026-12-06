@@ -224,23 +224,59 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-fn parse_custom_dir(args: &[String], uninstall_mode: bool) -> Option<PathBuf> {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_self_cleanup_ps_script(safe_dir: &str) -> String {
+    let uninstall_exe = format!(r"{safe_dir}\uninstall.exe");
+    let manifest_file = format!(r"{safe_dir}\{INSTALL_MANIFEST_NAME}");
+    let bin_dir = format!(r"{safe_dir}\bin");
+    format!(
+        "Start-Sleep -Seconds 3; \
+         $it = Get-Item -LiteralPath '{safe_dir}' -Force -ErrorAction SilentlyContinue; \
+         if ($it -and -not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ \
+           Remove-Item -LiteralPath '{uninstall_exe}' -Force -ErrorAction SilentlyContinue; \
+           Remove-Item -LiteralPath '{manifest_file}' -Force -ErrorAction SilentlyContinue; \
+           try {{ \
+             $b = Get-Item -LiteralPath '{bin_dir}' -Force -ErrorAction SilentlyContinue; \
+             if ($b -and -not ($b.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ \
+               [IO.Directory]::Delete('{bin_dir}', $false) \
+             }} \
+           }} catch {{}}; \
+           try {{ [IO.Directory]::Delete('{safe_dir}', $false) }} catch {{}} \
+         }}"
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_uninstall_registry_commands(install_dir: &Path, uninstall_exe: &Path) -> (String, String) {
+    let uninstall_cmd = format!(
+        "\"{}\" --uninstall /D=\"{}\"",
+        uninstall_exe.display(),
+        install_dir.display()
+    );
+    let quiet_cmd = format!(
+        "\"{}\" --uninstall /S /D=\"{}\"",
+        uninstall_exe.display(),
+        install_dir.display()
+    );
+    (uninstall_cmd, quiet_cmd)
+}
+
+fn parse_custom_dir(args: &[String], uninstall_mode: bool) -> Result<Option<PathBuf>, String> {
     for arg in args {
         if let Some(rest) = arg.strip_prefix("/D=").or_else(|| arg.strip_prefix("/d=")) {
             let trimmed = rest.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                let res = if uninstall_mode {
-                    validate_install_dir_for_cleanup(Path::new(trimmed))
-                } else {
-                    validate_install_dir_path(Path::new(trimmed))
-                };
-                if let Ok(validated) = res {
-                    return Some(PathBuf::from(validated));
-                }
+            if trimmed.is_empty() {
+                return Err("Install directory argument '/D=' must not be empty".to_string());
             }
+            let validated = if uninstall_mode {
+                validate_install_dir_for_cleanup(Path::new(trimmed))?
+            } else {
+                validate_install_dir_path(Path::new(trimmed))?
+            };
+            return Ok(Some(PathBuf::from(validated)));
         }
     }
-    None
+    Ok(None)
 }
 
 fn start_menu_shortcut_path() -> Option<PathBuf> {
@@ -267,6 +303,19 @@ fn desktop_shortcut_path() -> Option<PathBuf> {
 }
 
 fn extract_gzip_binary(gz_bytes: &[u8], dest: &Path, label: &str) -> Result<usize, String> {
+    if is_reparse_or_symlink(dest) {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point: {}",
+            dest.display()
+        ));
+    }
+    let tmp = dest.with_extension("exe.new");
+    if is_reparse_or_symlink(&tmp) {
+        return Err(format!(
+            "Refusing to write through symlink or reparse point: {}",
+            tmp.display()
+        ));
+    }
     let mut decoder = GzDecoder::new(gz_bytes);
     let mut bytes = Vec::with_capacity(18 * 1024 * 1024);
     decoder
@@ -275,8 +324,14 @@ fn extract_gzip_binary(gz_bytes: &[u8], dest: &Path, label: &str) -> Result<usiz
     if bytes.is_empty() {
         return Err(format!("Decompressed {label} binary was empty"));
     }
-    let tmp = dest.with_extension("exe.new");
     fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    if is_reparse_or_symlink(dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point: {}",
+            dest.display()
+        ));
+    }
     if dest.exists() {
         let _ = fs::remove_file(dest);
     }
@@ -293,8 +348,14 @@ fn install_payloads(
     if app_gz.is_empty() {
         return Err("Installer payload is empty (dev build without METRODECK_PAYLOAD_GZ).".into());
     }
+    if is_reparse_or_symlink(install_dir) {
+        return Err("Refusing to install into a symlink or NTFS junction directory".into());
+    }
     fs::create_dir_all(install_dir)
         .map_err(|e| format!("Could not create {}: {e}", install_dir.display()))?;
+    if is_reparse_or_symlink(install_dir) {
+        return Err("Refusing to install into a symlink or NTFS junction directory".into());
+    }
 
     on_progress(42, "Extracting MetroDeck...");
     let main_exe = install_dir.join(MAIN_EXE_NAME);
@@ -306,8 +367,15 @@ fn install_payloads(
         total_bytes += extract_gzip_binary(daemon_gz, &daemon_exe, "MetroDeck Core")? as u64;
     }
 
+    let manifest_path = install_dir.join(INSTALL_MANIFEST_NAME);
+    if is_reparse_or_symlink(&manifest_path) {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point: {}",
+            manifest_path.display()
+        ));
+    }
     let _ = fs::write(
-        install_dir.join(INSTALL_MANIFEST_NAME),
+        &manifest_path,
         format!("app={APP_NAME}\nversion={APP_VERSION}\n"),
     );
 
@@ -321,6 +389,9 @@ fn perform_install(
 ) -> Result<(), String> {
     if EMBEDDED_PAYLOAD_GZ.is_empty() {
         return Err("Installer payload is empty (dev build without METRODECK_PAYLOAD_GZ).".into());
+    }
+    if is_reparse_or_symlink(install_dir) {
+        return Err("Refusing to install into a symlink or NTFS junction directory".into());
     }
 
     on_progress(10, "Checking running instances...");
@@ -338,6 +409,12 @@ fn perform_install(
 
     on_progress(72, "Installing uninstaller...");
     let uninstall_exe = install_dir.join("uninstall.exe");
+    if is_reparse_or_symlink(&uninstall_exe) {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point: {}",
+            uninstall_exe.display()
+        ));
+    }
     if let Ok(cur_exe) = env::current_exe() {
         if cur_exe != uninstall_exe {
             let _ = fs::copy(&cur_exe, &uninstall_exe);
@@ -421,15 +498,20 @@ fn perform_uninstall(
     on_progress(70, "Removing application files...");
     let _ = fs::remove_file(install_dir.join(MAIN_EXE_NAME));
     let _ = fs::remove_file(install_dir.join(DAEMON_EXE_NAME));
+    let _ = fs::remove_file(install_dir.join(INSTALL_MANIFEST_NAME));
     // App-managed copy of Core (data, vaults and projects stay untouched).
-    let _ = fs::remove_file(install_dir.join("bin").join(DAEMON_EXE_NAME));
-    let _ = fs::remove_dir(install_dir.join("bin"));
+    let bin_dir = install_dir.join("bin");
+    if !is_reparse_or_symlink(&bin_dir) {
+        let _ = fs::remove_file(bin_dir.join(DAEMON_EXE_NAME));
+        let _ = fs::remove_dir(&bin_dir);
+    }
 
     on_progress(90, "Cleaning Windows app registry...");
     #[cfg(windows)]
     win_impl::remove_uninstall_registry();
 
-    // Clean install dir if empty (or schedule self-cleanup of uninstall.exe)
+    // Remove install_dir non-recursively ONLY if empty (and schedule self-cleanup of uninstall.exe).
+    // User data (metrodeck.db, credentials/, workspaces/) is preserved.
     let _ = fs::remove_dir(install_dir);
     #[cfg(windows)]
     win_impl::schedule_self_cleanup(install_dir);
@@ -453,7 +535,14 @@ fn main() {
     let uninstall_mode = args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("--uninstall") || a.eq_ignore_ascii_case("/U"));
-    let install_dir = parse_custom_dir(&args, uninstall_mode).unwrap_or_else(default_install_dir);
+    let install_dir = match parse_custom_dir(&args, uninstall_mode) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => default_install_dir(),
+        Err(err) => {
+            eprintln!("MetroDeck Setup failed: invalid /D= directory: {err}");
+            std::process::exit(1);
+        }
+    };
 
     if silent {
         let res = if uninstall_mode {
@@ -505,9 +594,11 @@ fn main() {
     let ipc_install_dir = install_dir.clone();
     let webview_data_dir =
         env::temp_dir().join(format!("metrodeck-setup-webview-{}", std::process::id()));
+    let webview_cleanup_dir = webview_data_dir.clone();
     let _ = fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+    let mut webview = Some(
+        WebViewBuilder::new_with_web_context(&mut web_context)
         .with_background_color((6, 6, 8, 255))
         .with_html(INSTALLER_HTML)
         .with_ipc_handler(move |req| {
@@ -574,7 +665,8 @@ fn main() {
             "window.addEventListener('DOMContentLoaded', () => {{ if (window.__METRODECK_INIT__) window.__METRODECK_INIT__({init_json}); }});"
         ))
         .build(&window)
-        .expect("failed to initialize WebView2 installer UI");
+        .expect("failed to initialize WebView2 installer UI"),
+    );
 
     let init_json_for_ready = init_json.clone();
     event_loop.run(move |event, _, control_flow| {
@@ -586,11 +678,17 @@ fn main() {
             } => {
                 *control_flow = ControlFlow::Exit;
             }
+            Event::LoopDestroyed => {
+                drop(webview.take());
+                let _ = fs::remove_dir_all(&webview_cleanup_dir);
+            }
             Event::UserEvent(user_ev) => match user_ev {
                 UserEvent::Ready => {
-                    let _ = webview.evaluate_script(&format!(
-                        "window.__METRODECK_INIT__ && window.__METRODECK_INIT__({init_json_for_ready});"
-                    ));
+                    if let Some(wv) = webview.as_ref() {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__METRODECK_INIT__ && window.__METRODECK_INIT__({init_json_for_ready});"
+                        ));
+                    }
                     window.set_visible(true);
                     window.set_focus();
                 }
@@ -606,20 +704,26 @@ fn main() {
                 }
                 UserEvent::Progress { pct, text } => {
                     let text_js = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
-                    let _ = webview.evaluate_script(&format!(
-                        "window.__METRODECK_PROGRESS__ && window.__METRODECK_PROGRESS__({pct}, {text_js});"
-                    ));
+                    if let Some(wv) = webview.as_ref() {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__METRODECK_PROGRESS__ && window.__METRODECK_PROGRESS__({pct}, {text_js});"
+                        ));
+                    }
                 }
                 UserEvent::Done { mode } => {
-                    let _ = webview.evaluate_script(&format!(
-                        "window.__METRODECK_DONE__ && window.__METRODECK_DONE__(\"{mode}\");"
-                    ));
+                    if let Some(wv) = webview.as_ref() {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__METRODECK_DONE__ && window.__METRODECK_DONE__(\"{mode}\");"
+                        ));
+                    }
                 }
                 UserEvent::Error(msg) => {
                     let msg_js = serde_json::to_string(&msg).unwrap_or_else(|_| "\"Error\"".into());
-                    let _ = webview.evaluate_script(&format!(
-                        "window.__METRODECK_ERROR__ && window.__METRODECK_ERROR__({msg_js});"
-                    ));
+                    if let Some(wv) = webview.as_ref() {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__METRODECK_ERROR__ && window.__METRODECK_ERROR__({msg_js});"
+                        ));
+                    }
                 }
             },
             _ => {}
@@ -845,8 +949,8 @@ mod win_impl {
             .ok()
             .map_err(|e| format!("RegCreateKeyExW failed: {e}"))?;
         }
-        let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
-        let quiet_cmd = format!("\"{}\" --uninstall /S", uninstall_exe.display());
+        let (uninstall_cmd, quiet_cmd) =
+            format_uninstall_registry_commands(install_dir, uninstall_exe);
         let res = (|| -> Result<(), String> {
             reg_set_sz(hkey, "DisplayName", APP_NAME)?;
             reg_set_sz(hkey, "DisplayVersion", APP_VERSION)?;
@@ -884,11 +988,9 @@ mod win_impl {
         let Ok(safe_dir) = validate_install_dir_for_cleanup(&candidate) else {
             return;
         };
-        // Avoid cmd.exe string interpolation completely: pass a UTF-16LE base64 -EncodedCommand
-        // to PowerShell after strict path allowlist + non-root/non-system + reparse-point validation.
-        let ps_script = format!(
-            "Start-Sleep -Seconds 3; $it = Get-Item -LiteralPath '{safe_dir}' -Force -ErrorAction SilentlyContinue; if ($it -and -not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ Remove-Item -LiteralPath '{safe_dir}' -Recurse -Force -ErrorAction SilentlyContinue }}"
-        );
+        // Avoid cmd.exe string interpolation AND never use `-Recurse` (which follows child NTFS
+        // junctions in PowerShell 5.1 and would wipe user data like metrodeck.db / credentials/).
+        let ps_script = build_self_cleanup_ps_script(&safe_dir);
         let encoded = encode_powershell_utf16le_base64(&ps_script);
         let _ = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args([
@@ -1011,5 +1113,38 @@ mod tests {
 
         // PowerShell UTF-16LE base64 helper produces valid encoding
         assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+
+        // Self-cleanup script must NEVER use -Recurse; only deletes installer files and empty dirs
+        let ps = build_self_cleanup_ps_script(r"C:\Users\alice\AppData\Local\MetroDeck");
+        assert!(
+            !ps.to_ascii_lowercase().contains("-recurse"),
+            "self-cleanup script must never use -Recurse: {ps}"
+        );
+        assert!(ps.contains(r"C:\Users\alice\AppData\Local\MetroDeck\uninstall.exe"));
+        assert!(ps.contains(r"[IO.Directory]::Delete('C:\Users\alice\AppData\Local\MetroDeck', $false)"));
+
+        // Invalid /D= fails hard (never silently falls back to default_install_dir)
+        assert!(parse_custom_dir(&["setup.exe".into(), r"/D=C:\Windows".into()], false).is_err());
+        assert!(parse_custom_dir(&["setup.exe".into(), "/D=".into()], false).is_err());
+        assert!(parse_custom_dir(&["setup.exe".into(), r"/D=C:\Users\alice\Documents".into()], true).is_err());
+        assert_eq!(
+            parse_custom_dir(&["setup.exe".into(), r"/D=D:\a\_temp\MetroDeck".into()], true).unwrap(),
+            Some(PathBuf::from(r"D:\a\_temp\MetroDeck"))
+        );
+        assert_eq!(parse_custom_dir(&["setup.exe".into(), "/S".into()], false).unwrap(), None);
+
+        // Uninstall registry commands persist /D="<install_dir>"
+        let (u_cmd, q_cmd) = format_uninstall_registry_commands(
+            Path::new(r"D:\Apps\MetroDeck"),
+            Path::new(r"D:\Apps\MetroDeck\uninstall.exe"),
+        );
+        assert_eq!(
+            u_cmd,
+            r#""D:\Apps\MetroDeck\uninstall.exe" --uninstall /D="D:\Apps\MetroDeck""#
+        );
+        assert_eq!(
+            q_cmd,
+            r#""D:\Apps\MetroDeck\uninstall.exe" --uninstall /S /D="D:\Apps\MetroDeck""#
+        );
     }
 }

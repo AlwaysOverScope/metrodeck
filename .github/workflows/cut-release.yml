@@ -102,6 +102,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
           token: ${{ steps.auth.outputs.token }}
 
       - name: Validate current manifests & compute next release version
@@ -116,7 +117,15 @@ jobs:
           bash scripts/check-version-consistency.sh
 
           CUR="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' Cargo.toml)"
+          if [[ ! "${CUR}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Current Cargo.toml version '${CUR}' is not valid SemVer"
+            exit 1
+          fi
           LAST_TAG="$(git tag -l 'v[0-9]*' | sed 's/^v//' | sort -V | tail -n1 || true)"
+          if [[ -n "${LAST_TAG}" && ! "${LAST_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Latest git tag version '${LAST_TAG}' is not valid SemVer"
+            exit 1
+          fi
 
           if [[ "${BUMP_MODE}" == "custom" ]]; then
             NEXT="${CUSTOM_VER#v}"
@@ -132,16 +141,24 @@ jobs:
             fi
             CORE="${BASE%%-*}"
             IFS='.' read -r MAJOR MINOR PATCH <<< "${CORE}"
+            if [[ ! "${MAJOR}" =~ ^[0-9]+$ || ! "${MINOR}" =~ ^[0-9]+$ || ! "${PATCH}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Non-numeric SemVer core components in '${BASE}'"
+              exit 1
+            fi
             case "${BUMP_MODE}" in
-              patch) NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))" ;;
-              minor) NEXT="${MAJOR}.$((MINOR + 1)).0" ;;
-              major) NEXT="$((MAJOR + 1)).0.0" ;;
+              patch) NEXT="${MAJOR}.${MINOR}.$((10#${PATCH} + 1))" ;;
+              minor) NEXT="${MAJOR}.$((10#${MINOR} + 1)).0" ;;
+              major) NEXT="$((10#${MAJOR} + 1)).0.0" ;;
               beta)
                 if [[ "${BASE}" == *"-beta."* ]]; then
                   BN="${BASE##*-beta.}"
-                  NEXT="${CORE}-beta.$((BN + 1))"
+                  if [[ ! "${BN}" =~ ^[0-9]+$ ]]; then
+                    echo "::error::Non-numeric beta prerelease counter '${BN}' in '${BASE}'"
+                    exit 1
+                  fi
+                  NEXT="${CORE}-beta.$((10#${BN} + 1))"
                 else
-                  NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))-beta.1"
+                  NEXT="${MAJOR}.${MINOR}.$((10#${PATCH} + 1))-beta.1"
                 fi
                 ;;
             esac
@@ -191,7 +208,19 @@ jobs:
           set -euo pipefail
           git config user.name "metrodeck-release[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -- \
+            Cargo.toml \
+            Cargo.lock \
+            CHANGELOG.md \
+            ui/package.json \
+            ui/package-lock.json \
+            ui/src-tauri/Cargo.toml \
+            ui/src-tauri/Cargo.lock \
+            ui/src-tauri/tauri.conf.json \
+            ui/win-installer/Cargo.toml \
+            ui/win-installer/Cargo.lock \
+            site/package.json \
+            site/package-lock.json
           # Do NOT include [skip ci] — pushing this commit to main triggers the main CI & Release
           # pipeline, which builds, notarizes macOS, cuts the v${NEXT_VER} tag, and publishes releases.
           git commit -m "chore(release): v${NEXT_VER}"
@@ -201,7 +230,12 @@ jobs:
             exit 1
           fi
 
-          git push origin HEAD:main
+          GIT_AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${GIT_AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH_B64}" \
+            git push origin HEAD:main
           SHA="$(git rev-parse --short HEAD)"
           echo "Merged release bump commit ${SHA} (v${NEXT_VER}) to main via ${AUTH_MODE}."
           {

@@ -138,6 +138,20 @@ pub struct AppState {
     pub vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     /// Client-side auto-rotating per-infra lease manager (active on remote Stations enrolled with a Control Plane).
     pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
+    /// Daemon-lifetime random HMAC-SHA256 signing key for per-session MCP tokens.
+    pub mcp_signing_key: Arc<[u8; 32]>,
+}
+
+fn generate_daemon_signing_key() -> Arc<[u8; 32]> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut key = [0u8; 32];
+    if SystemRandom::new().fill(&mut key).is_err() {
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        key[..16].copy_from_slice(u1.as_bytes());
+        key[16..].copy_from_slice(u2.as_bytes());
+    }
+    Arc::new(key)
 }
 
 impl AppState {
@@ -170,6 +184,7 @@ impl AppState {
             config.hub_url.as_deref(),
             config.hub_refresh_token.as_deref(),
         ));
+        let mcp_signing_key = generate_daemon_signing_key();
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
@@ -178,6 +193,7 @@ impl AppState {
             vm_terminals: vm_terminals.clone(),
             vault_plugins: vault_plugins.clone(),
             hub_lease: hub_lease.clone(),
+            mcp_signing_key: mcp_signing_key.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -195,6 +211,7 @@ impl AppState {
             vm_terminals,
             vault_plugins,
             hub_lease,
+            mcp_signing_key,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         crate::compat::reconcile_compatibility_sync_on_startup(&app);
@@ -213,6 +230,7 @@ struct GitBuiltinToolDelegate {
     vm_terminals: VmTerminalManager,
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
+    mcp_signing_key: Arc<[u8; 32]>,
 }
 
 #[async_trait]
@@ -262,6 +280,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         vm_terminals: self.vm_terminals.clone(),
                         vault_plugins: self.vault_plugins.clone(),
                         hub_lease: self.hub_lease.clone(),
+                        mcp_signing_key: self.mcp_signing_key.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -291,6 +310,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             vm_terminals: self.vm_terminals.clone(),
             vault_plugins: self.vault_plugins.clone(),
             hub_lease: self.hub_lease.clone(),
+            mcp_signing_key: self.mcp_signing_key.clone(),
         };
 
         if tool.name.starts_with("notes.") {

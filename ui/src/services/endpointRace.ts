@@ -137,6 +137,26 @@ async function probeSingleEndpoint(
 }
 
 /**
+ * Distinguishes whether a base URL is a core `ae-daemon`, a standalone `ae-infra` compute node,
+ * or simply unreachable (e.g., device is offline / server is asleep).
+ */
+export async function probeEndpointRole(
+  baseUrl: string,
+  bearerToken?: string,
+  timeoutMs = 2000
+): Promise<'daemon' | 'standalone_infra' | 'unreachable'> {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return 'unreachable';
+  const res = await probeSingleEndpoint(
+    { kind: 'lan', url: clean, priority: 10 },
+    bearerToken,
+    timeoutMs
+  );
+  if (!res.ok) return 'unreachable';
+  return res.isDaemon ? 'daemon' : 'standalone_infra';
+}
+
+/**
  * Checks whether a given base URL serves the core `ae-daemon` API (`/health` with `service: "metrodeck"`),
  * as opposed to a standalone `ae-infra` compute node (`/infra/v1/*` only).
  */
@@ -145,14 +165,7 @@ export async function probeIsDaemonEndpoint(
   bearerToken?: string,
   timeoutMs = 2000
 ): Promise<boolean> {
-  const clean = baseUrl.trim().replace(/\/+$/, '');
-  if (!clean) return false;
-  const res = await probeSingleEndpoint(
-    { kind: 'lan', url: clean, priority: 10 },
-    bearerToken,
-    timeoutMs
-  );
-  return res.ok && res.isDaemon;
+  return (await probeEndpointRole(baseUrl, bearerToken, timeoutMs)) === 'daemon';
 }
 
 /**

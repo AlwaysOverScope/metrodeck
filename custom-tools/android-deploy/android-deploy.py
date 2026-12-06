@@ -26,11 +26,224 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+SAFE_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "NDK_HOME",
+    "JAVA_HOME",
+    "GRADLE_USER_HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+)
+
+DISALLOWED_SYSTEM_ROOTS = (
+    "/",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/usr",
+    "/var",
+)
+
+PACKAGE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+ACTIVITY_RE = re.compile(r"^[A-Za-z0-9_./$]+$")
+SERIAL_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9._:\[\]-]{0,127}$")
+HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])$")
+PAIR_CODE_RE = re.compile(r"^\d{1,16}$")
+
+DEFAULT_LOGCAT_KEYWORDS = (
+    "tauri/console",
+    "androidruntime",
+    "fatal",
+    "exception",
+    "referenceerror",
+    "typeerror",
+    "error",
+)
+MAX_GREP_LEN = 256
+
+
+def build_safe_env(config: dict[str, Any] | None = None) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in SAFE_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    if config:
+        cargo_cache = str(config.get("cargo_target_dir") or "").strip()
+        if cargo_cache:
+            if "\x00" in cargo_cache or "\n" in cargo_cache or "\r" in cargo_cache:
+                raise RuntimeError("Invalid 'cargo_target_dir' in config.")
+            expanded = os.path.realpath(os.path.expanduser(cargo_cache))
+            if expanded in DISALLOWED_SYSTEM_ROOTS or any(
+                expanded.startswith(r + "/") for r in DISALLOWED_SYSTEM_ROOTS if r != "/"
+            ):
+                raise RuntimeError(f"Refusing system path for cargo_target_dir: {expanded}")
+            env["CARGO_TARGET_DIR"] = expanded
+    return env
+
+
+def validate_port(raw_port: Any, default: int | None = None) -> int:
+    if raw_port is None or raw_port == "":
+        if default is not None:
+            return default
+        raise RuntimeError("Missing required 'port'.")
+    if isinstance(raw_port, bool):
+        raise RuntimeError("Invalid 'port': must be an integer between 1 and 65535.")
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Invalid 'port': must be an integer between 1 and 65535.") from exc
+    if not (1 <= port <= 65535):
+        raise RuntimeError(f"Invalid 'port' ({port}): must be between 1 and 65535.")
+    return port
+
+
+def validate_package_name(raw: str) -> str:
+    pkg = raw.strip()
+    if not pkg or len(pkg) > 255 or not PACKAGE_NAME_RE.match(pkg):
+        raise RuntimeError(f"Invalid Android package_name: '{pkg}'")
+    return pkg
+
+
+def validate_activity(raw: str) -> str:
+    act = raw.strip()
+    if (
+        not act
+        or len(act) > 255
+        or act.startswith("-")
+        or ".." in act
+        or not ACTIVITY_RE.match(act)
+    ):
+        raise RuntimeError(f"Invalid Android activity: '{act}'")
+    return act
+
+
+def validate_serial(raw: str) -> str:
+    serial = raw.strip()
+    if not serial or serial.startswith("-") or not SERIAL_RE.match(serial):
+        raise RuntimeError(f"Invalid ADB serial: '{serial}'")
+    return serial
+
+
+def validate_endpoint(raw: str, field: str = "target") -> str:
+    endpoint = raw.strip()
+    if not endpoint or len(endpoint) > 265 or endpoint.startswith("-"):
+        raise RuntimeError(f"Invalid '{field}': '{endpoint}'")
+    if ":" not in endpoint:
+        raise RuntimeError(f"Invalid '{field}': expected host:port.")
+    host, port_str = endpoint.rsplit(":", 1)
+    if not host or host.startswith("-") or not HOST_RE.match(host):
+        raise RuntimeError(f"Invalid '{field}' host: '{host}'")
+    if not port_str.isdigit():
+        raise RuntimeError(f"Invalid '{field}' port: '{port_str}'")
+    port = validate_port(int(port_str))
+    return f"{host}:{port}"
+
+
+def validate_pair_code(raw: str) -> str:
+    code = raw.strip()
+    if not PAIR_CODE_RE.match(code):
+        raise RuntimeError("Invalid pairing 'code': must contain digits only.")
+    return code
+
+
+def _get_allowed_workspace_root(config: dict[str, Any] | None = None) -> str | None:
+    env_root = os.environ.get("METRODECK_ANDROID_ALLOWED_ROOT", "").strip()
+    cfg_root = str((config or {}).get("allowed_workspace_root") or "").strip()
+    chosen = env_root or cfg_root
+    if not chosen:
+        return None
+    real_root = os.path.realpath(os.path.expanduser(chosen))
+    if not os.path.isdir(real_root):
+        raise RuntimeError(f"Configured allowed workspace root does not exist: {real_root}")
+    return real_root
+
+
+def _is_system_dir(real_path: str) -> bool:
+    if real_path in DISALLOWED_SYSTEM_ROOTS:
+        return True
+    for sys_root in DISALLOWED_SYSTEM_ROOTS:
+        if sys_root != "/" and real_path.startswith(sys_root + "/"):
+            return True
+    return False
+
+
+def validate_project_dir(raw: str, config: dict[str, Any] | None = None) -> str:
+    p = raw.strip()
+    if not p or "\x00" in p or "\n" in p or "\r" in p or p.startswith("-"):
+        raise RuntimeError("Valid 'project_dir' is required.")
+    path_obj = Path(p)
+    if ".." in path_obj.parts:
+        raise RuntimeError("Invalid 'project_dir': path traversal ('..') is not allowed.")
+    if os.path.islink(p):
+        raise RuntimeError("Invalid 'project_dir': symlinks are not allowed.")
+    if not os.path.isdir(p):
+        raise RuntimeError("Valid 'project_dir' is required.")
+    real_dir = os.path.realpath(p)
+    if _is_system_dir(real_dir):
+        raise RuntimeError(f"Refusing system directory for 'project_dir': {real_dir}")
+    allowed_root = _get_allowed_workspace_root(config)
+    if allowed_root:
+        if os.path.commonpath([allowed_root, real_dir]) != allowed_root:
+            raise RuntimeError(
+                f"Refusing 'project_dir' outside allowed workspace root ({allowed_root})."
+            )
+    else:
+        home_real = os.path.realpath(os.path.expanduser("~"))
+        cwd_real = os.path.realpath(os.getcwd())
+        in_home = os.path.commonpath([home_real, real_dir]) == home_real and real_dir != home_real
+        in_cwd = os.path.commonpath([cwd_real, real_dir]) == cwd_real
+        if not (in_home or in_cwd):
+            raise RuntimeError(
+                "Refusing 'project_dir' outside home/workspace directory. Set METRODECK_ANDROID_ALLOWED_ROOT to configure an explicit root."
+            )
+    return real_dir
+
+
+def validate_apk_path(raw: str, config: dict[str, Any] | None = None) -> str:
+    p = raw.strip()
+    if not p or "\x00" in p or "\n" in p or "\r" in p or p.startswith("-"):
+        raise RuntimeError(f"Invalid 'apk_path': '{p}'")
+    if ".." in Path(p).parts:
+        raise RuntimeError("Invalid 'apk_path': path traversal ('..') is not allowed.")
+    if not p.lower().endswith(".apk"):
+        raise RuntimeError("Invalid 'apk_path': file must end with '.apk'.")
+    if os.path.islink(p):
+        raise RuntimeError("Invalid 'apk_path': symlinks are not allowed.")
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        raise RuntimeError(f"APK file does not exist: {p}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"APK path is not a regular file: {p}")
+    real_apk = os.path.realpath(p)
+    if _is_system_dir(real_apk):
+        raise RuntimeError(f"Refusing APK in system directory: {real_apk}")
+    allowed_root = _get_allowed_workspace_root(config)
+    if allowed_root and os.path.commonpath([allowed_root, real_apk]) != allowed_root:
+        raise RuntimeError(
+            f"Refusing 'apk_path' outside allowed workspace root ({allowed_root})."
+        )
+    return real_apk
 
 
 def to_windows_path_if_needed(path_str: str, is_win_adb: bool) -> str:
@@ -48,6 +261,9 @@ def resolve_adb(config: dict[str, Any]) -> tuple[str, bool]:
     candidates: list[str] = []
     cfg_adb = str(config.get("adb_path") or "").strip()
     if cfg_adb:
+        base = os.path.basename(cfg_adb).lower()
+        if base not in ("adb", "adb.exe"):
+            raise RuntimeError("Invalid 'adb_path': binary name must be 'adb' or 'adb.exe'.")
         candidates.append(cfg_adb)
 
     for env_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
@@ -83,10 +299,12 @@ def run_adb(
 ) -> subprocess.CompletedProcess[str]:
     cmd = [adb]
     if serial:
-        cmd.extend(["-s", serial])
+        validated_serial = validate_serial(serial)
+        cmd.extend(["-s", validated_serial])
     cmd.extend(args)
     return subprocess.run(
         cmd,
+        env=build_safe_env(),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -142,38 +360,51 @@ def parse_mdns(adb: str) -> list[dict[str, str]]:
     return services
 
 
-def pick_serial(adb: str, args: dict[str, Any], config: dict[str, Any]) -> str:
-    explicit = str(args.get("serial") or config.get("default_serial") or "").strip()
+def pick_serial(
+    adb: str,
+    args: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    allow_connect: bool = False,
+) -> str:
+    raw_explicit = str(args.get("serial") or config.get("default_serial") or "").strip()
+    explicit = validate_serial(raw_explicit) if raw_explicit else ""
     devices = [d for d in parse_devices(adb) if d.get("state") == "device"]
 
     if explicit:
         for d in devices:
             if d["serial"] == explicit:
                 return explicit
-        # If explicit looks like host:port (VPN / Wi-Fi TCP), try connecting automatically
-        if ":" in explicit:
-            run_adb(adb, ["connect", explicit], timeout=15)
+        # Only attempt auto-connect on explicit mutating actions, never during read-only actions
+        if allow_connect and ":" in explicit:
+            endpoint = validate_endpoint(explicit, field="serial")
+            run_adb(adb, ["connect", endpoint], timeout=15)
             devices = [d for d in parse_devices(adb) if d.get("state") == "device"]
             for d in devices:
-                if d["serial"] == explicit:
-                    return explicit
+                if d["serial"] == endpoint:
+                    return endpoint
+        raise RuntimeError(
+            f"Requested Android device '{explicit}' is not currently online. "
+            "Connect it via USB or call android.connect explicitly."
+        )
 
     # Prefer order: USB -> Wi-Fi mDNS -> VPN/TCP
     for transport in ("usb", "wifi_mdns", "tcp_vpn"):
         for d in devices:
             if d.get("transport") == transport:
-                return d["serial"]
+                return validate_serial(d["serial"])
 
-    # Try auto-connecting to default VPN endpoint if configured
+    # Try auto-connecting to default VPN endpoint only when connect is allowed
     vpn_target = str(config.get("vpn_adb_target") or "").strip()
-    if vpn_target:
-        run_adb(adb, ["connect", vpn_target], timeout=15)
+    if allow_connect and vpn_target:
+        endpoint = validate_endpoint(vpn_target, field="vpn_adb_target")
+        run_adb(adb, ["connect", endpoint], timeout=15)
         for d in parse_devices(adb):
             if d.get("state") == "device":
-                return d["serial"]
+                return validate_serial(d["serial"])
 
     raise RuntimeError(
-        "No online Android device found (checked USB, Wi-Fi mDNS, and configured VPN target). "
+        "No online Android device found (checked USB, Wi-Fi mDNS, and connected TCP devices). "
         "Connect via USB, enable Wireless Debugging, or call android.connect."
     )
 
@@ -182,6 +413,7 @@ def find_newest_apk(project_dir: str) -> str | None:
     root = Path(project_dir)
     if not root.exists():
         return None
+    real_root = os.path.realpath(str(root))
     patterns = [
         "src-tauri/gen/android/app/build/outputs/apk/debug/app-debug.apk",
         "src-tauri/gen/android/app/build/outputs/apk/release/*.apk",
@@ -194,8 +426,13 @@ def find_newest_apk(project_dir: str) -> str | None:
     found: list[Path] = []
     for pat in patterns:
         for match in glob.glob(str(root / pat)):
-            p = Path(match)
-            if p.is_file():
+            if os.path.islink(match):
+                continue
+            real_match = os.path.realpath(match)
+            if os.path.commonpath([real_root, real_match]) != real_root:
+                continue
+            p = Path(real_match)
+            if p.is_file() and p.name.lower().endswith(".apk"):
                 found.append(p)
     if not found:
         return None
@@ -210,20 +447,39 @@ def read_app_logcat(
     grep_pattern: str | None = None,
     lines: int = 40,
 ) -> dict[str, Any]:
-    pid_res = run_adb(adb, ["shell", "pidof", package_name], serial=serial, timeout=10)
-    pid = pid_res.stdout.strip().split()[0] if pid_res.stdout.strip() else ""
+    pkg = validate_package_name(package_name)
+    validated_serial = validate_serial(serial)
+    safe_lines = max(1, min(int(lines), 200))
+
+    needle: str | None = None
+    if grep_pattern is not None and str(grep_pattern).strip():
+        raw_grep = str(grep_pattern)
+        if len(raw_grep) > MAX_GREP_LEN:
+            raise RuntimeError(
+                f"Invalid 'grep' filter: exceeds maximum length of {MAX_GREP_LEN} characters."
+            )
+        needle = raw_grep.lower()
+
+    pid_res = run_adb(adb, ["shell", "pidof", "--", pkg], serial=validated_serial, timeout=10)
+    pid_tokens = pid_res.stdout.strip().split()
+    pid = pid_tokens[0] if pid_tokens and pid_tokens[0].isdigit() else ""
     if not pid:
-        return {"pid": None, "lines": [], "note": f"Process '{package_name}' not running"}
-    log_res = run_adb(adb, ["logcat", "-d", f"--pid={pid}"], serial=serial, timeout=15)
+        return {"pid": None, "lines": [], "note": f"Process '{pkg}' not running"}
+    log_res = run_adb(adb, ["logcat", "-d", f"--pid={pid}"], serial=validated_serial, timeout=15)
     raw_lines = [ln.rstrip("\r") for ln in log_res.stdout.splitlines() if ln.strip()]
-    pat = grep_pattern or r"Tauri/Console|AndroidRuntime|FATAL|Exception|ReferenceError|TypeError|ERROR"
-    rx = re.compile(pat, re.IGNORECASE)
-    matched = [ln for ln in raw_lines if rx.search(ln)]
+    if needle is not None:
+        matched = [ln for ln in raw_lines if needle in ln.lower()]
+    else:
+        matched = [
+            ln
+            for ln in raw_lines
+            if any(kw in ln.lower() for kw in DEFAULT_LOGCAT_KEYWORDS)
+        ]
     return {
         "pid": pid,
         "total_lines": len(raw_lines),
         "matched_count": len(matched),
-        "lines": matched[-max(1, min(lines, 200)) :],
+        "lines": matched[-safe_lines:],
     }
 
 
@@ -239,13 +495,14 @@ def action_devices(adb: str) -> dict[str, Any]:
 
 
 def action_connect(adb: str, args: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    target = str(args.get("target") or config.get("vpn_adb_target") or "").strip()
-    if not target:
+    raw_target = str(args.get("target") or config.get("vpn_adb_target") or "").strip()
+    if not raw_target:
         mdns = [s for s in parse_mdns(adb) if "_adb-tls-connect._tcp" in s.get("service", "")]
         if mdns:
-            target = mdns[0]["address"]
-    if not target:
+            raw_target = mdns[0]["address"]
+    if not raw_target:
         raise RuntimeError("Missing 'target' (e.g. '100.x.y.z:5555' or '192.168.1.50:32987').")
+    target = validate_endpoint(raw_target, field="target")
     res = run_adb(adb, ["connect", target], timeout=20)
     return {
         "target": target,
@@ -256,10 +513,12 @@ def action_connect(adb: str, args: dict[str, Any], config: dict[str, Any]) -> di
 
 
 def action_pair_wifi(adb: str, args: dict[str, Any]) -> dict[str, Any]:
-    address = str(args.get("address") or "").strip()
-    code = str(args.get("code") or "").strip()
-    if not address or not code:
+    raw_address = str(args.get("address") or "").strip()
+    raw_code = str(args.get("code") or "").strip()
+    if not raw_address or not raw_code:
         raise RuntimeError("Both 'address' (IP:port) and 6-digit 'code' are required.")
+    address = validate_endpoint(raw_address, field="address")
+    code = validate_pair_code(raw_code)
     res = run_adb(adb, ["pair", address, code], timeout=25)
     out = (res.stdout + res.stderr).strip()
     return {
@@ -271,8 +530,8 @@ def action_pair_wifi(adb: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def action_enable_tcpip(adb: str, args: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    port = int(args.get("port") or 5555)
-    serial = pick_serial(adb, args, config)
+    port = validate_port(args.get("port"), default=5555)
+    serial = pick_serial(adb, args, config, allow_connect=False)
     res = run_adb(adb, ["tcpip", str(port)], serial=serial, timeout=20)
     return {
         "serial": serial,
@@ -286,34 +545,38 @@ def action_enable_tcpip(adb: str, args: dict[str, Any], config: dict[str, Any]) 
 def action_deploy_apk(
     adb: str, is_win_adb: bool, args: dict[str, Any], config: dict[str, Any]
 ) -> dict[str, Any]:
-    apk_path = str(args.get("apk_path") or "").strip()
-    project_dir = str(args.get("project_dir") or "").strip()
-    if not apk_path and project_dir:
-        apk_path = find_newest_apk(project_dir) or ""
-    if not apk_path:
+    raw_apk_path = str(args.get("apk_path") or "").strip()
+    raw_project_dir = str(args.get("project_dir") or "").strip()
+    if not raw_apk_path and raw_project_dir:
+        validated_project_dir = validate_project_dir(raw_project_dir, config)
+        raw_apk_path = find_newest_apk(validated_project_dir) or ""
+    if not raw_apk_path:
         raise RuntimeError(
             "No APK found. Pass 'apk_path' or 'project_dir' containing an Android build output."
         )
-    if not os.path.isfile(apk_path):
-        raise RuntimeError(f"APK file does not exist: {apk_path}")
+    apk_path = validate_apk_path(raw_apk_path, config)
 
-    serial = pick_serial(adb, args, config)
+    serial = pick_serial(adb, args, config, allow_connect=True)
     apk_for_adb = to_windows_path_if_needed(apk_path, is_win_adb)
     install_res = run_adb(adb, ["install", "-r", apk_for_adb], serial=serial, timeout=180)
     install_out = (install_res.stdout + install_res.stderr).strip()
     if install_res.returncode != 0 or "success" not in install_out.lower():
         raise RuntimeError(f"adb install failed on {serial}: {install_out}")
 
-    package_name = str(args.get("package_name") or config.get("default_package") or "").strip()
-    activity = str(args.get("activity") or config.get("default_activity") or ".MainActivity").strip()
+    raw_package = str(args.get("package_name") or config.get("default_package") or "").strip()
+    raw_activity = str(args.get("activity") or config.get("default_activity") or ".MainActivity").strip()
     launch_info: dict[str, Any] | None = None
     logs_info: dict[str, Any] | None = None
 
-    if package_name:
+    if raw_package:
+        package_name = validate_package_name(raw_package)
+        activity = validate_activity(raw_activity)
         time.sleep(1.0)
         run_adb(adb, ["logcat", "-c"], serial=serial, timeout=10)
         component = activity if "/" in activity else f"{package_name}/{activity}"
-        start_res = run_adb(adb, ["shell", "am", "start", "-W", "-n", component], serial=serial, timeout=25)
+        start_res = run_adb(
+            adb, ["shell", "am", "start", "-W", "-n", component], serial=serial, timeout=25
+        )
         launch_info = {
             "component": component,
             "ok": start_res.returncode == 0,
@@ -335,45 +598,92 @@ def action_deploy_apk(
     }
 
 
+def resolve_safe_build_invocation(
+    project_dir: str, requested_build: str | None
+) -> tuple[list[str], str, str]:
+    """Resolve an allowlisted, non-shell build invocation inside `project_dir`."""
+    req = (requested_build or "").strip()
+
+    def _check_regular_inside(base_dir: str, rel_path: str) -> str:
+        candidate = os.path.join(base_dir, rel_path)
+        if os.path.islink(candidate):
+            raise RuntimeError(f"Refusing symlinked build script: {rel_path}")
+        if not os.path.isfile(candidate):
+            raise RuntimeError(f"Expected build script not found: {candidate}")
+        real_cand = os.path.realpath(candidate)
+        if os.path.commonpath([project_dir, real_cand]) != project_dir:
+            raise RuntimeError(f"Build script escapes project_dir: {rel_path}")
+        return real_cand
+
+    if req:
+        # Strict allowlist: never allow arbitrary shell commands
+        if req in ("scripts/android-build.sh", "bash scripts/android-build.sh"):
+            if os.path.isfile(os.path.join(project_dir, "scripts", "android-build.sh")):
+                script = _check_regular_inside(project_dir, os.path.join("scripts", "android-build.sh"))
+                return ["bash", script], project_dir, "scripts/android-build.sh"
+            ui_dir = os.path.join(project_dir, "ui")
+            if os.path.isdir(ui_dir) and not os.path.islink(ui_dir):
+                script = _check_regular_inside(ui_dir, os.path.join("scripts", "android-build.sh"))
+                return ["bash", script], os.path.realpath(ui_dir), "scripts/android-build.sh"
+            raise RuntimeError("Allowlisted 'scripts/android-build.sh' not found in project_dir.")
+        if req in ("./gradlew assembleDebug", "./gradlew assembleRelease"):
+            task = req.split()[1]
+            if os.path.isfile(os.path.join(project_dir, "gradlew")):
+                gradlew = _check_regular_inside(project_dir, "gradlew")
+                return [gradlew, task], project_dir, req
+            android_dir = os.path.join(project_dir, "android")
+            if os.path.isdir(android_dir) and not os.path.islink(android_dir):
+                gradlew = _check_regular_inside(android_dir, "gradlew")
+                return [gradlew, task], os.path.realpath(android_dir), req
+            raise RuntimeError(f"Allowlisted '{req}' requested, but gradlew not found in project_dir.")
+        raise RuntimeError(
+            "Arbitrary 'build_command' is not permitted. Supported allowlisted builds: "
+            "'scripts/android-build.sh', './gradlew assembleDebug', './gradlew assembleRelease'."
+        )
+
+    # Auto-detect safe build script within project_dir
+    if os.path.isfile(os.path.join(project_dir, "scripts", "android-build.sh")):
+        script = _check_regular_inside(project_dir, os.path.join("scripts", "android-build.sh"))
+        return ["bash", script], project_dir, "scripts/android-build.sh"
+    ui_dir = os.path.join(project_dir, "ui")
+    if os.path.isdir(ui_dir) and not os.path.islink(ui_dir) and os.path.isfile(
+        os.path.join(ui_dir, "scripts", "android-build.sh")
+    ):
+        script = _check_regular_inside(ui_dir, os.path.join("scripts", "android-build.sh"))
+        return ["bash", script], os.path.realpath(ui_dir), "scripts/android-build.sh"
+    if os.path.isfile(os.path.join(project_dir, "gradlew")):
+        gradlew = _check_regular_inside(project_dir, "gradlew")
+        return [gradlew, "assembleDebug"], project_dir, "./gradlew assembleDebug"
+    android_dir = os.path.join(project_dir, "android")
+    if os.path.isdir(android_dir) and not os.path.islink(android_dir) and os.path.isfile(
+        os.path.join(android_dir, "gradlew")
+    ):
+        gradlew = _check_regular_inside(android_dir, "gradlew")
+        return [gradlew, "assembleDebug"], os.path.realpath(android_dir), "./gradlew assembleDebug"
+    raise RuntimeError(
+        "Could not auto-detect an allowlisted build script (scripts/android-build.sh or gradlew) inside project_dir."
+    )
+
+
 def action_build_and_deploy(
     adb: str, is_win_adb: bool, args: dict[str, Any], config: dict[str, Any]
 ) -> dict[str, Any]:
-    project_dir = str(args.get("project_dir") or "").strip()
-    if not project_dir or not os.path.isdir(project_dir):
-        raise RuntimeError("Valid 'project_dir' is required for android.build_and_deploy.")
+    project_dir = validate_project_dir(str(args.get("project_dir") or ""), config)
+    requested_build = str(args.get("build_command") or "").strip() or None
+    argv, cwd, build_label = resolve_safe_build_invocation(project_dir, requested_build)
 
-    build_cmd = str(args.get("build_command") or "").strip()
-    cwd = project_dir
-    if not build_cmd:
-        if os.path.isfile(os.path.join(project_dir, "scripts", "android-build.sh")):
-            build_cmd = "bash scripts/android-build.sh"
-        elif os.path.isfile(os.path.join(project_dir, "ui", "scripts", "android-build.sh")):
-            cwd = os.path.join(project_dir, "ui")
-            build_cmd = "bash scripts/android-build.sh"
-        elif os.path.isfile(os.path.join(project_dir, "gradlew")):
-            build_cmd = "./gradlew assembleDebug"
-        elif os.path.isfile(os.path.join(project_dir, "android", "gradlew")):
-            cwd = os.path.join(project_dir, "android")
-            build_cmd = "./gradlew assembleDebug"
-        else:
-            raise RuntimeError(
-                "Could not auto-detect build script (scripts/android-build.sh or gradlew). Pass 'build_command'."
-            )
-
-    env = os.environ.copy()
-    cargo_cache = str(config.get("cargo_target_dir") or "").strip()
-    if cargo_cache:
-        env["CARGO_TARGET_DIR"] = os.path.expanduser(cargo_cache)
+    env = build_safe_env(config)
+    timeout_secs = max(1, min(int(config.get("timeout_secs") or 300), 600))
 
     t0 = time.time()
     build_res = subprocess.run(
-        ["bash", "-lc", build_cmd],
+        argv,
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=int(config.get("timeout_secs") or 300),
+        timeout=timeout_secs,
     )
     elapsed_sec = round(time.time() - t0, 1)
     combined = (build_res.stdout + "\n" + build_res.stderr).strip()
@@ -382,11 +692,11 @@ def action_build_and_deploy(
         raise RuntimeError(f"Build failed ({elapsed_sec}s, exit {build_res.returncode}):\n{tail}")
 
     deploy_args = dict(args)
-    deploy_args.setdefault("project_dir", cwd)
+    deploy_args["project_dir"] = cwd
     deploy_result = action_deploy_apk(adb, is_win_adb, deploy_args, config)
     return {
         "ok": True,
-        "build_command": build_cmd,
+        "build_command": build_label,
         "build_cwd": cwd,
         "build_seconds": elapsed_sec,
         "build_tail": tail,
@@ -417,10 +727,11 @@ def main() -> int:
         elif action == "android.build_and_deploy":
             result = action_build_and_deploy(adb, is_win_adb, args, config)
         elif action == "android.logcat":
-            pkg = str(args.get("package_name") or config.get("default_package") or "").strip()
-            if not pkg:
+            raw_pkg = str(args.get("package_name") or config.get("default_package") or "").strip()
+            if not raw_pkg:
                 raise RuntimeError("Missing 'package_name' for android.logcat.")
-            serial = pick_serial(adb, args, config)
+            pkg = validate_package_name(raw_pkg)
+            serial = pick_serial(adb, args, config, allow_connect=False)
             result = read_app_logcat(
                 adb,
                 serial,

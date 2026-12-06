@@ -44,6 +44,11 @@ function safeJsonLdStringify(obj) {
 }
 
 const siteUrl = validateSiteUrl(rawSiteUrl);
+const sitePkg = JSON.parse(fs.readFileSync(path.join(siteRoot, "package.json"), "utf-8"));
+const softwareVersion =
+  typeof sitePkg?.version === "string" && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(sitePkg.version.trim())
+    ? sitePkg.version.trim()
+    : "0.2.4";
 
 function buildJsonLd(url, faqItems) {
   const graph = [
@@ -78,7 +83,7 @@ function buildJsonLd(url, faqItems) {
       codeRepository: "https://github.com/AlwaysOverScope/metrodeck",
       applicationCategory: "DeveloperApplication",
       operatingSystem: "Linux, macOS, Windows, Android, Web",
-      softwareVersion: "0.2.0",
+      softwareVersion,
       license: [
         "https://opensource.org/license/mit",
         "https://opensource.org/license/apache-2-0",

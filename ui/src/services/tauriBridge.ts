@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { APP_VERSION } from '@/services/version';
+import { safeHttpUrl } from '@/utils/urlSafety';
 
 export interface PlatformInfo {
   os: string;
@@ -179,14 +180,18 @@ export interface DesktopOAuthCallbackResult {
 }
 
 export async function openExternalUrl(url: string): Promise<boolean> {
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    return false;
+  }
   if (!isTauriRuntime()) {
     if (typeof window !== 'undefined') {
-      window.open(url, '_blank', 'noopener,noreferrer');
+      window.open(safe, '_blank', 'noopener,noreferrer');
       return true;
     }
     return false;
   }
-  await invoke<void>('open_external_url', { url });
+  await invoke<void>('open_external_url', { url: safe });
   return true;
 }
 

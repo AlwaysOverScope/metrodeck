@@ -43,22 +43,31 @@ fi
 CORE="${CURRENT%%-*}"
 IFS='.' read -r MAJOR MINOR PATCH <<< "$CORE"
 
+if [[ ! "$MAJOR" =~ ^[0-9]+$ || ! "$MINOR" =~ ^[0-9]+$ || ! "$PATCH" =~ ^[0-9]+$ ]]; then
+  echo "Invalid numeric SemVer core in $CARGO_TOML: '$CURRENT'" >&2
+  exit 1
+fi
+
 case "$BUMP" in
   patch)
-    NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))"
+    NEXT="${MAJOR}.${MINOR}.$((10#$PATCH + 1))"
     ;;
   minor)
-    NEXT="${MAJOR}.$((MINOR + 1)).0"
+    NEXT="${MAJOR}.$((10#$MINOR + 1)).0"
     ;;
   major)
-    NEXT="$((MAJOR + 1)).0.0"
+    NEXT="$((10#$MAJOR + 1)).0.0"
     ;;
   beta)
     if [[ "$CURRENT" == *"-beta."* ]]; then
       BETA_NUM="${CURRENT##*-beta.}"
-      NEXT="${CORE}-beta.$((BETA_NUM + 1))"
+      if [[ ! "$BETA_NUM" =~ ^[0-9]+$ ]]; then
+        echo "Invalid numeric beta prerelease identifier in $CARGO_TOML: '$CURRENT'" >&2
+        exit 1
+      fi
+      NEXT="${CORE}-beta.$((10#$BETA_NUM + 1))"
     else
-      NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))-beta.1"
+      NEXT="${MAJOR}.${MINOR}.$((10#$PATCH + 1))-beta.1"
     fi
     ;;
   *)

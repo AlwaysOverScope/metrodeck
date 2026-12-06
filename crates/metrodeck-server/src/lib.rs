@@ -7,6 +7,7 @@
 // Core control-plane state, HTTP routing, authentication, compatibility, and self-updater
 pub mod auth;
 pub mod compat;
+pub mod net_security;
 pub mod routes;
 pub mod state;
 pub mod updater;
