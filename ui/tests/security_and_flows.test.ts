@@ -376,3 +376,23 @@ test('ci-release.yml gates macOS Developer ID signing to tag and main release bu
   );
   assert.ok(yml.includes('Authority=Developer ID Application:'));
 });
+
+test('signOutAccount catches server 401/offline failures and always clears local auth/cloud credentials', () => {
+  const appStorePath = path.resolve(import.meta.dirname, '../src/stores/app.ts');
+  const popoverPath = path.resolve(import.meta.dirname, '../src/components/AeAccountPopover.vue');
+  const appSrc = fs.readFileSync(appStorePath, 'utf8');
+  const popoverSrc = fs.readFileSync(popoverPath, 'utf8');
+
+  const start = appSrc.indexOf('async function signOutAccount()');
+  assert.ok(start > 0);
+  const fnBody = appSrc.slice(start, start + 1400);
+  assert.ok(fnBody.includes('try {') && fnBody.includes('api.signOutAccount()'));
+  assert.ok(fnBody.includes('clearCloudSyncSession()'));
+  assert.ok(fnBody.includes('clearPendingPkce()'));
+  assert.ok(fnBody.includes('clearPendingOAuthCallbackState()'));
+  assert.ok(fnBody.includes('clearSavedInfraTokens()'));
+  assert.ok(fnBody.includes('settings.clearAuthToken()'));
+
+  assert.ok(popoverSrc.includes('canSignOut'));
+  assert.ok(popoverSrc.includes('finally {'));
+});
