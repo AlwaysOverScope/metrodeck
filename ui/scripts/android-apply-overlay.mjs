@@ -6,7 +6,12 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uiRoot = path.resolve(__dirname, '..');
 const overlayDir = path.join(uiRoot, 'src-tauri', 'android-overlay');
-const androidDir = path.join(uiRoot, 'src-tauri', 'gen', 'android');
+
+const argIdx = process.argv.indexOf('--android-dir');
+const androidDir =
+  argIdx >= 0 && process.argv[argIdx + 1]
+    ? path.resolve(process.argv[argIdx + 1])
+    : path.join(uiRoot, 'src-tauri', 'gen', 'android');
 
 if (!fs.existsSync(overlayDir)) {
   console.error(`ERROR: Android overlay directory missing at ${overlayDir}`);

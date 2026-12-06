@@ -1,4 +1,4 @@
-import { safeHttpUrl } from '@/utils/urlSafety';
+import { safeHttpUrl } from '../utils/urlSafety.ts';
 
 export type HapticKind = 'click' | 'tick' | 'success' | 'approve' | 'deny' | 'warning' | 'heavy';
 export type AndroidNotifChannel = 'approvals' | 'ups_alerts' | 'agents';
