@@ -72,6 +72,7 @@ fn make_spec(id: &str, runtime: AgentRuntime) -> AgentSessionSpec {
         entity_id: id.to_string(),
         name: id.to_string(),
         runtime,
+        transport: Default::default(),
         role: "coder".to_string(),
         host_id: "local".to_string(),
         infra_id: None,

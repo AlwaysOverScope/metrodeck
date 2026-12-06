@@ -352,28 +352,57 @@ function normalizeOriginOrUrl(raw: string): string {
   }
 }
 
+interface PendingDeepLinkConfirm {
+  title: string;
+  message: string;
+  targetOrigin: string;
+  resolve: (accepted: boolean) => void;
+}
+const pendingDeepLinkConfirm = ref<PendingDeepLinkConfirm | null>(null);
+
+function resolveDeepLinkConfirm(accepted: boolean) {
+  const current = pendingDeepLinkConfirm.value;
+  pendingDeepLinkConfirm.value = null;
+  current?.resolve(accepted);
+}
+
 function confirmDeepLinkServerChange(
   targetUrl: string,
   sourceLabel: string,
-  opts?: { alwaysConfirm?: boolean; name?: string }
-): boolean {
+  opts?: { alwaysConfirm?: boolean; name?: string; trustedExpectedUrl?: string }
+): Promise<boolean> {
   const safe = safeHttpUrl(targetUrl);
   if (!safe) {
     triggerHaptic('deny');
     app.addToast('danger', 'Invalid Server URL', 'Rejected deep link with unsupported URL scheme.');
-    return false;
+    return Promise.resolve(false);
   }
   const currentNorm = normalizeOriginOrUrl(settings.serverUrl);
   const targetNorm = normalizeOriginOrUrl(safe);
-  if (!opts?.alwaysConfirm && currentNorm === targetNorm) {
-    return true;
+  const expectedNorm = opts?.trustedExpectedUrl
+    ? normalizeOriginOrUrl(opts.trustedExpectedUrl)
+    : '';
+  if (
+    !opts?.alwaysConfirm &&
+    (currentNorm === targetNorm || (expectedNorm && expectedNorm === targetNorm))
+  ) {
+    return Promise.resolve(true);
   }
   const message = formatServerSwitchConfirmMessage(safe, sourceLabel, { name: opts?.name });
-  if (!message) return false;
-  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-    return window.confirm(message);
+  if (!message) return Promise.resolve(false);
+  // Use an in-app modal instead of `window.confirm()` because Android & Tauri WebViews
+  // silently suppress or return `false` for synchronous JS confirm dialogs inside deep links.
+  if (pendingDeepLinkConfirm.value) {
+    pendingDeepLinkConfirm.value.resolve(false);
   }
-  return false;
+  return new Promise<boolean>((resolve) => {
+    pendingDeepLinkConfirm.value = {
+      title: `Confirm ${sourceLabel}`,
+      message,
+      targetOrigin: targetNorm,
+      resolve,
+    };
+  });
 }
 
 onMounted(async () => {
@@ -408,6 +437,10 @@ onMounted(async () => {
       const clearEv = new CustomEvent('ae-android-back-clear-prompt', { cancelable: true });
       window.dispatchEvent(clearEv);
       if (clearEv.defaultPrevented) {
+        return true;
+      }
+      if (pendingDeepLinkConfirm.value) {
+        resolveDeepLinkConfirm(false);
         return true;
       }
       if (app.oauthFlow.phase !== 'idle') {
@@ -506,32 +539,40 @@ onMounted(async () => {
               // Never fall back to Google Drive accessToken as a MetroDeck daemon Bearer credential.
               const authBearer = tokens.idToken || '';
 
-              // If a specific host was targeted (e.g., scanned QR requiring login), connect directly
+              // If a specific host was targeted (e.g., scanned QR requiring login), connect directly.
+              // `tokens.targetServerUrl` comes from our own verified PKCE session (not the callback URL),
+              // so validate its scheme and skip any redundant prompt.
               if (tokens.targetServerUrl) {
-                if (!confirmDeepLinkServerChange(tokens.targetServerUrl, 'OAuth Sign-In')) {
+                const safeTarget = safeHttpUrl(tokens.targetServerUrl);
+                if (!safeTarget) {
                   triggerHaptic('deny');
+                  app.addToast(
+                    'danger',
+                    'Invalid Server URL',
+                    'Rejected OAuth target with unsupported URL scheme.'
+                  );
                   app.clearOAuthFlow();
                   return;
                 }
                 app.advanceOAuthFlow(
                   'connecting',
                   'Connecting to your Machine…',
-                  `Attaching to ${new URL(tokens.targetServerUrl).host}.`,
+                  `Attaching to ${new URL(safeTarget).host}.`,
                   tokens.provider
                 );
-                settings.setServerUrl(tokens.targetServerUrl);
+                settings.setServerUrl(safeTarget);
                 settings.authToken = authBearer;
                 settings.setupComplete = true;
                 settings.setSimulatedOffline(false);
                 saveInfraProfile({
-                  name: new URL(tokens.targetServerUrl).host,
-                  url: tokens.targetServerUrl,
+                  name: new URL(safeTarget).host,
+                  url: safeTarget,
                   token: authBearer,
                   authMode: 'oidc',
                   lastConnectedAt: new Date().toISOString(),
                 });
                 triggerHaptic('success');
-                app.addToast('success', `Signed in with ${tokens.provider}`, tokens.targetServerUrl);
+                app.addToast('success', `Signed in with ${tokens.provider}`, safeTarget);
                 await app.refreshAll();
                 await app.refreshAccountProfile();
                 await app.syncSetupBundleNow(true).catch(() => {});
@@ -749,11 +790,8 @@ onMounted(async () => {
                 );
                 return;
               }
-              if (
-                !confirmDeepLinkServerChange(winnerUrl, 'OAuth Sign-In Callback', {
-                  name: boot.winningInfra?.name,
-                })
-              ) {
+              const safeWinnerUrl = safeHttpUrl(winnerUrl);
+              if (!safeWinnerUrl) {
                 triggerHaptic('deny');
                 app.clearOAuthFlow();
                 return;
@@ -761,10 +799,10 @@ onMounted(async () => {
               app.advanceOAuthFlow(
                 'connecting',
                 'Connecting to your Machine…',
-                boot.winningInfra?.name || winnerUrl,
+                boot.winningInfra?.name || safeWinnerUrl,
                 provider
               );
-              settings.setServerUrl(winnerUrl);
+              settings.setServerUrl(safeWinnerUrl);
               settings.authToken = oidcIdToken || token || '';
               settings.setupComplete = true;
               settings.setSimulatedOffline(false);
@@ -812,34 +850,39 @@ onMounted(async () => {
           return;
         }
 
-        if (hostUrl && !confirmDeepLinkServerChange(hostUrl, 'OAuth Sign-In Callback')) {
-          triggerHaptic('deny');
-          app.clearOAuthFlow();
-          return;
-        }
-
-        app.advanceOAuthFlow(
-          'connecting',
-          'Connecting to your Machine…',
-          email || hostUrl || 'Finalizing workspace session.',
-          provider
-        );
-        if (hostUrl) settings.setServerUrl(hostUrl);
-        if (oidcIdToken || token) settings.authToken = oidcIdToken || token || '';
-        settings.setupComplete = true;
-        settings.setSimulatedOffline(false);
-        if (settings.serverUrl && !settings.serverUrl.includes('127.0.0.1')) {
-          saveInfraProfile({
-            name: email || new URL(settings.serverUrl).host,
-            url: settings.serverUrl,
-            token: settings.authToken,
-            authMode: settings.authToken ? 'pairing_token' : 'oidc',
-            lastConnectedAt: new Date().toISOString(),
-          });
-        }
-        triggerHaptic('success');
-        app.addToast('success', `Signed in with ${provider}`, email || settings.serverUrl);
         void (async () => {
+          if (
+            hostUrl &&
+            !(await confirmDeepLinkServerChange(hostUrl, 'OAuth Sign-In Callback', {
+              trustedExpectedUrl: stateCheck.targetServerUrl,
+            }))
+          ) {
+            triggerHaptic('deny');
+            app.clearOAuthFlow();
+            return;
+          }
+
+          app.advanceOAuthFlow(
+            'connecting',
+            'Connecting to your Machine…',
+            email || hostUrl || 'Finalizing workspace session.',
+            provider
+          );
+          if (hostUrl) settings.setServerUrl(hostUrl);
+          if (oidcIdToken || token) settings.authToken = oidcIdToken || token || '';
+          settings.setupComplete = true;
+          settings.setSimulatedOffline(false);
+          if (settings.serverUrl && !settings.serverUrl.includes('127.0.0.1')) {
+            saveInfraProfile({
+              name: email || new URL(settings.serverUrl).host,
+              url: settings.serverUrl,
+              token: settings.authToken,
+              authMode: settings.authToken ? 'pairing_token' : 'oidc',
+              lastConnectedAt: new Date().toISOString(),
+            });
+          }
+          triggerHaptic('success');
+          app.addToast('success', `Signed in with ${provider}`, email || settings.serverUrl);
           try {
             await app.refreshAll();
             await app.refreshAccountProfile();
@@ -857,46 +900,45 @@ onMounted(async () => {
 
     const parsed = parsePairingPayload(link);
     if (!parsed) return;
-    if (
-      !confirmDeepLinkServerChange(parsed.url, 'Pairing Deep Link', {
+    void (async () => {
+      const accepted = await confirmDeepLinkServerChange(parsed.url, 'Pairing Deep Link', {
         alwaysConfirm: true,
         name: parsed.name,
-      })
-    ) {
-      triggerHaptic('deny');
-      return;
-    }
-    // Never bypass login when a scanned pairing deep link targets an OIDC / login-required host
-    if (parsed.authMode === 'oidc' || (!parsed.token && parsed.authMode === 'pairing_token')) {
+      });
+      if (!accepted) {
+        triggerHaptic('deny');
+        return;
+      }
+      // Never bypass login when a scanned pairing deep link targets an OIDC / login-required host
+      if (parsed.authMode === 'oidc' || (!parsed.token && parsed.authMode === 'pairing_token')) {
+        settings.setServerUrl(parsed.url);
+        triggerHaptic('warning');
+        app.addToast(
+          'info',
+          'Sign-In Required',
+          'Complete browser sign-in to authorize this Android device.'
+        );
+        await router.replace('/connect');
+        return;
+      }
       settings.setServerUrl(parsed.url);
-      triggerHaptic('warning');
-      app.addToast(
-        'info',
-        'Sign-In Required',
-        'Complete browser sign-in to authorize this Android device.'
-      );
-      void router.replace('/connect');
-      return;
-    }
-    settings.setServerUrl(parsed.url);
-    if (parsed.token) settings.authToken = parsed.token;
-    settings.setupComplete = true;
-    settings.setSimulatedOffline(false);
-    saveInfraProfile({
-      name: parsed.name || new URL(parsed.url).host,
-      url: parsed.url,
-      token: parsed.token || '',
-      authMode: parsed.authMode ?? (parsed.token ? 'pairing_token' : 'disabled'),
-      lastConnectedAt: new Date().toISOString(),
-    });
-    triggerHaptic('success');
-    app.addToast('success', 'Paired via Deep Link', parsed.email || parsed.name || parsed.url);
-    void (async () => {
+      if (parsed.token) settings.authToken = parsed.token;
+      settings.setupComplete = true;
+      settings.setSimulatedOffline(false);
+      saveInfraProfile({
+        name: parsed.name || new URL(parsed.url).host,
+        url: parsed.url,
+        token: parsed.token || '',
+        authMode: parsed.authMode ?? (parsed.token ? 'pairing_token' : 'disabled'),
+        lastConnectedAt: new Date().toISOString(),
+      });
+      triggerHaptic('success');
+      app.addToast('success', 'Paired via Deep Link', parsed.email || parsed.name || parsed.url);
       await app.refreshAll();
       await app.refreshAccountProfile();
       await app.syncSetupBundleNow(true).catch(() => {});
+      await router.replace('/');
     })();
-    void router.replace('/');
   });
 
   if (!needsMobileLogin.value) {
@@ -1670,7 +1712,7 @@ function cancelOAuthFlow() {
     </Transition>
   </div>
 
-  <!-- Global Styled Sign-In Progress Overlay (spans Mobile login gate + Desktop flows with zero flash) -->
+  <!-- Global Styled Sign-In Progress Overlay & Deep-Link Confirmation Modal -->
   <Teleport to="body">
     <Transition name="boot-fade">
       <AeAuthProgressOverlay
@@ -1680,6 +1722,34 @@ function cancelOAuthFlow() {
         @cancel="cancelOAuthFlow"
       />
     </Transition>
+    <div
+      v-if="pendingDeepLinkConfirm"
+      class="ae-modal-backdrop deeplink-confirm-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="resolveDeepLinkConfirm(false)"
+    >
+      <div class="deeplink-confirm-card">
+        <div class="deeplink-confirm-card__title">{{ pendingDeepLinkConfirm.title }}</div>
+        <pre class="deeplink-confirm-card__body">{{ pendingDeepLinkConfirm.message }}</pre>
+        <div class="deeplink-confirm-card__actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost"
+            @click="resolveDeepLinkConfirm(false)"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary"
+            @click="resolveDeepLinkConfirm(true)"
+          >
+            Connect
+          </button>
+        </div>
+      </div>
+    </div>
   </Teleport>
 </template>
 
@@ -2266,5 +2336,49 @@ function cancelOAuthFlow() {
   margin-top: 2px;
   font-size: 11.5px;
   color: var(--ae-text-secondary);
+}
+
+:global(.deeplink-confirm-backdrop) {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(6, 8, 12, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+:global(.deeplink-confirm-card) {
+  width: min(440px, 100%);
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  border-radius: var(--ae-radius-lg);
+  padding: 18px 20px;
+  box-shadow: var(--ae-shadow-popover);
+  color: var(--ae-text-primary);
+}
+
+:global(.deeplink-confirm-card__title) {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+:global(.deeplink-confirm-card__body) {
+  margin: 0 0 16px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ae-text-secondary);
+}
+
+:global(.deeplink-confirm-card__actions) {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 </style>

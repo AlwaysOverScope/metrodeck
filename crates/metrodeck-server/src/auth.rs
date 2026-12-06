@@ -566,6 +566,15 @@ fn is_loopback_hostname(host: &str) -> bool {
     )
 }
 
+/// Returns true only for native Tauri desktop/mobile WebView origins, which regular web browser
+/// pages on `http://localhost:*` or `https://*` cannot forge.
+fn is_tauri_shell_origin(origin: &str) -> bool {
+    matches!(
+        origin.trim(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    )
+}
+
 /// Strict CORS / Origin allowlist to prevent malicious web pages from calling the local daemon.
 pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
     let trimmed = origin.trim();
@@ -574,13 +583,7 @@ pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
     }
 
     // 1. Tauri desktop / mobile WebView origins
-    if matches!(
-        trimmed,
-        "tauri://localhost"
-            | "http://tauri.localhost"
-            | "https://tauri.localhost"
-            | "capacitor://localhost"
-    ) {
+    if is_tauri_shell_origin(trimmed) || trimmed == "capacitor://localhost" {
         return true;
     }
 
@@ -839,13 +842,20 @@ pub async fn daemon_auth_middleware(
         return next.run(req).await;
     }
 
-    // Allow direct loopback requests from non-browser local clients (CLI / MCP / git-credential-helper)
-    // unless reverse-proxied. Browser requests carrying `Origin` or `Sec-Fetch-Mode` MUST still
-    // present valid credentials when auth_mode != Disabled so pages on another localhost port cannot
-    // access the daemon unauthenticated.
+    // Allow direct loopback requests from:
+    //   1) Non-browser local clients (CLI / MCP / git-credential-helper) with no browser headers, OR
+    //   2) The native Tauri desktop WebView (`tauri://localhost`, `http(s)://tauri.localhost`),
+    //      whose Origin cannot be forged by regular browser tabs on `http://localhost:*` or `https://*`.
+    // Browser requests from any other localhost/web origin or carrying `Sec-Fetch-Mode` without a
+    // Tauri shell Origin MUST still present valid credentials when auth_mode != Disabled.
+    let is_tauri_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_tauri_shell_origin);
     let has_browser_headers = req.headers().contains_key(header::ORIGIN)
         || req.headers().contains_key("sec-fetch-mode");
-    if is_direct_loopback && !has_browser_headers {
+    if is_direct_loopback && (!has_browser_headers || is_tauri_origin) {
         return next.run(req).await;
     }
 
@@ -1509,6 +1519,40 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55558))));
         let resp = app.clone().oneshot(cli_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Native Tauri desktop WebView on direct loopback succeeds (browser tabs cannot forge tauri://localhost),
+        // while proxied/remote requests carrying a spoofed Tauri Origin still require valid credentials.
+        for tauri_origin in ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"] {
+            let mut tauri_local = Request::builder()
+                .uri("/api/v1/projects")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::ORIGIN, tauri_origin)
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap();
+            tauri_local
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55559))));
+            let resp = app.clone().oneshot(tauri_local).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "local Tauri origin {tauri_origin} should succeed");
+
+            let mut tauri_remote = Request::builder()
+                .uri("/api/v1/projects")
+                .header(header::HOST, "homelab.ts.net:8420")
+                .header(header::ORIGIN, tauri_origin)
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap();
+            tauri_remote
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([100, 70, 189, 55], 55560))));
+            let resp = app.clone().oneshot(tauri_remote).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "remote Tauri origin {tauri_origin} must still require auth"
+            );
+        }
 
         // SRV-R2-C2: Same-host cross-port Origin on LAN/Tailscale is blocked
         assert!(is_allowed_origin("http://homelab.ts.net:8420", Some("homelab.ts.net:8420")));

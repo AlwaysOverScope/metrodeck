@@ -1618,7 +1618,7 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
 /// ISOLATED profile directory so interactive tmux sessions launch directly into the ready agent
 /// prompt without repetitive welcome wizards.
 /// Never touches the host user's personal `~/.gemini`, `~/.claude`, or `~/.codex`.
-fn seed_runtime_onboarding_defaults(
+pub(crate) fn seed_runtime_onboarding_defaults(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
@@ -1806,7 +1806,7 @@ fn seed_runtime_onboarding_defaults(
 }
 
 /// Resolve the HTTP base URL for the local daemon (used by injected MCP bridges & session env).
-fn local_daemon_http_url(state: &AppState) -> String {
+pub(crate) fn local_daemon_http_url(state: &AppState) -> String {
     let bind = state.config.bind_addr.trim();
     if bind.starts_with("http://") || bind.starts_with("https://") {
         bind.trim_end_matches('/').to_string()
@@ -1826,7 +1826,7 @@ fn local_daemon_http_url(state: &AppState) -> String {
 ///
 /// For Claude Code, also writes a per-session `--mcp-config` JSON file so concurrent sessions
 /// sharing one isolated profile each receive their own `AE_AGENT_ID` & `AE_PROJECT_ID`.
-fn seed_session_mcp_config(
+pub(crate) fn seed_session_mcp_config(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
