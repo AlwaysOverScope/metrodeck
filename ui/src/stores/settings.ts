@@ -8,6 +8,7 @@ export type ThemePreference = 'system' | 'dark' | 'light';
 export type ThemePresetId =
   | 'oled-ink'
   | 'led-ink'
+  | 'neutral-studio'
   | 'obsidian-glass'
   | 'metro-signal'
   | 'warm-carbon'
@@ -181,6 +182,14 @@ export const THEME_PRESET_OPTIONS: ThemePresetMeta[] = [
     darkBg: '#090A0E',
     lightBg: '#ECEEF3',
     swatches: ['#090A0E', '#141720', '#8B7DFF'],
+  },
+  {
+    id: 'neutral-studio',
+    name: 'Neutral Studio',
+    tagline: 'Calm neutral charcoal & crisp paper like Claude and ChatGPT',
+    darkBg: '#212121',
+    lightBg: '#FFFFFF',
+    swatches: ['#212121', '#2F2F2F', '#ECECEC'],
   },
   {
     id: 'obsidian-glass',

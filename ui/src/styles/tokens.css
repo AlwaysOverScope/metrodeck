@@ -2,8 +2,8 @@
  * MetroDeck — Precision Telemetry Design Tokens (v3)
  * Default: OLED Ink (True Pitch-Black OLED Dark & Soft Stone Light)
  * Selectable presets via :root[data-theme-preset='...']:
- *   oled-ink (default) | led-ink | obsidian-glass | metro-signal | warm-carbon |
- *   nordic-slate | tactical-phosphor
+ *   oled-ink (default) | led-ink | neutral-studio | obsidian-glass |
+ *   metro-signal | warm-carbon | nordic-slate | tactical-phosphor
  * ============================================================================ */
 
 :root,
@@ -644,6 +644,202 @@
   --ae-term-bg: #F3F8F5;
   --ae-term-fg: #0B1F16;
   --ae-shadow-fab: 0 8px 20px rgba(5, 150, 105, 0.28);
+}
+
+/* ============================================================================
+ * Preset: Neutral Studio (Calm Claude / ChatGPT Neutral Charcoal & Crisp Paper)
+ * Tuned for long-form prose readability, balanced neutral grays, zero neon glow.
+ * ============================================================================ */
+:root[data-theme-preset='neutral-studio'][data-theme='dark'],
+:root[data-theme-preset='neutral-studio']:not([data-theme='light']) {
+  --ae-radius-xs: 6px;
+  --ae-radius-sm: 8px;
+  --ae-radius-md: 12px;
+  --ae-radius-lg: 16px;
+  --ae-radius-xl: 20px;
+
+  --ae-bg-chrome: rgba(23, 23, 23, 0.96);
+  --ae-bg-rail: #171717;
+  --ae-bg-canvas: #212121;
+  --ae-bg-canvas-glow: none;
+  --ae-bg-surface: #282828;
+  --ae-bg-surface-hover: #303030;
+  --ae-bg-elevated: #2F2F2F;
+  --ae-bg-glass: rgba(38, 38, 38, 0.96);
+  --ae-bg-sunken: #1A1A1A;
+  --ae-bg-board-col: rgba(35, 35, 35, 0.92);
+  --ae-bg-hover: rgba(255, 255, 255, 0.065);
+  --ae-bg-active: rgba(255, 255, 255, 0.11);
+  --ae-bg-overlay: rgba(0, 0, 0, 0.64);
+
+  --ae-text-primary: #ECECEC;
+  --ae-text-secondary: #B8B8B8;
+  --ae-text-muted: #8E8E8E;
+  --ae-text-inverse: #141414;
+
+  --ae-border-subtle: rgba(255, 255, 255, 0.08);
+  --ae-border-default: rgba(255, 255, 255, 0.14);
+  --ae-border-strong: rgba(255, 255, 255, 0.24);
+  --ae-border-specular: rgba(255, 255, 255, 0.04);
+  --ae-border-focus: #D4D4D4;
+
+  /* Crisp Monochrome Neutral Accent */
+  --ae-accent-primary: #EAEAEA;
+  --ae-accent-primary-hover: #FFFFFF;
+  --ae-accent-primary-soft: rgba(255, 255, 255, 0.10);
+  --ae-accent-border: rgba(255, 255, 255, 0.22);
+  --ae-accent-glow: 0 2px 10px -2px rgba(0, 0, 0, 0.45);
+  --ae-accent-agent: #D4D4D4;
+  --ae-accent-agent-soft: rgba(255, 255, 255, 0.09);
+  --ae-accent-voice: #C9C9C9;
+
+  /* Calmed Neutral-Friendly Semantic Telemetry */
+  --ae-emerald-fg: #4ADE80;
+  --ae-emerald-bg: rgba(74, 222, 128, 0.11);
+  --ae-emerald-border: rgba(74, 222, 128, 0.26);
+
+  --ae-cyan-fg: #7DD3FC;
+  --ae-cyan-bg: rgba(125, 211, 252, 0.11);
+  --ae-cyan-border: rgba(125, 211, 252, 0.26);
+
+  --ae-indigo-fg: #A5B4FC;
+  --ae-indigo-bg: rgba(165, 180, 252, 0.11);
+  --ae-indigo-border: rgba(165, 180, 252, 0.26);
+
+  --ae-violet-fg: #C4B5FD;
+  --ae-violet-bg: rgba(196, 181, 253, 0.11);
+  --ae-violet-border: rgba(196, 181, 253, 0.26);
+
+  --ae-amber-fg: #F0C451;
+  --ae-amber-bg: rgba(240, 196, 81, 0.11);
+  --ae-amber-border: rgba(240, 196, 81, 0.28);
+
+  --ae-rose-fg: #F87171;
+  --ae-rose-bg: rgba(248, 113, 113, 0.11);
+  --ae-rose-border: rgba(248, 113, 113, 0.28);
+
+  --ae-slate-fg: #A8A8A8;
+  --ae-slate-bg: rgba(255, 255, 255, 0.06);
+  --ae-slate-border: rgba(255, 255, 255, 0.11);
+
+  --ae-offline-fg: #D4D4D4;
+  --ae-offline-bg: rgba(255, 255, 255, 0.07);
+  --ae-offline-border: rgba(255, 255, 255, 0.15);
+
+  /* Quiet Dark Code & Terminal Surfaces */
+  --ae-term-bg: #171717;
+  --ae-term-fg: #ECECEC;
+  --ae-term-green: #4ADE80;
+  --ae-term-yellow: #F0C451;
+  --ae-term-red: #F87171;
+  --ae-term-cyan: #7DD3FC;
+
+  --ae-md-code-bg: rgba(255, 255, 255, 0.08);
+  --ae-md-code-border: transparent;
+  --ae-md-code-fg: #E2E2E2;
+  --ae-md-file-bg: rgba(255, 255, 255, 0.065);
+  --ae-md-file-border: transparent;
+  --ae-md-file-fg: #DCDCDC;
+  --ae-md-file-lines: #969696;
+  --ae-md-block-bg: #171717;
+  --ae-md-block-header: #262626;
+  --ae-md-block-fg: #E6E6E6;
+  --ae-md-quote-bg: rgba(255, 255, 255, 0.035);
+  --ae-md-quote-border: rgba(255, 255, 255, 0.24);
+  --ae-md-quote-fg: #D1D1D1;
+
+  --ae-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --ae-shadow-card-hover: 0 8px 22px -10px rgba(0, 0, 0, 0.56);
+  --ae-shadow-popover: 0 16px 40px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --ae-shadow-fab: 0 6px 20px rgba(0, 0, 0, 0.44);
+}
+
+:root[data-theme-preset='neutral-studio'][data-theme='light'] {
+  --ae-radius-xs: 6px;
+  --ae-radius-sm: 8px;
+  --ae-radius-md: 12px;
+  --ae-radius-lg: 16px;
+  --ae-radius-xl: 20px;
+
+  --ae-bg-chrome: rgba(247, 247, 245, 0.95);
+  --ae-bg-rail: #F7F7F5;
+  --ae-bg-canvas: #FFFFFF;
+  --ae-bg-canvas-glow: none;
+  --ae-bg-surface: #FFFFFF;
+  --ae-bg-surface-hover: #FAFAFA;
+  --ae-bg-elevated: #F4F4F2;
+  --ae-bg-glass: rgba(255, 255, 255, 0.96);
+  --ae-bg-sunken: #F3F3F1;
+  --ae-bg-board-col: #F4F4F2;
+  --ae-bg-hover: rgba(0, 0, 0, 0.045);
+  --ae-bg-active: rgba(0, 0, 0, 0.075);
+  --ae-bg-overlay: rgba(15, 15, 15, 0.40);
+
+  --ae-text-primary: #171717;
+  --ae-text-secondary: #4A4A4A;
+  --ae-text-muted: #737373;
+  --ae-text-inverse: #FFFFFF;
+
+  --ae-border-subtle: rgba(0, 0, 0, 0.08);
+  --ae-border-default: rgba(0, 0, 0, 0.13);
+  --ae-border-strong: rgba(0, 0, 0, 0.22);
+  --ae-border-specular: rgba(255, 255, 255, 0.90);
+  --ae-border-focus: #171717;
+
+  /* Crisp Monochrome Neutral Accent */
+  --ae-accent-primary: #171717;
+  --ae-accent-primary-hover: #333333;
+  --ae-accent-primary-soft: rgba(0, 0, 0, 0.068);
+  --ae-accent-border: rgba(0, 0, 0, 0.20);
+  --ae-accent-glow: 0 2px 10px -2px rgba(0, 0, 0, 0.18);
+  --ae-accent-agent: #262626;
+  --ae-accent-agent-soft: rgba(0, 0, 0, 0.06);
+  --ae-accent-voice: #404040;
+
+  --ae-slate-fg: #525252;
+  --ae-slate-bg: #F1F1EF;
+  --ae-slate-border: #E2E2DF;
+
+  --ae-offline-fg: #3F3F3F;
+  --ae-offline-bg: #F1F1EF;
+  --ae-offline-border: #D6D6D3;
+
+  --ae-term-bg: #F7F7F5;
+  --ae-term-fg: #171717;
+  --ae-term-green: #057A55;
+  --ae-term-yellow: #B45309;
+  --ae-term-red: #C81E1E;
+  --ae-term-cyan: #0369A1;
+
+  --ae-md-code-bg: rgba(0, 0, 0, 0.055);
+  --ae-md-code-border: transparent;
+  --ae-md-code-fg: #262626;
+  --ae-md-file-bg: rgba(0, 0, 0, 0.045);
+  --ae-md-file-border: transparent;
+  --ae-md-file-fg: #262626;
+  --ae-md-file-lines: #737373;
+  --ae-md-block-bg: #F7F7F5;
+  --ae-md-block-header: #EDEDEA;
+  --ae-md-block-fg: #1C1C1C;
+  --ae-md-quote-bg: rgba(0, 0, 0, 0.028);
+  --ae-md-quote-border: rgba(0, 0, 0, 0.20);
+  --ae-md-quote-fg: #404040;
+
+  --ae-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --ae-shadow-card-hover: 0 8px 20px -10px rgba(0, 0, 0, 0.12);
+  --ae-shadow-popover: 0 16px 38px -12px rgba(0, 0, 0, 0.16), 0 2px 8px rgba(0, 0, 0, 0.05);
+  --ae-shadow-fab: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+
+/* Neutral Studio: quiet ChatGPT/Claude-style user bubble & relaxed reading rhythm */
+:root[data-theme-preset='neutral-studio'] .t3-user-bubble:not(.t3-user-bubble--queued) {
+  background: var(--ae-bg-elevated);
+  border-color: var(--ae-border-subtle);
+  box-shadow: none;
+}
+
+:root[data-theme-preset='neutral-studio'] .t3-agent-body {
+  line-height: 1.68;
 }
 
 /* Theme-aware token aliases used across views */

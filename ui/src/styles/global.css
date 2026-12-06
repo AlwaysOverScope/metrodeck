@@ -226,7 +226,7 @@ textarea {
 .ae-btn--primary {
   background: var(--ae-accent-primary);
   border-color: transparent;
-  color: #ffffff;
+  color: var(--ae-text-inverse);
   box-shadow: var(--ae-accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
