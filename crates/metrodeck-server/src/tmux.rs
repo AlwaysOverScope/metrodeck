@@ -1897,14 +1897,51 @@ pub(crate) fn build_acp_mcp_servers_param(
     if let Some(ref pid) = spec.project_id {
         env_list.push(json!({ "name": "AE_PROJECT_ID", "value": pid }));
     }
-    json!([
-        {
-            "name": "metrodeck",
-            "command": daemon_exe,
-            "args": ["--mcp"],
-            "env": env_list,
+    let mut servers = vec![json!({
+        "name": "metrodeck",
+        "command": daemon_exe,
+        "args": ["--mcp"],
+        "env": env_list,
+    })];
+
+    for ext in crate::mcp_integrations::resolve_session_mcps(state, spec) {
+        match ext.transport {
+            metrodeck_protocol::McpTransportKind::Stdio => {
+                let Some(cmd) = ext.command.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let ext_env: Vec<Value> = ext
+                    .env
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                servers.push(json!({
+                    "name": ext.server_key,
+                    "command": cmd,
+                    "args": ext.args,
+                    "env": ext_env,
+                }));
+            }
+            metrodeck_protocol::McpTransportKind::Http => {
+                let Some(url) = ext.url.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let ext_headers: Vec<Value> = ext
+                    .headers
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                servers.push(json!({
+                    "type": "http",
+                    "name": ext.server_key,
+                    "url": url,
+                    "headers": ext_headers,
+                }));
+            }
         }
-    ])
+    }
+
+    Value::Array(servers)
 }
 
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
@@ -1939,6 +1976,8 @@ pub(crate) fn seed_session_mcp_config(
         mcp_env.insert("AE_PROJECT_ID".into(), json!(pid));
     }
 
+    let resolved_external_mcps = crate::mcp_integrations::resolve_session_mcps(state, spec);
+
     match spec.runtime {
         AgentRuntime::Claude => {
             let sessions_dir = env_map
@@ -1962,14 +2001,45 @@ pub(crate) fn seed_session_mcp_config(
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
                 .collect();
             let session_mcp_path = sessions_dir.join(format!("{safe_id}.json"));
-            let session_cfg = json!({
-                "mcpServers": {
-                    "metrodeck": {
-                        "command": daemon_exe,
-                        "args": ["--mcp"],
-                        "env": Value::Object(mcp_env.clone())
+            let mut servers_map = serde_json::Map::new();
+            servers_map.insert(
+                "metrodeck".into(),
+                json!({
+                    "command": daemon_exe,
+                    "args": ["--mcp"],
+                    "env": Value::Object(mcp_env.clone())
+                }),
+            );
+            for ext in &resolved_external_mcps {
+                match ext.transport {
+                    metrodeck_protocol::McpTransportKind::Stdio => {
+                        if let Some(cmd) = ext.command.as_deref().filter(|s| !s.is_empty()) {
+                            let mut entry = json!({
+                                "command": cmd,
+                                "args": ext.args,
+                            });
+                            if !ext.env.is_empty() {
+                                entry["env"] = json!(ext.env);
+                            }
+                            servers_map.insert(ext.server_key.clone(), entry);
+                        }
+                    }
+                    metrodeck_protocol::McpTransportKind::Http => {
+                        if let Some(url) = ext.url.as_deref().filter(|s| !s.is_empty()) {
+                            let mut entry = json!({
+                                "type": "http",
+                                "url": url,
+                            });
+                            if !ext.headers.is_empty() {
+                                entry["headers"] = json!(ext.headers);
+                            }
+                            servers_map.insert(ext.server_key.clone(), entry);
+                        }
                     }
                 }
+            }
+            let session_cfg = json!({
+                "mcpServers": Value::Object(servers_map)
             });
             if let Ok(text) = serde_json::to_string_pretty(&session_cfg) {
                 let _ = std::fs::write(&session_mcp_path, text);
@@ -1981,6 +2051,11 @@ pub(crate) fn seed_session_mcp_config(
             let cfg_dir = Path::new(home).join(".gemini").join("config");
             let _ = std::fs::create_dir_all(&cfg_dir);
             let mcp_path = cfg_dir.join("mcp_config.json");
+            let managed_tracker = cfg_dir.join(".metrodeck-managed-mcps.json");
+            let prev_managed: Vec<String> = std::fs::read_to_string(&managed_tracker)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             let mut root: Value = std::fs::read_to_string(&mcp_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -1988,6 +2063,12 @@ pub(crate) fn seed_session_mcp_config(
             if let Some(obj) = root.as_object_mut() {
                 let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
                 if let Some(smap) = servers.as_object_mut() {
+                    // Remove previously MetroDeck-managed external MCP keys before re-inserting active set
+                    for old_key in &prev_managed {
+                        if old_key != "metrodeck" {
+                            smap.remove(old_key);
+                        }
+                    }
                     // Notice: we omit per-session agent_id here and rely on inherited tmux env
                     // (`AE_DAEMON_URL`, `AE_PROJECT_ID`, `AE_AGENT_ID`, `AE_AGENT_NAME`, `AE_AGENT_ROLE`)
                     // so multiple AGY sessions sharing a profile each get their own identity!
@@ -2001,6 +2082,40 @@ pub(crate) fn seed_session_mcp_config(
                             }
                         }),
                     );
+                    let mut next_managed: Vec<String> = Vec::new();
+                    for ext in &resolved_external_mcps {
+                        match ext.transport {
+                            metrodeck_protocol::McpTransportKind::Stdio => {
+                                if let Some(cmd) = ext.command.as_deref().filter(|s| !s.is_empty()) {
+                                    let mut entry = json!({
+                                        "command": cmd,
+                                        "args": ext.args,
+                                    });
+                                    if !ext.env.is_empty() {
+                                        entry["env"] = json!(ext.env);
+                                    }
+                                    smap.insert(ext.server_key.clone(), entry);
+                                    next_managed.push(ext.server_key.clone());
+                                }
+                            }
+                            metrodeck_protocol::McpTransportKind::Http => {
+                                if let Some(url) = ext.url.as_deref().filter(|s| !s.is_empty()) {
+                                    let mut entry = json!({
+                                        "serverUrl": url,
+                                        "url": url,
+                                    });
+                                    if !ext.headers.is_empty() {
+                                        entry["headers"] = json!(ext.headers);
+                                    }
+                                    smap.insert(ext.server_key.clone(), entry);
+                                    next_managed.push(ext.server_key.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(track_json) = serde_json::to_string(&next_managed) {
+                        let _ = std::fs::write(&managed_tracker, track_json);
+                    }
                 }
                 if let Ok(text) = serde_json::to_string_pretty(&root) {
                     let _ = std::fs::write(&mcp_path, text);
@@ -2020,7 +2135,7 @@ pub(crate) fn seed_session_mcp_config(
                 "[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
                 daemon_exe
             );
-            let next = if let Some(start) = existing.find("[mcp_servers.metrodeck]") {
+            let mut next = if let Some(start) = existing.find("[mcp_servers.metrodeck]") {
                 let tail = &existing[start + "[mcp_servers.metrodeck]".len()..];
                 let end_offset = tail
                     .find("\n[")
@@ -2036,6 +2151,62 @@ pub(crate) fn seed_session_mcp_config(
                 out.push_str(&block);
                 out
             };
+
+            const MANAGED_START: &str = "# BEGIN METRODECK MANAGED MCPS";
+            const MANAGED_END: &str = "# END METRODECK MANAGED MCPS";
+            if let (Some(s), Some(e)) = (next.find(MANAGED_START), next.find(MANAGED_END)) {
+                if s <= e {
+                    let after_end = e + MANAGED_END.len();
+                    let trim_end = next[after_end..]
+                        .strip_prefix('\n')
+                        .map(|_| after_end + 1)
+                        .unwrap_or(after_end);
+                    next = format!("{}{}", &next[..s], &next[trim_end..]);
+                }
+            }
+            if !resolved_external_mcps.is_empty() {
+                if !next.is_empty() && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                next.push_str(MANAGED_START);
+                next.push('\n');
+                for ext in &resolved_external_mcps {
+                    let quoted_key = format!("{:?}", ext.server_key);
+                    match ext.transport {
+                        metrodeck_protocol::McpTransportKind::Stdio => {
+                            if let Some(cmd) = ext.command.as_deref().filter(|s| !s.is_empty()) {
+                                next.push_str(&format!("[mcp_servers.{quoted_key}]\n"));
+                                next.push_str(&format!("command = {:?}\n", cmd));
+                                if !ext.args.is_empty() {
+                                    next.push_str(&format!("args = {:?}\n", ext.args));
+                                }
+                                if !ext.env.is_empty() {
+                                    next.push_str(&format!("[mcp_servers.{quoted_key}.env]\n"));
+                                    for (k, v) in &ext.env {
+                                        next.push_str(&format!("{:?} = {:?}\n", k, v));
+                                    }
+                                }
+                            }
+                        }
+                        metrodeck_protocol::McpTransportKind::Http => {
+                            if let Some(url) = ext.url.as_deref().filter(|s| !s.is_empty()) {
+                                next.push_str(&format!("[mcp_servers.{quoted_key}]\n"));
+                                next.push_str(&format!("url = {:?}\n", url));
+                                if !ext.headers.is_empty() {
+                                    next.push_str(&format!(
+                                        "[mcp_servers.{quoted_key}.http_headers]\n"
+                                    ));
+                                    for (k, v) in &ext.headers {
+                                        next.push_str(&format!("{:?} = {:?}\n", k, v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                next.push_str(MANAGED_END);
+                next.push('\n');
+            }
             let _ = std::fs::write(&cfg_path, next);
             None
         }

@@ -57,6 +57,7 @@ import type {
   LocalInfraStatusResponse,
   ManagedInfraMode,
   ManagedInfraSpec,
+  McpServerIntegration,
   MigrateStorageRequest,
   MigrateVaultSecretsResponse,
   NoteFileResponse,
@@ -78,6 +79,8 @@ import type {
   SessionAllocationMode,
   SetProviderCredentialsRequest,
   SetupNetbirdRequest,
+  UpdateMcpIntegrationRequest,
+  UpsertMcpIntegrationRequest,
   SetupNetbirdResponse,
   SetupSyncBundle,
   SetupSyncProfile,
@@ -409,6 +412,19 @@ export class AeApiClient {
     });
   }
 
+  async setAgentMcps(
+    id: string,
+    mcpIds: string[]
+  ): Promise<{ ok: boolean; agent: AgentSessionSpec; seq?: number }> {
+    return this.request<{ ok: boolean; agent: AgentSessionSpec; seq?: number }>(
+      `/api/v1/agents/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ mcp_ids: mcpIds }),
+      }
+    );
+  }
+
   async forkAgent(id: string): Promise<{ ok: boolean; agent: AgentSessionSpec; forked_from: string }> {
     return this.request<{ ok: boolean; agent: AgentSessionSpec; forked_from: string }>(
       `/api/v1/agents/${encodeURIComponent(id)}/fork`,
@@ -710,6 +726,43 @@ export class AeApiClient {
   async deleteIntegration(id: string): Promise<{ ok: boolean; deleted_id: string; seq: number }> {
     return this.request<{ ok: boolean; deleted_id: string; seq: number }>(
       `/api/v1/integrations/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // External MCP Server Integrations
+  // --------------------------------------------------------------------------
+
+  async listMcpIntegrations(): Promise<{ mcps: McpServerIntegration[] }> {
+    return this.request<{ mcps: McpServerIntegration[] }>('/api/v1/mcps');
+  }
+
+  async upsertMcpIntegration(
+    req: UpsertMcpIntegrationRequest
+  ): Promise<{ ok: boolean; mcp: McpServerIntegration; seq: number }> {
+    return this.request<{ ok: boolean; mcp: McpServerIntegration; seq: number }>('/api/v1/mcps', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async patchMcpIntegration(
+    id: string,
+    req: UpdateMcpIntegrationRequest
+  ): Promise<{ ok: boolean; mcp: McpServerIntegration; seq: number }> {
+    return this.request<{ ok: boolean; mcp: McpServerIntegration; seq: number }>(
+      `/api/v1/mcps/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(req),
+      }
+    );
+  }
+
+  async deleteMcpIntegration(id: string): Promise<{ ok: boolean; deleted: string; seq: number }> {
+    return this.request<{ ok: boolean; deleted: string; seq: number }>(
+      `/api/v1/mcps/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     );
   }

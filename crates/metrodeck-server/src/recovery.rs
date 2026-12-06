@@ -2165,6 +2165,7 @@ mod tests {
             conversation_id: Some(format!("conv-{id}")),
             project_id: Some("proj-1".into()),
             integration_id: None,
+            mcp_ids: Vec::new(),
             clawtree_session: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
