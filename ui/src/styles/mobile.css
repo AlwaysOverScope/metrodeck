@@ -16,8 +16,7 @@
 }
 
 .ae-mobile-shell .work-shell,
-.ae-mobile-shell .config-shell,
-.ae-mobile-shell .config-shell--collapsed {
+.ae-mobile-shell .config-shell {
   grid-template-columns: 1fr !important;
 }
 
