@@ -26,6 +26,7 @@ import {
   mergeTailTranscriptPage,
   prependOlderTranscriptPage,
 } from '@/utils/transcriptPagination';
+import { shouldShowOutboxEntryInQueueTray } from '@/utils/syncReconcile';
 import {
   eventToHotkeyString,
   formatHotkeyLabel,
@@ -1927,19 +1928,19 @@ async function fetchLiveTranscript(
             )
           )
       );
-      const serverIsWorking = data.status === 'working' || data.status === 'provisioning';
       const retainedOptimistic = (app.agentQueues[agentId] ?? []).filter((q) => {
         if (!q.id.startsWith('opt-q-')) return false;
         const ageMs = nowMs - Date.parse(q.created_at);
         if (Number.isNaN(ageMs) || ageMs > 4000) return false;
         const n = normalizePromptText(q.prompt);
         if (serverNorms.has(n) || tailUserNorms.has(n)) return false;
-        // Only retain an optimistic queue item while its outbox command is still in flight
-        // OR during a brief 1.5s grace window while the server reports working.
-        if (pendingOutboxNorms.has(n)) return true;
-        return serverIsWorking && ageMs <= 1500;
+        // Only retain an optimistic queue item while its outbox command is still in flight;
+        // once acked by the server it is either in `serverItems` or already dispatched.
+        return pendingOutboxNorms.has(n);
       });
-      app.setAgentQueue(agentId, [...serverItems, ...retainedOptimistic]);
+      app.setAgentQueue(agentId, [...serverItems, ...retainedOptimistic], {
+        serverSeq: data.queue_seq,
+      });
     }
     const nextSource = data.source ?? null;
     const prev = transcriptCache[agentId];
@@ -5055,8 +5056,16 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
     app.syncState === 'offline' ||
     app.syncState === 'reconnecting' ||
     app.syncState === 'ambiguous_retry';
+  const isSyncing = app.syncState === 'syncing';
+  const nowMs = Date.now();
 
   const seenNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
+  if (entityId) {
+    for (const lp of localPendingPrompts[entityId] ?? []) {
+      const n = normalizePromptText(lp.text);
+      if (n) seenNorms.add(n);
+    }
+  }
   const recentDeliveredTexts = new Set(
     displayMessages.value
       .slice(-6)
@@ -5066,7 +5075,16 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
-    if (!isDisconnected && entry.status !== 'ambiguous_retry' && entry.status !== 'failed') {
+    if (
+      !shouldShowOutboxEntryInQueueTray({
+        status: entry.status,
+        attempts: entry.attempts,
+        queuedAtMs: Date.parse(entry.command.queued_at),
+        isDisconnected,
+        isSyncing,
+        nowMs,
+      })
+    ) {
       continue;
     }
     let promptText = '';
@@ -5422,12 +5440,13 @@ async function sendPrompt(immediate = false) {
         ]);
       }
       await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
-      void fetchLiveTranscript(targetId, false);
+      // Let `/api/v1/sync` ack + SSE `agent.queue_updated` update the queue cleanly instead of
+      // racing an immediate `GET /transcript` before the command has even reached the server.
       setTimeout(() => {
         if (activeSession.value?.entityId === targetId && workMode.value === 'chat') {
           void fetchLiveTranscript(targetId, false);
         }
-      }, 350);
+      }, 450);
     } else {
       const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
       if (!localPendingPrompts[targetId]) {
@@ -9707,7 +9726,9 @@ async function quickApproveSessionReview(approvalId: string) {
                         ? 'ae-pill--rose'
                         : qItem.outboxStatus === 'ambiguous_retry'
                           ? 'ae-pill--violet'
-                          : 'ae-pill--amber'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'ae-pill--blue'
+                            : 'ae-pill--amber'
                     "
                     style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                   >
@@ -9716,7 +9737,9 @@ async function quickApproveSessionReview(approvalId: string) {
                         ? 'send failed'
                         : qItem.outboxStatus === 'ambiguous_retry'
                           ? 'verifying'
-                          : 'offline'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'sending…'
+                            : 'offline'
                     }}
                   </span>
                   <span

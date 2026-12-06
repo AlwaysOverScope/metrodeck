@@ -17,6 +17,7 @@ import {
   resolveInitialCursor,
   switchServerCursor,
 } from '@/utils/syncCursor';
+import { filterFreshSyncEvents } from '@/utils/syncReconcile';
 
 export interface SyncStateMeta {
   authExpired: boolean;
@@ -49,6 +50,7 @@ export interface SyncEngineCallbacks {
   }) => void;
   onEvents: (events: ServerEvent[], fromLiveSse: boolean) => void;
   onAcks: (acks: CommandAck[]) => void;
+  onCursorReset?: () => void;
 }
 
 const BACKOFF_SCHEDULE_SEC = [1, 2, 3, 5, 8, 10];
@@ -550,6 +552,8 @@ export class DurableSyncEngine {
     );
 
     const nowIso = new Date().toISOString();
+    const collectedEvents: ServerEvent[] = [];
+    const collectedAcks: CommandAck[] = [];
     try {
       for (const item of deliverable) {
         item.status = 'in_flight';
@@ -603,14 +607,17 @@ export class DurableSyncEngine {
 
           this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
           await durableStorage.saveRecentAcks(this.recentAcks).catch(() => {});
-          this.cb.onAcks(resp.acks);
+          collectedAcks.push(...resp.acks);
         }
 
         const maxEvSeq =
           resp.events.length > 0 ? resp.events[resp.events.length - 1].seq : null;
-        if (resp.events.length > 0) {
-          await durableStorage.appendCachedEvents(resp.events).catch(() => {});
-          this.cb.onEvents(resp.events, false);
+        // Drop events that live SSE already delivered while `/api/v1/sync` was in flight
+        // so stale `agent.queue_updated` replays can never resurrect an already-sent prompt.
+        const freshEvents = filterFreshSyncEvents(resp.events, this.lastSeenSeq, didResetCursor);
+        if (freshEvents.length > 0) {
+          await durableStorage.appendCachedEvents(freshEvents).catch(() => {});
+          collectedEvents.push(...freshEvents);
         }
 
         const reconciled = reconcileCursorWithServerLatest(
@@ -635,6 +642,8 @@ export class DurableSyncEngine {
 
         if (reconciled.resetDetected) {
           didResetCursor = true;
+          collectedEvents.length = 0;
+          this.cb.onCursorReset?.();
           // Immediately replay from seq 0 on the same sync pass so we catch up to the
           // daemon's real latest_seq and open SSE from the exact right cursor.
           hasMore = true;
@@ -645,6 +654,16 @@ export class DurableSyncEngine {
       }
 
       if (myEpoch !== this.syncEpoch) return false;
+
+      // Deliver full catch-up event batch BEFORE acks in one synchronous tick so Vue never
+      // paints an intermediate historical queued prompt from an earlier catch-up page or
+      // lets an older ack overwrite a newer `agent.queue_updated` event from the same sync.
+      if (collectedEvents.length > 0) {
+        this.cb.onEvents(collectedEvents, false);
+      }
+      if (collectedAcks.length > 0) {
+        this.cb.onAcks(collectedAcks);
+      }
 
       this.backoffIndex = 0;
       this.consecutiveFailures = 0;
@@ -669,6 +688,12 @@ export class DurableSyncEngine {
     } catch (err) {
       if (myEpoch !== this.syncEpoch) {
         return false;
+      }
+      if (collectedEvents.length > 0) {
+        this.cb.onEvents(collectedEvents, false);
+      }
+      if (collectedAcks.length > 0) {
+        this.cb.onAcks(collectedAcks);
       }
       const isAuth = isUnauthorizedError(err);
       this.authExpired = isAuth;
