@@ -2152,6 +2152,15 @@ async function fetchLiveTranscript(
           });
     const nextMsgs = mergedWindow.messages;
     const nextFp = fingerprintTranscript(nextSource, nextMsgs);
+    // A refresh can widen the loaded window upward (the rail only prefetches a 10-message tail,
+    // so the first full fetch after a session switch prepends ~65 turns). Measure first so the
+    // reader's anchor can be re-pinned below, exactly like "Load older messages" does.
+    const isActiveStream =
+      !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
+    const anchorEl = isActiveStream ? streamEl.value : null;
+    const grewUpward = Boolean(prev) && mergedWindow.startIndex < (prev?.startIndex ?? 0);
+    const anchorScrollHeightBefore = anchorEl?.scrollHeight ?? 0;
+    const anchorScrollTopBefore = anchorEl?.scrollTop ?? 0;
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
     const changed =
@@ -2240,13 +2249,22 @@ async function fetchLiveTranscript(
       }
     }
 
-    if (
-      !prefetchOnly &&
-      activeSession.value?.entityId === agentId &&
-      workMode.value === 'chat'
-    ) {
+    if (isActiveStream) {
       if (selectedKey.value && pendingScrollRestoreKey === selectedKey.value) {
         void applyPendingSessionScrollRestore();
+      } else if (!forceScroll && changed && grewUpward && anchorEl && !isUserNearBottom.value) {
+        // Reading mid-history: hold the same turn under the cursor instead of letting the
+        // newly prepended history shove the viewport (and the scrollbar) upward.
+        await nextTick();
+        if (isStreamDomLive(anchorEl) && activeSession.value?.entityId === agentId) {
+          const delta = anchorEl.scrollHeight - anchorScrollHeightBefore;
+          if (delta > 0) {
+            ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
+            anchorEl.scrollTop = anchorScrollTopBefore + delta;
+            lastStreamScrollTop = anchorEl.scrollTop;
+            streamPeakScrollTop = anchorEl.scrollTop;
+          }
+        }
       } else if (forceScroll || changed) {
         const effectiveForce =
           forceScroll &&
@@ -2642,8 +2660,63 @@ function applyProgrammaticScroll(
   }
 }
 
+/**
+ * Hold the view at the newest message while late layout lands.
+ *
+ * A session swap paints the feed, but markdown, syntax highlighting, images, and web fonts all
+ * resolve over the following frames and keep growing `scrollHeight`. A single post-paint frame
+ * therefore pins to a "bottom" that stops being the bottom a moment later, stranding the reader
+ * mid-history (and nudging the scrollbar). Re-pin each frame until the height stops moving.
+ */
+let bottomSettleRafId: number | null = null;
+
+function cancelBottomSettle() {
+  if (bottomSettleRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(bottomSettleRafId);
+  }
+  bottomSettleRafId = null;
+}
+
+function settleStreamToBottom(key: string | null, deadlineMs = 900) {
+  if (!key || typeof requestAnimationFrame !== 'function') return;
+  cancelBottomSettle();
+  const startedAt = nowMonotonicMs();
+  let lastHeight = -1;
+  let stableFrames = 0;
+
+  const step = () => {
+    bottomSettleRafId = null;
+    // Any of these means the user moved on (or took over) — stop fighting them.
+    if (selectedKey.value !== key) return;
+    if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+    if (activeVmTerminal.value || activeBrowserTab.value) return;
+    if (isStreamTouching || !isUserNearBottom.value) return;
+    if (pendingScrollRestoreKey) return;
+
+    const el = streamEl.value;
+    if (!isStreamDomLive(el)) return;
+
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxScroll - el.scrollTop > 1) {
+      applyProgrammaticScroll(el, maxScroll, true, key, true);
+    }
+
+    if (el.scrollHeight === lastHeight) {
+      stableFrames += 1;
+    } else {
+      stableFrames = 0;
+      lastHeight = el.scrollHeight;
+    }
+    if (stableFrames >= 3 || nowMonotonicMs() - startedAt > deadlineMs) return;
+    bottomSettleRafId = requestAnimationFrame(step);
+  };
+
+  bottomSettleRafId = requestAnimationFrame(step);
+}
+
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
+  cancelBottomSettle();
   ignoreProgrammaticScrollUntil = 0;
   programmaticScrollTargetTop = null;
   const hasVisibleContent =
@@ -2861,8 +2934,15 @@ async function applyPendingSessionScrollRestore() {
     scrollHeight: el.scrollHeight,
     clientHeight: el.clientHeight,
   });
-  // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes
-  applyProgrammaticScroll(el, target.scrollTop, target.atBottom, key, target.atBottom);
+  // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes.
+  // For the bottom case, overshoot and let the browser clamp — immune to measurement rounding.
+  applyProgrammaticScroll(
+    el,
+    target.atBottom ? el.scrollHeight : target.scrollTop,
+    target.atBottom,
+    key,
+    target.atBottom
+  );
   pendingScrollRestoreKey = null;
 
   if (typeof requestAnimationFrame === 'function') {
@@ -2878,7 +2958,17 @@ async function applyPendingSessionScrollRestore() {
         scrollHeight: liveEl.scrollHeight,
         clientHeight: liveEl.clientHeight,
       });
-      applyProgrammaticScroll(liveEl, refined.scrollTop, refined.atBottom, key, refined.atBottom);
+      applyProgrammaticScroll(
+        liveEl,
+        refined.atBottom ? liveEl.scrollHeight : refined.scrollTop,
+        refined.atBottom,
+        key,
+        refined.atBottom
+      );
+      // Markdown/images/highlighting keep growing the feed past this frame — hold the bottom.
+      if (refined.atBottom) {
+        settleStreamToBottom(key);
+      }
     });
   }
 }
@@ -2920,6 +3010,7 @@ function scrollChatToBottom(force = false) {
       return;
     }
     applyProgrammaticScroll(el, el.scrollHeight, true, selectedKey.value, true);
+    settleStreamToBottom(selectedKey.value);
   });
 }
 
@@ -4067,6 +4158,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', onWindowBeforeUnload);
   window.addEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.addEventListener('visibilitychange', onWorkVisibilityChange);
+  hydrateDraftPreviewsFromStorage();
   scheduleTranscriptPoll();
 });
 
@@ -4087,6 +4179,7 @@ onActivated(() => {
 onDeactivated(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
+  cancelBottomSettle();
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
@@ -4101,6 +4194,7 @@ onDeactivated(() => {
 onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
+  cancelBottomSettle();
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   stopRailResize();
@@ -4125,6 +4219,10 @@ onUnmounted(() => {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
+  if (draftPreviewTimer) {
+    clearTimeout(draftPreviewTimer);
+    draftPreviewTimer = null;
+  }
   clearHeaderLongPress();
   activeTranscriptAbort?.abort();
   activeTranscriptAbort = null;
@@ -4137,8 +4235,67 @@ let draftLoadSeq = 0;
 let suppressDraftWatch = false;
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
 
+const DRAFT_LS_PREFIX = 'ae_draft:';
+
 function lsDraftKey(sessionKey: string): string {
-  return `ae_draft:${sessionKey}`;
+  return `${DRAFT_LS_PREFIX}${sessionKey}`;
+}
+
+/**
+ * Reactive mirror of `draftCache`, used for the unsent-draft line in the session rail.
+ * `draftCache` itself stays a plain object so keystrokes don't re-render every row; this copy
+ * is updated on a short debounce, which reads as instant but costs one render per pause.
+ */
+const draftPreviewByKey = ref<Record<string, string>>({});
+let draftPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+
+function applyDraftPreview(sessionKey: string, text: string) {
+  const trimmed = text.trim();
+  const current = draftPreviewByKey.value[sessionKey] ?? '';
+  if (current === trimmed) return;
+  const next = { ...draftPreviewByKey.value };
+  if (trimmed) {
+    next[sessionKey] = trimmed;
+  } else {
+    delete next[sessionKey];
+  }
+  draftPreviewByKey.value = next;
+}
+
+function setDraftPreview(sessionKey: string, text: string, immediate = false) {
+  if (draftPreviewTimer) {
+    clearTimeout(draftPreviewTimer);
+    draftPreviewTimer = null;
+  }
+  if (immediate) {
+    applyDraftPreview(sessionKey, text);
+    return;
+  }
+  draftPreviewTimer = setTimeout(() => {
+    draftPreviewTimer = null;
+    applyDraftPreview(sessionKey, text);
+  }, 140);
+}
+
+/** Surface drafts saved by an earlier visit so their sessions show them before being opened. */
+function hydrateDraftPreviewsFromStorage() {
+  try {
+    const next: Record<string, string> = { ...draftPreviewByKey.value };
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const lsKey = localStorage.key(i);
+      if (!lsKey?.startsWith(DRAFT_LS_PREFIX)) continue;
+      const sessionKey = lsKey.slice(DRAFT_LS_PREFIX.length);
+      const text = (localStorage.getItem(lsKey) ?? '').trim();
+      if (sessionKey && text) next[sessionKey] = text;
+    }
+    draftPreviewByKey.value = next;
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function sessionDraftPreview(s: UnifiedSession): string {
+  return draftPreviewByKey.value[s.key] ?? '';
 }
 
 function readSyncDraft(sessionKey: string): string | undefined {
@@ -4149,6 +4306,7 @@ function readSyncDraft(sessionKey: string): string | undefined {
     const raw = localStorage.getItem(lsDraftKey(sessionKey));
     if (raw !== null) {
       draftCache[sessionKey] = raw;
+      setDraftPreview(sessionKey, raw, true);
       return raw;
     }
   } catch {
@@ -4164,6 +4322,7 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
     draftTimer = null;
   }
   draftCache[sessionKey] = text;
+  setDraftPreview(sessionKey, text, true);
   try {
     if (text) {
       localStorage.setItem(lsDraftKey(sessionKey), text);
@@ -4198,6 +4357,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
+  setDraftPreview(nextKey, syncDraft ?? '', true);
   void nextTick(() => autoResizeComposer());
 
   if (syncDraft === undefined) {
@@ -4205,6 +4365,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
     if (seq !== draftLoadSeq || selectedKey.value !== nextKey) return;
     if (loaded && promptText.value === '') {
       draftCache[nextKey] = loaded;
+      setDraftPreview(nextKey, loaded, true);
       try {
         localStorage.setItem(lsDraftKey(nextKey), loaded);
       } catch {
@@ -4225,6 +4386,7 @@ watch(promptText, (val) => {
   if (suppressDraftWatch || !selectedKey.value) return;
   const sessionKey = selectedKey.value;
   draftCache[sessionKey] = val;
+  setDraftPreview(sessionKey, val);
   try {
     if (val) {
       localStorage.setItem(lsDraftKey(sessionKey), val);
@@ -8296,6 +8458,12 @@ async function quickApproveSessionReview(approvalId: string) {
                     <span v-if="s.pending" class="session-row__preview-empty">
                       Starting {{ s.runtime }}…
                     </span>
+                    <template v-else-if="sessionDraftPreview(s)">
+                      <span class="preview-draft">Draft:</span>
+                      <span class="session-row__preview-text session-row__preview-text--draft">
+                        {{ sessionDraftPreview(s) }}
+                      </span>
+                    </template>
                     <template v-else-if="sessionPreviewFor(s)">
                       <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
                       <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
@@ -12760,6 +12928,18 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-secondary);
   font-weight: 600;
   flex-shrink: 0;
+}
+
+/* Unsent draft takes over the subtitle line so you can see what you were mid-way through. */
+.preview-draft {
+  color: var(--ae-amber-fg);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.session-row__preview-text--draft {
+  color: var(--ae-text-secondary);
+  font-style: italic;
 }
 
 .resource-row {
