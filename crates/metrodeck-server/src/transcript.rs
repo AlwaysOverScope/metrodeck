@@ -166,6 +166,10 @@ pub struct TranscriptResponse {
     pub has_more: bool,
     #[serde(default)]
     pub queued_prompts: Vec<crate::engine::QueuedPromptItem>,
+    /// Server event log sequence captured right before reading `queued_prompts` so mobile/desktop
+    /// clients can discard stale out-of-order `/transcript` queue snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<metrodeck_protocol::EntityStatus>,
     /// Live interactive permission/choice dialog detected directly in the agent's tmux pane.
@@ -358,6 +362,8 @@ pub async fn api_agent_transcript(
                 resp.start_index = start_index;
                 resp.has_more = has_more;
             }
+            // Peer's event sequence space is distinct from the hub daemon's sequence space.
+            resp.queue_seq = None;
             return Ok(Json(resp));
         }
     }
@@ -372,7 +378,6 @@ pub async fn api_agent_transcript(
     // Fast path for native ACP sessions: never touch tmux! Merge canonical AGY disk transcript
     // (when present) with live streaming ACP chunks, tool calls, and native permission prompts.
     if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        let queued_prompts = crate::engine::list_queued_prompts(&id);
         let live_snap = state.acp.live_snapshot(&id).await;
         let effective_cid = live_snap
             .as_ref()
@@ -497,6 +502,8 @@ pub async fn api_agent_transcript(
             .unwrap_or(spec.status);
         let interactive_prompt = live_snap.and_then(|s| s.interactive_prompt);
 
+        let queue_seq = state.store.latest_seq().ok();
+        let queued_prompts = crate::engine::list_queued_prompts(&id);
         let (messages, total_count, start_index, has_more) =
             paginate_messages_recent_first(messages, query.limit, query.before_index);
 
@@ -509,6 +516,7 @@ pub async fn api_agent_transcript(
             start_index,
             has_more,
             queued_prompts,
+            queue_seq,
             status: Some(status),
             interactive_prompt,
         }));
@@ -547,6 +555,7 @@ pub async fn api_agent_transcript(
             Some(UNIX_EPOCH + Duration::from_secs(secs))
         });
 
+    let queue_seq = state.store.latest_seq().ok();
     let queued_prompts = crate::engine::list_queued_prompts(&id);
 
     let make_paginated_response = |source: &str,
@@ -563,6 +572,7 @@ pub async fn api_agent_transcript(
             start_index,
             has_more,
             queued_prompts: queued_prompts.clone(),
+            queue_seq,
             status: Some(spec.status),
             interactive_prompt: interactive_prompt.clone(),
         }))

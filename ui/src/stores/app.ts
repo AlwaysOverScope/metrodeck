@@ -1,10 +1,12 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import {
+  filterDismissedQueueItems,
   mergeApprovalUpsert,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
   reconcileApprovalsWithTerminalCache,
+  shouldAcceptQueueServerSeq,
   shouldApplyTranscriptQueueSnapshot,
 } from '@/utils/syncReconcile';
 import type {
@@ -350,11 +352,28 @@ export const useAppStore = defineStore('app', () => {
   const eventLog = ref<ServerEvent[]>([]);
   const agentQueues = ref<Record<string, QueuedPromptItem[]>>({});
   const queueMutationSeqByAgent = new Map<string, number>();
+  const lastQueueServerSeqByAgent = new Map<string, number>();
+  const dismissedQueueIdsByAgent = new Map<string, Map<string, number>>();
   const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
   const livePromptSightedAtByAgent = new Map<string, number>();
 
   function getQueueMutationSeq(agentId: string): number {
     return queueMutationSeqByAgent.get(agentId) ?? 0;
+  }
+
+  function markQueueItemDismissed(agentId: string, queueId: string) {
+    if (!agentId || !queueId || queueId.startsWith('opt-q-')) return;
+    let map = dismissedQueueIdsByAgent.get(agentId);
+    if (!map) {
+      map = new Map<string, number>();
+      dismissedQueueIdsByAgent.set(agentId, map);
+    }
+    map.set(queueId, Date.now());
+  }
+
+  function resetQueueSyncWatermarks() {
+    lastQueueServerSeqByAgent.clear();
+    dismissedQueueIdsByAgent.clear();
   }
 
   function markLivePromptSighted(agentId: string, active: boolean) {
@@ -989,7 +1008,7 @@ export const useAppStore = defineStore('app', () => {
           'items' in ev.payload
         ) {
           const items = (ev.payload as { items?: QueuedPromptItem[] }).items ?? [];
-          setAgentQueue(ev.entity_id, items);
+          setAgentQueue(ev.entity_id, items, { serverSeq: ev.seq });
         }
         if (
           (ev.event_type === 'approval.created' || ev.event_type === 'approval.updated') &&
@@ -1140,22 +1159,35 @@ export const useAppStore = defineStore('app', () => {
             prompt?: string;
           };
           if (res.agent_id && Array.isArray(res.items)) {
-            setAgentQueue(res.agent_id, res.items);
+            setAgentQueue(res.agent_id, res.items, { serverSeq: ack.event_seq ?? undefined });
           } else if (res.agent_id && !res.queued && typeof res.prompt === 'string') {
-            const norm = res.prompt.trim().replace(/\s+/g, ' ');
+            const norm = res.prompt
+              .replace(/^\[Attached image:[^\]]*\]\s*$/gm, '')
+              .trim()
+              .replace(/\s+/g, ' ');
             const cur = agentQueues.value[res.agent_id];
             if (cur && cur.length > 0) {
               const filtered = cur.filter(
-                (q) => !(q.id.startsWith('opt-q-') && q.prompt.trim().replace(/\s+/g, ' ') === norm)
+                (q) =>
+                  !(
+                    q.id.startsWith('opt-q-') &&
+                    q.prompt
+                      .replace(/^\[Attached image:[^\]]*\]\s*$/gm, '')
+                      .trim()
+                      .replace(/\s+/g, ' ') === norm
+                  )
               );
               if (filtered.length !== cur.length) {
-                setAgentQueue(res.agent_id, filtered);
+                setAgentQueue(res.agent_id, filtered, { serverSeq: ack.event_seq ?? undefined });
               }
             }
           }
         }
       }
       scheduleRefresh();
+    },
+    onCursorReset: () => {
+      resetQueueSyncWatermarks();
     },
   });
 
@@ -1169,6 +1201,7 @@ export const useAppStore = defineStore('app', () => {
   watch(
     () => settings.serverUrl,
     (nextUrl) => {
+      resetQueueSyncWatermarks();
       if (isAndroidNativeApp() && isLocalhostUrl(nextUrl)) {
         syncEngine.stop();
         return;
@@ -1281,7 +1314,7 @@ export const useAppStore = defineStore('app', () => {
         Array.isArray(data.queued_prompts) &&
         shouldApplyTranscriptQueueSnapshot(startQueueSeq, getQueueMutationSeq(agentId))
       ) {
-        setAgentQueue(agentId, data.queued_prompts);
+        setAgentQueue(agentId, data.queued_prompts, { serverSeq: data.queue_seq });
       }
     } catch {
       // Best-effort boot warm-up; WorkView will retry cleanly with its session loader
@@ -2353,12 +2386,33 @@ export const useAppStore = defineStore('app', () => {
     addToast('info', 'Interrupted turn', ag?.name || agentId);
   }
 
-  function setAgentQueue(agentId: string, items: QueuedPromptItem[]) {
+  function setAgentQueue(
+    agentId: string,
+    items: QueuedPromptItem[],
+    opts?: { serverSeq?: number }
+  ): boolean {
+    const incomingSeq = opts?.serverSeq;
+    const lastSeq = lastQueueServerSeqByAgent.get(agentId);
+    if (!shouldAcceptQueueServerSeq(incomingSeq, lastSeq)) {
+      return false;
+    }
+    if (typeof incomingSeq === 'number' && Number.isFinite(incomingSeq)) {
+      lastQueueServerSeqByAgent.set(
+        agentId,
+        lastSeq === undefined ? incomingSeq : Math.max(lastSeq, incomingSeq)
+      );
+    }
+    const filtered = filterDismissedQueueItems(
+      items,
+      dismissedQueueIdsByAgent.get(agentId),
+      Date.now()
+    );
     queueMutationSeqByAgent.set(agentId, (queueMutationSeqByAgent.get(agentId) ?? 0) + 1);
     agentQueues.value = {
       ...agentQueues.value,
-      [agentId]: items,
+      [agentId]: filtered,
     };
+    return true;
   }
 
   function queuedCountForAgent(entityId?: string | null): number {
@@ -2388,18 +2442,20 @@ export const useAppStore = defineStore('app', () => {
     const ag = agents.value.find((a) => a.entity_id === agentId);
     if (ag) ag.status = 'working';
     const res = await api.sendQueuedPromptNow(agentId, queueId);
-    setAgentQueue(agentId, res.items ?? []);
+    markQueueItemDismissed(agentId, queueId);
+    setAgentQueue(agentId, res.items ?? [], { serverSeq: res.seq });
     return res;
   }
 
   async function deleteQueuedPrompt(agentId: string, queueId: string) {
     const prev = agentQueues.value[agentId] ?? [];
+    markQueueItemDismissed(agentId, queueId);
     setAgentQueue(
       agentId,
       prev.filter((q) => q.id !== queueId)
     );
     const res = await api.deleteQueuedPrompt(agentId, queueId);
-    setAgentQueue(agentId, res.items ?? []);
+    setAgentQueue(agentId, res.items ?? [], { serverSeq: res.seq });
   }
 
   async function updateAgentQueuedPrompt(agentId: string, queueId: string, prompt: string) {
@@ -2409,7 +2465,7 @@ export const useAppStore = defineStore('app', () => {
       prev.map((q) => (q.id === queueId ? { ...q, prompt } : q))
     );
     const res = await api.updateAgentQueuedPrompt(agentId, queueId, prompt);
-    setAgentQueue(agentId, res.items ?? []);
+    setAgentQueue(agentId, res.items ?? [], { serverSeq: res.seq });
     return res;
   }
 

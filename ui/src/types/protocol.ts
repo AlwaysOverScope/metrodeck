@@ -1447,6 +1447,7 @@ export interface AgentTranscriptResponse {
     waiting_for_infra?: string | null;
     created_at: string;
   }>;
+  queue_seq?: number;
   interactive_prompt?: InteractivePromptInfo | null;
   active_goal?: AgentGoalState | null;
   background?: AgentBackgroundActivity | null;
