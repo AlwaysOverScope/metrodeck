@@ -71,7 +71,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/entities/{id}", get(api::get_entity))
         // Projects, Git Operations & Todo / Task Lists
         .route("/api/v1/projects", get(api::list_projects).post(api::create_project))
-        .route("/api/v1/projects/{id}", patch(api::update_project))
+        .route(
+            "/api/v1/projects/{id}",
+            patch(api::update_project).delete(api::delete_project),
+        )
+        .route(
+            "/api/v1/projects/{id}/close-resources",
+            post(api::close_project_resources),
+        )
         .route("/api/v1/projects/{id}/infras", put(api::update_project_infras))
         .route("/api/v1/projects/{id}/info", get(api::project_workspace_info))
         .route("/api/v1/projects/{id}/code", get(api::project_code_overview))

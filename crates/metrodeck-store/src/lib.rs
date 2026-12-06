@@ -925,6 +925,27 @@ impl Store {
         Ok(out)
     }
 
+    pub fn delete_project(&self, id: &str) -> StoreResult<(Project, i64)> {
+        let existing = self.get_project(id)?;
+        {
+            let conn = self.lock()?;
+            let deleted = conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+            if deleted == 0 {
+                return Err(StoreError::NotFound(format!("project {id}")));
+            }
+        }
+        let ev = self.append_event(
+            "project.deleted",
+            None,
+            Some(id.to_string()),
+            serde_json::json!({
+                "project_id": id,
+                "name": existing.name,
+            }),
+        )?;
+        Ok((existing, ev.seq))
+    }
+
     // -------------------------------------------------------------------------
     // Managed Infras (metrodeck-infra Registry) & System Settings
     // -------------------------------------------------------------------------

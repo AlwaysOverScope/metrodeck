@@ -11,6 +11,7 @@ import type {
   ClawtreeSendRequest,
   ClawtreeSendResponse,
   ClawtreeSession,
+  CloseProjectResourcesResponse,
   CodeFileDiffResponse,
   CompatibilityReconciliationResult,
   CompatibilitySelfTestReport,
@@ -23,6 +24,7 @@ import type {
   DashboardOverview,
   DecideApprovalRequest,
   DefaultSecretVaultResponse,
+  DeleteProjectResponse,
   Entity,
   ExtensionCatalogItem,
   ExtensionPackage,
@@ -257,6 +259,30 @@ export class AeApiClient {
         method: 'PATCH',
         body: JSON.stringify(patch),
       }
+    );
+  }
+
+  async closeProjectResources(
+    id: string,
+    opts?: { remove_sessions?: boolean }
+  ): Promise<CloseProjectResourcesResponse> {
+    return this.request<CloseProjectResourcesResponse>(
+      `/api/v1/projects/${encodeURIComponent(id)}/close-resources`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ remove_sessions: Boolean(opts?.remove_sessions) }),
+      },
+      30_000
+    );
+  }
+
+  async deleteProject(id: string): Promise<DeleteProjectResponse> {
+    return this.request<DeleteProjectResponse>(
+      `/api/v1/projects/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      30_000
     );
   }
 

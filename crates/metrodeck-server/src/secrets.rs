@@ -83,7 +83,7 @@ fn load_local_secret_value(state: &AppState, secret_id: &str) -> Option<String> 
         .filter(|s| !s.is_empty())
 }
 
-fn delete_local_secret_value(state: &AppState, secret_id: &str) {
+pub(crate) fn delete_local_secret_value(state: &AppState, secret_id: &str) {
     let _ = std::fs::remove_file(project_secret_vault_path(state, secret_id));
 }
 

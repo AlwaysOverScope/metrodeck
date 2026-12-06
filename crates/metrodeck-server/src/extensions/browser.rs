@@ -348,6 +348,34 @@ pub async fn api_open_browser_tab(
     Ok(Json(res))
 }
 
+/// Close all open Browser Preview tabs belonging to `project_id` and emit SSE events.
+pub fn close_tabs_for_project(state: &AppState, project_id: &str) -> usize {
+    let removed_ids: Vec<String> = {
+        let Ok(mut tabs) = browser_tabs_store().lock() else {
+            return 0;
+        };
+        let mut ids = Vec::new();
+        tabs.retain(|t| {
+            if t.project_id.as_deref() == Some(project_id) {
+                ids.push(t.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        ids
+    };
+    for tid in &removed_ids {
+        let _ = state.store.append_event(
+            "browser.tab_closed",
+            None,
+            Some(project_id.to_string()),
+            json!({ "tab_id": tid }),
+        );
+    }
+    removed_ids.len()
+}
+
 /// `DELETE /api/v1/browser/tabs/{id}`
 pub async fn api_close_browser_tab(
     State(state): State<AppState>,

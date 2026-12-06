@@ -29,8 +29,8 @@ pub use api::{
 };
 pub(crate) use api::read_bounded_manifest_bytes;
 pub use browser::{
-    api_close_browser_tab, api_list_browser_tabs, api_open_browser_tab, execute_browser_action,
-    BrowserPreviewTab, ListBrowserTabsQuery,
+    api_close_browser_tab, api_list_browser_tabs, api_open_browser_tab, close_tabs_for_project,
+    execute_browser_action, BrowserPreviewTab, ListBrowserTabsQuery,
 };
 pub use catalog::{core_catalog_definitions, ensure_default_core_extensions};
 pub use runtime::{
