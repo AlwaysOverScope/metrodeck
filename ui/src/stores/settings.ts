@@ -258,6 +258,10 @@ interface PersistedSettings {
   uiZoom: number;
   developerMode: boolean;
   useAcpMode?: boolean;
+  /** Device-local only (never cloud-synced): active dev branch session & Alpha return URL */
+  activeBranchName?: string | null;
+  activeBranchMode?: string | null;
+  branchReturnServerUrl?: string | null;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -311,6 +315,9 @@ function loadInitialSettings(): PersistedSettings {
     uiZoom: 1,
     developerMode: false,
     useAcpMode: false,
+    activeBranchName: null,
+    activeBranchMode: null,
+    branchReturnServerUrl: null,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -422,6 +429,9 @@ export const useSettingsStore = defineStore('settings', () => {
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
   const uiZoom = ref<number>(initial.uiZoom);
   const developerMode = ref<boolean>(initial.developerMode);
+  const activeBranchName = ref<string | null>(initial.activeBranchName ?? null);
+  const activeBranchMode = ref<string | null>(initial.activeBranchMode ?? null);
+  const branchReturnServerUrl = ref<string | null>(initial.branchReturnServerUrl ?? null);
 
   async function applyUiZoom(scale: number = uiZoom.value) {
     const safe = clampUiZoom(scale);
@@ -567,6 +577,9 @@ export const useSettingsStore = defineStore('settings', () => {
         uiZoom: uiZoom.value,
         developerMode: developerMode.value,
         useAcpMode: useAcpMode.value,
+        activeBranchName: activeBranchName.value,
+        activeBranchMode: activeBranchMode.value,
+        branchReturnServerUrl: branchReturnServerUrl.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -630,6 +643,9 @@ export const useSettingsStore = defineStore('settings', () => {
       uiZoom,
       developerMode,
       useAcpMode,
+      activeBranchName,
+      activeBranchMode,
+      branchReturnServerUrl,
     ],
     () => {
       persist();
@@ -827,6 +843,9 @@ export const useSettingsStore = defineStore('settings', () => {
     uiZoom,
     developerMode,
     useAcpMode,
+    activeBranchName,
+    activeBranchMode,
+    branchReturnServerUrl,
     setUseAcpMode,
     toggleUseAcpMode,
     setDeveloperMode,

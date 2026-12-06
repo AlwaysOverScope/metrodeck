@@ -485,6 +485,22 @@ def test_07_updates_and_developer_mode_gate(page: Page, h: FlowHarness) -> None:
     # Compatibility Test Lab clutter must NOT appear on UpdatesView
     expect(page.locator("body")).not_to_contain_text("Run Isolated Self-Test")
 
+    # Release Channel switcher must only expose Alpha and Branch (no Stable/Beta/Nightly/Git Source)
+    alpha_btn = page.get_by_role("button", name="Alpha", exact=True).first
+    branch_btn = page.get_by_role("button", name="Branch", exact=True).first
+    expect(alpha_btn).to_be_visible(timeout=5_000)
+    expect(branch_btn).to_be_visible(timeout=5_000)
+    expect(page.get_by_role("button", name="Stable", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Beta", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Nightly", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Git Source", exact=True)).to_have_count(0)
+
+    # Clicking Branch reveals the isolated Branch Workspace switcher
+    branch_btn.click()
+    expect(page.locator(".branch-workspace-box")).to_be_visible(timeout=5_000)
+    alpha_btn.click()
+    expect(page.locator(".branch-workspace-box")).to_have_count(0)
+
     # Enable Developer Mode on UpdatesView -> Developer Tools appears in sidebar
     enable_btn = page.get_by_role("button", name="Enable", exact=True).first
     expect(enable_btn).to_be_visible(timeout=5_000)

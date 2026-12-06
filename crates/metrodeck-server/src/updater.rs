@@ -133,7 +133,7 @@ fn default_updater_config_schema() -> u32 {
 pub struct UpdateConfig {
     #[serde(default = "default_updater_config_schema")]
     pub schema_version: u32,
-    /// `"stable"` | `"beta"` | `"nightly"` | `"git"`
+    /// `"alpha"` | `"branch"` (legacy `"stable"`/`"beta"`/`"nightly"` normalize to `"alpha"`, `"git"` normalizes to `"branch"`)
     #[serde(default = "default_channel")]
     pub channel: String,
     #[serde(default = "default_true")]
@@ -158,12 +158,21 @@ pub struct UpdateConfig {
     pub require_pq_signature: bool,
 }
 
-fn default_channel() -> String {
-    if detect_source_repo_dir().is_some() {
-        "git".to_string()
-    } else {
-        "stable".to_string()
+/// Normalize channel names to MetroDeck's two active tracks: `"alpha"` (GitHub releases)
+/// and `"branch"` (isolated git branch preview/sandbox/live dev runner).
+/// Legacy values (`stable`, `beta`, `nightly`, `git`) normalize cleanly for backwards compatibility.
+pub fn normalize_update_channel(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "alpha" | "stable" | "beta" | "nightly" => Ok("alpha".to_string()),
+        "branch" | "git" => Ok("branch".to_string()),
+        other => Err(format!(
+            "unsupported channel '{other}' (expected alpha or branch)"
+        )),
     }
+}
+
+fn default_channel() -> String {
+    "alpha".to_string()
 }
 
 fn default_true() -> bool {
@@ -410,6 +419,12 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<UpdateConfig>(&raw) {
             let mut migrated = false;
+            if let Ok(normalized) = normalize_update_channel(&cfg.channel) {
+                if normalized != cfg.channel {
+                    cfg.channel = normalized;
+                    migrated = true;
+                }
+            }
             if cfg.release_repo.trim().is_empty() {
                 cfg.release_repo = default_release_repo();
                 migrated = true;
@@ -420,7 +435,7 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
             }
             if cfg.source_repo_dir.is_none() {
                 cfg.source_repo_dir =
-                    detect_source_repo_dir().map(|p| p.to_string_lossy().into_owned());
+                    resolve_source_repo_dir(state, &cfg).map(|p| p.to_string_lossy().into_owned());
             }
             if cfg.dashboard_repo_dir.is_none() {
                 cfg.dashboard_repo_dir =
@@ -432,7 +447,12 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
             return cfg;
         }
     }
-    UpdateConfig::default()
+    let mut cfg = UpdateConfig::default();
+    if cfg.source_repo_dir.is_none() {
+        cfg.source_repo_dir =
+            resolve_source_repo_dir(state, &cfg).map(|p| p.to_string_lossy().into_owned());
+    }
+    cfg
 }
 
 pub fn save_update_config(state: &AppState, cfg: &UpdateConfig) -> Result<(), String> {
@@ -445,6 +465,33 @@ pub fn save_update_config(state: &AppState, cfg: &UpdateConfig) -> Result<(), St
         .map_err(|e| format!("serialize update config: {e}"))?;
     std::fs::write(&path, body)
         .map_err(|e| format!("write updater config {}: {e}", path.display()))
+}
+
+/// Resolve the MetroDeck monorepo checkout path on this host (explicit config, env var,
+/// executable/cwd ancestors, or standard `workspaces_dir/metrodeck[/main]` layout).
+pub fn resolve_source_repo_dir(state: &AppState, cfg: &UpdateConfig) -> Option<PathBuf> {
+    if let Some(ref explicit) = cfg.source_repo_dir {
+        let p = PathBuf::from(explicit.trim());
+        if p.join("Cargo.toml").is_file() && p.join("crates").join("metrodeck-server").is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(detected) = detect_source_repo_dir() {
+        return Some(detected);
+    }
+    let ws = &state.config.workspaces_dir;
+    for candidate in [
+        ws.join("metrodeck").join("main"),
+        ws.join("metrodeck"),
+        ws.join("auto-entity").join("main"),
+    ] {
+        if candidate.join("Cargo.toml").is_file()
+            && candidate.join("crates").join("metrodeck-server").is_dir()
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn detect_source_repo_dir() -> Option<PathBuf> {
@@ -1393,7 +1440,7 @@ async fn check_github_releases(
         .await
         .map_err(|e| format!("invalid GitHub releases JSON: {e}"))?;
 
-    let allow_prerelease = matches!(channel, "beta" | "nightly");
+    let allow_prerelease = matches!(channel, "alpha" | "beta" | "nightly");
     let mut best: Option<(SemVer, &Value)> = None;
     for rel in &releases {
         if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1703,7 +1750,7 @@ pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
                 }
             }
         }
-    } else if cfg.channel == "git" {
+    } else if matches!(cfg.channel.as_str(), "branch" | "git") {
         check_git_workspace_updates(&cfg).await
     } else {
         match check_github_releases(state, &cfg.release_repo, &cfg.channel).await {
@@ -2750,16 +2797,12 @@ pub async fn api_update_config(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut cfg = load_update_config(&state);
     if let Some(ch) = patch.channel {
-        let norm = ch.trim().to_ascii_lowercase();
-        if !matches!(norm.as_str(), "stable" | "beta" | "nightly" | "git") {
-            return Err((
+        let norm = normalize_update_channel(&ch).map_err(|e| {
+            (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "ok": false,
-                    "error": format!("unsupported channel '{ch}' (expected stable, beta, nightly, or git)")
-                })),
-            ));
-        }
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
         cfg.channel = norm;
     }
     if let Some(v) = patch.auto_check {
@@ -2951,6 +2994,17 @@ pub async fn api_system_restart() -> Result<Json<Value>, (StatusCode, Json<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_update_channel_maps_alpha_branch_and_legacy_values() {
+        assert_eq!(normalize_update_channel("alpha").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("stable").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("beta").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("nightly").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("branch").unwrap(), "branch");
+        assert_eq!(normalize_update_channel("git").unwrap(), "branch");
+        assert!(normalize_update_channel("canary").is_err());
+    }
 
     #[test]
     fn sha256_is_computed_in_process() {
