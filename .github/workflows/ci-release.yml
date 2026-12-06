@@ -1035,6 +1035,16 @@ jobs:
           grep -q 'scheme.*="metrodeck"' <<< "${MANIFEST_DUMP}"
           grep -q 'launchMode.*=2' <<< "${MANIFEST_DUMP}"
           grep -q 'dev.metrodeck.app.LiveStatusService' <<< "${MANIFEST_DUMP}"
+          # Verify MetroDeck adaptive launcher icon foreground survived (not shadowed by stock Android robot drawable-v24)
+          FG_FILE="$("${BUILD_TOOLS}/aapt2" dump resources "${SIGNED}" | awk '/drawable\/ic_launcher_foreground/{flag=1;next} flag && /res\//{for(i=1;i<=NF;i++) if($i ~ /^res\//){print $i; exit}}')"
+          test -n "${FG_FILE}"
+          FG_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file "${FG_FILE}")"
+          if grep -q 'M65.3,45.828' <<< "${FG_DUMP}"; then
+            echo "::error::APK shipped stock Android robot icon in ${FG_FILE} instead of MetroDeck logo"
+            exit 1
+          fi
+          grep -qi 'fff3f4fa' <<< "${FG_DUMP}"
+          grep -qi 'ff34d399' <<< "${FG_DUMP}"
           python3 - "${SIGNED}" <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
