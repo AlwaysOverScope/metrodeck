@@ -1744,6 +1744,7 @@ pub async fn prompt_agent(
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     if interrupt_first {
         cancel_watcher(agent_id);
+        clear_acp_inflight_checkpoint(state, agent_id);
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
             let _ = state.acp.cancel_turn(agent_id).await;
         } else {
@@ -2741,11 +2742,235 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
     });
 }
 
+const ACP_INFLIGHT_MAX_RESUME_ATTEMPTS: u32 = 2;
+const ACP_INFLIGHT_MAX_AGE_SECS: i64 = 30 * 60;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AcpInflightCheckpoint {
+    agent_id: String,
+    prompt: String,
+    started_at: chrono::DateTime<Utc>,
+    #[serde(default)]
+    resume_attempts: u32,
+}
+
+fn acp_inflight_dir(state: &AppState) -> std::path::PathBuf {
+    state.config.credentials_dir.join("_acp_inflight")
+}
+
+fn acp_inflight_path(state: &AppState, agent_id: &str) -> std::path::PathBuf {
+    let safe_id: String = agent_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    acp_inflight_dir(state).join(format!("{safe_id}.json"))
+}
+
+fn save_acp_inflight_checkpoint(
+    state: &AppState,
+    agent_id: &str,
+    original_prompt: &str,
+    resume_attempts: u32,
+) {
+    let dir = acp_inflight_dir(state);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let cp = AcpInflightCheckpoint {
+        agent_id: agent_id.to_string(),
+        prompt: original_prompt.to_string(),
+        started_at: Utc::now(),
+        resume_attempts,
+    };
+    let path = acp_inflight_path(state, agent_id);
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_string_pretty(&cp) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Remove any persisted in-flight ACP turn checkpoint (called on turn completion,
+/// explicit user interrupt/cancel, transport switch, or session teardown).
+pub fn clear_acp_inflight_checkpoint(state: &AppState, agent_id: &str) {
+    let path = acp_inflight_path(state, agent_id);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_acp_resume_prompt(original_prompt: &str, has_conversation: bool) -> String {
+    if has_conversation {
+        format!(
+            "[System: MetroDeck daemon restarted while you were working on the previous request. \
+Inspect your current workspace/git status and continue finishing the task without redoing completed work.\n\
+Original request:\n{original_prompt}]"
+        )
+    } else {
+        original_prompt.to_string()
+    }
+}
+
+/// On daemon startup, automatically resume any ACP turns that were actively mid-flight when the
+/// daemon restarted (as well as any queued follow-up prompts waiting on an ACP session).
+/// Bounded by `ACP_INFLIGHT_MAX_RESUME_ATTEMPTS` and `ACP_INFLIGHT_MAX_AGE_SECS` to avoid crash loops.
+pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
+    if !state.config.enable_local_agent_exec {
+        return 0;
+    }
+
+    let mut resumed_agents = std::collections::HashSet::<String>::new();
+    let dir = acp_inflight_dir(&state);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let now = Utc::now();
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let Ok(cp) = serde_json::from_str::<AcpInflightCheckpoint>(&raw) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+
+            let age_secs = now.signed_duration_since(cp.started_at).num_seconds();
+            if cp.resume_attempts >= ACP_INFLIGHT_MAX_RESUME_ATTEMPTS
+                || age_secs > ACP_INFLIGHT_MAX_AGE_SECS
+                || cp.prompt.trim().is_empty()
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+
+            let Ok(mut spec) = state.store.get_agent_session(&cp.agent_id) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if spec.transport != metrodeck_protocol::AgentTransport::Acp
+                || spec.status == EntityStatus::Stopped
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+
+            let next_attempts = cp.resume_attempts + 1;
+            let has_conv = spec
+                .conversation_id
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let resume_prompt = build_acp_resume_prompt(&cp.prompt, has_conv);
+
+            save_acp_inflight_checkpoint(&state, &cp.agent_id, &cp.prompt, next_attempts);
+            spec.status = EntityStatus::Working;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec.clone());
+            let _ = state
+                .store
+                .update_entity_status(&cp.agent_id, EntityStatus::Working);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(cp.agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": cp.agent_id,
+                    "status": EntityStatus::Working,
+                    "transport": "acp",
+                    "resumed_after_restart": true,
+                    "resume_attempt": next_attempts,
+                }),
+            );
+            let _ = state.store.append_event(
+                "agent.output",
+                Some(cp.agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": cp.agent_id,
+                    "output": "Daemon restarted mid-turn — automatically resuming interrupted ACP task…",
+                    "ok": true,
+                    "mode": "acp",
+                    "resumed_after_restart": true,
+                }),
+            );
+
+            tracing::info!(
+                agent_id = %cp.agent_id,
+                attempt = next_attempts,
+                has_conversation = has_conv,
+                "Resuming interrupted ACP turn after daemon restart"
+            );
+
+            resumed_agents.insert(cp.agent_id.clone());
+            let bg_state = state.clone();
+            let aid = cp.agent_id.clone();
+            let orig = cp.prompt.clone();
+            tokio::spawn(async move {
+                let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
+                run_acp_agent_turn_inner(bg_state, aid, resume_prompt, orig, next_attempts).await;
+            });
+        }
+    }
+
+    // Also kick off any ACP sessions that have queued follow-up prompts waiting after restart
+    if let Ok(all_specs) = state.store.list_agent_sessions() {
+        for mut spec in all_specs {
+            if spec.transport != metrodeck_protocol::AgentTransport::Acp
+                || spec.status == EntityStatus::Stopped
+                || resumed_agents.contains(&spec.entity_id)
+            {
+                continue;
+            }
+            if let Some((next_item, remaining)) =
+                pop_next_runnable_queued_prompt(&state, &spec.entity_id)
+            {
+                let _ = emit_queue_updated(
+                    &state,
+                    &spec.entity_id,
+                    spec.project_id.clone(),
+                    &remaining,
+                );
+                spec.status = EntityStatus::Working;
+                spec.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(spec.clone());
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                resumed_agents.insert(spec.entity_id.clone());
+                let bg_state = state.clone();
+                let aid = spec.entity_id.clone();
+                let p = next_item.prompt;
+                tokio::spawn(async move {
+                    let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
+                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0).await;
+                });
+            }
+        }
+    }
+
+    resumed_agents.len()
+}
+
 async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    run_acp_agent_turn_inner(state, agent_id, initial_prompt.clone(), initial_prompt, 0).await;
+}
+
+async fn run_acp_agent_turn_inner(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_original_prompt: String,
+    initial_resume_attempts: u32,
+) {
     let mut prompt = initial_prompt;
+    let mut original_prompt = initial_original_prompt;
+    let mut resume_attempts = initial_resume_attempts;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
+            clear_acp_inflight_checkpoint(&state, &agent_id);
             return;
         };
         let gen_id = {
@@ -2755,6 +2980,8 @@ async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: S
             *entry
         };
 
+        save_acp_inflight_checkpoint(&state, &agent_id, &original_prompt, resume_attempts);
+
         let started = std::time::Instant::now();
         let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
         let duration_seconds = started.elapsed().as_secs_f64();
@@ -2762,6 +2989,7 @@ async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: S
         if current_watcher_gen(&agent_id) != gen_id {
             return;
         }
+        clear_acp_inflight_checkpoint(&state, &agent_id);
 
         let (reply_text, ok, stop_reason) = match acp_res {
             Ok((text, reason)) => (text, true, reason),
@@ -2868,7 +3096,9 @@ async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: S
                         "dequeued_id": next_item.id,
                     }),
                 );
-                prompt = next_item.prompt;
+                prompt = next_item.prompt.clone();
+                original_prompt = next_item.prompt;
+                resume_attempts = 0;
                 continue;
             }
         }
@@ -5729,6 +5959,151 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
             "late answer from another PC must never dispatch a second prompt"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_interrupted_turn_resumes_after_restart_and_respects_attempt_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-acp-resume-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prompt_capture_file = tmp.join("captured_prompt.txt");
+
+        // Mock Standard ACP stdio server that captures the received prompt text and finishes cleanly
+        let mock_bin = tmp.join("mock-acp-resume.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+capture_path = {:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method in ("session/new", "session/load"):
+        sid = msg.get("params", {{}}).get("sessionId") or "conv-resumed-1"
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid}}}}), flush=True)
+    elif method == "session/prompt":
+        blocks = msg.get("params", {{}}).get("prompt", [])
+        text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        with open(capture_path, "w") as f:
+            f.write(text)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Resumed and finished!"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+            prompt_capture_file.to_string_lossy()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        std::fs::create_dir_all(&cfg.credentials_dir).unwrap();
+        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
+        cfg.enable_local_agent_exec = true;
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let now = Utc::now();
+        let agent_id = "acp-resume-worker-1".to_string();
+        let spec = metrodeck_protocol::AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "ACP Resume Worker".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: Some("conv-existing-42".into()),
+            project_id: None,
+            integration_id: None,
+            clawtree_session: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: true,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Working,
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+        let _ = state.store.upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+            id: Some(agent_id.clone()),
+            kind: metrodeck_protocol::EntityKind::Agent,
+            name: "ACP Resume Worker".into(),
+            parent_id: None,
+            status: EntityStatus::Working,
+            labels: Default::default(),
+            attributes: json!({}),
+        });
+
+        // Simulate an in-flight checkpoint left on disk before daemon restart
+        save_acp_inflight_checkpoint(&state, &agent_id, "Finish refactoring the widget", 0);
+        // Also write an exhausted checkpoint (resume_attempts = 2) that MUST NOT resume
+        save_acp_inflight_checkpoint(
+            &state,
+            "acp-exhausted-agent",
+            "Do not crash loop",
+            ACP_INFLIGHT_MAX_RESUME_ATTEMPTS,
+        );
+
+        let resumed_count = resume_interrupted_acp_turns(state.clone());
+        assert_eq!(resumed_count, 1, "only valid interrupted ACP turn should resume");
+        assert!(
+            !acp_inflight_path(&state, "acp-exhausted-agent").exists(),
+            "exhausted checkpoint must be purged"
+        );
+
+        // Wait for background resumed turn to finish
+        for _ in 0..80 {
+            if !acp_inflight_path(&state, &agent_id).exists()
+                && state
+                    .store
+                    .get_agent_session(&agent_id)
+                    .map(|s| s.status == EntityStatus::Idle)
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let (evts, _, _) = state.store.list_events_after(0, 50).unwrap();
+        assert!(
+            !acp_inflight_path(&state, &agent_id).exists(),
+            "checkpoint must be cleared after resumed turn finishes; events={evts:?}"
+        );
+        let final_spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(final_spec.status, EntityStatus::Idle);
+        let received = std::fs::read_to_string(&prompt_capture_file).expect("captured prompt");
+        assert!(
+            received.contains("Finish refactoring the widget"),
+            "resumed prompt should preserve original request, got: {received}"
+        );
+        assert!(
+            received.contains("continue finishing the task"),
+            "resumed prompt should include continuation guidance when conversation_id exists"
+        );
+
+        state.acp.close_session(&agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
