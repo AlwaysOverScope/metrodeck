@@ -1862,6 +1862,51 @@ pub(crate) fn local_daemon_http_url(state: &AppState) -> String {
     }
 }
 
+/// Resolve the on-disk executable path for `ae-daemon`/`metrodeck-daemon`, stripping any Linux
+/// `" (deleted)"` suffix left behind by atomic binary swaps.
+pub(crate) fn current_daemon_exe_path() -> String {
+    let raw = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ae-daemon".into());
+    raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_string()
+}
+
+/// Build the standard ACP `mcpServers` JSON array (used by `session/new` and `session/load`)
+/// so AGY and other Standard ACP runtimes always have MetroDeck's stdio MCP server connected.
+pub(crate) fn build_acp_mcp_servers_param(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Value {
+    let daemon_exe = current_daemon_exe_path();
+    let daemon_url = local_daemon_http_url(state);
+    let mcp_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
+    let mut env_list = vec![
+        json!({ "name": "AE_DAEMON_URL", "value": daemon_url }),
+        json!({ "name": "AE_AGENT_ID", "value": spec.entity_id }),
+        json!({ "name": "AE_AGENT_NAME", "value": spec.name }),
+        json!({ "name": "AE_AGENT_ROLE", "value": spec.role }),
+        json!({ "name": "AE_MCP_TOKEN", "value": mcp_token }),
+    ];
+    if let Some(ref pid) = spec.project_id {
+        env_list.push(json!({ "name": "AE_PROJECT_ID", "value": pid }));
+    }
+    json!([
+        {
+            "name": "metrodeck",
+            "command": daemon_exe,
+            "args": ["--mcp"],
+            "env": env_list,
+        }
+    ])
+}
+
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
@@ -1873,10 +1918,7 @@ pub(crate) fn seed_session_mcp_config(
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    let daemon_exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "ae-daemon".into());
+    let daemon_exe = current_daemon_exe_path();
     let daemon_url = local_daemon_http_url(state);
 
     let mcp_token = crate::mcp::sign_mcp_session_token(
@@ -1899,8 +1941,10 @@ pub(crate) fn seed_session_mcp_config(
 
     match spec.runtime {
         AgentRuntime::Claude => {
-            let claude_dir = env_map.get("CLAUDE_CONFIG_DIR")?;
-            let sessions_dir = Path::new(claude_dir).join("mcp-sessions");
+            let sessions_dir = env_map
+                .get("CLAUDE_CONFIG_DIR")
+                .map(|dir| Path::new(dir).join("mcp-sessions"))
+                .unwrap_or_else(|| state.config.credentials_dir.join("_mcp_sessions"));
             let _ = std::fs::create_dir_all(&sessions_dir);
             if crate::interop::is_cross_to_windows(spec.execution_target) {
                 if let Some(win_cfg) = crate::interop::write_windows_mcp_config_from_wsl(
@@ -1972,17 +2016,27 @@ pub(crate) fn seed_session_mcp_config(
             let _ = std::fs::create_dir_all(&codex_dir);
             let cfg_path = codex_dir.join("config.toml");
             let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            if !existing.contains("[mcp_servers.metrodeck]") {
-                let mut next = existing;
-                if !next.is_empty() && !next.ends_with('\n') {
-                    next.push('\n');
+            let block = format!(
+                "[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
+                daemon_exe
+            );
+            let next = if let Some(start) = existing.find("[mcp_servers.metrodeck]") {
+                let tail = &existing[start + "[mcp_servers.metrodeck]".len()..];
+                let end_offset = tail
+                    .find("\n[")
+                    .map(|idx| start + "[mcp_servers.metrodeck]".len() + idx + 1)
+                    .unwrap_or(existing.len());
+                format!("{}{}{}", &existing[..start], block, &existing[end_offset..])
+            } else {
+                let mut out = existing;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
                 }
-                next.push_str(&format!(
-                    "\n[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
-                    daemon_exe
-                ));
-                let _ = std::fs::write(&cfg_path, next);
-            }
+                out.push('\n');
+                out.push_str(&block);
+                out
+            };
+            let _ = std::fs::write(&cfg_path, next);
             None
         }
         AgentRuntime::Custom(_) => None,
