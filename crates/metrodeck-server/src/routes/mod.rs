@@ -62,6 +62,35 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/system/restart",
             post(crate::updater::api_system_restart),
         )
+        // Isolated Git Branch Runner & Preview Server (Alpha vs Branch dev mode)
+        .route(
+            "/api/v1/system/branches",
+            get(crate::branch_runner::api_list_branches),
+        )
+        .route(
+            "/api/v1/system/branches/status",
+            get(crate::branch_runner::api_branch_status),
+        )
+        .route(
+            "/api/v1/system/branches/activate",
+            post(crate::branch_runner::api_activate_branch),
+        )
+        .route(
+            "/api/v1/system/branches/stop",
+            post(crate::branch_runner::api_stop_branch),
+        )
+        .route(
+            "/branch-ui/{slug}",
+            get(crate::branch_runner::api_serve_branch_ui_root),
+        )
+        .route(
+            "/branch-ui/{slug}/",
+            get(crate::branch_runner::api_serve_branch_ui_root),
+        )
+        .route(
+            "/branch-ui/{slug}/{*path}",
+            get(crate::branch_runner::api_serve_branch_ui_asset),
+        )
         // Durable Offline-First Sync & Resumable SSE Event Stream (NYC Subway Proof)
         .route("/api/v1/sync", post(sync::batch_sync))
         .route("/api/v1/events/stream", get(sync::event_stream))

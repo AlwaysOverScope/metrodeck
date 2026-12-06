@@ -1523,7 +1523,10 @@ pub async fn daemon_auth_middleware(
     if state.config.auth_mode == InfraAuthMode::Disabled {
         return next.run(req).await;
     }
-    if req.method() == Method::OPTIONS || is_public_path(req.uri().path()) {
+    if req.method() == Method::OPTIONS
+        || is_public_path(req.uri().path())
+        || (req.method() == Method::GET && req.uri().path().starts_with("/branch-ui/"))
+    {
         return next.run(req).await;
     }
 
