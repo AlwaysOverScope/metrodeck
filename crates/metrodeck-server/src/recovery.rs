@@ -2200,6 +2200,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn supervisor_pass_never_tmux_reconciles_a_live_acp_session() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-recovery-acp-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let store = metrodeck_store::Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+
+        // A live ACP turn: `Working`, no tmux session, and older than the 15s staleness window
+        // (ACP streaming only appends events — it never bumps `updated_at`).
+        let mut acp_spec = dummy_spec("acp-live-1", AgentRuntime::Claude, EntityStatus::Working);
+        acp_spec.transport = metrodeck_protocol::AgentTransport::Acp;
+        acp_spec.updated_at = Utc::now() - chrono::Duration::seconds(120);
+        state.store.upsert_agent_session(acp_spec).unwrap();
+
+        // A pending ACP permission card must survive the sweep too.
+        let mut acp_prompt =
+            dummy_spec("acp-live-2", AgentRuntime::Claude, EntityStatus::NeedsInput);
+        acp_prompt.transport = metrodeck_protocol::AgentTransport::Acp;
+        acp_prompt.updated_at = Utc::now() - chrono::Duration::seconds(120);
+        state.store.upsert_agent_session(acp_prompt).unwrap();
+
+        run_supervisor_pass(&state).await;
+
+        assert_eq!(
+            state.store.get_agent_session("acp-live-1").unwrap().status,
+            EntityStatus::Working,
+            "a live ACP turn must not be healed to Idle by the tmux supervisor"
+        );
+        assert_eq!(
+            state.store.get_agent_session("acp-live-2").unwrap().status,
+            EntityStatus::NeedsInput,
+            "a pending ACP permission must not be cleared by the tmux supervisor"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[test]
     fn classify_pane_health_detects_missing_dead_and_crashed_to_shell() {
         // Missing tmux session

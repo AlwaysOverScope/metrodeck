@@ -1859,19 +1859,41 @@ pub async fn prompt_agent(
             ));
         }
         // If no live turn watcher is running (e.g. after daemon restart or tmux status promotion),
-        // verify whether the live tmux pane is actually idle so prompts never deadlock in the queue.
+        // verify whether the agent is actually idle so prompts never deadlock in the queue.
         if !is_turn_watcher_active(agent_id) {
-            let sess_name =
-                crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
-            if let Ok(pane) = crate::tmux::capture_pane_plain_for(
-                &sess_name,
-                spec.execution_target,
-                spec.execution_distro.as_deref(),
-            )
-            .await
-            {
-                if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+            if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+                // ACP agents have no pane to scrape: `AcpManager` is the only source of truth,
+                // and it keeps an idle child alive between turns, so trust its live status.
+                //
+                // Live state lags the store by the moment between a prompt flipping the session
+                // to `Working` and the spawned turn actually starting, so only trust an "idle"
+                // reading once that window has passed — otherwise two turns race onto one child.
+                let settled_secs = Utc::now()
+                    .signed_duration_since(spec.updated_at)
+                    .num_seconds();
+                let acp_busy = state
+                    .acp
+                    .live_snapshot(agent_id)
+                    .await
+                    .and_then(|s| s.status)
+                    .map(|st| matches!(st, EntityStatus::Working | EntityStatus::NeedsInput))
+                    .unwrap_or(false);
+                if !acp_busy && settled_secs >= 5 {
                     is_busy = false;
+                }
+            } else {
+                let sess_name =
+                    crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+                if let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                    &sess_name,
+                    spec.execution_target,
+                    spec.execution_distro.as_deref(),
+                )
+                .await
+                {
+                    if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                        is_busy = false;
+                    }
                 }
             }
         }
@@ -1911,7 +1933,7 @@ pub async fn prompt_agent(
         cancel_watcher(agent_id);
         clear_acp_inflight_checkpoint(state, agent_id);
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-            let _ = state.acp.cancel_turn(agent_id).await;
+            let _ = state.acp.cancel_turn(state, agent_id).await;
         } else {
             let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
         }
@@ -2503,6 +2525,61 @@ pub async fn reconcile_status_and_prompt_from_tmux(
 
     let age_secs = Utc::now().signed_duration_since(spec.updated_at).num_seconds();
 
+    // Native ACP sessions have no tmux pane to reconcile against — `AcpManager` owns their
+    // liveness. Scraping tmux here would read "no pane" as "crashed" and heal a live streaming
+    // turn (or a pending native permission request) straight to `Idle`.
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if let Some(snap) = state.acp.live_snapshot(&spec.entity_id).await {
+            let live_status = snap.status.unwrap_or(spec.status);
+            // Promotions (`Working` / `NeedsInput`) are always truthful — the manager only sets
+            // them when a turn or permission request is genuinely live. A *demotion* to `Idle`
+            // may simply mean the spawned turn has not started yet, so honour the stored status
+            // during the same settle window the prompt path uses. Without this the sidebar
+            // flickers Working -> Idle -> Working on every poll right after a prompt.
+            let settling = age_secs < 5
+                && matches!(
+                    spec.status,
+                    EntityStatus::Working | EntityStatus::WaitingOnSubagents
+                )
+                && live_status == EntityStatus::Idle;
+            if settling {
+                return (spec.status, snap.interactive_prompt);
+            }
+            return (live_status, snap.interactive_prompt);
+        }
+        // No live ACP child owns this agent (e.g. the daemon restarted, or the session was
+        // closed mid-turn): a lingering busy status is stale and must not strand prompts.
+        // `NeedsInput` is deliberately excluded — it is an operator-facing signal (a failed turn
+        // or an unanswered request), and silently healing it to `Idle` would hide the problem.
+        // Its permission card already disappears on its own once the session is gone.
+        if matches!(
+            spec.status,
+            EntityStatus::Working | EntityStatus::WaitingOnSubagents
+        ) && age_secs >= 15
+        {
+            cancel_watcher(&spec.entity_id);
+            let mut updated = spec.clone();
+            updated.status = EntityStatus::Idle;
+            updated.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_entity_status(&spec.entity_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(spec.entity_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "status": EntityStatus::Idle,
+                    "transport": "acp",
+                    "reason": "acp_session_closed",
+                }),
+            );
+            return (EntityStatus::Idle, None);
+        }
+        return (spec.status, None);
+    }
+
     // Handle `Idle`: if the live tmux pane is actually actively working (e.g. after a daemon
     // restart, terminal input, or reactive AGY subagent wakeup), waiting on live AGY subagents,
     // or showing a real interactive permission dialog, promote status immediately so Chat & sidebar
@@ -2975,29 +3052,50 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
             let Ok(spec) = state.store.get_agent_session(&agent_id) else {
                 return;
             };
-            let sess_name =
-                crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-            let Ok(pane) = crate::tmux::capture_pane_plain_for(
-                &sess_name,
-                spec.execution_target,
-                spec.execution_distro.as_deref(),
-            )
-            .await
-            else {
-                return;
+            // ACP agents own no pane — ask `AcpManager` instead of scraping tmux, otherwise the
+            // failed capture below would kill this watcher and strand the queue forever.
+            let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
+            let (looks_idle, live_prompt_visible) = if is_acp {
+                let acp_status = state
+                    .acp
+                    .live_snapshot(&spec.entity_id)
+                    .await
+                    .and_then(|s| s.status);
+                (
+                    !matches!(acp_status, Some(EntityStatus::Working)),
+                    matches!(acp_status, Some(EntityStatus::NeedsInput)),
+                )
+            } else {
+                let sess_name = crate::tmux::tmux_session_name(
+                    &spec.entity_id,
+                    spec.clawtree_session.as_deref(),
+                );
+                let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                    &sess_name,
+                    spec.execution_target,
+                    spec.execution_distro.as_deref(),
+                )
+                .await
+                else {
+                    return;
+                };
+                (
+                    pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane),
+                    crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some(),
+                )
             };
-            if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some()
-                || has_pending_agent_question_or_access(&state, &agent_id)
-            {
+            if live_prompt_visible || has_pending_agent_question_or_access(&state, &agent_id) {
                 return;
             }
-            if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
-                let runtime_turn = crate::transcript::runtime_jsonl_turn_state(&state, &spec);
-                let jsonl_quiet = match runtime_turn {
-                    None => true,
-                    Some(ref ct) => {
-                        (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500)
-                            || ct.mtime_age_ms >= 5000
+            if looks_idle {
+                // ACP turn completion is explicit, so there is no JSONL flush to wait out.
+                let jsonl_quiet = is_acp || {
+                    match crate::transcript::runtime_jsonl_turn_state(&state, &spec) {
+                        None => true,
+                        Some(ref ct) => {
+                            (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500)
+                                || ct.mtime_age_ms >= 5000
+                        }
                     }
                 };
                 if jsonl_quiet {
@@ -3359,6 +3457,10 @@ async fn run_acp_agent_turn_inner(
         spec.updated_at = Utc::now();
         let _ = state.store.upsert_agent_session(spec.clone());
         let _ = state.store.update_entity_status(&agent_id, next_status);
+        // Keep the live ACP stream in step with the decision recorded above: a turn that failed
+        // leaves SQLite on `NeedsInput`, and a live handle still reporting `Idle` would make the
+        // sidebar and chat disagree about the same session.
+        state.acp.set_live_status(&agent_id, next_status).await;
 
         let _ = state.store.append_event(
             "agent.status_changed",
@@ -5915,6 +6017,81 @@ All steps complete.
 
         let ok = resolve_safe_suggestion_write_target(&repo, "src/lib.rs").unwrap();
         assert!(ok.ends_with("src/lib.rs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_status_reconcile_settles_without_flicker_and_heals_only_when_stale() {
+        let tmp = std::env::temp_dir().join(format!("ae-acp-status-test-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+
+        let mut spec = AgentSessionSpec {
+            entity_id: "agent-acp-status".into(),
+            name: "ACP Agent".into(),
+            project_id: None,
+            host_id: "local-pc".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            runtime: AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            model: None,
+            effort: None,
+            role: "worker".into(),
+            status: EntityStatus::Working,
+            conversation_id: Some("conv-acp-status".into()),
+            clawtree_session: None,
+            lockai_session_id: None,
+            integration_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            updated_at: Utc::now(),
+        };
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+
+        // A turn that was just dispatched has no ACP child yet: the status must hold at
+        // `Working` rather than flickering to `Idle` and letting a second turn race in.
+        let (status, prompt) = reconcile_status_and_prompt_from_tmux(&state, &spec).await;
+        assert_eq!(status, EntityStatus::Working);
+        assert!(prompt.is_none());
+        assert_eq!(
+            state
+                .store
+                .get_agent_session("agent-acp-status")
+                .unwrap()
+                .status,
+            EntityStatus::Working,
+            "a settling ACP session must not be rewritten in the store"
+        );
+
+        // Once it is genuinely stale with no live ACP session, it must self-heal so prompts
+        // can never strand behind a phantom busy status.
+        spec.updated_at = Utc::now() - chrono::Duration::seconds(120);
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        let (healed, _) = reconcile_status_and_prompt_from_tmux(&state, &spec).await;
+        assert_eq!(healed, EntityStatus::Idle);
+        assert_eq!(
+            state
+                .store
+                .get_agent_session("agent-acp-status")
+                .unwrap()
+                .status,
+            EntityStatus::Idle
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
