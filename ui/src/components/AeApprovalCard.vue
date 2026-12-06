@@ -75,6 +75,7 @@ const isUserQuestion = computed(() => kindStr.value === 'user_question');
 const isSuggestion = computed(() => kindStr.value === 'suggestion');
 const isAccessRequest = computed(() => kindStr.value === 'access_request');
 const isExtensionInstall = computed(() => kindStr.value === 'extension_install');
+const isComputeAccess = computed(() => kindStr.value === 'compute_access');
 
 const onApproveRec = computed<Record<string, unknown>>(() => {
   const raw = props.item.on_approve_action as unknown;
@@ -102,6 +103,15 @@ const kindBadge = computed<{ label: string; cls: string } | null>(() => {
   if (isUserQuestion.value) return { label: 'Question', cls: 'ae-pill--cyan' };
   if (isSuggestion.value) return { label: 'Suggestion Box', cls: 'ae-pill--violet' };
   if (isAccessRequest.value) return { label: 'Access Request', cls: 'ae-pill--amber' };
+  if (isComputeAccess.value) {
+    if (computeAccessTier.value === 'direct_ssh') {
+      return { label: 'ELEVATED · Direct SSH', cls: 'ae-pill--rose' };
+    }
+    if (computeAccessTier.value === 'isolated_build') {
+      return { label: 'Isolated Compute', cls: 'ae-pill--amber' };
+    }
+    return { label: 'Compute Catalog', cls: 'ae-pill--cyan' };
+  }
   if (isExtensionInstall.value) return { label: 'Extension Request', cls: 'ae-pill--indigo' };
   if (isCodeReview.value) return { label: 'Code Review', cls: 'ae-pill--cyan' };
   if (isLockAi.value) return { label: 'Sandbox Access', cls: 'ae-pill--amber' };
@@ -245,6 +255,47 @@ function formatTtlLabel(sec: number | null): string {
   return `${(sec / 3600).toFixed(sec % 3600 === 0 ? 0 : 1)}h`;
 }
 
+// Compute Access Request (`compute_access`)
+const computeAccessTier = computed(() =>
+  pickString(previewObj.value.access_tier, onApproveRec.value.access_tier, 'isolated_build')
+);
+const computeInfraName = computed(() =>
+  pickString(previewObj.value.infra_name, previewObj.value.infra_id, props.item.target, 'Compute Catalog')
+);
+const computeIsolation = computed(() =>
+  pickString(previewObj.value.isolation, onApproveRec.value.isolation, 'auto')
+);
+const computeReason = computed(() =>
+  pickString(previewObj.value.reason, props.item.summary)
+);
+const computeSecurityNote = computed(() =>
+  pickString(previewObj.value.security_note)
+);
+const computeHostAllowsDirectSsh = computed(() => previewObj.value.host_allow_direct_ssh !== false);
+const computeEnableDirectSshOverride = ref(false);
+const computeInitialTtl = computed<number | null>(() =>
+  pickNumber(previewObj.value.ttl_seconds, onApproveRec.value.ttl_seconds)
+);
+const selectedComputeTtl = ref<number>(
+  computeInitialTtl.value ?? (computeAccessTier.value === 'direct_ssh' ? 900 : 3600)
+);
+const computeTtlOptions = computed<Array<{ label: string; sec: number }>>(() =>
+  computeAccessTier.value === 'direct_ssh'
+    ? [
+        { label: '5m', sec: 300 },
+        { label: '15m', sec: 900 },
+        { label: '30m', sec: 1800 },
+        { label: '1h', sec: 3600 },
+        { label: '4h', sec: 14400 },
+      ]
+    : [
+        { label: '15m', sec: 900 },
+        { label: '1h', sec: 3600 },
+        { label: '4h', sec: 14400 },
+        { label: '24h', sec: 86400 },
+      ]
+);
+
 // Extension Install (`extension_install`)
 const extName = computed(() =>
   pickString(previewObj.value.name, previewObj.value.extension_name, onApproveRec.value.name, props.item.title)
@@ -351,6 +402,11 @@ const approveButtonLabel = computed(() => {
   if (isUserQuestion.value) return 'Send Answer';
   if (isSuggestion.value) return 'Approve & Create PR';
   if (isAccessRequest.value) return 'Grant Access';
+  if (isComputeAccess.value) {
+    if (computeAccessTier.value === 'direct_ssh') return 'Approve Elevated SSH';
+    if (computeAccessTier.value === 'isolated_build') return 'Approve Build Access';
+    return 'Grant Catalog Access';
+  }
   if (isExtensionInstall.value) return 'Install & Approve Extension';
   if (isInvoice.value) return 'Approve & Send';
   if (isCodeReview.value) return 'Approve & Execute';
@@ -360,7 +416,7 @@ const approveButtonLabel = computed(() => {
 const denyButtonLabel = computed(() => {
   if (isCodeReview.value) return 'Request Changes';
   if (isUserQuestion.value) return 'Dismiss';
-  if (isSuggestion.value || isAccessRequest.value || isExtensionInstall.value) return 'Deny';
+  if (isSuggestion.value || isAccessRequest.value || isComputeAccess.value || isExtensionInstall.value) return 'Deny';
   return 'Reject';
 });
 
@@ -387,6 +443,14 @@ function submitDecision(approve: boolean) {
       selectedAccessTtl.value != null
         ? { ttl_seconds: selectedAccessTtl.value }
         : { ttl_seconds: null, permanent: true };
+  }
+  if (approve && isComputeAccess.value) {
+    decision.override_args = {
+      ttl_seconds: selectedComputeTtl.value,
+      ...(computeAccessTier.value === 'direct_ssh' && !computeHostAllowsDirectSsh.value
+        ? { enable_direct_ssh: computeEnableDirectSshOverride.value }
+        : {}),
+    };
   }
   if (approve && isInvoice.value && memoOverride.value.trim()) {
     decision.override_args = { memo: memoOverride.value.trim() };
@@ -582,6 +646,96 @@ function formatDate(iso: string) {
             class="ae-segmented__btn"
             :class="{ 'ae-segmented__btn--active': selectedAccessTtl === opt.sec }"
             @click="selectedAccessTtl = opt.sec"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="isComputeAccess" class="detail-box compute-access-box">
+      <div
+        v-if="computeAccessTier === 'direct_ssh'"
+        class="compute-ssh-warn"
+        style="
+          border: 1px solid rgba(244, 63, 94, 0.45);
+          background: rgba(244, 63, 94, 0.08);
+          border-radius: 8px;
+          padding: 8px 10px;
+          margin-bottom: 10px;
+          font-size: 12px;
+          color: var(--ae-text-primary);
+        "
+      >
+        <strong style="color: var(--ae-rose, #f43f5e); display: block; margin-bottom: 2px">
+          ELEVATED PERMISSION: Direct Host SSH Access
+        </strong>
+        <span>
+          Grants time-bounded direct shell commands on this box. SSH keys remain strictly in MetroDeck's
+          Host-Brokered Vault (never exposed to the agent) and the host Kill Switch can terminate access immediately.
+        </span>
+        <label
+          v-if="!computeHostAllowsDirectSsh && isPending"
+          style="display: flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; font-weight: 500"
+        >
+          <input v-model="computeEnableDirectSshOverride" type="checkbox" />
+          <span>Also enable Direct SSH hosting on {{ computeInfraName }} (currently disabled)</span>
+        </label>
+      </div>
+
+      <div class="rich-kv-grid mono">
+        <div class="rich-kv">
+          <span class="overline">Access Tier</span>
+          <span
+            class="ae-pill"
+            :class="
+              computeAccessTier === 'direct_ssh'
+                ? 'ae-pill--rose'
+                : computeAccessTier === 'isolated_build'
+                  ? 'ae-pill--amber'
+                  : 'ae-pill--cyan'
+            "
+          >
+            {{ computeAccessTier }}
+          </span>
+        </div>
+        <div class="rich-kv">
+          <span class="overline">Target Host</span>
+          <span class="rich-kv__val">{{ computeInfraName }}</span>
+        </div>
+        <div class="rich-kv">
+          <span class="overline">Isolation</span>
+          <span class="rich-kv__val">{{ computeIsolation }}</span>
+        </div>
+        <div class="rich-kv">
+          <span class="overline">Grant TTL</span>
+          <span class="rich-kv__val">{{ formatTtlLabel(selectedComputeTtl) }}</span>
+        </div>
+      </div>
+
+      <div v-if="computeReason" class="lockai-just" style="margin-top: 10px; margin-bottom: 0">
+        <div class="overline">Justification</div>
+        <p style="margin: 4px 0 0; font-size: 13px; color: var(--ae-text-primary)">{{ computeReason }}</p>
+      </div>
+
+      <p
+        v-if="computeSecurityNote && computeAccessTier !== 'direct_ssh'"
+        class="muted"
+        style="margin: 8px 0 0; font-size: 11.5px; line-height: 1.45"
+      >
+        {{ computeSecurityNote }}
+      </p>
+
+      <div v-if="isPending && !compact" class="ttl-row">
+        <span class="ae-label">Grant Duration</span>
+        <div class="ae-segmented">
+          <button
+            v-for="opt in computeTtlOptions"
+            :key="opt.label"
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': selectedComputeTtl === opt.sec }"
+            @click="selectedComputeTtl = opt.sec"
           >
             {{ opt.label }}
           </button>
@@ -807,6 +961,7 @@ function formatDate(iso: string) {
               !isUserQuestion &&
               !isSuggestion &&
               !isAccessRequest &&
+              !isComputeAccess &&
               !isExtensionInstall &&
               Object.keys(previewObj).length > 0
             "
