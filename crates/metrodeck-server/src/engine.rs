@@ -1768,11 +1768,15 @@ pub async fn prompt_agent(
     );
 
     let prompt_text = req.prompt.clone();
+    let remaining_queue = list_queued_prompts(agent_id);
     let payload = json!({
         "agent_id": agent_id,
         "sandbox_id": spec.sandbox_id,
         "prompt": req.prompt,
         "source": source,
+        "queued": false,
+        "items": remaining_queue,
+        "count": remaining_queue.len(),
         "forwarded_to_lockai": forwarded,
         "local_exec_spawned": !forwarded && state.config.enable_local_agent_exec,
         "immediate": immediate,

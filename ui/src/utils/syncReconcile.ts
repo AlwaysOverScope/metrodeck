@@ -1,5 +1,7 @@
 export const TERMINAL_APPROVAL_CACHE_TTL_MS = 30_000;
 export const LIVE_PROMPT_STATUS_GRACE_MS = 6_000;
+export const DISMISSED_QUEUE_ITEM_TTL_MS = 12_000;
+export const OUTBOX_INFLIGHT_STABILITY_MS = 1_200;
 
 export interface ApprovalStatusLike {
   id: string;
@@ -128,4 +130,95 @@ export function shouldApplyTranscriptQueueSnapshot(
   currentQueueMutationSeq: number
 ): boolean {
   return startQueueMutationSeq === currentQueueMutationSeq;
+}
+
+/**
+ * Drops already-seen `/api/v1/sync` events that arrived while live SSE had already advanced
+ * `lastSeenSeq` past them, preventing stale historical `agent.queue_updated` replays from
+ * resurrecting already-sent queued prompts.
+ */
+export function filterFreshSyncEvents<T extends { seq: number }>(
+  events: T[],
+  lastSeenSeq: number,
+  cursorReset = false
+): T[] {
+  if (cursorReset) return events;
+  return events.filter((ev) => ev.seq > lastSeenSeq);
+}
+
+/**
+ * Enforces monotonic server event sequence ordering for per-agent queue snapshots coming from
+ * SSE (`ev.seq`), `/api/v1/sync` command acks (`ack.seq`), direct REST queue actions (`res.seq`),
+ * and `/transcript` (`queue_seq`).
+ */
+export function shouldAcceptQueueServerSeq(
+  incomingSeq: number | null | undefined,
+  lastAppliedSeq: number | undefined
+): boolean {
+  if (typeof incomingSeq !== 'number' || !Number.isFinite(incomingSeq)) {
+    return true;
+  }
+  if (lastAppliedSeq === undefined) {
+    return true;
+  }
+  return incomingSeq >= lastAppliedSeq;
+}
+
+/**
+ * Strips queue items that were just sent or removed locally (within `ttlMs`) so stale
+ * responses from older daemons or federated peers never briefly resurrect a handled item.
+ */
+export function filterDismissedQueueItems<T extends { id: string }>(
+  items: T[],
+  dismissedMap: Map<string, number> | undefined,
+  nowMs: number,
+  ttlMs = DISMISSED_QUEUE_ITEM_TTL_MS
+): T[] {
+  if (!dismissedMap || dismissedMap.size === 0) {
+    return items;
+  }
+  for (const [id, at] of dismissedMap.entries()) {
+    if (nowMs - at > ttlMs) {
+      dismissedMap.delete(id);
+    }
+  }
+  if (dismissedMap.size === 0) {
+    return items;
+  }
+  return items.filter((item) => !dismissedMap.has(item.id));
+}
+
+export interface OutboxQueueTrayVisibilityInput {
+  status: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+  attempts: number;
+  queuedAtMs: number;
+  isDisconnected: boolean;
+  isSyncing: boolean;
+  nowMs: number;
+}
+
+/**
+ * Decides whether a durable outbox prompt entry should appear in the docked Queue Tray.
+ * Keeps offline/retrying prompts visible steadily while `syncing`/`in_flight` (preventing
+ * mobile strobe flicker on reconnect retries) without flashing healthy instant online sends.
+ */
+export function shouldShowOutboxEntryInQueueTray(input: OutboxQueueTrayVisibilityInput): boolean {
+  if (input.status === 'failed' || input.status === 'ambiguous_retry') {
+    return true;
+  }
+  if (input.isDisconnected) {
+    return true;
+  }
+  if (input.isSyncing && (input.status === 'in_flight' || input.status === 'queued')) {
+    if (input.attempts > 1) {
+      return true;
+    }
+    if (
+      Number.isFinite(input.queuedAtMs) &&
+      input.nowMs - input.queuedAtMs >= OUTBOX_INFLIGHT_STABILITY_MS
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

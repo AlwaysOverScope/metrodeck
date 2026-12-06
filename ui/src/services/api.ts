@@ -432,6 +432,7 @@ export class AeApiClient {
     agent_id: string;
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
+    seq?: number;
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}/send_now`,
@@ -447,6 +448,7 @@ export class AeApiClient {
     agent_id: string;
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
+    seq?: number;
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}`,
@@ -463,6 +465,7 @@ export class AeApiClient {
     agent_id: string;
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
+    seq?: number;
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(queueId)}`,
