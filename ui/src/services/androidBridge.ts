@@ -1,4 +1,4 @@
-import { safeHttpUrl } from '@/utils/urlSafety';
+import { safeHttpUrl } from '../utils/urlSafety.ts';
 
 export type HapticKind = 'click' | 'tick' | 'success' | 'approve' | 'deny' | 'warning' | 'heavy';
 export type AndroidNotifChannel = 'approvals' | 'ups_alerts' | 'agents';
@@ -37,6 +37,17 @@ export function isAndroidNativeApp(): boolean {
       return Boolean(bridge.isAndroidNative());
     } catch {
       return true;
+    }
+  }
+  // Belt-and-suspenders fallback inside the Tauri Android WebView so mobile login & shell
+  // gates never degrade to desktop even if JS bridge injection is delayed.
+  if (typeof window !== 'undefined' && typeof navigator !== 'undefined') {
+    if (/Android/i.test(navigator.userAgent)) {
+      const w = window as unknown as { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown };
+      const isTauriOrigin = /^https?:\/\/tauri\.localhost$/i.test(window.location.origin);
+      if (Boolean(w.__TAURI_INTERNALS__ || w.__TAURI__ || isTauriOrigin)) {
+        return true;
+      }
     }
   }
   return false;

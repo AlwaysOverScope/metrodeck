@@ -20,6 +20,7 @@ import {
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
 import AeInfraLeasesPanel from '@/components/AeInfraLeasesPanel.vue';
+import AeComputePolicyPanel from '@/components/AeComputePolicyPanel.vue';
 import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
@@ -2486,6 +2487,16 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div style="margin-top: 10px">
+        <AeComputePolicyPanel
+          infra-id="local-pc"
+          infra-name="This Machine"
+          :is-local="true"
+          :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+          @updated="app.refreshAll(true)"
+        />
+      </div>
+
       <div
         v-if="isLocalMachineHosted && (app.localInfra?.endpoints?.length ?? 0) > 0"
         class="local-infra-endpoints"
@@ -3027,6 +3038,21 @@ onUnmounted(() => {
             </span>
           </div>
         </div>
+
+        <!-- Step 3: Agent Availability & Kill Switch -->
+        <div class="host-step-block">
+          <div class="host-step-label">
+            <span class="host-step-num">3</span>
+            <span>Agent Availability &amp; Kill Switch</span>
+          </div>
+          <AeComputePolicyPanel
+            infra-id="local-pc"
+            infra-name="This Machine"
+            :is-local="true"
+            :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+            @updated="app.refreshAll(true)"
+          />
+        </div>
           </div>
         </div>
       </div>
@@ -3090,6 +3116,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3203,6 +3253,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3718,6 +3792,15 @@ onUnmounted(() => {
                 </div>
               </div>
             </div>
+
+            <!-- Compute Hosting Mode, Resource Quotas & Emergency Kill Switch -->
+            <AeComputePolicyPanel
+              :infra-id="inspectingInfra.id"
+              :infra-name="inspectingInfra.name"
+              :is-local="inspectingInfra.id === 'local-pc'"
+              :initial-policy="inspectingInfra.compute_policy ?? null"
+              @updated="app.refreshAll(true)"
+            />
 
             <!-- Strict Mode Security Toggle -->
             <div class="settings-subcard strict-mode-row">

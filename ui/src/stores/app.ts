@@ -2813,6 +2813,29 @@ export const useAppStore = defineStore('app', () => {
     return res.agent;
   }
 
+  async function setAgentTransport(
+    agentId: string,
+    transport: 'acp' | 'tmux'
+  ): Promise<AgentSessionSpec> {
+    refreshEpoch += 1;
+    const res = await api.setAgentTransport(agentId, transport);
+    refreshEpoch += 1;
+    const idx = agents.value.findIndex((a) => a.entity_id === agentId);
+    if (idx >= 0) {
+      const next = [...agents.value];
+      next[idx] = res.agent;
+      agents.value = next;
+    }
+    addToast(
+      'success',
+      transport === 'acp' ? 'Switched to ACP Mode' : 'Switched to Tmux Mode',
+      transport === 'acp'
+        ? 'Direct JSON-RPC streaming & native approvals active on the same conversation.'
+        : 'Interactive tmux terminal active on the same conversation.'
+    );
+    return res.agent;
+  }
+
   async function syncIntegrationSessions(integrationId: string) {
     const res = await api.syncIntegrationSessions(integrationId, true, true);
     await refreshAll(true);
@@ -5308,6 +5331,7 @@ export const useAppStore = defineStore('app', () => {
     verifyIntegration,
     logoutIntegration,
     setAgentIntegration,
+    setAgentTransport,
     syncIntegrationSessions,
     listIntegrationRepos,
     createIntegrationRepo,

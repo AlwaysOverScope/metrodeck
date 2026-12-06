@@ -741,10 +741,19 @@ pub async fn spawn_agent(
 
     let resolved_infra_id = target_infra_id.clone();
 
+    let effective_transport = if req.transport == metrodeck_protocol::AgentTransport::Acp
+        && crate::acp::AcpManager::supports_runtime(&req.runtime)
+    {
+        metrodeck_protocol::AgentTransport::Acp
+    } else {
+        metrodeck_protocol::AgentTransport::Tmux
+    };
+
     let spec = AgentSessionSpec {
         entity_id: entity_id.clone(),
         name: req.name.clone(),
         runtime: req.runtime,
+        transport: effective_transport,
         role: req.role,
         host_id,
         infra_id: resolved_infra_id,
@@ -1735,7 +1744,11 @@ pub async fn prompt_agent(
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     if interrupt_first {
         cancel_watcher(agent_id);
-        let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            let _ = state.acp.cancel_turn(agent_id).await;
+        } else {
+            let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+        }
     }
 
     record_recent_dispatched_prompt(agent_id, &req.prompt);
@@ -2724,15 +2737,157 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
     });
 }
 
+async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    let mut prompt = initial_prompt;
+
+    loop {
+        let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
+            return;
+        };
+        let gen_id = {
+            let mut guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(agent_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+
+        let started = std::time::Instant::now();
+        let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
+        let duration_seconds = started.elapsed().as_secs_f64();
+
+        if current_watcher_gen(&agent_id) != gen_id {
+            return;
+        }
+
+        let (reply_text, ok, stop_reason) = match acp_res {
+            Ok((text, reason)) => (text, true, reason),
+            Err(err_msg) => {
+                tracing::error!(
+                    agent_id = %agent_id,
+                    error = %err_msg,
+                    "ACP turn execution failed"
+                );
+                let _ = state.store.append_event(
+                    "agent.output",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "output": format!("ACP execution error: {err_msg}"),
+                        "ok": false,
+                        "mode": "acp",
+                    }),
+                );
+                (err_msg, false, "error".into())
+            }
+        };
+
+        if ok {
+            if let Some(int_id) = spec.integration_id.clone().or_else(|| {
+                state
+                    .store
+                    .resolve_default_integration_for_runtime(&spec.runtime)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.id)
+            }) {
+                let (_, in_tok, out_tok, _, _, _) =
+                    crate::usage::extract_usage_from_turn_output(None, &prompt, &reply_text);
+                let _ = crate::usage::record_usage(
+                    &state,
+                    metrodeck_protocol::RecordUsageRequest {
+                        integration_id: int_id,
+                        agent_id: Some(agent_id.clone()),
+                        project_id: spec.project_id.clone(),
+                        model: spec.model.clone(),
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        cost_usd: None,
+                        source: Some("acp_turn".into()),
+                    },
+                );
+            }
+        }
+
+        if let Ok(fresh) = state.store.get_agent_session(&agent_id) {
+            spec = fresh;
+        }
+        let next_status = if ok {
+            EntityStatus::Idle
+        } else {
+            EntityStatus::NeedsInput
+        };
+        spec.status = next_status;
+        spec.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(spec.clone());
+        let _ = state.store.update_entity_status(&agent_id, next_status);
+
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "status": next_status,
+                "transport": "acp",
+                "stop_reason": stop_reason,
+            }),
+        );
+        let _ = state.store.append_event(
+            "agent.transcript_updated",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "streaming": false,
+                "transport": "acp",
+                "duration_seconds": duration_seconds,
+            }),
+        );
+
+        if ok && stop_reason != "cancelled" {
+            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                let _ = state.store.append_event(
+                    "agent.prompted",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "sandbox_id": spec.sandbox_id,
+                        "prompt": next_item.prompt,
+                        "source": next_item.source,
+                        "forwarded_to_lockai": false,
+                        "local_exec_spawned": true,
+                        "dequeued_id": next_item.id,
+                    }),
+                );
+                prompt = next_item.prompt;
+                continue;
+            }
+        }
+        return;
+    }
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
 async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
     let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
-    let (init_target, init_distro) = state
-        .store
-        .get_agent_session(&agent_id)
+    let init_spec = state.store.get_agent_session(&agent_id).ok();
+    if init_spec
+        .as_ref()
+        .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
+        .unwrap_or(false)
+    {
+        run_acp_agent_turn(state, agent_id, initial_prompt).await;
+        return;
+    }
+    let (init_target, init_distro) = init_spec
         .map(|s| (s.execution_target, s.execution_distro))
         .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
     if !crate::tmux::tmux_available_for(init_target, init_distro.as_deref()).await {
@@ -4072,6 +4227,173 @@ pub async fn decide_approval(
                     }
                 }
             }
+            ApprovalContinuation::GrantComputeAccess {
+                access_tier,
+                infra_id,
+                isolation,
+                ttl_seconds,
+            } => {
+                let target_id = infra_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // Enforce host-level opt-in & TTL ceiling for elevated Direct SSH
+                let mut host_policy_opt: Option<metrodeck_protocol::ComputeHostPolicy> = None;
+                if let Some(tid) = target_id {
+                    if tid == "local-pc" {
+                        host_policy_opt = Some(
+                            crate::infra_registry::get_local_infra_config(state).compute_policy,
+                        );
+                    } else if let Ok(spec) = state.store.get_managed_infra(tid) {
+                        host_policy_opt = Some(spec.compute_policy);
+                    }
+                }
+
+                let override_ttl = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("ttl_seconds"))
+                    .and_then(|v| v.as_u64());
+                let override_enable_ssh = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("enable_direct_ssh"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
+                    if let Some(tid) = target_id {
+                        let ssh_enabled = host_policy_opt
+                            .as_ref()
+                            .map(|p| p.allow_direct_ssh)
+                            .unwrap_or(false);
+                        if !ssh_enabled {
+                            if override_enable_ssh && tid != "local-pc" {
+                                if let Ok(mut spec) = state.store.get_managed_infra(tid) {
+                                    spec.compute_policy.allow_direct_ssh = true;
+                                    spec.compute_policy.updated_at = Some(Utc::now());
+                                    spec.updated_at = Utc::now();
+                                    let _ = state.store.upsert_managed_infra(spec);
+                                }
+                            } else {
+                                item.execution_result = Some(json!({
+                                    "ok": false,
+                                    "error": format!("Host '{tid}' has allow_direct_ssh=false. Enable Direct SSH on the station or confirm enable_direct_ssh=true to grant."),
+                                }));
+                                let seq = state.store.update_approval(&item).map_err(|e| e.to_string())?;
+                                return Ok((item, seq));
+                            }
+                        }
+                    }
+                }
+
+                let max_ssh_ttl = host_policy_opt
+                    .as_ref()
+                    .map(|p| p.max_direct_ssh_ttl_secs)
+                    .unwrap_or(1800)
+                    .clamp(60, 86_400);
+                let default_iso_ttl = host_policy_opt
+                    .as_ref()
+                    .map(|p| p.default_grant_ttl_secs)
+                    .unwrap_or(3600);
+
+                // Direct SSH is ALWAYS time-bounded (never permanent).
+                let effective_ttl: Option<u64> = match access_tier {
+                    metrodeck_protocol::ComputeAccessTier::DirectSsh => {
+                        let raw = override_ttl.or(ttl_seconds).unwrap_or(max_ssh_ttl);
+                        Some(raw.clamp(60, 86_400).min(max_ssh_ttl.max(override_ttl.unwrap_or(max_ssh_ttl).min(86_400))))
+                    }
+                    metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
+                        override_ttl.or(ttl_seconds).or(Some(default_iso_ttl))
+                    }
+                    metrodeck_protocol::ComputeAccessTier::Catalog => {
+                        override_ttl.or(ttl_seconds).or(Some(3600))
+                    }
+                };
+
+                let subject = item
+                    .requester_entity_id
+                    .as_deref()
+                    .map(|eid| format!("entity:{eid}"))
+                    .or_else(|| item.project_id.as_ref().map(|p| format!("project:{p}")))
+                    .unwrap_or_else(|| "*".to_string());
+                let capability = access_tier.capability_for(target_id);
+                let expires_at =
+                    effective_ttl.map(|s| Utc::now() + Duration::seconds(s as i64));
+
+                let perm_rule = PermissionRule {
+                    id: format!("rule_cmp_{}", &Uuid::now_v7().simple().to_string()[..12]),
+                    subject: subject.clone(),
+                    capability: capability.clone(),
+                    effect: PolicyEffect::Allow,
+                    expires_at,
+                    reason: format!(
+                        "approved compute {} access via {}",
+                        access_tier.as_str(),
+                        item.id
+                    ),
+                };
+                let _ = state.store.upsert_permission_rule(perm_rule.clone());
+
+                let _ = state.store.append_event(
+                    "compute.access_granted",
+                    target_id.map(String::from),
+                    item.project_id.clone(),
+                    json!({
+                        "approval_id": item.id,
+                        "access_tier": access_tier,
+                        "infra_id": target_id,
+                        "isolation": isolation,
+                        "capability": capability,
+                        "subject": subject,
+                        "ttl_seconds": effective_ttl,
+                        "expires_at": expires_at,
+                    }),
+                );
+
+                let mut notified = false;
+                if let Some(ref req_agent_id) = item.requester_entity_id {
+                    let note_suffix = req
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!(" Operator note: {n}"))
+                        .unwrap_or_default();
+                    let ttl_desc = effective_ttl
+                        .map(|s| format!(" for {}s", s))
+                        .unwrap_or_else(|| " (session)".into());
+                    let target_desc = target_id.unwrap_or("compute catalog");
+                    let msg = format!(
+                        "[MetroDeck Compute Access Granted] Your request for {} access to '{}' (capability: {}){} was APPROVED.{note_suffix} You may now proceed with compute_catalog / compute_run.",
+                        access_tier.as_str(),
+                        target_desc,
+                        capability,
+                        ttl_desc
+                    );
+                    notified = deliver_approval_message_to_agent(
+                        state,
+                        req_agent_id,
+                        &msg,
+                        "approval_compute_granted",
+                    )
+                    .await;
+                }
+
+                item.status = ApprovalStatus::Fulfilled;
+                item.execution_result = Some(json!({
+                    "ok": true,
+                    "access_tier": access_tier,
+                    "infra_id": target_id,
+                    "isolation": isolation,
+                    "capability": capability,
+                    "ttl_seconds": effective_ttl,
+                    "expires_at": expires_at,
+                    "permission_rule": perm_rule,
+                    "requester_notified": notified,
+                }));
+            }
         }
     }
 
@@ -5033,6 +5355,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
             environment_id: None,
             sandbox_id: "local".into(),
             runtime: AgentRuntime::Claude,
+            transport: Default::default(),
             model: None,
             effort: None,
             role: "worker".into(),
@@ -5166,6 +5489,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
                 entity_id: agent_id.clone(),
                 name: "queue-dedup-test".into(),
                 runtime: AgentRuntime::Agy,
+                transport: Default::default(),
                 role: "worker".into(),
                 host_id: "local".into(),
                 infra_id: None,
@@ -5299,6 +5623,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
                 environment_id: None,
                 sandbox_id: "local".into(),
                 runtime: AgentRuntime::Claude,
+                transport: Default::default(),
                 model: None,
                 effort: None,
                 role: "worker".into(),

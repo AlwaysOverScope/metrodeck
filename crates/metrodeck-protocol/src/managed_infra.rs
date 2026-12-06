@@ -214,6 +214,9 @@ pub struct ManagedInfraSpec {
     /// Saved Vault secret ID holding the SSH key/credential for this station.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_secret_id: Option<String>,
+    /// Compute availability mode, resource quotas, isolation policy, and emergency kill switch state.
+    #[serde(default)]
+    pub compute_policy: crate::ComputeHostPolicy,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -261,6 +264,9 @@ pub struct LocalHostInfraConfig {
     pub monitoring_enabled: bool,
     #[serde(default)]
     pub ups_policy_enabled: bool,
+    /// Compute availability mode (Active / IdleOnly / Draining / Paused), resource quotas, and emergency kill switch.
+    #[serde(default)]
+    pub compute_policy: crate::ComputeHostPolicy,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -285,6 +291,7 @@ impl Default for LocalHostInfraConfig {
             pairing_token_hint: None,
             monitoring_enabled: true,
             ups_policy_enabled: false,
+            compute_policy: crate::ComputeHostPolicy::default(),
             updated_at: Utc::now(),
         }
     }

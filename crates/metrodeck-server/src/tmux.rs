@@ -1320,7 +1320,7 @@ mod tests {
 
 const AE_QNA_POLICY_START: &str = "<!-- AE_QNA_POLICY_START -->";
 const AE_QNA_POLICY_END: &str = "<!-- AE_QNA_POLICY_END -->";
-const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## MetroDeck Interaction Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the MetroDeck MCP `ask_user` tool (Claude: `mcp__metrodeck__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"metrodeck\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use MetroDeck MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n<!-- AE_QNA_POLICY_END -->";
+const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## MetroDeck Interaction & Compute Offload Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the MetroDeck MCP `ask_user` tool (Claude: `mcp__metrodeck__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"metrodeck\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use MetroDeck MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n\n### Remote Compute & Build Offloading\nWhen running heavy compiles, builds, test suites, cross-architecture builds, or memory-intensive jobs, you may offload compute onto authorized VMs, homelab servers, or shared hosts in the MetroDeck fleet:\n1. Call `compute_catalog` to inspect available hosts, live CPU/RAM/disk headroom, installed toolchains (`rust`, `node`, `docker`, `android-sdk`, etc.), availability mode (`active`, `idle_only`, `draining`, `paused`), and your current authorization.\n2. If a host or the catalog requires permission, call `compute_request_access` to prompt the operator via Inbox. Prefer `access_tier=\"isolated_build\"` (isolated VM, hardened container, or resource-capped sandbox) by default. Only request `access_tier=\"direct_ssh\"` elevation when direct box shell access is genuinely necessary, with an explicit justification and short TTL.\n3. Execute builds via `compute_run` and inspect/cancel with `compute_job_status` / `compute_cancel_job`. All SSH execution is host-brokered by MetroDeck's Vault — never attempt to read, print, or exfiltrate SSH private keys or vault credentials.\n4. Respect host availability and emergency kill switches unconditionally: if a host returns `host_paused_or_cut_off` or a job terminates with `killed_by_switch`, stop targeting that machine immediately (the owner reclaimed their laptop/host) and either select another available host from `compute_catalog` or ask the user.\n<!-- AE_QNA_POLICY_END -->";
 
 const AE_FLEET_RULES_START: &str = "<!-- AE_FLEET_RULES_START -->";
 const AE_FLEET_RULES_END: &str = "<!-- AE_FLEET_RULES_END -->";
@@ -1462,6 +1462,11 @@ fn project_claude_settings_rules(
                     "mcp__metrodeck__submit_suggestion",
                     "mcp__metrodeck__request_access",
                     "mcp__metrodeck__get_stack_topology",
+                    "mcp__metrodeck__compute_catalog",
+                    "mcp__metrodeck__compute_request_access",
+                    "mcp__metrodeck__compute_run",
+                    "mcp__metrodeck__compute_job_status",
+                    "mcp__metrodeck__compute_cancel_job",
                     "mcp__metrodeck__agent_rules_get",
                     "mcp__metrodeck__agent_rules_list_resources",
                     "mcp__metrodeck__agent_rules_read_resource",
@@ -1655,7 +1660,7 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
 /// ISOLATED profile directory so interactive tmux sessions launch directly into the ready agent
 /// prompt without repetitive welcome wizards.
 /// Never touches the host user's personal `~/.gemini`, `~/.claude`, or `~/.codex`.
-fn seed_runtime_onboarding_defaults(
+pub(crate) fn seed_runtime_onboarding_defaults(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
@@ -1843,7 +1848,7 @@ fn seed_runtime_onboarding_defaults(
 }
 
 /// Resolve the HTTP base URL for the local daemon (used by injected MCP bridges & session env).
-fn local_daemon_http_url(state: &AppState) -> String {
+pub(crate) fn local_daemon_http_url(state: &AppState) -> String {
     let bind = state.config.bind_addr.trim();
     if bind.starts_with("http://") || bind.starts_with("https://") {
         bind.trim_end_matches('/').to_string()
@@ -1863,7 +1868,7 @@ fn local_daemon_http_url(state: &AppState) -> String {
 ///
 /// For Claude Code, also writes a per-session `--mcp-config` JSON file so concurrent sessions
 /// sharing one isolated profile each receive their own `AE_AGENT_ID` & `AE_PROJECT_ID`.
-fn seed_session_mcp_config(
+pub(crate) fn seed_session_mcp_config(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,

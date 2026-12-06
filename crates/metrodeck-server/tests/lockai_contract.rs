@@ -527,6 +527,7 @@ async fn lockai_sandbox_spawn_session_and_prompt_contract() {
         effort: None,
         execution_target: Default::default(),
         execution_distro: None,
+        transport: Default::default(),
     };
     let (st_spawn, spawn_val) = json_req(
         &app,
@@ -740,6 +741,7 @@ async fn lockai_spi_request_approve_and_deny_e2e_contract() {
         effort: None,
         execution_target: Default::default(),
         execution_distro: None,
+        transport: Default::default(),
     };
     let (st_spawn, spawn_val) = json_req(
         &app,
