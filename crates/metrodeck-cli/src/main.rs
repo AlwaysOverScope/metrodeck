@@ -703,6 +703,7 @@ async fn main() -> Result<()> {
                     sandbox_id,
                     project_id,
                     integration_id,
+                    mcp_ids: Vec::new(),
                     workspace_seed: None,
                     initial_prompt: None,
                     yolo: false,

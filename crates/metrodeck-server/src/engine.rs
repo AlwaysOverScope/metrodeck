@@ -928,6 +928,7 @@ pub async fn spawn_agent(
         conversation_id: initial_conversation_id,
         project_id: req.project_id.clone(),
         integration_id: resolved_integration_id,
+        mcp_ids: req.mcp_ids.clone(),
         clawtree_session: Some(entity_id.clone()),
         execution_target: req.execution_target,
         execution_distro: req.execution_distro.clone(),
@@ -948,6 +949,9 @@ pub async fn spawn_agent(
         .store
         .upsert_agent_session(spec.clone())
         .map_err(|e| e.to_string())?;
+    if !req.mcp_ids.is_empty() {
+        let _ = crate::mcp_integrations::set_agent_mcps(state, &entity_id, req.mcp_ids.clone());
+    }
 
     let ev = state
         .store
@@ -4667,7 +4671,28 @@ pub async fn decide_approval(
                     .to_string();
 
                 let is_tool = resource_kind.trim().eq_ignore_ascii_case("tool");
+                let is_mcp = resource_kind.trim().eq_ignore_ascii_case("mcp");
                 let mut added_tool_rule: Option<ToolAllowRule> = None;
+                let mut granted_mcp: Option<metrodeck_protocol::McpServerIntegration> = None;
+                if is_mcp {
+                    if let Some(ref req_agent_id) = item.requester_entity_id {
+                        match crate::mcp_integrations::grant_agent_mcp_access(
+                            state,
+                            req_agent_id,
+                            &target,
+                        ) {
+                            Ok(m) => granted_mcp = Some(m),
+                            Err(e) => {
+                                tracing::warn!(
+                                    agent_id = %req_agent_id,
+                                    target = %target,
+                                    error = %e,
+                                    "failed to auto-grant MCP integration on approval"
+                                );
+                            }
+                        }
+                    }
+                }
                 if is_tool {
                     let mut rules = state.store.list_tool_allow_rules().unwrap_or_default();
                     let exists = rules.iter().any(|r| {
@@ -4737,6 +4762,7 @@ pub async fn decide_approval(
                     "runtime": eff_runtime,
                     "tool_allow_rule": added_tool_rule,
                     "tool_profiles_synced": is_tool,
+                    "granted_mcp": granted_mcp,
                     "permission_rule": perm_rule,
                     "requester_notified": notified,
                 }));
@@ -5955,6 +5981,7 @@ All steps complete.
             clawtree_session: None,
             lockai_session_id: None,
             integration_id: None,
+            mcp_ids: Vec::new(),
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
             yolo: false,
@@ -6090,6 +6117,7 @@ All steps complete.
                 conversation_id: None,
                 project_id: None,
                 integration_id: None,
+                mcp_ids: Vec::new(),
                 clawtree_session: Some(agent_id.clone()),
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
@@ -6223,6 +6251,7 @@ All steps complete.
                 clawtree_session: None,
                 lockai_session_id: None,
                 integration_id: None,
+                mcp_ids: Vec::new(),
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 yolo: false,
@@ -6418,6 +6447,7 @@ All steps complete.
                     yolo: false,
                     permission_mode: None,
                     active_goal: None,
+                    mcp_ids: Vec::new(),
                     status: EntityStatus::Active,
                     updated_at: Utc::now(),
                 })
@@ -6517,6 +6547,7 @@ for line in sys.stdin:
             yolo: true,
             permission_mode: None,
             active_goal: None,
+            mcp_ids: Vec::new(),
             status: EntityStatus::Working,
             updated_at: now,
         };

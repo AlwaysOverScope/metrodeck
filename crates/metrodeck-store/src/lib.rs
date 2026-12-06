@@ -397,6 +397,19 @@ impl Store {
         self.set_system_setting("agent_tool_allow_rules_v1", &rules)
     }
 
+    pub fn list_mcp_integrations(&self) -> StoreResult<Vec<metrodeck_protocol::McpServerIntegration>> {
+        Ok(self
+            .get_system_setting::<Vec<metrodeck_protocol::McpServerIntegration>>("mcp_integrations_v1")?
+            .unwrap_or_default())
+    }
+
+    pub fn save_mcp_integrations(
+        &self,
+        items: &[metrodeck_protocol::McpServerIntegration],
+    ) -> StoreResult<()> {
+        self.set_system_setting("mcp_integrations_v1", &items)
+    }
+
     // -------------------------------------------------------------------------
     // Idempotency Ledger (NYC Subway / Flaky Signal Deduplication)
     // -------------------------------------------------------------------------

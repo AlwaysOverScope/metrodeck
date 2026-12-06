@@ -68,6 +68,7 @@ import {
   type BrowserPreviewTab,
   type ClawtreeStatus,
   type GitStatusResponse,
+  type McpServerIntegration,
   type ProjectResource,
   type ProjectResourceKind,
   type ProjectVmTarget,
@@ -79,6 +80,7 @@ import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
 import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
+import AeMcpEditorModal from '@/components/AeMcpEditorModal.vue';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 import AeProjectGitFields, {
   buildProjectGitSetup,
@@ -6198,6 +6200,7 @@ const spawnForm = reactive({
   customRuntime: '',
   role: 'worker',
   integration_id: '',
+  mcp_ids: [] as string[],
   infra_id: '',
   target_key: 'local',
   sandbox_id: '',
@@ -7987,6 +7990,7 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
     sandbox_id: chosenSandboxId,
     project_id: activeProject.value?.id ?? null,
     integration_id: chosenIntegration,
+    mcp_ids: spawnForm.mcp_ids.slice(),
     infra_id: chosenInfraId,
     workspace_seed: resolvedSeed,
     initial_prompt: spawnForm.initial_prompt.trim() || null,
@@ -8017,6 +8021,7 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
   showSpawnModal.value = false;
   spawnForm.name = '';
   spawnForm.initial_prompt = '';
+  spawnForm.mcp_ids = [];
 
   try {
     await app.spawnAgent(spawnPayload as Parameters<typeof app.spawnAgent>[0]);
@@ -8222,6 +8227,93 @@ async function handleActiveSessionAccountChange(nextId: string) {
     app.addToast('danger', 'Failed to switch account', String(err));
   } finally {
     switchingAccount.value = false;
+  }
+}
+
+// --- Session MCP Server Controls (Sessions Tab & New Session Modal) ---
+const showSessionMcpsModal = ref(false);
+const showWorkMcpEditor = ref(false);
+const workMcpEditorTarget = ref<'spawn' | 'session'>('session');
+const updatingSessionMcpId = ref<string | null>(null);
+
+const activeSessionAgentSpec = computed(() => {
+  const aid = activeSession.value?.entityId;
+  if (!aid) return null;
+  return app.agents.find((a) => a.entity_id === aid) ?? null;
+});
+
+function mcpIsActiveForAgent(mcp: McpServerIntegration, agentId: string | null | undefined, specMcpIds?: string[]): boolean {
+  if (!mcp.enabled || !agentId) return false;
+  if (mcp.access_policy === 'all_agents') return true;
+  if (mcp.access_policy === 'no_agents') return false;
+  return (mcp.allowed_agent_ids || []).includes(agentId) || (specMcpIds || []).includes(mcp.id);
+}
+
+const activeSessionMcpCount = computed(() => {
+  const spec = activeSessionAgentSpec.value;
+  if (!spec) return 0;
+  return app.mcpIntegrations.filter((m) =>
+    mcpIsActiveForAgent(m, spec.entity_id, spec.mcp_ids)
+  ).length;
+});
+
+function toggleSpawnMcp(mcpId: string) {
+  const idx = spawnForm.mcp_ids.indexOf(mcpId);
+  if (idx >= 0) spawnForm.mcp_ids.splice(idx, 1);
+  else spawnForm.mcp_ids.push(mcpId);
+}
+
+async function toggleActiveSessionMcp(mcp: McpServerIntegration) {
+  const spec = activeSessionAgentSpec.value;
+  if (!spec || mcp.access_policy === 'all_agents') return;
+  updatingSessionMcpId.value = mcp.id;
+  try {
+    const currentIds = new Set<string>(
+      app.mcpIntegrations
+        .filter(
+          (m) =>
+            m.access_policy !== 'all_agents' &&
+            mcpIsActiveForAgent(m, spec.entity_id, spec.mcp_ids)
+        )
+        .map((m) => m.id)
+    );
+    const willAttach = !currentIds.has(mcp.id);
+    if (willAttach) currentIds.add(mcp.id);
+    else currentIds.delete(mcp.id);
+    await app.setAgentMcps(spec.entity_id, Array.from(currentIds));
+    app.addToast(
+      willAttach ? 'success' : 'info',
+      willAttach ? `Attached ${mcp.name}` : `Removed ${mcp.name}`,
+      willAttach
+        ? 'Updated session MCP config. New turns or session reload will pick up the server.'
+        : 'Detached MCP server from this session.'
+    );
+  } catch (err) {
+    app.addToast('danger', 'Failed to update session MCPs', String(err));
+  } finally {
+    updatingSessionMcpId.value = null;
+  }
+}
+
+function openAddMcpFromWork(target: 'spawn' | 'session') {
+  workMcpEditorTarget.value = target;
+  showWorkMcpEditor.value = true;
+}
+
+async function handleWorkMcpSaved(saved: McpServerIntegration) {
+  if (workMcpEditorTarget.value === 'spawn') {
+    if (saved.access_policy !== 'all_agents' && !spawnForm.mcp_ids.includes(saved.id)) {
+      spawnForm.mcp_ids.push(saved.id);
+    }
+  } else if (workMcpEditorTarget.value === 'session') {
+    const spec = activeSessionAgentSpec.value;
+    if (spec && saved.access_policy === 'selective_agents') {
+      const currentIds = new Set<string>(spec.mcp_ids || []);
+      if (!currentIds.has(saved.id)) {
+        currentIds.add(saved.id);
+        await app.setAgentMcps(spec.entity_id, Array.from(currentIds));
+      }
+    }
   }
 }
 
@@ -8985,6 +9077,28 @@ async function quickApproveSessionReview(approvalId: string) {
             <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
           </button>
 
+          <!-- Compact MCPs quick-manage button for active session -->
+          <button
+            v-if="activeSession?.entityId"
+            type="button"
+            class="stage-mcp-btn"
+            :class="{ 'stage-mcp-btn--active': activeSessionMcpCount > 0 }"
+            title="Manage external MCP servers for this session"
+            @click="showSessionMcpsModal = true"
+          >
+            <svg viewBox="0 0 20 20" width="13" height="13" fill="none" aria-hidden="true">
+              <path
+                d="M7 4v4m6-4v4M5 8h10v2a5 5 0 0 1-10 0V8Zm5 7v2"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span>MCPs</span>
+            <span v-if="activeSessionMcpCount > 0" class="stage-mcp-count mono">{{ activeSessionMcpCount }}</span>
+          </button>
+
           <!-- Compact Overflow Menu (Account, Git Pipeline, Background Shells, Notes, VS Code, Session Info) -->
           <div
             v-if="activeSession || activeProject"
@@ -9054,6 +9168,20 @@ async function quickApproveSessionReview(approvalId: string) {
                   </option>
                 </select>
               </div>
+
+              <button
+                v-if="activeSession?.entityId"
+                type="button"
+                class="stage-more-item"
+                role="menuitem"
+                @click="
+                  stageMoreOpen = false;
+                  showSessionMcpsModal = true;
+                "
+              >
+                <span>MCP Servers</span>
+                <span class="mono muted" style="font-size: 11px">{{ activeSessionMcpCount }}</span>
+              </button>
 
               <button
                 v-if="activeSession?.entityId && activeSessionSupportsAcp"
@@ -11679,6 +11807,44 @@ async function quickApproveSessionReview(approvalId: string) {
                 />
               </div>
 
+              <div class="ae-field">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                  <label class="ae-label" style="margin: 0">MCP Servers</label>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="openAddMcpFromWork('spawn')"
+                  >
+                    + Add MCP
+                  </button>
+                </div>
+                <div v-if="app.mcpIntegrations.length === 0" class="muted" style="font-size: 11.5px">
+                  No external MCP servers configured yet. Click + Add MCP to add one now.
+                </div>
+                <div v-else class="spawn-mcp-chips">
+                  <template v-for="mcp in app.mcpIntegrations" :key="mcp.id">
+                    <span
+                      v-if="mcp.enabled && mcp.access_policy === 'all_agents'"
+                      class="spawn-mcp-chip spawn-mcp-chip--all"
+                      title="Automatically included for all agents"
+                    >
+                      <span>{{ mcp.name }}</span>
+                      <span class="spawn-mcp-badge mono">All</span>
+                    </span>
+                    <button
+                      v-else
+                      type="button"
+                      class="spawn-mcp-chip"
+                      :class="{ 'spawn-mcp-chip--on': spawnForm.mcp_ids.includes(mcp.id) }"
+                      @click="toggleSpawnMcp(mcp.id)"
+                    >
+                      <span>{{ mcp.name }}</span>
+                      <span v-if="mcp.access_policy === 'no_agents'" class="spawn-mcp-badge mono">Off</span>
+                    </button>
+                  </template>
+                </div>
+              </div>
+
               <div class="spawn-model-box">
                 <div class="spawn-model-row">
                   <span class="spawn-model-tag spawn-model-tag--amber">Claude</span>
@@ -12224,6 +12390,126 @@ async function quickApproveSessionReview(approvalId: string) {
         <img :src="lightboxImageUrl" alt="Attachment preview" class="t3-lightbox__img" />
       </div>
     </Teleport>
+
+    <!-- Active Session MCP Servers Modal -->
+    <Teleport to="body">
+      <div
+        v-if="showSessionMcpsModal && activeSession?.entityId"
+        class="ae-scrim"
+        @click.self="showSessionMcpsModal = false"
+      >
+        <div class="ae-modal session-mcps-modal" role="dialog" aria-modal="true" aria-label="Session MCP Servers">
+          <div class="ae-section-header">
+            <div>
+              <h2 style="margin: 0; font-size: 15.5px; font-weight: 650">
+                MCP Servers · {{ activeSession.label }}
+              </h2>
+              <div class="muted" style="font-size: 12px; margin-top: 2px">
+                Attach or remove external MCP servers for this session, or add a new one
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px">
+              <button
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--sm"
+                @click="openAddMcpFromWork('session')"
+              >
+                + Add MCP
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="showSessionMcpsModal = false"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          <div v-if="app.mcpIntegrations.length === 0" class="session-mcps-empty">
+            <div style="font-size: 13px; font-weight: 600">No external MCP servers configured</div>
+            <div class="muted" style="font-size: 12px">
+              Add an MCP server (stdio or Streamable HTTP) right here, or manage policies for all agents in Integrations.
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary ae-btn--sm"
+              style="align-self: flex-start; margin-top: 6px"
+              @click="openAddMcpFromWork('session')"
+            >
+              + Add MCP Server
+            </button>
+          </div>
+
+          <div v-else class="session-mcps-list">
+            <div
+              v-for="mcp in app.mcpIntegrations"
+              :key="mcp.id"
+              class="session-mcp-row"
+              :class="{
+                'session-mcp-row--active': mcpIsActiveForAgent(
+                  mcp,
+                  activeSession.entityId,
+                  activeSessionAgentSpec?.mcp_ids
+                ),
+              }"
+            >
+              <div class="session-mcp-row__info">
+                <div class="session-mcp-row__title">
+                  <span>{{ mcp.name }}</span>
+                  <span class="mono muted" style="font-size: 11px">{{ mcp.server_key }}</span>
+                  <span class="session-mcp-pill mono">{{ mcp.transport }}</span>
+                </div>
+                <div class="muted mono" style="font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ mcp.transport === 'http' ? mcp.url : [mcp.command, ...(mcp.args || [])].filter(Boolean).join(' ') }}
+                </div>
+              </div>
+
+              <div class="session-mcp-row__ctrl">
+                <span
+                  v-if="mcp.enabled && mcp.access_policy === 'all_agents'"
+                  class="session-mcp-all-badge"
+                >
+                  All Agents
+                </span>
+                <button
+                  v-else
+                  type="button"
+                  class="ae-btn ae-btn--sm"
+                  :class="
+                    mcpIsActiveForAgent(mcp, activeSession.entityId, activeSessionAgentSpec?.mcp_ids)
+                      ? 'ae-btn--ghost'
+                      : 'ae-btn--primary'
+                  "
+                  :disabled="updatingSessionMcpId === mcp.id"
+                  @click="toggleActiveSessionMcp(mcp)"
+                >
+                  {{
+                    mcpIsActiveForAgent(mcp, activeSession.entityId, activeSessionAgentSpec?.mcp_ids)
+                      ? 'Remove'
+                      : 'Attach'
+                  }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="muted" style="font-size: 11.5px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span>Built-in <code class="mono">metrodeck</code> MCP is always connected.</span>
+            <RouterLink to="/integrations" class="ae-btn ae-btn--ghost ae-btn--xs" @click="showSessionMcpsModal = false">
+              Manage all in Integrations →
+            </RouterLink>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <AeMcpEditorModal
+      :open="showWorkMcpEditor"
+      :default-agent-id="workMcpEditorTarget === 'session' ? activeSession?.entityId ?? null : null"
+      @close="showWorkMcpEditor = false"
+      @saved="handleWorkMcpSaved"
+    />
     </div>
   </div>
 </template>
@@ -12235,6 +12521,149 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-direction: column;
   min-height: 0;
   background: var(--ae-bg-canvas);
+}
+
+.stage-mcp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.stage-mcp-btn:hover {
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border-default);
+}
+
+.stage-mcp-btn--active {
+  border-color: rgba(99, 102, 241, 0.4);
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.12));
+  color: var(--ae-text-primary);
+}
+
+.stage-mcp-count {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.22));
+}
+
+.spawn-mcp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spawn-mcp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.spawn-mcp-chip--on,
+.spawn-mcp-chip--all {
+  border-color: var(--ae-accent, #6366f1);
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.16));
+  color: var(--ae-text-primary);
+}
+
+.spawn-mcp-chip--all {
+  cursor: default;
+}
+
+.spawn-mcp-badge {
+  font-size: 10px;
+  opacity: 0.78;
+}
+
+.session-mcps-modal {
+  width: min(520px, calc(100vw - 28px));
+  max-height: calc(100vh - 60px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.session-mcps-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--ae-border-subtle);
+}
+
+.session-mcps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-mcp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated, rgba(255, 255, 255, 0.02));
+}
+
+.session-mcp-row--active {
+  border-color: rgba(99, 102, 241, 0.45);
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.08));
+}
+
+.session-mcp-row__info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-mcp-row__title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.session-mcp-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+}
+
+.session-mcp-all-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ae-green, #22c55e);
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.28);
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
 }
 
 /* Chrome-style Pinned Project Tabs Strip */
