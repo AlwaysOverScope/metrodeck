@@ -404,10 +404,15 @@ async function chooseLocalOnly() {
   busy.value = true;
   localError.value = null;
   try {
-    await app.completeOnboarding({
-      storage_mode: 'local_only',
-      auto_sync_android: true,
-    });
+    if (!isLocalhostUrl(settings.serverUrl)) {
+      await app.switchToLocalWorkspace();
+    }
+    await app
+      .completeOnboarding({
+        storage_mode: 'local_only',
+        auto_sync_android: true,
+      })
+      .catch(() => {});
     localOnlyChosen.value = true;
     await app.refreshBitwardenStatus().catch(() => null);
     await app.refreshDefaultSecretVault().catch(() => null);

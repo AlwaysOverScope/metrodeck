@@ -334,6 +334,22 @@ export const useAppStore = defineStore('app', () => {
   const syncError = ref<string | null>(null);
   const syncAuthExpired = ref<boolean>(false);
   const autoStartingLocalDaemon = ref<boolean>(false);
+  const loginModalRequested = ref<boolean>(false);
+
+  function requestLoginModal() {
+    loginModalRequested.value = true;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('ae_first_run_dismissed');
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  function clearLoginModalRequest() {
+    loginModalRequested.value = false;
+  }
 
   // Unified browser/deep-link OAuth sign-in progress overlay state (Android + Desktop)
   const initialPendingPkce = isAndroidNativeApp() ? loadPendingPkce() : null;
@@ -3956,18 +3972,34 @@ export const useAppStore = defineStore('app', () => {
       settings.setupComplete = false;
       settings.setServerUrl('http://127.0.0.1:8420');
       syncEngine.stop();
-    } else if (!isLocalhostUrl(settings.serverUrl)) {
-      syncEngine.stop();
+    } else {
+      if (!isLocalhostUrl(settings.serverUrl)) {
+        syncEngine.stop();
+      }
+      requestLoginModal();
     }
 
     addToast(
       'info',
-      res ? 'Signed out to Local Only' : 'Signed out locally',
-      res
-        ? 'All local projects & data remain safe.'
-        : 'Cleared local credentials. Sign in again to reconnect.'
+      res ? 'Signed out' : 'Signed out locally',
+      'Choose Local Only or sign in again to continue.'
     );
     return res;
+  }
+
+  async function switchToLocalWorkspace(): Promise<boolean> {
+    settings.clearAuthToken();
+    syncAuthExpired.value = false;
+    settings.setServerUrl('http://127.0.0.1:8420');
+    settings.setupComplete = true;
+    settings.setSimulatedOffline(false);
+    if (isTauriRuntime() && !isAndroidNativeApp()) {
+      await tryAutoStartDesktopLocalDaemon().catch(() => false);
+    }
+    syncEngine.start();
+    const ok = await syncEngine.forceReconnectNow().catch(() => false);
+    await refreshAll(true).catch(() => {});
+    return ok;
   }
 
   const lastOAuthError = ref<string | null>(null);
@@ -4968,6 +5000,10 @@ export const useAppStore = defineStore('app', () => {
     syncError,
     syncAuthExpired,
     autoStartingLocalDaemon,
+    loginModalRequested,
+    requestLoginModal,
+    clearLoginModalRequest,
+    switchToLocalWorkspace,
     outbox,
     recentAcks,
     outboxDrawerOpen,
