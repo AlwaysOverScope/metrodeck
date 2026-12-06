@@ -14,6 +14,7 @@ use chrono::Utc;
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
 
+use crate::compute::ComputeManager;
 use crate::integrations::IntegrationManager;
 use crate::vm_terminal::VmTerminalManager;
 
@@ -134,6 +135,8 @@ pub struct AppState {
     pub clawtree: ClawtreeBridge,
     pub integrations: IntegrationManager,
     pub vm_terminals: VmTerminalManager,
+    /// Compute infrastructure catalog, host yield mode, kill switch & offloaded build job manager.
+    pub compute: ComputeManager,
     /// Tier 3 Enterprise plugin registry (empty in Tier 1/2 Core; plugins attach at startup).
     pub vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     /// Client-side auto-rotating per-infra lease manager (active on remote Stations enrolled with a Control Plane).
@@ -164,6 +167,7 @@ impl AppState {
         let integrations = IntegrationManager::new(store.clone(), config.credentials_dir.clone())
             .with_daemon_url(daemon_url);
         let vm_terminals = VmTerminalManager::new();
+        let compute = ComputeManager::new();
         let vault_plugins = Arc::new(metrodeck_vault::VaultPluginRegistry::new());
         let hub_lease = Arc::new(crate::infra_leases::HubLeaseClient::new(
             &config.db_path,
@@ -176,6 +180,7 @@ impl AppState {
             hosts: hosts.clone(),
             integrations: integrations.clone(),
             vm_terminals: vm_terminals.clone(),
+            compute: compute.clone(),
             vault_plugins: vault_plugins.clone(),
             hub_lease: hub_lease.clone(),
         });
@@ -193,6 +198,7 @@ impl AppState {
             clawtree,
             integrations,
             vm_terminals,
+            compute,
             vault_plugins,
             hub_lease,
         };
@@ -211,6 +217,7 @@ struct GitBuiltinToolDelegate {
     hosts: HostManager,
     integrations: IntegrationManager,
     vm_terminals: VmTerminalManager,
+    compute: ComputeManager,
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
 }
@@ -260,6 +267,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         ),
                         integrations: self.integrations.clone(),
                         vm_terminals: self.vm_terminals.clone(),
+                        compute: self.compute.clone(),
                         vault_plugins: self.vault_plugins.clone(),
                         hub_lease: self.hub_lease.clone(),
                     };
@@ -289,6 +297,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             clawtree: ClawtreeBridge::new(self.store.clone(), self.config.clawtree_endpoint.clone()),
             integrations: self.integrations.clone(),
             vm_terminals: self.vm_terminals.clone(),
+            compute: self.compute.clone(),
             vault_plugins: self.vault_plugins.clone(),
             hub_lease: self.hub_lease.clone(),
         };

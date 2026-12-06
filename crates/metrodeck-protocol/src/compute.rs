@@ -1,0 +1,485 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::{ComputeTelemetry, HealthState, ManagedInfraMode};
+
+/// Availability & yield posture of a host for agent compute workloads (compiles, tests, builds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostComputeMode {
+    /// Always accepts authorized agent compute workloads within configured resource caps.
+    Active,
+    /// Away / Standby mode (ideal for laptops/workstations): hosts agent workloads while
+    /// `owner_present == false`, and automatically blocks or reclaims when the owner returns.
+    IdleOnly,
+    /// Rejects new agent compute jobs while allowing already-running jobs to finish gracefully.
+    Draining,
+    /// Cut off / Kill Switch engaged: immediately rejects new jobs and aborts running jobs.
+    Paused,
+}
+
+impl Default for HostComputeMode {
+    fn default() -> Self {
+        Self::Active
+    }
+}
+
+/// Security tier for agent infrastructure compute access (strictly least-privilege).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeAccessTier {
+    /// Discover available hosts, hardware headroom, and installed build toolchains.
+    Catalog,
+    /// Run builds/compiles in an isolated VM, hardened container, or resource-capped sandbox.
+    IsolatedBuild,
+    /// Elevated direct host SSH execution (brokered via MetroDeck Vault; agent never sees raw keys).
+    DirectSsh,
+}
+
+impl ComputeAccessTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::IsolatedBuild => "isolated_build",
+            Self::DirectSsh => "direct_ssh",
+        }
+    }
+
+    pub fn capability_for(self, infra_id: Option<&str>) -> String {
+        match (self, infra_id.map(str::trim).filter(|s| !s.is_empty())) {
+            (Self::Catalog, Some(id)) => format!("compute.catalog.{id}"),
+            (Self::Catalog, None) => "compute.catalog".to_string(),
+            (Self::IsolatedBuild, Some(id)) => format!("compute.exec.isolated.{id}"),
+            (Self::IsolatedBuild, None) => "compute.exec.isolated.*".to_string(),
+            (Self::DirectSsh, Some(id)) => format!("compute.ssh.direct.{id}"),
+            (Self::DirectSsh, None) => "compute.ssh.direct.*".to_string(),
+        }
+    }
+}
+
+/// Isolation mechanism applied when running an offloaded compute job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeIsolationMode {
+    /// Automatically pick the strongest isolation available on the host (VM -> Container -> SandboxDir).
+    Auto,
+    /// Dedicated/free VM or `lock-ai` microVM sandbox.
+    Vm,
+    /// Hardened ephemeral container (`--cap-drop=ALL`, `no-new-privileges`, memory/CPU/PID limits).
+    Container,
+    /// Isolated ephemeral workspace directory on a shared host with scrubbed env & resource limits.
+    SandboxDir,
+    /// Elevated direct host shell over MetroDeck-brokered SSH (requires `DirectSsh` approval).
+    DirectSsh,
+}
+
+impl Default for ComputeIsolationMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Optional workspace synchronization strategy before running a remote compile/test job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeWorkspaceSyncMode {
+    /// Run directly on the remote host without shipping local files.
+    None,
+    /// Export local Git diff / patch from the active project workspace into the remote build dir.
+    GitPatch,
+    /// Ship a lightweight tar archive of the workspace (excluding `target/`, `node_modules/`, `.git/`).
+    Archive,
+}
+
+impl Default for ComputeWorkspaceSyncMode {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// Per-host compute governance policy, resource caps, availability mode, and kill switch state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeHostPolicy {
+    #[serde(default)]
+    pub compute_mode: HostComputeMode,
+    /// Emergency hard stop. When true, all compute jobs are unconditionally blocked/killed.
+    #[serde(default)]
+    pub kill_switch_engaged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_engaged_at: Option<DateTime<Utc>>,
+    /// True when the human owner is actively using this laptop/workstation (used with `IdleOnly`).
+    #[serde(default)]
+    pub owner_present: bool,
+    /// When `compute_mode == IdleOnly`, automatically cut off running agent jobs if owner returns.
+    #[serde(default = "default_true")]
+    pub reclaim_on_owner_active: bool,
+    /// Whether this host is discoverable in the agent compute catalog.
+    #[serde(default = "default_true")]
+    pub catalog_visible: bool,
+    /// Least-privilege gate: require explicit `compute.catalog` permission before agents see full specs.
+    #[serde(default = "default_true")]
+    pub catalog_requires_approval: bool,
+    /// Allow Tier 1 isolated VM/container/sandbox build offloading on this host.
+    #[serde(default = "default_true")]
+    pub allow_isolated_builds: bool,
+    /// Allow Tier 2 elevated Direct SSH access requests on this host (default false: fail-closed).
+    #[serde(default)]
+    pub allow_direct_ssh: bool,
+    /// Allow network egress inside isolated build containers (e.g., for `cargo fetch` / `npm ci`).
+    #[serde(default)]
+    pub allow_container_network: bool,
+    /// CPU ceiling percentage reserved for agent compute jobs (10..=100).
+    #[serde(default = "default_max_cpu_pct")]
+    pub max_cpu_pct: u8,
+    /// Optional memory cap in MiB enforced on isolated build containers/sandboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
+    /// Maximum concurrent offloaded compute jobs allowed on this host.
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: u32,
+    /// Default TTL (seconds) for approved `isolated_build` grants on this host.
+    #[serde(default = "default_isolated_ttl_secs")]
+    pub default_grant_ttl_secs: u64,
+    /// Hard ceiling TTL (seconds) for elevated `direct_ssh` grants on this host.
+    #[serde(default = "default_direct_ssh_max_ttl_secs")]
+    pub max_direct_ssh_ttl_secs: u64,
+    /// Optional allowlist of toolchains advertised for this host (empty = all auto-detected).
+    #[serde(default)]
+    pub allowed_toolchains: Vec<String>,
+    /// Default container image for hardened container builds (e.g. `rust:latest`, `ubuntu:24.04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_container_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_cpu_pct() -> u8 {
+    75
+}
+
+fn default_max_concurrent_jobs() -> u32 {
+    2
+}
+
+fn default_isolated_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_direct_ssh_max_ttl_secs() -> u64 {
+    1800
+}
+
+impl Default for ComputeHostPolicy {
+    fn default() -> Self {
+        Self {
+            compute_mode: HostComputeMode::Active,
+            kill_switch_engaged: false,
+            kill_switch_reason: None,
+            kill_switch_engaged_at: None,
+            owner_present: false,
+            reclaim_on_owner_active: true,
+            catalog_visible: true,
+            catalog_requires_approval: true,
+            allow_isolated_builds: true,
+            allow_direct_ssh: false,
+            allow_container_network: false,
+            max_cpu_pct: default_max_cpu_pct(),
+            max_memory_mb: None,
+            max_concurrent_jobs: default_max_concurrent_jobs(),
+            default_grant_ttl_secs: default_isolated_ttl_secs(),
+            max_direct_ssh_ttl_secs: default_direct_ssh_max_ttl_secs(),
+            allowed_toolchains: Vec::new(),
+            default_container_image: None,
+            updated_at: None,
+        }
+    }
+}
+
+impl ComputeHostPolicy {
+    /// Returns `(accepting_new_jobs, human_readable_reason)`.
+    pub fn availability(&self) -> (bool, String) {
+        if self.kill_switch_engaged {
+            let reason = self
+                .kill_switch_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Emergency kill switch engaged by host owner");
+            return (false, format!("cut_off: {reason}"));
+        }
+        match self.compute_mode {
+            HostComputeMode::Paused => (
+                false,
+                "paused: host owner paused agent compute hosting".to_string(),
+            ),
+            HostComputeMode::Draining => (
+                false,
+                "draining: host is draining active workloads and not accepting new jobs"
+                    .to_string(),
+            ),
+            HostComputeMode::IdleOnly => {
+                if self.owner_present {
+                    (
+                        false,
+                        "owner_present: host is in Away/Idle-Only mode and owner is currently active"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        true,
+                        "idle_ready: host owner is away and host is available for agent compute"
+                            .to_string(),
+                    )
+                }
+            }
+            HostComputeMode::Active => (true, "active: accepting authorized compute jobs".to_string()),
+        }
+    }
+}
+
+/// Hardware, OS, and installed build-toolchain profile probed from a host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeCapabilities {
+    pub arch: String,
+    pub os: String,
+    pub hostname: String,
+    pub cpu_cores: u32,
+    #[serde(default)]
+    pub toolchains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_mb: Option<u64>,
+    #[serde(default)]
+    pub docker_available: bool,
+    #[serde(default)]
+    pub proxmox_available: bool,
+    #[serde(default)]
+    pub lockai_available: bool,
+    pub probed_at: DateTime<Utc>,
+}
+
+/// One station / VM / host entry in the permission-aware Compute Infrastructure Catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeCatalogEntry {
+    pub infra_id: String,
+    pub name: String,
+    pub is_local: bool,
+    pub mode: ManagedInfraMode,
+    pub health: HealthState,
+    pub compute_mode: HostComputeMode,
+    pub kill_switch_engaged: bool,
+    pub accepting_jobs: bool,
+    pub availability_reason: String,
+    pub owner_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ComputeCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_telemetry: Option<ComputeTelemetry>,
+    #[serde(default)]
+    pub supported_isolations: Vec<ComputeIsolationMode>,
+    pub allow_isolated_builds: bool,
+    pub allow_direct_ssh: bool,
+    pub active_jobs: u32,
+    pub max_concurrent_jobs: u32,
+    pub max_cpu_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
+    /// Access tiers the calling agent is currently authorized to use on this host.
+    #[serde(default)]
+    pub authorized_tiers: Vec<ComputeAccessTier>,
+    pub requires_approval_for_isolated: bool,
+    pub requires_approval_for_direct_ssh: bool,
+    /// Suitability score 0..=100 accounting for headroom, availability, and requested toolchains.
+    pub recommendation_score: u8,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// True if host-brokered SSH is configured on the daemon (raw target/keys are never exposed to agents).
+    pub ssh_configured: bool,
+}
+
+/// Full Compute Catalog response returned to agents (via MCP) and operators (via REST).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeCatalogResponse {
+    pub ok: bool,
+    pub catalog_authorized: bool,
+    pub catalog_policy_reason: String,
+    #[serde(default)]
+    pub entries: Vec<ComputeCatalogEntry>,
+    pub gated_station_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_infra_id: Option<String>,
+    pub generated_at: DateTime<Utc>,
+}
+
+/// Lifecycle state of an offloaded compute job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeJobStatus {
+    Queued,
+    Syncing,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    KilledBySwitch,
+    Cancelled,
+}
+
+impl ComputeJobStatus {
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Queued | Self::Syncing | Self::Running)
+    }
+}
+
+/// Persisted / live state record for an offloaded compute or elevated SSH job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeJobRecord {
+    pub job_id: String,
+    pub infra_id: String,
+    pub infra_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_entity_id: Option<String>,
+    pub access_tier: ComputeAccessTier,
+    pub isolation_used: ComputeIsolationMode,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    pub status: ComputeJobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stdout_tail: String,
+    #[serde(default)]
+    pub stderr_tail: String,
+    #[serde(default)]
+    pub artifacts_fetched: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Request to execute an offloaded build, compile, or elevated SSH command on a target host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeExecRequest {
+    pub infra_id: String,
+    pub command: String,
+    #[serde(default = "default_exec_tier")]
+    pub access_tier: ComputeAccessTier,
+    #[serde(default)]
+    pub isolation: ComputeIsolationMode,
+    #[serde(default)]
+    pub sync_workspace: ComputeWorkspaceSyncMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub fetch_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_entity_id: Option<String>,
+    /// Optional git patch / diff text provided by the control plane when dispatching over `/infra/v1/compute/exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_patch: Option<String>,
+    /// When true, wait for the command to finish (up to timeout) before returning; otherwise run asynchronously.
+    #[serde(default = "default_true")]
+    pub wait: bool,
+}
+
+fn default_exec_tier() -> ComputeAccessTier {
+    ComputeAccessTier::IsolatedBuild
+}
+
+/// Request to engage or disengage the instant Compute Kill Switch on a host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KillSwitchRequest {
+    /// True to engage the emergency kill switch (cut off all agents); false to disengage/resume.
+    pub engage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When engaging, also revoke active compute permission grants targeting this host (default true).
+    #[serde(default = "default_true")]
+    pub revoke_grants: bool,
+    /// Target compute mode when disengaging (`active` or `idle_only`, defaults to `active`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_mode: Option<HostComputeMode>,
+}
+
+/// Result returned after toggling a host's Compute Kill Switch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KillSwitchResponse {
+    pub ok: bool,
+    pub infra_id: String,
+    pub kill_switch_engaged: bool,
+    pub compute_mode: HostComputeMode,
+    pub jobs_terminated: usize,
+    pub grants_revoked: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_notified: Option<bool>,
+    pub policy: ComputeHostPolicy,
+}
+
+/// Patch request to update a host's compute governance policy & resource quotas.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateComputePolicyRequest {
+    #[serde(default)]
+    pub compute_mode: Option<HostComputeMode>,
+    #[serde(default)]
+    pub owner_present: Option<bool>,
+    #[serde(default)]
+    pub reclaim_on_owner_active: Option<bool>,
+    #[serde(default)]
+    pub catalog_visible: Option<bool>,
+    #[serde(default)]
+    pub catalog_requires_approval: Option<bool>,
+    #[serde(default)]
+    pub allow_isolated_builds: Option<bool>,
+    #[serde(default)]
+    pub allow_direct_ssh: Option<bool>,
+    #[serde(default)]
+    pub allow_container_network: Option<bool>,
+    #[serde(default)]
+    pub max_cpu_pct: Option<u8>,
+    #[serde(default)]
+    pub max_memory_mb: Option<Option<u64>>,
+    #[serde(default)]
+    pub max_concurrent_jobs: Option<u32>,
+    #[serde(default)]
+    pub default_grant_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub max_direct_ssh_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub allowed_toolchains: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_container_image: Option<Option<String>>,
+}
+
+/// Signal from a desktop/laptop client indicating whether the human owner is active or away.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerActivityRequest {
+    pub owner_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}

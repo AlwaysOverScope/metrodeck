@@ -536,6 +536,7 @@ export type ApprovalKind =
   | 'suggestion'
   | 'access_request'
   | 'extension_install'
+  | 'compute_access'
   | { custom: string };
 
 export type ApprovalStatus =
@@ -1549,6 +1550,107 @@ export interface InfraOidcSettings {
   allowed_emails?: string[];
 }
 
+export type HostComputeMode = 'active' | 'idle_only' | 'draining' | 'paused';
+export type ComputeAccessTier = 'catalog' | 'isolated_build' | 'direct_ssh';
+export type ComputeIsolationMode = 'auto' | 'vm' | 'container' | 'sandbox_dir' | 'direct_ssh';
+export type ComputeWorkspaceSyncMode = 'none' | 'git_patch' | 'archive';
+export type ComputeJobStatus =
+  | 'queued'
+  | 'syncing'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'killed_by_switch'
+  | 'cancelled';
+
+export interface ComputeHostPolicy {
+  compute_mode: HostComputeMode;
+  kill_switch_engaged: boolean;
+  kill_switch_reason?: string | null;
+  kill_switch_engaged_at?: string | null;
+  owner_present: boolean;
+  reclaim_on_owner_active: boolean;
+  catalog_visible: boolean;
+  catalog_requires_approval: boolean;
+  allow_isolated_builds: boolean;
+  allow_direct_ssh: boolean;
+  allow_container_network: boolean;
+  max_cpu_pct: number;
+  max_memory_mb?: number | null;
+  max_concurrent_jobs: number;
+  default_grant_ttl_secs: number;
+  max_direct_ssh_ttl_secs: number;
+  allowed_toolchains?: string[];
+  default_container_image?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ComputeCapabilities {
+  arch: string;
+  os: string;
+  hostname: string;
+  cpu_cores: number;
+  toolchains: string[];
+  gpu_name?: string | null;
+  gpu_vram_mb?: number | null;
+  docker_available: boolean;
+  proxmox_available: boolean;
+  lockai_available: boolean;
+  probed_at: string;
+}
+
+export interface ComputeCatalogEntry {
+  infra_id: string;
+  name: string;
+  is_local: boolean;
+  mode: ManagedInfraMode;
+  health: HealthState;
+  compute_mode: HostComputeMode;
+  kill_switch_engaged: boolean;
+  accepting_jobs: boolean;
+  availability_reason: string;
+  owner_present: boolean;
+  capabilities?: ComputeCapabilities | null;
+  compute_telemetry?: ComputeTelemetry | null;
+  supported_isolations: ComputeIsolationMode[];
+  allow_isolated_builds: boolean;
+  allow_direct_ssh: boolean;
+  active_jobs: number;
+  max_concurrent_jobs: number;
+  max_cpu_pct: number;
+  max_memory_mb?: number | null;
+  authorized_tiers: ComputeAccessTier[];
+  requires_approval_for_isolated: boolean;
+  requires_approval_for_direct_ssh: boolean;
+  recommendation_score: number;
+  tags: string[];
+  ssh_configured: boolean;
+}
+
+export interface ComputeJobRecord {
+  job_id: string;
+  infra_id: string;
+  infra_name: string;
+  project_id?: string | null;
+  requester_entity_id?: string | null;
+  access_tier: ComputeAccessTier;
+  isolation_used: ComputeIsolationMode;
+  command: string;
+  workdir?: string | null;
+  status: ComputeJobStatus;
+  exit_code?: number | null;
+  stdout_tail: string;
+  stderr_tail: string;
+  artifacts_fetched: string[];
+  error?: string | null;
+  kill_reason?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+}
+
 export type InfraSetupState = 'installing' | 'ready' | 'failed';
 
 export interface ManagedInfraSpec {
@@ -1574,6 +1676,7 @@ export interface ManagedInfraSpec {
   ssh_target?: string | null;
   ssh_port?: number | null;
   ssh_secret_id?: string | null;
+  compute_policy?: ComputeHostPolicy;
   tags: string[];
   metadata: Record<string, string>;
   created_at: string;
@@ -1599,6 +1702,7 @@ export interface LocalHostInfraConfig {
   pairing_token_hint?: string | null;
   monitoring_enabled: boolean;
   ups_policy_enabled: boolean;
+  compute_policy?: ComputeHostPolicy;
   updated_at: string;
 }
 
