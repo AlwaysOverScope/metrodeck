@@ -31,6 +31,7 @@ import {
   parseUserInterruptMarker,
   type InterruptKind,
 } from '@/utils/chatInterrupted';
+import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
@@ -2031,32 +2032,25 @@ async function fetchLiveTranscript(
       const lastMsg = nextMsgs[nextMsgs.length - 1];
       const hasQueued = (app.agentQueues[agentId]?.length ?? 0) > 0;
       const stableCount = transcriptStablePolls.get(agentId) ?? 0;
-      const transcriptLooksFinished = Boolean(
-        lastMsg &&
-          lastMsg.role === 'assistant' &&
-          lastMsg.text?.trim() &&
-          !hasQueued &&
-          !data.interactive_prompt &&
-          stableCount >= 2
-      );
+      const statusPlan = reconcileChatAgentStatus({
+        serverStatus: data.status ?? null,
+        currentStatus: liveAg.status,
+        lastMessage: lastMsg ?? null,
+        hasQueued,
+        hasInteractivePrompt: Boolean(data.interactive_prompt),
+        stablePolls: stableCount,
+        settledFingerprintMatches: locallySettledIdleFp[agentId] === nextFp,
+      });
 
-      if (data.status && data.status !== 'working' && liveAg.status !== data.status) {
-        if (transcriptLooksFinished) {
-          locallySettledIdleFp[agentId] = nextFp;
-          suppressNextFinalizingByAgent.add(agentId);
-        }
-        liveAg.status = data.status;
-      } else if (transcriptLooksFinished && liveAg.status === 'working') {
+      if (statusPlan.clearSettledIdle) {
+        delete locallySettledIdleFp[agentId];
+        suppressNextFinalizingByAgent.delete(agentId);
+      } else if (statusPlan.markSettledIdle) {
         locallySettledIdleFp[agentId] = nextFp;
         suppressNextFinalizingByAgent.add(agentId);
-        liveAg.status = 'idle';
-      } else if (
-        data.status &&
-        !transcriptLooksFinished &&
-        liveAg.status !== data.status &&
-        !(data.status === 'working' && locallySettledIdleFp[agentId] === nextFp && !hasQueued)
-      ) {
-        liveAg.status = data.status;
+      }
+      if (statusPlan.nextStatus && liveAg.status !== statusPlan.nextStatus) {
+        liveAg.status = statusPlan.nextStatus as (typeof app.agents)[number]['status'];
       }
       if (liveCt) {
         const mapped = mapEntityStatusToClawtree(liveAg.status);

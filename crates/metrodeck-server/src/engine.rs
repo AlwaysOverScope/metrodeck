@@ -2311,25 +2311,92 @@ fn line_looks_busy_chrome(line: &str) -> bool {
         || line_has_busy_spinner_verb(line, &lower)
 }
 
+fn is_checklist_step_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("steps (")
+        || lower.starts_with("steps:")
+        || lower.starts_with("tasks (")
+        || lower.starts_with("plan (")
+        || lower.contains("ctrl+t")
+    {
+        return true;
+    }
+    t.starts_with("✓ ")
+        || t.starts_with("✔ ")
+        || t.starts_with("☑ ")
+        || t.starts_with("○ ")
+        || t.starts_with("☐ ")
+        || t.starts_with("● ")
+        || t.starts_with("◐ ")
+        || t.starts_with("◑ ")
+        || t.starts_with("◒ ")
+        || t.starts_with("◓ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("▶ ")
+        || t.starts_with("✗ ")
+        || t.starts_with("✕ ")
+        || t.starts_with("⊘ ")
+        || t.starts_with("– ")
+        || t.starts_with("- [x] ")
+        || t.starts_with("- [X] ")
+        || t.starts_with("- [ ] ")
+        || t.starts_with("- [-] ")
+        || t.chars()
+            .next()
+            .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+}
+
+fn is_active_checklist_step_line(line: &str, has_sibling_checklist_steps: bool) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)) {
+        return true;
+    }
+    if t.starts_with("◐ ")
+        || t.starts_with("◑ ")
+        || t.starts_with("◒ ")
+        || t.starts_with("◓ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("▶ ")
+    {
+        return true;
+    }
+    if has_sibling_checklist_steps && (t.starts_with("● ") || t.starts_with("- [-] ")) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    has_sibling_checklist_steps && (lower.contains("(in progress)") || lower.ends_with("…"))
+}
+
 pub(crate) fn pane_looks_busy(pane: &str) -> bool {
     let bottom_up: Vec<&str> = pane
         .lines()
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .take(16)
+        .take(32)
         .collect();
     if bottom_up.is_empty() {
         return false;
     }
 
-    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, restrict busy-chrome
-    // detection to the footer below it and at most 2 non-divider lines immediately above it.
-    // This prevents completed assistant output higher up the pane (which may mention words like
-    // "working...", "Esc to interrupt", or "ctrl+b") from keeping the session stuck in Working.
+    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, inspect:
+    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.).
+    //   2. Any live AGY steps checklist block immediately above the prompt (up to 16 lines),
+    //      detecting active/in-progress steps AND walking past the checklist so spinners/tool
+    //      chrome sitting above a multi-step checklist are never hidden.
+    //   3. At most 2 non-divider lines immediately above the prompt (or above the checklist).
+    // This keeps AGY live steps accurately detected while preventing completed assistant prose
+    // higher up the pane from keeping the session stuck in Working.
     if let Some(prompt_idx) = bottom_up
         .iter()
-        .take(10)
+        .take(12)
         .position(|l| is_tui_prompt_line(l))
     {
         if bottom_up[..=prompt_idx]
@@ -2338,17 +2405,59 @@ pub(crate) fn pane_looks_busy(pane: &str) -> bool {
         {
             return true;
         }
-        let above_prompt = bottom_up[(prompt_idx + 1)..]
+        let non_dividers_above: Vec<&str> = bottom_up[(prompt_idx + 1)..]
             .iter()
             .copied()
             .filter(|l| !is_box_divider_line(l))
-            .take(2);
-        return above_prompt.into_iter().any(line_looks_busy_chrome);
+            .collect();
+
+        // Detect an AGY live steps checklist block sitting immediately above the prompt.
+        let mut checklist_len = 0usize;
+        for line in non_dividers_above.iter().take(16) {
+            if is_checklist_step_line(line) {
+                checklist_len += 1;
+            } else {
+                break;
+            }
+        }
+
+        if checklist_len >= 2 {
+            let checklist_slice = &non_dividers_above[..checklist_len];
+            let has_step_siblings = checklist_slice.iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("✓ ")
+                    || t.starts_with("✔ ")
+                    || t.starts_with("☑ ")
+                    || t.starts_with("○ ")
+                    || t.starts_with("☐ ")
+                    || t.starts_with("- [x] ")
+                    || t.starts_with("- [ ] ")
+            });
+            if checklist_slice
+                .iter()
+                .any(|l| is_active_checklist_step_line(l, has_step_siblings))
+            {
+                return true;
+            }
+            // Also inspect the 2 non-divider lines right above the checklist for spinners / busy chrome.
+            if non_dividers_above[checklist_len..]
+                .iter()
+                .take(2)
+                .any(|l| line_looks_busy_chrome(l))
+            {
+                return true;
+            }
+        }
+
+        return non_dividers_above
+            .iter()
+            .take(2)
+            .any(|l| line_looks_busy_chrome(l));
     }
 
     bottom_up
         .iter()
-        .take(6)
+        .take(8)
         .any(|line| line_looks_busy_chrome(line))
 }
 
@@ -2443,6 +2552,28 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
             );
             return (EntityStatus::Working, None);
+        }
+
+        // Also check structured AGY/Claude JSONL turn state: if the session is actively awaiting
+        // a tool result or streaming a step written within the last 25s, promote back to Working
+        // even if tmux was mid-redraw or showing a tall steps checklist.
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(state, spec) {
+            if ct.awaiting_tool_result && ct.mtime_age_ms < 25_000 {
+                let mut updated = spec.clone();
+                updated.status = EntityStatus::Working;
+                updated.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::Working, "reconciled_from_jsonl": true }),
+                );
+                return (EntityStatus::Working, None);
+            }
         }
 
         if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
@@ -2685,7 +2816,15 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
         let jsonl_quiet = match runtime_turn {
             None => true,
-            Some(ref ct) => (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500) || ct.mtime_age_ms >= 5000,
+            Some(ref ct) => {
+                if ct.awaiting_tool_result {
+                    // Long-running tool calls / steps can stay quiet in JSONL for >5s; only
+                    // treat an unanswered tool_use as abandoned after 30s of silence + idle pane.
+                    ct.mtime_age_ms >= 30_000
+                } else {
+                    ct.mtime_age_ms >= 1500
+                }
+            }
         };
         if jsonl_quiet {
             // If runnable queued prompts were stranded without an active watcher (e.g. after a
@@ -3432,9 +3571,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 let jsonl_active =
                     ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use");
                 if jsonl_active {
-                    if idle_prompt_now && ct.mtime_age_ms >= 3500 {
+                    if idle_prompt_now && ct.mtime_age_ms >= 15_000 {
                         stable_ticks += 1;
-                        if stable_ticks >= 4 {
+                        if stable_ticks >= 6 {
                             break;
                         }
                         continue;
@@ -5697,6 +5836,58 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
 ";
         assert!(pane_looks_busy(agy_busy));
         assert!(!pane_looks_idle_prompt(agy_busy));
+    }
+
+    #[test]
+    fn pane_busy_detects_agy_live_steps_checklist_and_spinner_above_checklist() {
+        // AGY working through a multi-step checklist above `> Type your message` where the
+        // active step + Braille spinner sit > 2 lines above the prompt.
+        let agy_steps_active = "\
+● RunCommand(cargo test --workspace)
+⣻  Running unit tests... 4s
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Inspect codebase and locate bug
+  ✓ Implement backend fix
+  ● Run Rust and frontend test suites
+  ○ Push branch and open pull request
+  ○ Merge PR into main
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ctrl+t hide steps                            auto · Gemini 4 Neon · high
+";
+        assert!(pane_looks_busy(agy_steps_active));
+        assert!(!pane_looks_idle_prompt(agy_steps_active));
+
+        // Even without a visible spinner above, an in-progress step inside a live checklist
+        // (with pending/done sibling steps) must still report busy.
+        let agy_steps_only_in_progress = "\
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Fetch origin/main
+  ◐ Apply edits and run verification
+  ○ Open pull request
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              auto · Gemini 4 Neon · high
+";
+        assert!(pane_looks_busy(agy_steps_only_in_progress));
+        assert!(!pane_looks_idle_prompt(agy_steps_only_in_progress));
+
+        // Once ALL checklist steps are done and no spinner/esc-to-cancel is shown, pane is idle.
+        let agy_steps_all_done = "\
+All steps complete.
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Fetch origin/main
+  ✓ Apply edits and run verification
+  ✓ Open pull request
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              auto · Gemini 4 Neon · high
+";
+        assert!(!pane_looks_busy(agy_steps_all_done));
+        assert!(pane_looks_idle_prompt(agy_steps_all_done));
     }
 
     #[test]
