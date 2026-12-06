@@ -152,6 +152,35 @@ impl VmTerminalManager {
         }
     }
 
+    /// Close & kill every live VM/SSH terminal session belonging to `project_id`.
+    /// Returns the IDs of all closed terminal sessions.
+    pub fn close_for_project(&self, project_id: &str) -> Vec<String> {
+        let removed: Vec<(String, Arc<LiveVmTerminal>)> = {
+            let mut map = self.sessions.lock().unwrap();
+            let matching_ids: Vec<String> = map
+                .iter()
+                .filter_map(|(id, live)| {
+                    let meta = live.meta.lock().unwrap();
+                    if meta.project_id.as_deref() == Some(project_id) {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            matching_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id).map(|live| (id, live)))
+                .collect()
+        };
+        let mut closed_ids = Vec::with_capacity(removed.len());
+        for (id, live) in removed {
+            live.kill();
+            closed_ids.push(id);
+        }
+        closed_ids
+    }
+
     /// Discover all VMs, hosts, containers, and local workspaces associated with a project
     /// (plus remaining registered hosts so operators can jump into any node in their fleet).
     pub fn list_project_vms(

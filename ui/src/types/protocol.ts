@@ -238,6 +238,35 @@ export interface CreateProjectRequest {
   git?: ProjectGitSetup | null;
 }
 
+export interface ProjectTeardownSummary {
+  agents_stopped: number;
+  agents_deleted: number;
+  tmux_sessions_killed: number;
+  remote_environments_destroyed: number;
+  goals_cancelled: number;
+  queues_cleared: number;
+  vm_terminals_closed: number;
+  browser_tabs_closed: number;
+  approvals_closed: number;
+  secrets_deleted: number;
+  secrets_unshared: number;
+}
+
+export interface CloseProjectResourcesResponse {
+  ok: boolean;
+  project_id: string;
+  teardown: ProjectTeardownSummary;
+  seq: number;
+}
+
+export interface DeleteProjectResponse {
+  ok: boolean;
+  deleted_project_id: string;
+  name: string;
+  teardown: ProjectTeardownSummary;
+  seq: number;
+}
+
 export interface BreadcrumbItem {
   name: string;
   rel_path: string;

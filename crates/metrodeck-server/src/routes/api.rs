@@ -217,6 +217,276 @@ pub async fn update_project(
     Ok(Json(json!({ "project": saved, "seq": seq })))
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ProjectTeardownSummary {
+    pub agents_stopped: usize,
+    pub agents_deleted: usize,
+    pub tmux_sessions_killed: usize,
+    pub remote_environments_destroyed: usize,
+    pub goals_cancelled: usize,
+    pub queues_cleared: usize,
+    pub vm_terminals_closed: usize,
+    pub browser_tabs_closed: usize,
+    pub approvals_closed: usize,
+    pub secrets_deleted: usize,
+    pub secrets_unshared: usize,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CloseProjectResourcesBody {
+    /// When true, also remove agent session rows from the project (still preserves workspace files on disk).
+    #[serde(default)]
+    pub remove_sessions: bool,
+}
+
+async fn teardown_project_resources(
+    state: &AppState,
+    project_id: &str,
+    delete_agent_records: bool,
+    cleanup_secrets: bool,
+    close_reason: &str,
+) -> ProjectTeardownSummary {
+    let mut summary = ProjectTeardownSummary::default();
+
+    // 1. Collect and tear down every agent session belonging to this project
+    let project_agents: Vec<metrodeck_protocol::AgentSessionSpec> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.project_id.as_deref() == Some(project_id))
+        .collect();
+    let agent_ids: std::collections::HashSet<String> =
+        project_agents.iter().map(|a| a.entity_id.clone()).collect();
+
+    for agent in &project_agents {
+        let aid = &agent.entity_id;
+
+        // If hosted on a federated remote peer, shut down the remote session cleanly first
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(state, aid).await {
+            let _ = crate::peer_federation::proxy_peer_delete(
+                state,
+                &peer,
+                &format!("/api/v1/agents/{aid}"),
+            )
+            .await;
+            crate::peer_federation::forget_remote_session_route(aid);
+        }
+
+        // Destroy any remote ae-infra environment provisioned for this agent
+        if let (Some(infra_id), Some(env_id)) = (&agent.infra_id, &agent.environment_id) {
+            crate::infra_registry::remote_infra_destroy_environment(state, infra_id, env_id).await;
+            summary.remote_environments_destroyed += 1;
+        }
+
+        // Cancel any active /goal loop
+        if agent
+            .active_goal
+            .as_ref()
+            .is_some_and(|g| matches!(g.status, metrodeck_protocol::AgentGoalStatus::Active | metrodeck_protocol::AgentGoalStatus::Paused))
+        {
+            if engine::stop_agent_goal(state, aid, metrodeck_protocol::AgentGoalStatus::Cancelled).is_ok() {
+                summary.goals_cancelled += 1;
+            }
+        }
+
+        // Cancel background watcher & drain/clear queued prompts (in-memory + SQLite)
+        engine::cancel_watcher(aid);
+        let had_queued = !engine::list_queued_prompts(aid).is_empty()
+            || !state
+                .store
+                .list_agent_prompt_queue(aid)
+                .unwrap_or_default()
+                .is_empty();
+        if had_queued {
+            summary.queues_cleared += 1;
+        }
+        engine::clear_prompt_queue(aid);
+        let _ = state.store.clear_agent_prompt_queue(aid);
+
+        // Close any live ACP stdio child process so zero zombie ACP processes survive
+        state.acp.close_session(aid).await;
+
+        // Kill persistent tmux session(s) so zero zombie agent CLIs survive
+        let mut tmux_targets = vec![crate::tmux::tmux_session_name(aid, None)];
+        if let Some(ref ct_name) = agent.clawtree_session {
+            let trimmed = ct_name.trim();
+            if !trimmed.is_empty() && !tmux_targets.iter().any(|t| t == trimmed) {
+                tmux_targets.push(trimmed.to_string());
+            }
+        }
+        for sess_name in tmux_targets {
+            if let Ok(out) = crate::tmux::tmux_command()
+                .args(["kill-session", "-t", &format!("={sess_name}")])
+                .output()
+                .await
+            {
+                if out.status.success() {
+                    summary.tmux_sessions_killed += 1;
+                }
+            }
+        }
+
+        crate::recovery::forget_session(state, aid);
+        summary.agents_stopped += 1;
+
+        if delete_agent_records {
+            if state.store.delete_agent_session(aid).is_ok() {
+                summary.agents_deleted += 1;
+            }
+        } else if let Ok(mut spec) = state.store.get_agent_session(aid) {
+            spec.status = EntityStatus::Idle;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec);
+        }
+    }
+
+    // 2. Kill and remove every live VM/SSH terminal session for this project
+    let closed_terms = state.vm_terminals.close_for_project(project_id);
+    summary.vm_terminals_closed = closed_terms.len();
+    for term_id in closed_terms {
+        let _ = state.store.append_event(
+            "vm_terminal.closed",
+            Some(term_id.clone()),
+            Some(project_id.to_string()),
+            json!({ "terminal_id": term_id, "project_id": project_id }),
+        );
+    }
+
+    // 3. Close every Browser Preview tab belonging to this project
+    summary.browser_tabs_closed =
+        crate::extensions::close_tabs_for_project(state, project_id);
+
+    // 4. Expire any pending approvals / questions / code reviews tied to this project or its agents
+    if let Ok(pending) = state.store.list_approvals(true) {
+        let now = Utc::now();
+        for mut item in pending {
+            let matches_project = item.project_id.as_deref() == Some(project_id);
+            let matches_agent = item
+                .requester_entity_id
+                .as_deref()
+                .is_some_and(|eid| agent_ids.contains(eid));
+            if matches_project || matches_agent {
+                item.status = metrodeck_protocol::ApprovalStatus::Expired;
+                item.decision_note = Some(close_reason.to_string());
+                item.decided_by = Some("system:project-teardown".to_string());
+                item.updated_at = now;
+                if state.store.update_approval(&item).is_ok() {
+                    summary.approvals_closed += 1;
+                }
+            }
+        }
+    }
+
+    // 5. On project deletion, clean up project-scoped secrets & cross-project grants without breaking other projects
+    if cleanup_secrets {
+        if let Ok(secrets) = state.store.list_project_secrets() {
+            for mut sec in secrets {
+                let is_owner = sec.owner_project_id.as_deref() == Some(project_id);
+                let had_share = sec.shared_with_projects.iter().any(|p| p == project_id);
+                if is_owner && sec.shared_with_projects.is_empty() {
+                    crate::secrets::delete_local_secret_value(state, &sec.id);
+                    if state.store.delete_project_secret(&sec.id).is_ok() {
+                        summary.secrets_deleted += 1;
+                    }
+                } else if is_owner || had_share {
+                    if is_owner {
+                        sec.owner_project_id = None;
+                    }
+                    sec.shared_with_projects.retain(|p| p != project_id);
+                    if state.store.upsert_project_secret(sec).is_ok() {
+                        summary.secrets_unshared += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    summary
+}
+
+/// `POST /api/v1/projects/{id}/close-resources` — Stop & close all active runtime resources
+/// (agent tmux sessions, watchers, queues, goals, remote environments, VM terminals, browser tabs,
+/// and pending approvals) for a project without deleting the project itself.
+pub async fn close_project_resources(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<CloseProjectResourcesBody>>,
+) -> ApiResult<Value> {
+    let project = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let opts = body.map(|Json(b)| b).unwrap_or_default();
+
+    let teardown = teardown_project_resources(
+        &state,
+        &id,
+        opts.remove_sessions,
+        false,
+        "Project resources closed by user",
+    )
+    .await;
+
+    let ev = state
+        .store
+        .append_event(
+            "project.resources_closed",
+            None,
+            Some(id.clone()),
+            json!({
+                "project_id": id,
+                "name": project.name,
+                "teardown": teardown,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "project_id": id,
+        "teardown": teardown,
+        "seq": ev.seq,
+    })))
+}
+
+/// `DELETE /api/v1/projects/{id}` — Tear down all active runtime resources (agents, tmux,
+/// watchers, queues, goals, remote infra environments, VM terminals, browser tabs, pending
+/// approvals, project-only secrets) so zero zombies remain, then delete the project record.
+/// Preserves workspace files on disk.
+pub async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let _project = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    let teardown = teardown_project_resources(
+        &state,
+        &id,
+        true,
+        true,
+        "Project deleted — all resources closed",
+    )
+    .await;
+
+    let (deleted_project, seq) = state
+        .store
+        .delete_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::storage_sync::mark_storage_dirty("project_delete");
+
+    Ok(Json(json!({
+        "ok": true,
+        "deleted_project_id": deleted_project.id,
+        "name": deleted_project.name,
+        "teardown": teardown,
+        "seq": seq,
+    })))
+}
+
 /// `PUT /api/v1/projects/{id}/infras` — Bind one or more Managed Infras to a project and set
 /// its default Infra target for new agent sessions.
 pub async fn update_project_infras(
@@ -3081,6 +3351,178 @@ mod security_tests {
         .await
         .expect_err("unknown agent should still return 404");
         assert_eq!(err_del.0, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn delete_project_tears_down_agents_queues_tabs_approvals_secrets_and_tasks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-project-teardown-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // 1. Create a project
+        let now = Utc::now();
+        let proj_id = format!("zombie-free-{}", uuid::Uuid::now_v7().simple());
+        let (proj, _) = state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: proj_id,
+                name: "Zombie Free Project".into(),
+                description: "test teardown".into(),
+                category: "general".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 2. Attach an agent session + queued prompt + pending approval + browser tab + project-only secret
+        let aid = format!("agt-teardown-{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: aid.clone(),
+                name: "Worker".into(),
+                project_id: Some(proj.id.clone()),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: String::new(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                model: None,
+                effort: None,
+                role: "worker".into(),
+                status: EntityStatus::Working,
+                conversation_id: None,
+                clawtree_session: None,
+                lockai_session_id: None,
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                transport: Default::default(),
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                updated_at: now,
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_agent_prompt_queue_item(
+                "q-teardown-1",
+                &aid,
+                1,
+                &json!({
+                    "id": "q-teardown-1",
+                    "agent_id": aid,
+                    "prompt": "queued work",
+                    "source": "user",
+                    "created_at": now.to_rfc3339(),
+                }),
+                &now.to_rfc3339(),
+            )
+            .unwrap();
+        engine::rehydrate_prompt_queues_from_store(&state);
+
+        let (approval, _) = state
+            .store
+            .create_approval(metrodeck_protocol::ApprovalItem {
+                id: format!("apr-{}", uuid::Uuid::now_v7().simple()),
+                kind: metrodeck_protocol::ApprovalKind::ToolActionReview,
+                title: "Pending Approval".into(),
+                summary: "Should close on project delete".into(),
+                status: metrodeck_protocol::ApprovalStatus::Pending,
+                requester_entity_id: Some(aid.clone()),
+                project_id: Some(proj.id.clone()),
+                target: Some("test".into()),
+                preview: json!({}),
+                on_approve_action: None,
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: None,
+            })
+            .unwrap();
+
+        let _ = crate::extensions::execute_browser_action(
+            &state,
+            "browser.open",
+            &json!({ "url": "https://example.com", "title": "Preview" }),
+            Some(proj.id.clone()),
+            Some(aid.clone()),
+            true,
+        )
+        .unwrap();
+
+        let sec_id = format!("sec-{}", uuid::Uuid::now_v7().simple());
+        let _ = state
+            .store
+            .upsert_project_secret(metrodeck_protocol::ProjectSecretSpec {
+                id: sec_id.clone(),
+                name: "ONLY_THIS_PROJECT".into(),
+                description: String::new(),
+                kind: metrodeck_protocol::SecretKind::ApiToken,
+                source: metrodeck_protocol::SecretSource::LocalVault,
+                external_ref: None,
+                injection_mode: metrodeck_protocol::SecretInjectionMode::ScopedAgentEnv,
+                env_var_name: Some("TEST_KEY".into()),
+                owner_project_id: Some(proj.id.clone()),
+                shared_with_projects: Vec::new(),
+                target_infra_id: None,
+                ssh_host_hint: None,
+                require_approval: false,
+                org_id: None,
+                is_set: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 3. Delete project and verify zero-zombie teardown
+        let Json(res) = delete_project(State(state.clone()), Path(proj.id.clone()))
+            .await
+            .expect("delete_project should succeed");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res["teardown"]["agents_stopped"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["agents_deleted"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["queues_cleared"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["browser_tabs_closed"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["approvals_closed"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["secrets_deleted"].as_u64(), Some(1));
+
+        // Verify store & runtime state are completely clean
+        assert!(state.store.get_project(&proj.id).is_err());
+        assert!(state.store.get_agent_session(&aid).is_err());
+        assert!(engine::list_queued_prompts(&aid).is_empty());
+        assert_eq!(
+            state.store.get_approval(&approval.id).unwrap().status,
+            metrodeck_protocol::ApprovalStatus::Expired
+        );
+        assert!(state
+            .store
+            .list_project_secrets()
+            .unwrap()
+            .into_iter()
+            .all(|s| s.id != sec_id));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

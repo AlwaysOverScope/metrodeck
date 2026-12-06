@@ -5,6 +5,7 @@ import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { safeHttpUrl, safeVsCodeIframeUrl } from '@/utils/urlSafety';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 import type {
   ApprovalItem,
   CodeFileDiffResponse,
@@ -897,6 +898,181 @@ function fileStatusClass(st: string): string {
   if (st === 'R') return 'fstat--ren';
   return 'fstat--mod';
 }
+
+function activeRepoAbsPath(): string {
+  const repo = codeOverview.value?.repos.find((r) => r.id === selectedRepoId.value);
+  return repo?.abs_path || activeProject.value?.workspace_seed || '';
+}
+
+function openCodeRepoContextMenu(ev: MouseEvent, repo: ProjectCodeOverview['repos'][number]) {
+  const items: ContextMenuItem[] = [
+    {
+      id: 'select-repo',
+      label: 'Switch to Repository',
+      icon: 'code',
+      action: () => void selectCodeRepo(repo.id),
+    },
+    {
+      id: 'refresh-repo',
+      label: 'Refresh Files & Diffs',
+      icon: 'refresh',
+      action: () => void loadWorkspaceFiles(repo.id),
+    },
+  ];
+  if (!isAndroid) {
+    items.push({
+      id: 'vscode-repo',
+      label: 'Open in VS Code',
+      icon: 'external',
+      action: () => void openDesktopVsCode({ path: repo.abs_path }),
+    });
+  }
+  items.push({
+    id: 'copy-repo-path',
+    label: 'Copy Repository Path',
+    icon: 'copy',
+    separatorBefore: true,
+    action: () => void copyTextWithToast(repo.abs_path, 'Repository Path', app.addToast),
+  });
+  openContextMenu(ev, {
+    title: repo.name,
+    subtitle: repo.branch || repo.abs_path,
+    items,
+  });
+}
+
+function openTouchedFileContextMenu(
+  ev: MouseEvent,
+  item: TouchedCodeFile,
+  scope: 'working' | 'commit'
+) {
+  const base = activeRepoAbsPath().replace(/\/+$/, '');
+  const fullPath = base ? `${base}/${item.rel_path}` : item.rel_path;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'view-diff',
+      label: 'View Diff',
+      icon: 'code',
+      action: () => void openTouchedFile(item, scope, true),
+    },
+    {
+      id: 'view-source',
+      label: 'Open Source File',
+      icon: 'open',
+      action: () => void openFilePreview(item.rel_path, true),
+    },
+  ];
+  if (!isAndroid) {
+    items.push({
+      id: 'open-vscode',
+      label: 'Open in VS Code',
+      icon: 'external',
+      action: () => void openDesktopVsCode({ path: base || undefined, file: item.rel_path }),
+    });
+  }
+  items.push({
+    id: 'copy-rel',
+    label: 'Copy Relative Path',
+    icon: 'copy',
+    separatorBefore: true,
+    action: () => void copyTextWithToast(item.rel_path, 'File Path', app.addToast),
+  });
+  if (base) {
+    items.push({
+      id: 'copy-full',
+      label: 'Copy Full Path',
+      icon: 'folder',
+      action: () => void copyTextWithToast(fullPath, 'Full Path', app.addToast),
+    });
+  }
+  if (item.commit_sha) {
+    items.push({
+      id: 'copy-sha',
+      label: 'Copy Commit SHA',
+      hint: item.commit_sha.slice(0, 8),
+      icon: 'copy',
+      action: () => void copyTextWithToast(item.commit_sha!, 'Commit SHA', app.addToast),
+    });
+  }
+  openContextMenu(ev, {
+    title: item.rel_path.split('/').pop() || item.rel_path,
+    subtitle: item.rel_path,
+    items,
+  });
+}
+
+function openCodeFileContextMenu(ev: MouseEvent, relPath: string) {
+  const base = activeRepoAbsPath().replace(/\/+$/, '');
+  const fullPath = base ? `${base}/${relPath}` : relPath;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'open-source',
+      label: 'Open Source File',
+      icon: 'open',
+      action: () => void openFilePreview(relPath, true),
+    },
+  ];
+  if (!isAndroid) {
+    items.push({
+      id: 'open-vscode',
+      label: 'Open in VS Code',
+      icon: 'external',
+      action: () => void openDesktopVsCode({ path: base || undefined, file: relPath }),
+    });
+  }
+  items.push({
+    id: 'copy-rel',
+    label: 'Copy Relative Path',
+    icon: 'copy',
+    separatorBefore: true,
+    action: () => void copyTextWithToast(relPath, 'File Path', app.addToast),
+  });
+  if (base) {
+    items.push({
+      id: 'copy-full',
+      label: 'Copy Full Path',
+      icon: 'folder',
+      action: () => void copyTextWithToast(fullPath, 'Full Path', app.addToast),
+    });
+  }
+  openContextMenu(ev, {
+    title: relPath.split('/').pop() || relPath,
+    subtitle: relPath,
+    items,
+  });
+}
+
+function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
+  const repoPath = activePreview.value?.repo_path;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'inspect-diff',
+      label: 'Inspect File Diff',
+      icon: 'code',
+      action: () => void selectFileDiff(filePath),
+    },
+  ];
+  if (!isAndroid) {
+    items.push({
+      id: 'vscode-file',
+      label: 'Open in VS Code',
+      icon: 'external',
+      action: () => void openDesktopVsCode({ path: repoPath, file: filePath }),
+    });
+  }
+  items.push({
+    id: 'copy-path',
+    label: 'Copy Relative Path',
+    icon: 'copy',
+    separatorBefore: true,
+    action: () => void copyTextWithToast(filePath, 'File Path', app.addToast),
+  });
+  openContextMenu(ev, {
+    title: filePath.split('/').pop() || filePath,
+    subtitle: filePath,
+    items,
+  });
+}
 </script>
 
 <template>
@@ -1186,6 +1362,7 @@ function fileStatusClass(st: string): string {
                   class="cf-row"
                   :class="{ 'cf-row--active': selectedDiffFile === f.path }"
                   @click="selectFileDiff(f.path)"
+                  @contextmenu="openReviewFileContextMenu($event, f.path)"
                 >
                   <span class="fstat mono" :class="fileStatusClass(f.status)">{{ f.status }}</span>
                   <span class="cf-path mono" :title="f.path">{{ f.path }}</span>
@@ -1510,6 +1687,7 @@ function fileStatusClass(st: string): string {
             :class="{ 'code-repo-pill--active': selectedRepoId === repo.id }"
             :title="repo.abs_path"
             @click="selectCodeRepo(repo.id)"
+            @contextmenu="openCodeRepoContextMenu($event, repo)"
           >
             <span>{{ repo.name }}</span>
             <span v-if="repo.dirty_count > 0" class="code-repo-dirty">{{ repo.dirty_count }}</span>
@@ -1612,6 +1790,7 @@ function fileStatusClass(st: string): string {
                 class="touched-row"
                 :class="{ 'touched-row--active': activeFilePath === item.rel_path && activeDiffScope === 'working' }"
                 @click="openTouchedFile(item, 'working', true)"
+                @contextmenu="openTouchedFileContextMenu($event, item, 'working')"
               >
                 <span class="fstat mono" :class="fileStatusClass(item.status)">{{ item.status }}</span>
                 <span class="touched-row__info">
@@ -1641,6 +1820,7 @@ function fileStatusClass(st: string): string {
                 class="touched-row"
                 :class="{ 'touched-row--active': activeFilePath === item.rel_path && activeDiffScope === 'commit' }"
                 @click="openTouchedFile(item, 'commit', true)"
+                @contextmenu="openTouchedFileContextMenu($event, item, 'commit')"
               >
                 <span class="fstat mono" :class="fileStatusClass(item.status)">{{ item.status }}</span>
                 <span class="touched-row__info">
@@ -1711,6 +1891,7 @@ function fileStatusClass(st: string): string {
                 class="file-item"
                 :class="{ 'file-item--active': activeFilePath === f.rel_path }"
                 @click="openFilePreview(f.rel_path, true)"
+                @contextmenu="openCodeFileContextMenu($event, f.rel_path)"
               >
                 <span class="file-ext-tag mono" :class="`file-ext-tag--${f.badge.tone}`">
                   {{ f.badge.label }}

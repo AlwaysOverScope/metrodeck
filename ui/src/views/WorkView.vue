@@ -55,6 +55,7 @@ import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
 import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 import AeProjectGitFields, {
   buildProjectGitSetup,
   createDefaultGitFormState,
@@ -954,6 +955,149 @@ async function copyMessageText(id: string, text: string) {
   } catch {
     // ignore clipboard errors
   }
+}
+
+function openBrowserTabContextMenu(ev: MouseEvent, tab: BrowserPreviewTab) {
+  const isDocked = showSideDock.value && activeSidePane.value?.browserTabId === tab.id;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'open-tab',
+      label: 'Open Preview',
+      icon: 'open',
+      action: () => selectBrowserTab(tab),
+    },
+    {
+      id: 'dock-tab',
+      label: isDocked ? 'Undock Split Pane' : 'Dock Side-by-Side',
+      icon: 'split',
+      action: () => dockBrowserTab(tab),
+    },
+    {
+      id: 'copy-url',
+      label: 'Copy URL',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(tab.url, 'URL', app.addToast),
+    },
+    {
+      id: 'open-external',
+      label: 'Open in External Browser',
+      icon: 'external',
+      action: () => {
+        if (/^https?:\/\//i.test(tab.url)) {
+          window.open(tab.url, '_blank', 'noopener,noreferrer');
+        }
+      },
+    },
+    {
+      id: 'close-tab',
+      label: 'Close Browser Tab',
+      icon: 'close',
+      danger: true,
+      separatorBefore: true,
+      action: () => void handleCloseBrowserTab(tab.id),
+    },
+  ];
+  openContextMenu(ev, {
+    title: tab.title || 'Browser Preview',
+    subtitle: tab.url,
+    items,
+  });
+}
+
+function openFeedTurnContextMenu(
+  ev: MouseEvent,
+  item: {
+    id: string;
+    role: string;
+    text: string;
+    queued?: boolean;
+    images?: string[];
+    calls?: unknown[];
+    thoughts?: unknown[];
+  }
+) {
+  const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+  if (sel) return;
+  const cleanText =
+    item.role === 'user' ? parseUserMessageParts(item.text, item.images).text : item.text;
+  const items: ContextMenuItem[] = [];
+
+  if (cleanText) {
+    items.push({
+      id: 'copy-msg',
+      label: item.role === 'user' ? 'Copy Message' : 'Copy Response',
+      icon: 'copy',
+      action: () =>
+        void copyTextWithToast(cleanText, item.role === 'user' ? 'Message' : 'Response', app.addToast),
+    });
+    if (item.role === 'user') {
+      items.push({
+        id: 'reuse-prompt',
+        label: 'Reuse in Composer',
+        icon: 'edit',
+        action: () => {
+          promptText.value = promptText.value
+            ? `${promptText.value.trimEnd()}\n${cleanText}`
+            : cleanText;
+        },
+      });
+    } else {
+      items.push({
+        id: 'quote-reply',
+        label: 'Quote in Composer',
+        icon: 'quote',
+        action: () => {
+          const excerpt = cleanText
+            .split('\n')
+            .slice(0, 6)
+            .map((line) => `> ${line}`)
+            .join('\n');
+          promptText.value = promptText.value
+            ? `${promptText.value.trimEnd()}\n\n${excerpt}\n\n`
+            : `${excerpt}\n\n`;
+        },
+      });
+    }
+  }
+
+  if (item.role !== 'user' && ((item.calls?.length ?? 0) > 0 || (item.thoughts?.length ?? 0) > 0)) {
+    items.push({
+      id: 'toggle-worklog',
+      label: expandedActivityIds.value.has(item.id) ? 'Collapse Work Log' : 'Expand Work Log',
+      icon: 'info',
+      separatorBefore: items.length > 0,
+      action: () => toggleActivityGroup(item.id),
+    });
+  }
+
+  if (item.role === 'user' && item.queued) {
+    const matched = findMatchingServerQueueItem(item.text);
+    if (matched) {
+      items.push(
+        {
+          id: 'edit-queued',
+          label: 'Edit Queued Prompt',
+          icon: 'edit',
+          separatorBefore: items.length > 0,
+          action: () => startEditQueuedPrompt(matched),
+        },
+        {
+          id: 'revoke-queued',
+          label: 'Revoke Queued Prompt',
+          icon: 'trash',
+          danger: true,
+          action: () => void removeQueuedPrompt(matched),
+        }
+      );
+    }
+  }
+
+  if (items.length === 0) return;
+  openContextMenu(ev, {
+    title: item.role === 'user' ? 'Message' : activeSession.value?.runtime || 'Assistant',
+    items,
+  });
 }
 const recordingVoice = ref(false);
 const voiceProcessing = ref(false);
@@ -7992,6 +8136,7 @@ async function quickApproveSessionReview(approvalId: string) {
               role="listitem"
               :title="tab.url"
               @click="selectBrowserTab(tab)"
+              @contextmenu="openBrowserTabContextMenu($event, tab)"
             >
               <svg class="ws-browser-row__icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
@@ -8944,6 +9089,7 @@ async function quickApproveSessionReview(approvalId: string) {
               :key="item.id"
               class="t3-turn"
               :class="`t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`"
+              @contextmenu="openFeedTurnContextMenu($event, item)"
             >
               <!-- User Message: Clean right-aligned T3 Code pill -->
               <template v-if="item.role === 'user'">

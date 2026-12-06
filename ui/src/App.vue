@@ -13,6 +13,8 @@ import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
 import AeAuthProgressOverlay from '@/components/AeAuthProgressOverlay.vue';
 import AeBootScreen from '@/components/AeBootScreen.vue';
 import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
+import AeContextMenu from '@/components/AeContextMenu.vue';
+import AeProjectDeleteModal from '@/components/AeProjectDeleteModal.vue';
 import { isTauriRuntime as isTauriShell, onCoreStatusChanged } from '@/services/tauriBridge';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
@@ -1697,6 +1699,10 @@ function cancelOAuthFlow() {
 
     <!-- Outbox Slide-Over Drawer -->
     <AeOutboxDrawer />
+
+    <!-- Global Right-Click Context Menu & Zero-Zombie Project Delete Modal -->
+    <AeContextMenu />
+    <AeProjectDeleteModal />
 
     <!-- First-Launch Setup Sync Picker (Local vs Google/GitHub/GitLab/OIDC Account Sync) -->
     <AeFirstRunSyncModal

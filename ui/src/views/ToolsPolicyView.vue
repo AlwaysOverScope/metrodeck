@@ -16,6 +16,7 @@ import type {
   PolicyEffect,
 } from '@/types/protocol';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -702,6 +703,53 @@ const testArgsJson = ref('{}');
 const testingAction = ref(false);
 const testOutput = ref<string | null>(null);
 const testError = ref<string | null>(null);
+
+function openExtensionContextMenu(ev: MouseEvent, ext: ExtensionPackage) {
+  const items: ContextMenuItem[] = [
+    {
+      id: 'configure',
+      label: 'Configure Extension',
+      icon: 'settings',
+      action: () => openExtensionDrawer(ext, 'settings'),
+    },
+    {
+      id: 'test-actions',
+      label: 'Test Actions',
+      icon: 'play',
+      action: () => openExtensionDrawer(ext, 'test'),
+    },
+    {
+      id: 'toggle',
+      label: ext.enabled ? 'Disable Extension' : 'Enable Extension',
+      icon: ext.enabled ? 'stop' : 'check',
+      separatorBefore: true,
+      disabled: busyId.value === ext.id,
+      action: () => void quickToggleExtension(ext),
+    },
+  ];
+  if (app.isExtensionUpdateAvailable(ext)) {
+    items.push({
+      id: 'upgrade',
+      label: `Update to v${app.extensionAvailableVersion(ext)}`,
+      icon: 'refresh',
+      disabled: upgradingExtId.value === ext.id,
+      action: () => void handleUpgradeExtension(ext),
+    });
+  }
+  items.push({
+    id: 'copy-id',
+    label: 'Copy Extension ID',
+    hint: ext.id,
+    icon: 'copy',
+    separatorBefore: true,
+    action: () => void copyTextWithToast(ext.id, 'Extension ID', app.addToast),
+  });
+  openContextMenu(ev, {
+    title: ext.name,
+    subtitle: `${ext.id} · v${ext.version}`,
+    items,
+  });
+}
 
 function openExtensionDrawer(ext: ExtensionPackage, initialTab: 'settings' | 'test' = 'settings') {
   selectedExtId.value = ext.id;
@@ -1497,6 +1545,7 @@ const simulatedDecision = computed(() => {
               class="ae-card ext-card"
               :class="{ 'ext-card--disabled': !ext.enabled }"
               @click="openExtensionDrawer(ext, 'settings')"
+              @contextmenu="openExtensionContextMenu($event, ext)"
             >
               <div class="ext-card-top">
                 <div style="min-width: 0">
@@ -1641,6 +1690,7 @@ const simulatedDecision = computed(() => {
               class="ae-card ext-card"
               :class="{ 'ext-card--disabled': !ext.enabled }"
               @click="openExtensionDrawer(ext, 'settings')"
+              @contextmenu="openExtensionContextMenu($event, ext)"
             >
               <div class="ext-card-top">
                 <div style="min-width: 0">

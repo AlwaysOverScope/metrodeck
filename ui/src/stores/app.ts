@@ -64,6 +64,7 @@ import type {
   PermissionRule,
   Project,
   ProjectGitSetup,
+  ProjectTeardownSummary,
   ProjectVmTarget,
   PromptAgentRequest,
   ProviderIntegration,
@@ -406,6 +407,7 @@ export const useAppStore = defineStore('app', () => {
   let prefSyncInFlight = false;
   let lastSyncedPrefsSig = '';
   const projectSecrets = ref<ProjectSecretSpec[]>([]);
+  const projectToDelete = ref<Project | null>(null);
   const externalSecretClis = ref<ExternalSecretClis>({
     one_password: false,
     bitwarden: false,
@@ -1081,6 +1083,22 @@ export const useAppStore = defineStore('app', () => {
               pendingFocusBrowserTabId.value = null;
             }
           }
+        }
+        if (ev.event_type === 'project.deleted') {
+          const p = (ev.payload ?? {}) as { project_id?: string };
+          const pid = p.project_id ?? ev.project_id ?? null;
+          if (pid) {
+            pruneLocalProjectState(pid, true);
+          }
+          needsFullRefresh = true;
+        }
+        if (ev.event_type === 'project.resources_closed') {
+          const p = (ev.payload ?? {}) as { project_id?: string };
+          const pid = p.project_id ?? ev.project_id ?? null;
+          if (pid) {
+            pruneLocalProjectState(pid, false);
+          }
+          needsFullRefresh = true;
         }
       }
       if (needsFullRefresh && (fromLive || events.length > 0)) {
@@ -2041,6 +2059,120 @@ export const useAppStore = defineStore('app', () => {
     const label = patch.name ? `Renamed project to "${res.project.name}"` : `Updated "${res.project.name}"`;
     addToast('success', label);
     return res.project;
+  }
+
+  function requestDeleteProject(project: Project) {
+    projectToDelete.value = project;
+  }
+
+  function cancelDeleteProject() {
+    projectToDelete.value = null;
+  }
+
+  function formatTeardownSummary(t?: ProjectTeardownSummary | null): string {
+    if (!t) return 'All project resources closed';
+    const parts: string[] = [];
+    if (t.agents_deleted > 0) parts.push(`${t.agents_deleted} session${t.agents_deleted === 1 ? '' : 's'} removed`);
+    else if (t.agents_stopped > 0) parts.push(`${t.agents_stopped} session${t.agents_stopped === 1 ? '' : 's'} stopped`);
+    if (t.tmux_sessions_killed > 0) parts.push(`${t.tmux_sessions_killed} tmux killed`);
+    if (t.remote_environments_destroyed > 0) parts.push(`${t.remote_environments_destroyed} remote env${t.remote_environments_destroyed === 1 ? '' : 's'} destroyed`);
+    if (t.vm_terminals_closed > 0) parts.push(`${t.vm_terminals_closed} terminal${t.vm_terminals_closed === 1 ? '' : 's'} closed`);
+    if (t.browser_tabs_closed > 0) parts.push(`${t.browser_tabs_closed} browser tab${t.browser_tabs_closed === 1 ? '' : 's'} closed`);
+    if (t.queues_cleared > 0) parts.push(`${t.queues_cleared} queue${t.queues_cleared === 1 ? '' : 's'} cleared`);
+    if (t.goals_cancelled > 0) parts.push(`${t.goals_cancelled} goal${t.goals_cancelled === 1 ? '' : 's'} stopped`);
+    if (t.approvals_closed > 0) parts.push(`${t.approvals_closed} approval${t.approvals_closed === 1 ? '' : 's'} closed`);
+    if (t.secrets_deleted > 0) parts.push(`${t.secrets_deleted} secret${t.secrets_deleted === 1 ? '' : 's'} removed`);
+    return parts.length > 0 ? parts.join(' • ') : 'No active resources were open';
+  }
+
+  function pruneLocalProjectState(projectId: string, deleteProjectRecord: boolean) {
+    const projectAgentIds = new Set(
+      agents.value.filter((a) => a.project_id === projectId).map((a) => a.entity_id)
+    );
+
+    if (projectAgentIds.size > 0) {
+      const nextQueues = { ...agentQueues.value };
+      for (const aid of projectAgentIds) {
+        delete nextQueues[aid];
+      }
+      agentQueues.value = nextQueues;
+    }
+
+    browserTabs.value = browserTabs.value.filter((t) => t.project_id !== projectId);
+
+    approvals.value = approvals.value.map((a) => {
+      if (
+        a.status === 'pending' &&
+        (a.project_id === projectId ||
+          (a.requester_entity_id ? projectAgentIds.has(a.requester_entity_id) : false))
+      ) {
+        return { ...a, status: 'expired' as const };
+      }
+      return a;
+    });
+
+    if (deleteProjectRecord) {
+      agents.value = agents.value.filter((a) => a.project_id !== projectId);
+      tasks.value = tasks.value.filter((t) => t.project_id !== projectId);
+      projects.value = projects.value.filter((p) => p.id !== projectId);
+      if (projectToDelete.value?.id === projectId) {
+        projectToDelete.value = null;
+      }
+      if (settings.favoriteProjectIds.includes(projectId)) {
+        settings.favoriteProjectIds = settings.favoriteProjectIds.filter((id) => id !== projectId);
+      }
+      if (settings.projectTabOrder.includes(projectId)) {
+        settings.projectTabOrder = settings.projectTabOrder.filter((id) => id !== projectId);
+      }
+      if (settings.activeProjectId === projectId) {
+        settings.activeProjectId = projects.value[0]?.id ?? null;
+      }
+    } else {
+      agents.value = agents.value.map((a) =>
+        a.project_id === projectId ? { ...a, status: 'idle' } : a
+      );
+    }
+  }
+
+  async function closeProjectResources(
+    projectId: string,
+    opts?: { remove_sessions?: boolean }
+  ) {
+    const proj = projects.value.find((p) => p.id === projectId);
+    const label = proj?.name ?? projectId;
+
+    if (isCloudSyncMode.value) {
+      pruneLocalProjectState(projectId, false);
+      addToast('success', `Closed resources for "${label}"`, 'Cloud-only workspace');
+      return null;
+    }
+
+    const res = await api.closeProjectResources(projectId, opts);
+    pruneLocalProjectState(projectId, false);
+    if (opts?.remove_sessions) {
+      agents.value = agents.value.filter((a) => a.project_id !== projectId);
+    }
+    addToast('success', `Closed resources for "${label}"`, formatTeardownSummary(res.teardown));
+    void refreshAll(true);
+    return res;
+  }
+
+  async function deleteProject(projectId: string) {
+    const proj = projects.value.find((p) => p.id === projectId);
+    const label = proj?.name ?? projectId;
+
+    if (isCloudSyncMode.value) {
+      pruneLocalProjectState(projectId, true);
+      void pushCloudBundleToDrive(true);
+      addToast('success', `Deleted project "${label}"`, 'Removed from Google Drive sync');
+      return null;
+    }
+
+    const res = await api.deleteProject(projectId);
+    pruneLocalProjectState(projectId, true);
+    addToast('success', `Deleted project "${res.name || label}"`, formatTeardownSummary(res.teardown));
+    void refreshAll(true);
+    return res;
   }
 
   async function linkProjectResource(
@@ -5273,6 +5405,11 @@ export const useAppStore = defineStore('app', () => {
     switchToLastProject,
     createProject,
     updateProject,
+    projectToDelete,
+    requestDeleteProject,
+    cancelDeleteProject,
+    closeProjectResources,
+    deleteProject,
     linkProjectResource,
     unlinkProjectResource,
     createTask,
