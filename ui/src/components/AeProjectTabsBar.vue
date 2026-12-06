@@ -837,10 +837,21 @@ async function submitProject() {
       git: gitSetup,
     });
     const createdId = created && 'project' in created ? created.project?.id : null;
-    if (createdId && hasFavoriteFilter.value) {
-      settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+    if (createdId) {
+      if (hasFavoriteFilter.value && !favoriteSet.value.has(createdId)) {
+        settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+      }
+      app.setActiveProject(createdId);
     }
     showProjectModal.value = false;
+    closeProjectList();
+    if (router.currentRoute.value.path !== '/') {
+      void router.push('/');
+    }
+    void nextTick(() => {
+      const activeTab = tabBarScrollEl.value?.querySelector<HTMLElement>('.chrome-tab--active');
+      activeTab?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    });
   } catch (err) {
     createProjectError.value = err instanceof Error ? err.message : String(err);
   } finally {
