@@ -262,8 +262,8 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: linear-gradient(135deg, var(--ae-accent-primary), var(--ae-accent-voice));
-  color: #ffffff;
-  box-shadow: 0 8px 24px rgba(46, 139, 255, 0.42);
+  color: var(--ae-text-inverse);
+  box-shadow: var(--ae-shadow-fab);
   display: inline-flex;
   align-items: center;
   justify-content: center;
