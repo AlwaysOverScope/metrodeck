@@ -1549,33 +1549,12 @@ function cancelOAuthFlow() {
     </div>
 
     <!-- CONFIGURATION MODE: Clean UniFi Console Sidebar (System / Infra / Tools / Setup) -->
-    <div
-      v-else
-      class="config-shell"
-      :class="{ 'config-shell--collapsed': settings.sidebarCollapsed }"
-    >
+    <div v-else class="config-shell">
       <aside class="ae-sidebar" aria-label="Configuration Navigation">
         <div class="sidebar-top-row">
-          <span v-if="!settings.sidebarCollapsed" class="overline" style="padding-left: 8px">
+          <span class="overline" style="padding-left: 8px">
             Configuration
           </span>
-          <button
-            type="button"
-            class="rail-toggle-btn"
-            @click="settings.sidebarCollapsed = !settings.sidebarCollapsed"
-            :title="settings.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-            aria-label="Toggle sidebar"
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
-              <path
-                :d="settings.sidebarCollapsed ? 'M6 3.5L10.5 8 6 12.5' : 'M10 3.5L5.5 8 10 12.5'"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </button>
         </div>
 
         <nav class="sidebar-nav">
@@ -1585,7 +1564,6 @@ function cancelOAuthFlow() {
             :to="item.path"
             class="nav-link"
             :class="{ 'nav-link--active': route.path === item.path }"
-            :title="settings.sidebarCollapsed ? item.label : undefined"
           >
             <span class="nav-icon" aria-hidden="true">
               <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">
@@ -1659,9 +1637,9 @@ function cancelOAuthFlow() {
               </svg>
             </span>
 
-            <span v-if="!settings.sidebarCollapsed" class="nav-label">{{ item.label }}</span>
+            <span class="nav-label">{{ item.label }}</span>
             <span
-              v-if="!settings.sidebarCollapsed && item.alert && item.badge > 0"
+              v-if="item.alert && item.badge > 0"
               class="nav-badge nav-badge--alert mono"
             >
               {{ item.badge }}
@@ -2101,10 +2079,6 @@ function cancelOAuthFlow() {
   grid-template-columns: 216px minmax(0, 1fr);
 }
 
-.config-shell--collapsed {
-  grid-template-columns: var(--ae-sidebar-collapsed) minmax(0, 1fr);
-}
-
 .ae-sidebar {
   background: var(--ae-bg-rail);
   border-right: 1px solid var(--ae-border-subtle);
@@ -2120,25 +2094,6 @@ function cancelOAuthFlow() {
   align-items: center;
   justify-content: space-between;
   padding: 2px 2px 6px;
-}
-
-.rail-toggle-btn {
-  width: 26px;
-  height: 26px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ae-text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  margin-left: auto;
-}
-
-.rail-toggle-btn:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
 }
 
 .sidebar-nav {
@@ -2248,8 +2203,7 @@ function cancelOAuthFlow() {
 
 @media (max-width: 959px) {
   .work-shell,
-  .config-shell,
-  .config-shell--collapsed {
+  .config-shell {
     grid-template-columns: 1fr;
   }
 

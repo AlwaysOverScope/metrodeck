@@ -200,16 +200,6 @@ const allCommands = computed<PaletteCommand[]>(() => {
           },
         ]
       : []),
-    {
-      id: 'act-sidebar',
-      group: 'Actions',
-      label: settings.sidebarCollapsed ? 'Expand Navigation Sidebar' : 'Collapse Navigation Sidebar',
-      subtitle: 'Toggle compact icon rail',
-      tone: 'neutral',
-      run: () => {
-        settings.sidebarCollapsed = !settings.sidebarCollapsed;
-      },
-    },
   ];
 
   // Dynamic live approvals
