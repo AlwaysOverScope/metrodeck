@@ -866,6 +866,8 @@ async fn init_standard_acp_session(
         .await
         .map_err(|e| format!("ACP initialize failed: {e}"))?;
 
+    let mcp_servers = crate::tmux::build_acp_mcp_servers_param(state, spec);
+
     let acp_session_id = if let Some(cid) = existing_cid {
         match handle
             .call_rpc(
@@ -873,7 +875,7 @@ async fn init_standard_acp_session(
                 json!({
                     "sessionId": cid,
                     "cwd": effective_cwd,
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers,
                 }),
                 Duration::from_secs(25),
             )
@@ -892,7 +894,7 @@ async fn init_standard_acp_session(
                         "session/new",
                         json!({
                             "cwd": effective_cwd,
-                            "mcpServers": [],
+                            "mcpServers": mcp_servers,
                         }),
                         Duration::from_secs(25),
                     )
@@ -910,7 +912,7 @@ async fn init_standard_acp_session(
                 "session/new",
                 json!({
                     "cwd": effective_cwd,
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers,
                 }),
                 Duration::from_secs(25),
             )
@@ -2237,17 +2239,20 @@ async fn build_acp_spawn_config(
         .ok()
         .flatten();
 
-    let mut env_map = match state
+    let (mut env_map, mut mcp_config_path) = match state
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
     {
         Ok((_, m)) => {
             crate::tmux::seed_runtime_onboarding_defaults(state, spec, &m, cwd.as_deref());
-            let _ = crate::tmux::seed_session_mcp_config(state, spec, &m);
-            m
+            let mcp_cfg = crate::tmux::seed_session_mcp_config(state, spec, &m);
+            (m, mcp_cfg)
         }
-        Err(_) => BTreeMap::new(),
+        Err(_) => (BTreeMap::new(), None),
     };
+    if mcp_config_path.is_none() {
+        mcp_config_path = crate::tmux::seed_session_mcp_config(state, spec, &env_map);
+    }
 
     if let Some(ref gb) = git_bundle {
         env_map.extend(gb.env.clone());
@@ -2359,6 +2364,12 @@ async fn build_acp_spawn_config(
                     "--add-dir".into(),
                     uploads_arg,
                 ];
+                if let Some(ref mcp_path) = mcp_config_path {
+                    args.extend([
+                        "--mcp-config".into(),
+                        mcp_path.to_string_lossy().into_owned(),
+                    ]);
+                }
                 if yolo_enabled {
                     args.push("--dangerously-skip-permissions".into());
                 } else {
@@ -2858,12 +2869,46 @@ for line in sys.stdin:
         cfg.workspaces_dir = tmp_dir.join("ws");
         let state = AppState::new(cfg, store);
 
-        // Non-YOLO Claude ACP uses `--permission-prompt-tool stdio` and NEVER unknown `--permission-prompts=host`
+        // Non-YOLO Claude ACP uses `--permission-prompt-tool stdio`, NEVER unknown `--permission-prompts=host`,
+        // AND passes `--mcp-config <path>` with a valid metrodeck MCP server config containing AE_MCP_TOKEN.
         let spec_std = make_acp_spec("agt_claude_std", AgentRuntime::Claude);
         let spawn_std = build_acp_spawn_config(&state, &spec_std, None).await.unwrap();
         assert!(!spawn_std.args.iter().any(|a| a.contains("--permission-prompts=")));
         assert!(spawn_std.args.windows(2).any(|w| w[0] == "--permission-prompt-tool" && w[1] == "stdio"));
         assert!(spawn_std.env_map.contains_key("AE_MCP_TOKEN"));
+        let mcp_cfg_arg = spawn_std
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--mcp-config")
+            .map(|w| w[1].clone())
+            .expect("Claude ACP must pass --mcp-config so MetroDeck MCP server connects");
+        let mcp_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(&mcp_cfg_arg).expect("read generated claude mcp config"),
+        )
+        .expect("parse claude mcp config json");
+        let md_mcp = &mcp_json["mcpServers"]["metrodeck"];
+        assert_eq!(md_mcp["args"], json!(["--mcp"]));
+        assert_eq!(md_mcp["env"]["AE_AGENT_ID"], json!("agt_claude_std"));
+        assert!(
+            md_mcp["env"]["AE_MCP_TOKEN"]
+                .as_str()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "Claude ACP --mcp-config must include a signed AE_MCP_TOKEN"
+        );
+
+        // Standard ACP (AGY) mcpServers payload includes metrodeck with --mcp and AE_MCP_TOKEN
+        let agy_spec = make_acp_spec("agt_agy_mcp", AgentRuntime::Agy);
+        let acp_mcp = crate::tmux::build_acp_mcp_servers_param(&state, &agy_spec);
+        let servers = acp_mcp.as_array().expect("mcpServers array");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], json!("metrodeck"));
+        assert_eq!(servers[0]["args"], json!(["--mcp"]));
+        assert!(servers[0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "AE_MCP_TOKEN" && !e["value"].as_str().unwrap_or("").is_empty()));
 
         // YOLO Claude ACP uses `--dangerously-skip-permissions` without `--permission-prompt-tool`
         let mut spec_yolo = make_acp_spec("agt_claude_yolo", AgentRuntime::Claude);
