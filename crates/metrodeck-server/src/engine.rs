@@ -357,11 +357,176 @@ pub fn create_task(state: &AppState, req: CreateTaskRequest) -> Result<(TaskItem
 /// (either reusing an existing shared sandbox pod or provisioning a new isolated one).
 ///
 /// Injects ONLY isolated credentials from an authenticated `metrodeck` AI Provider
+/// Resolve a non-clashing session display name against `existing_names` (case-insensitive).
+///
+/// - Unique names are returned trimmed as-is.
+/// - Colliding names increment monotonically past the highest existing number for the same base
+///   rather than colliding when earlier sessions are deleted (e.g. `proj-1`, `proj-3` -> `proj-4`;
+///   `foo (fork)` -> `foo (fork 2)`; `MetroDeck Orchestrator` -> `MetroDeck Orchestrator 2`).
+pub fn deduplicate_session_name(requested: &str, existing_names: &[String]) -> String {
+    let trimmed = requested.trim();
+    let candidate = if trimmed.is_empty() {
+        "session-1"
+    } else {
+        trimmed
+    };
+
+    let taken: std::collections::HashSet<String> = existing_names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+
+    if !taken.contains(&candidate.to_ascii_lowercase()) {
+        return candidate.to_string();
+    }
+
+    // Case A: Fork suffix — `<base> (fork)` or `<base> (fork <N>)`
+    if let Some((base, parsed_n)) = parse_fork_suffix(candidate) {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_fork_suffix(existing.trim()) {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1).max(2);
+        loop {
+            let attempt = format!("{base} (fork {next})");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case B: Dash-number suffix — `<base>-<N>` (e.g., `metrodeck-2`, `claude-1`)
+    if let Some((base, parsed_n)) = parse_numeric_suffix(candidate, '-') {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), '-') {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1);
+        loop {
+            let attempt = format!("{base}-{next}");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case C: Space-number suffix — `<base> <N>` (e.g., `Local Workspace 2`, `Worker 3`)
+    if let Some((base, parsed_n)) = parse_numeric_suffix(candidate, ' ') {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), ' ') {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1);
+        loop {
+            let attempt = format!("{base} {next}");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case D: Plain base name with no numeric suffix — preserve separator style.
+    let sep = if candidate.contains(' ') { ' ' } else { '-' };
+    let base_lower = candidate.to_ascii_lowercase();
+    let mut max_n: u64 = 1;
+    for existing in existing_names {
+        if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), sep) {
+            if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                max_n = ex_n;
+            }
+        }
+    }
+    let mut next = max_n.saturating_add(1);
+    loop {
+        let attempt = format!("{candidate}{sep}{next}");
+        if !taken.contains(&attempt.to_ascii_lowercase()) {
+            return attempt;
+        }
+        next = next.saturating_add(1);
+    }
+}
+
+fn parse_numeric_suffix(s: &str, sep: char) -> Option<(&str, u64)> {
+    let idx = s.rfind(sep)?;
+    let prefix = s[..idx].trim_end();
+    let suffix = &s[idx + sep.len_utf8()..];
+    if prefix.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = suffix.parse::<u64>().ok()?;
+    Some((prefix, num))
+}
+
+fn parse_fork_suffix(s: &str) -> Option<(&str, u64)> {
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(" (fork)") {
+        let base = s[..s.len() - " (fork)".len()].trim_end();
+        if !base.is_empty() {
+            return Some((base, 1));
+        }
+    }
+    if lower.ends_with(')') {
+        if let Some(open_idx) = lower.rfind(" (fork ") {
+            let base = s[..open_idx].trim_end();
+            let num_part = &s[open_idx + " (fork ".len()..s.len() - 1];
+            if !base.is_empty()
+                && !num_part.is_empty()
+                && num_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(num) = num_part.parse::<u64>() {
+                    return Some((base, num));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deduplicate a session display name against all existing sessions in the same project scope.
+pub fn unique_session_name_for_project(
+    state: &AppState,
+    project_id: Option<&str>,
+    requested: &str,
+) -> String {
+    let existing: Vec<String> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| match project_id {
+            Some(pid) => s.project_id.as_deref() == Some(pid),
+            None => s.project_id.is_none(),
+        })
+        .map(|s| s.name)
+        .collect();
+    deduplicate_session_name(requested, &existing)
+}
+
 /// Integration (never the host OS user's personal `~/.claude`, `~/.gemini`, or shell env).
 pub async fn spawn_agent(
     state: &AppState,
-    req: SpawnAgentRequest,
+    mut req: SpawnAgentRequest,
 ) -> Result<(AgentSessionSpec, i64), String> {
+    req.name = unique_session_name_for_project(state, req.project_id.as_deref(), &req.name);
     let entity_id = metrodeck_protocol::unique_id(&req.name, "agent");
 
     // Resolve optional project record for default workspace_seed and preferred Git integration.
@@ -5303,6 +5468,7 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
         assert!(pane_looks_busy(agy_busy));
         assert!(!pane_looks_idle_prompt(agy_busy));
     }
+
     #[test]
     fn suggestion_write_target_blocks_git_dir_absolute_traversal_and_symlinks() {
         let tmp = std::env::temp_dir().join(format!("ae-sugg-sec-{}", Uuid::now_v7()));
@@ -5727,6 +5893,125 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
             prompt_events.len(),
             1,
             "late answer from another PC must never dispatch a second prompt"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deduplicate_session_name_increments_without_clashing() {
+        let s = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Unique name is preserved as-is
+        assert_eq!(deduplicate_session_name("metrodeck-1", &s(&[])), "metrodeck-1");
+        assert_eq!(
+            deduplicate_session_name("metrodeck-2", &s(&["metrodeck-1"])),
+            "metrodeck-2"
+        );
+
+        // Gap from deleting an earlier session (e.g. metrodeck-2 deleted while metrodeck-3 exists)
+        // must increment past the highest number rather than clashing on metrodeck-3.
+        assert_eq!(
+            deduplicate_session_name("metrodeck-3", &s(&["metrodeck-1", "metrodeck-3"])),
+            "metrodeck-4"
+        );
+        // Case-insensitive collision
+        assert_eq!(
+            deduplicate_session_name("MetroDeck-2", &s(&["metrodeck-2"])),
+            "MetroDeck-3"
+        );
+
+        // Fork suffix increments cleanly
+        assert_eq!(
+            deduplicate_session_name("worker (fork)", &s(&["worker", "worker (fork)"])),
+            "worker (fork 2)"
+        );
+        assert_eq!(
+            deduplicate_session_name(
+                "worker (fork)",
+                &s(&["worker (fork)", "worker (fork 2)"])
+            ),
+            "worker (fork 3)"
+        );
+
+        // Plain names preserve separator style (space vs dash)
+        assert_eq!(
+            deduplicate_session_name("MetroDeck Orchestrator", &s(&["MetroDeck Orchestrator"])),
+            "MetroDeck Orchestrator 2"
+        );
+        assert_eq!(
+            deduplicate_session_name(
+                "Local Workspace",
+                &s(&["Local Workspace", "Local Workspace 2"])
+            ),
+            "Local Workspace 3"
+        );
+        assert_eq!(
+            deduplicate_session_name("frontend", &s(&["frontend", "frontend-2"])),
+            "frontend-3"
+        );
+
+        // Space-numbered suffix increments monotonically
+        assert_eq!(
+            deduplicate_session_name("Worker 2", &s(&["Worker 1", "Worker 2", "Worker 5"])),
+            "Worker 6"
+        );
+    }
+
+    #[test]
+    fn unique_session_name_for_project_scopes_dedup_per_project() {
+        let tmp = std::env::temp_dir().join(format!("ae-eng-name-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Insert `metrodeck-1` and `metrodeck-3` in proj_a (simulating metrodeck-2 deleted).
+        for (id, name) in [("a1", "metrodeck-1"), ("a3", "metrodeck-3")] {
+            state
+                .store
+                .upsert_agent_session(AgentSessionSpec {
+                    entity_id: id.into(),
+                    name: name.into(),
+                    runtime: AgentRuntime::Claude,
+                    transport: Default::default(),
+                    role: "worker".into(),
+                    host_id: "local-default".into(),
+                    infra_id: None,
+                    environment_id: None,
+                    sandbox_id: format!("{id}-sbx"),
+                    lockai_session_id: None,
+                    conversation_id: None,
+                    project_id: Some("proj_a".into()),
+                    integration_id: None,
+                    clawtree_session: None,
+                    execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    yolo: false,
+                    permission_mode: None,
+                    active_goal: None,
+                    status: EntityStatus::Active,
+                    updated_at: Utc::now(),
+                })
+                .unwrap();
+        }
+
+        // Same project requesting `metrodeck-3` increments to `metrodeck-4`
+        assert_eq!(
+            unique_session_name_for_project(&state, Some("proj_a"), "metrodeck-3"),
+            "metrodeck-4"
+        );
+        // Different project can still start at `metrodeck-1`
+        assert_eq!(
+            unique_session_name_for_project(&state, Some("proj_b"), "metrodeck-1"),
+            "metrodeck-1"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
