@@ -941,26 +941,11 @@ jobs:
           npx tauri android init --ci
           # Generate Android launcher & adaptive mipmap icons from MetroDeck's real 512x512 logo
           npx tauri icon src-tauri/icons/icon.png
-          # Set obsidian adaptive icon background + pin targetSdk to stable Android 15 (API 35)
-          # and allow cleartext HTTP for LAN / Tailscale homelab daemons (e.g. http://100.x.x.x:8420)
-          python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
-          t = p.read_text(encoding="utf-8")
-          t = t.replace(
-              'manifestPlaceholders["usesCleartextTraffic"] = "false"',
-              'manifestPlaceholders["usesCleartextTraffic"] = "true"',
-              1,
-          )
-          t = re.sub(r'targetSdk\s*=\s*\d+', 'targetSdk = 35', t, count=1)
-          p.write_text(t, encoding="utf-8")
-
-          bg = pathlib.Path("src-tauri/gen/android/app/src/main/res/values/ic_launcher_background.xml")
-          if bg.is_file():
-              bg_text = bg.read_text(encoding="utf-8")
-              bg_text = re.sub(r'#[0-9A-Fa-f]{6,8}', '#111218', bg_text)
-              bg.write_text(bg_text, encoding="utf-8")
-          PY
+          # Apply tracked MetroDeck Android native overlay (MainActivity.kt with MetroDeckAndroid
+          # JS bridge + Chrome Custom Tabs openAuthBrowser + deep-link onNewIntent, LiveStatusService,
+          # AndroidManifest.xml metrodeck:// intent filter + singleTask, ProGuard @JavascriptInterface
+          # keep rules, androidx.browser:browser, targetSdk=35, cleartext HTTP for LAN/Tailscale).
+          node scripts/android-apply-overlay.mjs
           npx tauri android build --apk --target aarch64
 
       - name: Align, sign & verify Android APK
@@ -1024,6 +1009,30 @@ jobs:
           rm -f "${SIGNED}.idsig"
 
           "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+          # Verify native Android bridge, @JavascriptInterface annotation, Chrome Custom Tabs,
+          # metrodeck:// deep-link intent filter, singleTask, and LiveStatusService survived R8.
+          MANIFEST_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file AndroidManifest.xml)"
+          grep -q 'scheme.*="metrodeck"' <<< "${MANIFEST_DUMP}"
+          grep -q 'launchMode.*=2' <<< "${MANIFEST_DUMP}"
+          grep -q 'dev.metrodeck.app.LiveStatusService' <<< "${MANIFEST_DUMP}"
+          python3 - "${SIGNED}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+          required = [
+              b"Ldev/metrodeck/app/MainActivity$AndroidBridge;",
+              b"Landroid/webkit/JavascriptInterface;",
+              b"MetroDeckAndroid",
+              b"isAndroidNative",
+              b"openAuthBrowser",
+              b"consumePendingDeepLink",
+              b"android.support.customtabs.extra.SESSION",
+          ]
+          missing = [r.decode() for r in required if r not in dex]
+          if missing:
+              raise SystemExit(f"Release APK missing required Android native symbols: {missing}")
+          print("Release APK native bridge, CustomTabs, and manifest verified OK.")
+          PY
           ls -lh "${SIGNED}"
 
       - uses: actions/upload-artifact@v4
