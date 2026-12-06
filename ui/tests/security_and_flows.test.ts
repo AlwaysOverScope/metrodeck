@@ -392,7 +392,12 @@ test('signOutAccount catches server 401/offline failures and always clears local
   assert.ok(fnBody.includes('clearPendingOAuthCallbackState()'));
   assert.ok(fnBody.includes('clearSavedInfraTokens()'));
   assert.ok(fnBody.includes('settings.clearAuthToken()'));
+  assert.ok(fnBody.includes('requestLoginModal()'));
 
   assert.ok(popoverSrc.includes('canSignOut'));
   assert.ok(popoverSrc.includes('finally {'));
+
+  const modalPath = path.resolve(import.meta.dirname, '../src/components/AeFirstRunSyncModal.vue');
+  const modalSrc = fs.readFileSync(modalPath, 'utf8');
+  assert.ok(modalSrc.includes('app.switchToLocalWorkspace()'));
 });

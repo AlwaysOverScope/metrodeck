@@ -290,6 +290,7 @@ function finishCoreSetup() {
 function useRemoteInsteadOfCore() {
   finishCoreSetup();
   manualLoginModalOpen.value = false;
+  app.clearLoginModalRequest();
   void router.push('/setup');
 }
 
@@ -327,6 +328,7 @@ function handleOpenAccountFromTitlebar() {
 function dismissFirstRunModal() {
   firstRunLatched.value = false;
   manualLoginModalOpen.value = false;
+  app.clearLoginModalRequest();
   firstRunDismissed.value = true;
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.setItem('ae_first_run_dismissed', '1');
@@ -1678,8 +1680,8 @@ function cancelOAuthFlow() {
 
     <!-- First-Launch Setup Sync Picker (Local vs Google/GitHub/GitLab/OIDC Account Sync) -->
     <AeFirstRunSyncModal
-      :open="showFirstRunModal || firstRunLatched || manualLoginModalOpen"
-      :dismissible="manualLoginModalOpen && !showFirstRunModal && !firstRunLatched"
+      :open="showFirstRunModal || firstRunLatched || manualLoginModalOpen || app.loginModalRequested"
+      :dismissible="(manualLoginModalOpen || app.loginModalRequested) && !showFirstRunModal && !firstRunLatched"
       @close="dismissFirstRunModal"
     />
 
