@@ -818,6 +818,17 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/integrations/{id}/repos",
             get(api::list_integration_repos).post(api::create_integration_repo),
         )
+        // External MCP Server Integrations (Stdio & Streamable HTTP with per-agent access policies)
+        .route(
+            "/api/v1/mcps",
+            get(api::list_mcp_integrations).post(api::upsert_mcp_integration),
+        )
+        .route(
+            "/api/v1/mcps/{id}",
+            get(api::get_mcp_integration)
+                .patch(api::patch_mcp_integration)
+                .delete(api::delete_mcp_integration),
+        )
         // Session Limits (Subscriptions) & Unified Segmented API Cost Bar
         .route("/api/v1/usage/summary", get(api::get_usage_summary))
         .route("/api/v1/usage/refresh", post(api::refresh_usage_summary))

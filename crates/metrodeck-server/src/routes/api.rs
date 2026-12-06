@@ -1116,18 +1116,19 @@ pub struct UpdateAgentBody {
     /// or `yolo` (Spicy). Applied to the live ACP child on its next turn.
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Optional updated list of explicitly attached MCP integration IDs for this session.
+    #[serde(default)]
+    pub mcp_ids: Option<Vec<String>>,
 }
 
 /// Permission modes accepted by `PATCH /api/v1/agents/{id}` and honoured by the ACP spawner.
 const AGENT_PERMISSION_MODES: [&str; 4] = ["default", "auto", "plan", "yolo"];
 
-/// `PATCH /api/v1/agents/{id}` — Rename or update an agent session's display metadata and
-/// security profile without changing its unique `entity_id`.
+/// `PATCH /api/v1/agents/{id}` — Rename or update an agent session's display metadata,
+/// security profile, and attached MCP servers without changing its unique `entity_id`.
 ///
-/// Changing `permission_mode` on an ACP session closes the live structured child so the next
-/// turn respawns it with the new permission flags (the `conversation_id` is preserved, so the
-/// conversation resumes seamlessly). tmux sessions keep running with the flags they were
-/// launched with; the new mode applies the next time that session is (re)launched.
+/// Changing `permission_mode` or `mcp_ids` on an ACP session closes the live structured child so
+/// the next turn respawns it with the updated flags/MCP servers (preserving `conversation_id`).
 pub async fn update_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1151,12 +1152,34 @@ pub async fn update_agent(
         .get_agent_session(&id)
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
 
+    let mut seq = state.store.latest_seq().unwrap_or(0);
     if let Some(name) = body.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(err(StatusCode::BAD_REQUEST, "session name cannot be empty"));
         }
         spec.name = trimmed.to_string();
+        spec.updated_at = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(spec.clone())
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = state.store.update_entity_name(&id, &spec.name);
+        crate::storage_sync::mark_storage_dirty("agent_rename");
+        let ev = state
+            .store
+            .append_event(
+                "agent.updated",
+                Some(id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": id,
+                    "name": spec.name,
+                    "agent": spec,
+                }),
+            )
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        seq = ev.seq;
     }
 
     let mut permission_mode_changed = false;
@@ -1174,44 +1197,52 @@ pub async fn update_agent(
         permission_mode_changed = spec.permission_mode.as_deref() != Some(trimmed.as_str());
         spec.permission_mode = Some(trimmed.clone());
         spec.yolo = trimmed == "yolo";
+        spec.updated_at = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(spec.clone())
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = state.store.update_entity_name(&id, &spec.name);
+        crate::storage_sync::mark_storage_dirty("agent_permission_mode");
+        let ev = state
+            .store
+            .append_event(
+                "agent.updated",
+                Some(id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": id,
+                    "name": spec.name,
+                    "permission_mode": spec.permission_mode,
+                    "agent": spec,
+                }),
+            )
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        seq = ev.seq;
     }
 
-    spec.updated_at = chrono::Utc::now();
-    state
-        .store
-        .upsert_agent_session(spec.clone())
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.store.update_entity_name(&id, &spec.name);
-    crate::storage_sync::mark_storage_dirty("agent_rename");
+    let mut mcp_ids_changed = false;
+    if let Some(mcp_ids) = body.mcp_ids {
+        let (updated_spec, mcp_seq) = crate::mcp_integrations::set_agent_mcps(&state, &id, mcp_ids)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        spec = updated_spec;
+        seq = mcp_seq;
+        mcp_ids_changed = true;
+    }
 
-    // ACP children bake their permission flags into argv at spawn time, so drop the live child;
-    // `ensure_session` re-reads the stored spec (and resumes `conversation_id`) on the next turn.
+    // ACP children bake their permission flags and MCP server list at spawn time, so drop the live
+    // child; `ensure_session` re-reads the stored spec (and resumes `conversation_id`) on next turn.
     let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
-    if permission_mode_changed && is_acp {
+    if (permission_mode_changed || mcp_ids_changed) && is_acp {
         state.acp.close_session(&id).await;
     }
-
-    let ev = state
-        .store
-        .append_event(
-            "agent.updated",
-            Some(id.clone()),
-            spec.project_id.clone(),
-            json!({
-                "agent_id": id,
-                "name": spec.name,
-                "permission_mode": spec.permission_mode,
-                "agent": spec,
-            }),
-        )
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(json!({
         "ok": true,
         "agent": spec,
         // `false` means the session keeps its launch-time flags until it is restarted.
         "permission_mode_applies_now": !permission_mode_changed || is_acp,
-        "seq": ev.seq,
+        "seq": seq,
     })))
 }
 
@@ -1427,6 +1458,7 @@ pub async fn fork_agent(
         conversation_id: forked_conv_id,
         project_id: source.project_id.clone(),
         integration_id: source.integration_id,
+        mcp_ids: source.mcp_ids.clone(),
         clawtree_session: Some(new_entity_id.clone()),
         execution_target: source.execution_target,
         execution_distro: source.execution_distro,
@@ -3222,6 +3254,52 @@ pub async fn apply_integration_to_sessions(
 }
 
 // -----------------------------------------------------------------------------
+// External MCP Server Integrations (Stdio & Streamable HTTP)
+// -----------------------------------------------------------------------------
+
+pub async fn list_mcp_integrations(State(state): State<AppState>) -> ApiResult<Value> {
+    let mcps = crate::mcp_integrations::list_mcp_integrations(&state);
+    Ok(Json(json!({ "mcps": mcps })))
+}
+
+pub async fn get_mcp_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let mcp = crate::mcp_integrations::find_mcp_integration(&state, &id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("MCP integration '{id}' not found")))?;
+    Ok(Json(json!({ "mcp": mcp })))
+}
+
+pub async fn upsert_mcp_integration(
+    State(state): State<AppState>,
+    Json(req): Json<metrodeck_protocol::UpsertMcpIntegrationRequest>,
+) -> ApiResult<Value> {
+    let (mcp, seq) = crate::mcp_integrations::upsert_mcp_integration(&state, req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "mcp": mcp, "seq": seq })))
+}
+
+pub async fn patch_mcp_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<metrodeck_protocol::UpdateMcpIntegrationRequest>,
+) -> ApiResult<Value> {
+    let (mcp, seq) = crate::mcp_integrations::patch_mcp_integration(&state, &id, req)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "ok": true, "mcp": mcp, "seq": seq })))
+}
+
+pub async fn delete_mcp_integration(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let seq = crate::mcp_integrations::delete_mcp_integration(&state, &id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "ok": true, "deleted": id, "seq": seq })))
+}
+
+// -----------------------------------------------------------------------------
 // Session Limits (Subscriptions) & Unified API Spend Bar
 // -----------------------------------------------------------------------------
 
@@ -3355,6 +3433,7 @@ mod security_tests {
                 clawtree_session: None,
                 lockai_session_id: None,
                 integration_id: None,
+                mcp_ids: Vec::new(),
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 yolo: false,
@@ -3470,6 +3549,7 @@ mod security_tests {
                 clawtree_session: None,
                 lockai_session_id: None,
                 integration_id: None,
+                mcp_ids: Vec::new(),
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 transport: Default::default(),
