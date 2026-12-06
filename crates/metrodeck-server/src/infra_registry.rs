@@ -1417,7 +1417,18 @@ pub async fn api_probe_infra(
 /// - Otherwise (`PairingToken` / static bearer): load the vaulted per-Infra token.
 pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> Option<String> {
     if infra.auth_mode == InfraAuthMode::Oidc {
-        if let Some(oidc) = crate::account_sync::load_oidc_id_token(state) {
+        let vaulted = crate::account_sync::load_oidc_id_token(state);
+        if let Some(ref oidc) = vaulted {
+            if !crate::auth::jwt_is_expired(oidc) {
+                return Some(oidc.clone());
+            }
+        }
+        if let Some(live) = crate::auth::latest_verified_oidc_jwt(
+            infra.oidc.as_ref().map(|o| o.issuer_url.as_str()),
+        ) {
+            return Some(live);
+        }
+        if let Some(oidc) = vaulted {
             return Some(oidc);
         }
         return load_infra_token(state, &infra.id);
@@ -1433,7 +1444,20 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
     if infra.auth_mode == InfraAuthMode::Oidc {
         // Proactively refresh stale (>50m) OIDC tokens, or force-refresh immediately on 401 retry.
         let _ = crate::account_sync::load_fresh_google_drive_token(state, force_refresh).await;
-        if let Some(oidc) = crate::account_sync::load_oidc_id_token(state) {
+        let vaulted = crate::account_sync::load_oidc_id_token(state);
+        if let Some(ref oidc) = vaulted {
+            if !crate::auth::jwt_is_expired(oidc) {
+                return Some(oidc.clone());
+            }
+        }
+        // If the daemon's own vaulted OIDC token is missing or still expired (e.g. invalidated
+        // broker refresh token), fall back to the latest live verified OIDC JWT from an active client.
+        if let Some(live) = crate::auth::latest_verified_oidc_jwt(
+            infra.oidc.as_ref().map(|o| o.issuer_url.as_str()),
+        ) {
+            return Some(live);
+        }
+        if let Some(oidc) = vaulted {
             return Some(oidc);
         }
         return load_infra_token(state, &infra.id);
@@ -1513,8 +1537,14 @@ pub async fn api_list_infra_environments(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
+    let caller_oidc_jwt = caller_bearer
+        .as_deref()
+        .filter(|t| t.split('.').count() == 3 && !crate::auth::jwt_is_expired(t))
+        .map(String::from);
+
     let mut token = resolve_infra_auth_token_fresh(&state, &infra, false)
         .await
+        .or_else(|| caller_oidc_jwt.clone())
         .or_else(|| caller_bearer.clone());
     let url = format!("{base}/infra/v1/environments");
     let mut req = client.get(&url);
@@ -1538,9 +1568,14 @@ pub async fn api_list_infra_environments(
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && infra.auth_mode == InfraAuthMode::Oidc
     {
-        token = resolve_infra_auth_token_fresh(&state, &infra, true)
-            .await
-            .or_else(|| caller_bearer.clone());
+        let prev_token = token.clone();
+        let refreshed = resolve_infra_auth_token_fresh(&state, &infra, true).await;
+        token = match refreshed {
+            Some(ref t) if Some(t.as_str()) != prev_token.as_deref() && !crate::auth::jwt_is_expired(t) => {
+                Some(t.clone())
+            }
+            _ => caller_oidc_jwt.clone().or(refreshed).or_else(|| caller_bearer.clone()),
+        };
         let mut retry = client.get(&url);
         if let Some(ref t) = token {
             retry = retry.bearer_auth(t);
@@ -6066,6 +6101,37 @@ mod tests {
         assert_eq!(
             resolve_infra_auth_token(&state, &pairing_infra).as_deref(),
             Some("stale-expired-jwt-token")
+        );
+
+        // When the vaulted OIDC id_token is an expired JWT, fall back to a live verified client OIDC JWT
+        use base64::Engine as _;
+        let make_jwt = |exp: i64| -> String {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+            let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"iss":"https://accounts.google.com","exp":{exp}}}"#));
+            format!("{hdr}.{pay}.sig")
+        };
+        let expired_jwt = make_jwt(1_000_000);
+        let fresh_jwt = make_jwt(chrono::Utc::now().timestamp() + 3600);
+        assert!(crate::auth::jwt_is_expired(&expired_jwt));
+        assert!(!crate::auth::jwt_is_expired(&fresh_jwt));
+
+        std::fs::write(
+            acct_dir.join("acct-google-1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id_token": expired_jwt,
+                "access_token": "expired-access",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::auth::record_verified_oidc_jwt("https://accounts.google.com", &fresh_jwt);
+        assert_eq!(
+            resolve_infra_auth_token_fresh(&state, &oidc_infra, false)
+                .await
+                .as_deref(),
+            Some(fresh_jwt.as_str()),
+            "expired vaulted OIDC JWT must fall back to live verified client OIDC JWT"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
