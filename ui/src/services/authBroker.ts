@@ -52,6 +52,56 @@ function getSessionStorage(): Storage | null {
   }
 }
 
+function getLocalStorage(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistPendingOAuthItem(key: string, serialized: string): void {
+  // Write to sessionStorage AND localStorage so short-lived (15-min TTL, single-use) PKCE/state
+  // survives Android Activity recreation / WebView reload during browser OAuth round-trips.
+  try {
+    getSessionStorage()?.setItem(key, serialized);
+  } catch {
+    // ignore storage failure
+  }
+  try {
+    getLocalStorage()?.setItem(key, serialized);
+  } catch {
+    // ignore storage failure
+  }
+}
+
+function readPendingOAuthItem(key: string): string | null {
+  try {
+    const fromSession = getSessionStorage()?.getItem(key);
+    if (fromSession) return fromSession;
+  } catch {
+    // fall through
+  }
+  try {
+    return getLocalStorage()?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function removePendingOAuthItem(key: string): void {
+  try {
+    getSessionStorage()?.removeItem(key);
+  } catch {
+    // ignore
+  }
+  try {
+    getLocalStorage()?.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -111,11 +161,7 @@ export async function createBrokerOAuthStartUrl(
     targetServerUrl: options?.targetServerUrl?.trim() || undefined,
     startedAt: Date.now(),
   };
-  try {
-    getSessionStorage()?.setItem(PKCE_STORAGE_KEY, JSON.stringify(pending));
-  } catch {
-    // ignore storage failure
-  }
+  persistPendingOAuthItem(PKCE_STORAGE_KEY, JSON.stringify(pending));
 
   const params = new URLSearchParams({
     redirect_to: options?.redirectTo || MOBILE_OAUTH_CALLBACK_URI,
@@ -132,8 +178,7 @@ export async function createBrokerOAuthStartUrl(
 
 export function loadPendingPkce(): PendingPkceSession | null {
   try {
-    const store = getSessionStorage();
-    const raw = store?.getItem(PKCE_STORAGE_KEY);
+    const raw = readPendingOAuthItem(PKCE_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PendingPkceSession;
     // Expire pending PKCE sessions after 15 minutes
@@ -142,7 +187,7 @@ export function loadPendingPkce(): PendingPkceSession | null {
       !parsed.state ||
       Date.now() - parsed.startedAt > PENDING_OAUTH_TTL_MS
     ) {
-      store?.removeItem(PKCE_STORAGE_KEY);
+      removePendingOAuthItem(PKCE_STORAGE_KEY);
       return null;
     }
     return parsed;
@@ -152,18 +197,7 @@ export function loadPendingPkce(): PendingPkceSession | null {
 }
 
 export function clearPendingPkce(): void {
-  try {
-    getSessionStorage()?.removeItem(PKCE_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(PKCE_STORAGE_KEY);
-    }
-  } catch {
-    // ignore
-  }
+  removePendingOAuthItem(PKCE_STORAGE_KEY);
 }
 
 export function createPendingOAuthCallbackState(targetServerUrl?: string): string {
@@ -173,22 +207,17 @@ export function createPendingOAuthCallbackState(targetServerUrl?: string): strin
     targetServerUrl: targetServerUrl?.trim() || undefined,
     startedAt: Date.now(),
   };
-  try {
-    getSessionStorage()?.setItem(DAEMON_OAUTH_STATE_KEY, JSON.stringify(pending));
-  } catch {
-    // ignore storage failure
-  }
+  persistPendingOAuthItem(DAEMON_OAUTH_STATE_KEY, JSON.stringify(pending));
   return state;
 }
 
 export function loadPendingOAuthCallbackState(): PendingDaemonOAuthState | null {
   try {
-    const store = getSessionStorage();
-    const raw = store?.getItem(DAEMON_OAUTH_STATE_KEY);
+    const raw = readPendingOAuthItem(DAEMON_OAUTH_STATE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PendingDaemonOAuthState;
     if (!parsed.state || Date.now() - parsed.startedAt > PENDING_OAUTH_TTL_MS) {
-      store?.removeItem(DAEMON_OAUTH_STATE_KEY);
+      removePendingOAuthItem(DAEMON_OAUTH_STATE_KEY);
       return null;
     }
     return parsed;
@@ -198,11 +227,7 @@ export function loadPendingOAuthCallbackState(): PendingDaemonOAuthState | null 
 }
 
 export function clearPendingOAuthCallbackState(): void {
-  try {
-    getSessionStorage()?.removeItem(DAEMON_OAUTH_STATE_KEY);
-  } catch {
-    // ignore
-  }
+  removePendingOAuthItem(DAEMON_OAUTH_STATE_KEY);
 }
 
 export function consumePendingOAuthCallbackState(
