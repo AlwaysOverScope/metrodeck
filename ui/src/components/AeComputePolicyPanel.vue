@@ -5,7 +5,9 @@ import { useSettingsStore } from '@/stores/settings';
 import type {
   ComputeCapabilities,
   ComputeHostPolicy,
+  ComputeIsolationMode,
   ComputeJobRecord,
+  ComputeJobStatus,
   HostComputeMode,
 } from '@/types/protocol';
 
@@ -100,21 +102,64 @@ const activeJobs = computed(() =>
 
 const statusSummary = computed<{ label: string; cls: string }>(() => {
   if (policy.kill_switch_engaged) {
-    return { label: 'Cut Off · Kill Switch', cls: 'ae-pill--rose' };
+    return { label: 'Cut Off', cls: 'ae-pill--rose' };
   }
   if (policy.compute_mode === 'paused') {
     return { label: 'Paused', cls: 'ae-pill--rose' };
   }
   if (policy.compute_mode === 'draining') {
-    return { label: 'Draining', cls: 'ae-pill--amber' };
+    return { label: 'Finishing Builds', cls: 'ae-pill--amber' };
   }
   if (policy.compute_mode === 'idle_only') {
     return policy.owner_present
-      ? { label: 'Owner Active · Blocked', cls: 'ae-pill--amber' }
-      : { label: 'Away · Hosting Agents', cls: 'ae-pill--cyan' };
+      ? { label: "You're Active · Blocked", cls: 'ae-pill--amber' }
+      : { label: 'Away · Lending Machine', cls: 'ae-pill--cyan' };
   }
-  return { label: 'Active · Hosting Compute', cls: 'ae-pill--emerald' };
+  return { label: 'Available for Agents', cls: 'ae-pill--emerald' };
 });
+
+function formatModeName(mode: HostComputeMode): string {
+  if (mode === 'active') return 'Always Available';
+  if (mode === 'idle_only') return 'When Away';
+  if (mode === 'draining') return 'Finish & Stop';
+  return 'Cut Off';
+}
+
+function formatJobStatus(status: ComputeJobStatus): string {
+  switch (status) {
+    case 'queued':
+      return 'Queued';
+    case 'syncing':
+      return 'Syncing';
+    case 'running':
+      return 'Running';
+    case 'succeeded':
+      return 'Done';
+    case 'failed':
+      return 'Failed';
+    case 'timed_out':
+      return 'Timed Out';
+    case 'killed_by_switch':
+      return 'Cut Off';
+    case 'cancelled':
+      return 'Stopped';
+  }
+}
+
+function formatIsolation(mode: ComputeIsolationMode): string {
+  switch (mode) {
+    case 'vm':
+      return 'Isolated VM';
+    case 'container':
+      return 'Container';
+    case 'sandbox_dir':
+      return 'Sandbox';
+    case 'direct_ssh':
+      return 'Direct SSH';
+    default:
+      return 'Isolated';
+  }
+}
 
 async function refreshComputeState() {
   loading.value = true;
@@ -182,20 +227,20 @@ async function patchPolicy(patch: Record<string, unknown>, toastTitle?: string) 
       app.addToast(
         'success',
         toastTitle,
-        killed > 0 ? `Terminated ${killed} running agent compute job(s).` : undefined
+        killed > 0 ? `Stopped ${killed} active agent build(s) on this machine.` : undefined
       );
     }
     emit('updated');
     void refreshComputeState();
   } catch (err) {
-    app.addToast('danger', 'Failed to update compute policy', String(err));
+    app.addToast('danger', 'Failed to update machine policy', String(err));
   } finally {
     busy.value = false;
   }
 }
 
 async function setComputeMode(mode: HostComputeMode) {
-  await patchPolicy({ compute_mode: mode }, `Compute mode set to ${mode.replace('_', ' ')}`);
+  await patchPolicy({ compute_mode: mode }, `${props.infraName}: ${formatModeName(mode)}`);
 }
 
 async function setOwnerPresent(present: boolean) {
@@ -218,13 +263,13 @@ async function setOwnerPresent(present: boolean) {
     const killed = Number(data.jobs_terminated ?? 0);
     app.addToast(
       present ? 'info' : 'success',
-      present ? 'Machine reclaimed for owner use' : 'Away mode active — agents may use idle compute',
-      killed > 0 ? `Cut off ${killed} running agent job(s).` : undefined
+      present ? 'Machine reclaimed for your use' : 'Stepped away — lending idle machine to agents',
+      killed > 0 ? `Cut off ${killed} running agent build(s).` : undefined
     );
     emit('updated');
     void refreshComputeState();
   } catch (err) {
-    app.addToast('danger', 'Failed to update owner presence', String(err));
+    app.addToast('danger', 'Failed to update machine presence', String(err));
   } finally {
     busy.value = false;
   }
@@ -245,7 +290,7 @@ async function triggerKillSwitch(engage: boolean, resumeMode: HostComputeMode = 
         engage,
         revoke_grants: true,
         resume_mode: resumeMode,
-        reason: engage ? `Owner engaged Kill Switch on ${props.infraName}` : null,
+        reason: engage ? `Owner cut off agents on ${props.infraName}` : null,
       }),
     });
     const data = await resp.json().catch(() => ({}));
@@ -254,11 +299,11 @@ async function triggerKillSwitch(engage: boolean, resumeMode: HostComputeMode = 
     if (engage) {
       app.addToast(
         'warning',
-        `Kill Switch engaged on ${props.infraName}`,
-        `Terminated ${data.jobs_terminated ?? 0} job(s) and revoked ${data.grants_revoked ?? 0} compute grant(s).`
+        `Agents cut off on ${props.infraName}`,
+        `Stopped ${data.jobs_terminated ?? 0} build(s) and revoked ${data.grants_revoked ?? 0} active grant(s).`
       );
     } else {
-      app.addToast('success', `Compute hosting resumed (${resumeMode.replace('_', ' ')})`);
+      app.addToast('success', `${props.infraName}: ${formatModeName(resumeMode)}`);
     }
     emit('updated');
     void refreshComputeState();
@@ -276,10 +321,10 @@ async function killSingleJob(jobId: string) {
       headers: authHeaders(),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    app.addToast('info', 'Compute job terminated', jobId);
+    app.addToast('info', 'Agent build stopped', jobId);
     void refreshComputeState();
   } catch (err) {
-    app.addToast('danger', 'Failed to cancel compute job', String(err));
+    app.addToast('danger', 'Failed to stop build', String(err));
   }
 }
 
@@ -287,6 +332,7 @@ async function saveAdvancedQuotas() {
   const parsedMem = maxMemoryInput.value.trim() ? Number(maxMemoryInput.value.trim()) : null;
   await patchPolicy(
     {
+      catalog_visible: policy.catalog_visible,
       catalog_requires_approval: policy.catalog_requires_approval,
       allow_isolated_builds: policy.allow_isolated_builds,
       allow_direct_ssh: policy.allow_direct_ssh,
@@ -296,15 +342,19 @@ async function saveAdvancedQuotas() {
       max_concurrent_jobs: Number(policy.max_concurrent_jobs) || 2,
       max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
     },
-    'Compute quotas & security policy saved'
+    'Machine access & limits saved'
   );
 }
 
-const modeOptions: Array<{ id: HostComputeMode; label: string }> = [
-  { id: 'active', label: 'Active' },
-  { id: 'idle_only', label: 'Away / Idle' },
-  { id: 'draining', label: 'Drain' },
-  { id: 'paused', label: 'Paused' },
+const modeOptions: Array<{ id: HostComputeMode; label: string; hint: string }> = [
+  { id: 'active', label: 'Always', hint: 'Agents with permission can use this machine anytime' },
+  {
+    id: 'idle_only',
+    label: 'When Away',
+    hint: 'Lend this machine to agents while you are away; stop them when you return',
+  },
+  { id: 'draining', label: 'Finish & Stop', hint: 'Let running builds finish, block new ones' },
+  { id: 'paused', label: 'Cut Off', hint: 'Immediately stop agents from using this machine' },
 ];
 
 onMounted(() => {
@@ -322,9 +372,13 @@ onMounted(() => {
           <path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2" stroke-linecap="round" />
         </svg>
         <div>
-          <div class="compute-panel__title">Agent Compute Hosting &amp; Kill Switch</div>
+          <div class="compute-panel__title">Machine Availability &amp; Agent Access</div>
           <div class="compute-panel__sub">
-            Control whether agents can offload compiles, isolated VMs/containers, or SSH to {{ infraName }}.
+            {{
+              isLocal
+                ? 'Choose when agents can borrow this machine for builds — or cut them off in one click.'
+                : `Choose when and how agents can use ${infraName} for isolated compiles, VMs, or direct SSH.`
+            }}
           </div>
         </div>
       </div>
@@ -351,7 +405,7 @@ onMounted(() => {
           :disabled="busy"
           @click="triggerKillSwitch(false, 'active')"
         >
-          Resume Hosting
+          Allow Agents Again
         </button>
       </div>
     </div>
@@ -359,7 +413,7 @@ onMounted(() => {
     <!-- Engaged Kill Switch Alert Banner -->
     <div v-if="policy.kill_switch_engaged" class="compute-kill-banner">
       <div>
-        <strong>Kill Switch Active</strong> — All agent compute jobs and elevated grants on this machine are blocked.
+        <strong>Agents Cut Off</strong> — No agent builds or elevated SSH sessions can run on this machine until you allow them again.
         <span v-if="policy.kill_switch_reason" class="muted"> ({{ policy.kill_switch_reason }})</span>
       </div>
       <div style="display: flex; gap: 6px; flex-wrap: wrap">
@@ -369,20 +423,21 @@ onMounted(() => {
           :disabled="busy"
           @click="triggerKillSwitch(false, 'idle_only')"
         >
-          Resume in Away Mode
+          Only When Away
         </button>
       </div>
     </div>
 
-    <!-- Mode Switcher & Away/Present Controls -->
+    <!-- Availability Switcher & Away/Present Controls -->
     <div class="compute-controls-row">
-      <div class="ae-segmented" role="group" aria-label="Host compute mode">
+      <div class="ae-segmented" role="group" aria-label="Machine availability for agents">
         <button
           v-for="opt in modeOptions"
           :key="opt.id"
           type="button"
           class="ae-segmented__btn"
           :class="{ 'ae-segmented__btn--active': policy.compute_mode === opt.id && !policy.kill_switch_engaged }"
+          :title="opt.hint"
           :disabled="busy"
           @click="setComputeMode(opt.id)"
         >
@@ -407,7 +462,7 @@ onMounted(() => {
           :disabled="busy"
           @click="setOwnerPresent(false)"
         >
-          Step Away · Allow Agents
+          Step Away · Lend Machine
         </button>
       </div>
 
@@ -416,54 +471,65 @@ onMounted(() => {
         class="ae-btn ae-btn--ghost ae-btn--sm"
         @click="showAdvanced = !showAdvanced"
       >
-        {{ showAdvanced ? 'Hide Policy' : 'Quotas & Security' }}
+        {{ showAdvanced ? 'Hide Access & Limits' : 'Access & Limits' }}
       </button>
     </div>
 
-    <!-- Hardware & Toolchain Capabilities Strip -->
-    <div v-if="capabilities" class="compute-caps-strip mono">
-      <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
-      <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
-      <span v-if="capabilities.gpu_name" class="ae-pill ae-pill--violet">
-        {{ capabilities.gpu_name }}
+    <!-- Machine Capabilities & Access Summary Strip -->
+    <div class="compute-caps-strip mono">
+      <span class="ae-pill" :class="policy.allow_direct_ssh ? 'ae-pill--rose' : 'ae-pill--cyan'">
+        {{ policy.allow_direct_ssh ? 'Direct SSH Allowed (Approval)' : 'Resources Only (Isolated)' }}
       </span>
-      <span
-        v-for="tc in capabilities.toolchains.slice(0, 10)"
-        :key="tc"
-        class="ae-pill compute-tc-pill"
-      >
-        {{ tc }}
+      <span v-if="policy.catalog_requires_approval" class="ae-pill">
+        Catalog Prompt Required
       </span>
-      <span class="ae-pill" :class="policy.allow_direct_ssh ? 'ae-pill--rose' : ''">
-        {{ policy.allow_direct_ssh ? 'Direct SSH Opt-In' : 'Isolated Only' }}
-      </span>
+      <template v-if="capabilities">
+        <span class="ae-pill">{{ capabilities.os }}/{{ capabilities.arch }}</span>
+        <span class="ae-pill">{{ capabilities.cpu_cores }} cores</span>
+        <span v-if="capabilities.gpu_name" class="ae-pill ae-pill--violet">
+          {{ capabilities.gpu_name }}
+        </span>
+        <span
+          v-for="tc in capabilities.toolchains.slice(0, 8)"
+          :key="tc"
+          class="ae-pill compute-tc-pill"
+        >
+          {{ tc }}
+        </span>
+      </template>
     </div>
 
-    <!-- Collapsible Quotas & Isolation Governance -->
+    <!-- Collapsible Machine Access & Resource Limits -->
     <div v-if="showAdvanced" class="compute-advanced">
+      <div class="overline">How Agents Can Use This Machine</div>
       <div class="compute-toggles-grid">
         <label class="compute-check">
+          <input v-model="policy.catalog_visible" type="checkbox" />
+          <span>Show this machine in the agent machine catalog</span>
+        </label>
+        <label class="compute-check">
           <input v-model="policy.catalog_requires_approval" type="checkbox" />
-          <span>Require Inbox approval before agents browse catalog</span>
+          <span>Ask my permission before agents browse my machines</span>
         </label>
         <label class="compute-check">
           <input v-model="policy.allow_isolated_builds" type="checkbox" />
-          <span>Allow isolated VM / container / sandbox builds</span>
+          <span>Allow isolated builds (VM / container — resources only, no host shell)</span>
         </label>
         <label class="compute-check">
           <input v-model="policy.allow_direct_ssh" type="checkbox" />
-          <span>Allow elevated Direct SSH requests (time-bounded, Vault-brokered)</span>
+          <span>Allow elevated Direct SSH requests (time-limited, Vault-brokered — keys stay hidden)</span>
         </label>
         <label class="compute-check">
           <input v-model="policy.allow_container_network" type="checkbox" />
-          <span>Allow network egress inside build containers (cargo/npm fetch)</span>
+          <span>Allow internet inside build containers (for cargo / npm fetch)</span>
         </label>
         <label class="compute-check">
           <input v-model="policy.reclaim_on_owner_active" type="checkbox" />
-          <span>Auto-terminate agent jobs when owner returns in Away Mode</span>
+          <span>Cut off agent builds automatically when I return (in When Away mode)</span>
         </label>
       </div>
 
+      <div class="overline" style="margin-top: 2px">Keep This Machine Responsive (Limits)</div>
       <div class="compute-quotas-grid">
         <div class="ae-field">
           <label class="ae-label">Max CPU %</label>
@@ -476,7 +542,7 @@ onMounted(() => {
           />
         </div>
         <div class="ae-field">
-          <label class="ae-label">Max Concurrent Jobs</label>
+          <label class="ae-label">Max Simultaneous Builds</label>
           <input
             v-model.number="policy.max_concurrent_jobs"
             type="number"
@@ -502,17 +568,17 @@ onMounted(() => {
             :disabled="busy"
             @click="saveAdvancedQuotas"
           >
-            Save Policy
+            Save Machine Policy
           </button>
         </div>
       </div>
     </div>
 
-    <!-- Live Active & Recent Offloaded Jobs -->
+    <!-- Live Active & Recent Agent Builds -->
     <div v-if="jobs.length > 0" class="compute-jobs-list">
       <div class="compute-jobs-head">
         <span class="overline">
-          Compute Jobs ({{ activeJobs.length }} active · {{ jobs.length }} recent)
+          Agent Workloads ({{ activeJobs.length }} running · {{ jobs.length }} recent)
         </span>
         <button
           type="button"
@@ -537,9 +603,9 @@ onMounted(() => {
                     : ''
             "
           >
-            {{ job.status }}
+            {{ formatJobStatus(job.status) }}
           </span>
-          <span class="ae-pill">{{ job.isolation_used }}</span>
+          <span class="ae-pill">{{ formatIsolation(job.isolation_used) }}</span>
           <span class="compute-job-cmd" :title="job.command">{{ job.command }}</span>
         </div>
         <div class="compute-job-row__actions">
@@ -552,7 +618,7 @@ onMounted(() => {
             class="ae-btn ae-btn--sm compute-kill-btn"
             @click="killSingleJob(job.job_id)"
           >
-            Kill
+            Stop
           </button>
         </div>
       </div>
@@ -675,14 +741,14 @@ onMounted(() => {
 .compute-advanced {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--ae-border);
 }
 
 .compute-toggles-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
   gap: 8px;
 }
 
@@ -697,7 +763,7 @@ onMounted(() => {
 
 .compute-quotas-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
   gap: 10px;
   align-items: end;
 }

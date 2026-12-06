@@ -1,6 +1,15 @@
-# MetroDeck Compute Infrastructure: Catalog, Host Yield Mode, Kill Switch & Tiered Isolation
+# MetroDeck Machines: Availability, Agent Catalog, Kill Switch & Tiered Isolation
 
-MetroDeck enables AI coding agents to offload heavy compiles, test suites, cross-architecture builds, and infrastructure tasks onto other machines in your fleet (homelab servers, Proxmox/cloud VMs, shared workstations, or idle laptops) under strict least-privilege governance.
+MetroDeck treats every computer you own or rent under one unified **Machine** philosophy:
+
+- **This Machine** — Your laptop or desktop. Keep it local-only, or click **Host This Machine** to lend it to agents (always, or only **When Away** with instant cut-off when you return).
+- **Direct Machines** — Remote Linux servers, workstations, or VPSes you add over SSH.
+- **VM Orchestrators** — Hypervisors and container hosts (Proxmox VE, Docker/Podman, Cloud VMs) that spin up isolated VMs on demand.
+
+Every Machine shares the exact same three plain-English controls:
+1. **When can agents use this Machine?** (`Always` · `When Away` · `Finish & Stop` · `Cut Off` Kill Switch)
+2. **How can agents use this Machine?** (`Browse Machine Catalog` · `Isolated Builds — Resources Only` · `Direct Machine SSH — Elevated`)
+3. **Limits** (Max CPU %, Max Simultaneous Builds, Optional RAM Cap)
 
 ---
 
