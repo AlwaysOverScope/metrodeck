@@ -124,10 +124,13 @@ export interface InteractivePromptInfo {
   tool_name?: string | null;
 }
 
+export type AgentTransport = 'tmux' | 'acp';
+
 export interface AgentSessionSpec {
   entity_id: string;
   name?: string;
   runtime: AgentRuntime;
+  transport?: AgentTransport;
   role: string;
   host_id: string;
   sandbox_id: string;
@@ -166,6 +169,7 @@ export interface SpawnAgentRequest {
   execution_distro?: string | null;
   model?: string | null;
   effort?: string | null;
+  transport?: AgentTransport;
 }
 
 export interface PromptAgentRequest {

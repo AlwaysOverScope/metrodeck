@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ae_bg_canvas">#060608</color>
+    <color name="ae_bg_surface">#101116</color>
+    <color name="ae_accent_primary">#8B7DFF</color>
+    <color name="ae_text_primary">#ECEEF4</color>
+</resources>

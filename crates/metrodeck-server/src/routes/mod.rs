@@ -255,6 +255,10 @@ pub fn router(state: AppState) -> Router {
             patch(api::set_agent_integration).post(api::set_agent_integration),
         )
         .route(
+            "/api/v1/agents/{id}/transport",
+            post(api::set_agent_transport).patch(api::set_agent_transport),
+        )
+        .route(
             "/api/v1/agents/{id}/tmux/ensure",
             post(crate::tmux::api_tmux_ensure),
         )

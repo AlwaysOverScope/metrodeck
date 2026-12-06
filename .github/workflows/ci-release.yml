@@ -645,10 +645,13 @@ jobs:
           osascript -e 'tell application "Finder" to get name of startup disk'
 
       - name: Build Tauri v2 desktop bundle (signed release)
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+        if: >-
+          github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))
         working-directory: ui
         # The DMG layout waits on Finder with no timeout of its own; never hang the job.
-        # Release builds (v* tag) also wait for Apple notarization (~25 min+).
+        # Release builds (v* tag or main release bump) also wait for Apple notarization (~25 min+).
         timeout-minutes: ${{ needs.changes.outputs.is_release == 'true' && 120 || 30 }}
         env:
           NO_STRIP: "true"
@@ -656,10 +659,10 @@ jobs:
           # Run Tauri's Finder layout step on CI too (see preflight above);
           # without it the DMG ships with no background or icon positions.
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
-          # macOS Developer ID signing + notarization — strictly gated to v* tag releases
-          # and never mapped into pull_request jobs. Secrets are staged under MD_* names
-          # and only exported to Tauri when set, because Tauri treats an empty
-          # APPLE_CERTIFICATE as "present" and fails the build.
+          # macOS Developer ID signing + notarization — strictly gated to v* tag releases and
+          # protected main release bumps (is_release == 'true'), never mapped into pull_request
+          # or dev push jobs. Secrets are staged under MD_* names and only exported to Tauri
+          # when set, because Tauri treats an empty APPLE_CERTIFICATE as "present" and fails.
           MD_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           MD_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           MD_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -674,11 +677,13 @@ jobs:
           else
             if [[ -n "${MD_APPLE_CERTIFICATE}" && -n "${MD_APPLE_SIGNING_IDENTITY}" ]]; then
               echo "Signing with Developer ID"
+              touch /tmp/md_apple_signed
               export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
               export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD}"
               export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
               if [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
                 echo "Notarization enabled"
+                touch /tmp/md_apple_notarized
                 export APPLE_ID="${MD_APPLE_ID}"
                 export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
                 export APPLE_TEAM_ID="${MD_APPLE_TEAM_ID}"
@@ -693,7 +698,10 @@ jobs:
         shell: bash
 
       - name: Build Tauri v2 desktop bundle (unsigned verification)
-        if: ${{ !(startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request') }}
+        if: >-
+          ${{ !(github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))) }}
         working-directory: ui
         timeout-minutes: 30
         env:
@@ -705,7 +713,7 @@ jobs:
           elif [[ "${RUNNER_OS}" == "Windows" ]]; then
             npm run tauri:build -- --no-bundle
           else
-            echo "Non-tag / PR build; building ad-hoc signed app without production Apple signing secrets"
+            echo "Non-release / PR build; building ad-hoc signed app without production Apple signing secrets"
             npm run tauri:build -- --bundles dmg
           fi
         shell: bash
@@ -720,6 +728,8 @@ jobs:
       - name: Verify macOS app signature
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          IS_RELEASE: ${{ needs.changes.outputs.is_release }}
         run: |
           set -euo pipefail
           # Verify the app inside the shipped DMG (Tauri removes the
@@ -763,14 +773,24 @@ jobs:
           test -x "${APP}/Contents/MacOS/metrodeck-daemon"
           codesign --verify --strict --verbose=2 "${APP}/Contents/MacOS/metrodeck-daemon"
           "${APP}/Contents/MacOS/metrodeck-daemon" --version
-          codesign -dv --verbose=2 "${APP}" 2>&1 | grep -E "Authority|TeamIdentifier|Signature|flags" || true
+          SIGN_INFO="$(codesign -dv --verbose=2 "${APP}" 2>&1 || true)"
+          echo "${SIGN_INFO}" | grep -E "Authority|TeamIdentifier|Signature|flags" || true
+          if [[ -f /tmp/md_apple_signed ]]; then
+            if ! echo "${SIGN_INFO}" | grep -q "Authority=Developer ID Application:"; then
+              echo "::error::Signed macOS release build is missing Developer ID Application authority"
+              exit 1
+            fi
+          fi
           if xcrun stapler validate "${APP}"; then
             spctl -a -vvv -t exec "${APP}"
           else
-            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            if [[ -f /tmp/md_apple_notarized ]]; then
+              echo "::error::Notarized macOS release build failed xcrun stapler validate"
+              exit 1
+            elif [[ "${IS_RELEASE}" == "true" || "${GITHUB_REF}" == refs/tags/v* ]]; then
               echo "::warning::App is not notarized; Gatekeeper will require Open Anyway"
             else
-              echo "App not notarized (expected: only v* tag builds are notarized)"
+              echo "App not notarized (expected: only release builds are notarized)"
             fi
           fi
 
@@ -941,26 +961,11 @@ jobs:
           npx tauri android init --ci
           # Generate Android launcher & adaptive mipmap icons from MetroDeck's real 512x512 logo
           npx tauri icon src-tauri/icons/icon.png
-          # Set obsidian adaptive icon background + pin targetSdk to stable Android 15 (API 35)
-          # and allow cleartext HTTP for LAN / Tailscale homelab daemons (e.g. http://100.x.x.x:8420)
-          python3 - <<'PY'
-          import pathlib, re
-          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
-          t = p.read_text(encoding="utf-8")
-          t = t.replace(
-              'manifestPlaceholders["usesCleartextTraffic"] = "false"',
-              'manifestPlaceholders["usesCleartextTraffic"] = "true"',
-              1,
-          )
-          t = re.sub(r'targetSdk\s*=\s*\d+', 'targetSdk = 35', t, count=1)
-          p.write_text(t, encoding="utf-8")
-
-          bg = pathlib.Path("src-tauri/gen/android/app/src/main/res/values/ic_launcher_background.xml")
-          if bg.is_file():
-              bg_text = bg.read_text(encoding="utf-8")
-              bg_text = re.sub(r'#[0-9A-Fa-f]{6,8}', '#111218', bg_text)
-              bg.write_text(bg_text, encoding="utf-8")
-          PY
+          # Apply tracked MetroDeck Android native overlay (MainActivity.kt with MetroDeckAndroid
+          # JS bridge + Chrome Custom Tabs openAuthBrowser + deep-link onNewIntent, LiveStatusService,
+          # AndroidManifest.xml metrodeck:// intent filter + singleTask, ProGuard @JavascriptInterface
+          # keep rules, androidx.browser:browser, targetSdk=35, cleartext HTTP for LAN/Tailscale).
+          node scripts/android-apply-overlay.mjs
           npx tauri android build --apk --target aarch64
 
       - name: Align, sign & verify Android APK
@@ -1024,6 +1029,30 @@ jobs:
           rm -f "${SIGNED}.idsig"
 
           "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+          # Verify native Android bridge, @JavascriptInterface annotation, Chrome Custom Tabs,
+          # metrodeck:// deep-link intent filter, singleTask, and LiveStatusService survived R8.
+          MANIFEST_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file AndroidManifest.xml)"
+          grep -q 'scheme.*="metrodeck"' <<< "${MANIFEST_DUMP}"
+          grep -q 'launchMode.*=2' <<< "${MANIFEST_DUMP}"
+          grep -q 'dev.metrodeck.app.LiveStatusService' <<< "${MANIFEST_DUMP}"
+          python3 - "${SIGNED}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+          required = [
+              b"Ldev/metrodeck/app/MainActivity$AndroidBridge;",
+              b"Landroid/webkit/JavascriptInterface;",
+              b"MetroDeckAndroid",
+              b"isAndroidNative",
+              b"openAuthBrowser",
+              b"consumePendingDeepLink",
+              b"android.support.customtabs.extra.SESSION",
+          ]
+          missing = [r.decode() for r in required if r not in dex]
+          if missing:
+              raise SystemExit(f"Release APK missing required Android native symbols: {missing}")
+          print("Release APK native bridge, CustomTabs, and manifest verified OK.")
+          PY
           ls -lh "${SIGNED}"
 
       - uses: actions/upload-artifact@v4
