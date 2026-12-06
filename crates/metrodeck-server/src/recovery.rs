@@ -1512,6 +1512,11 @@ pub async fn run_supervisor_pass(state: &AppState) {
     let now = now_secs();
 
     for mut spec in sessions {
+        // ACP-transport sessions run over direct structured stdio (never tmux); never spawn or
+        // report competing tmux sessions for them.
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            continue;
+        }
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
         let mut live_snap = live_map.get(&sess_name).cloned();
         let manifest_entry = manifest
@@ -1825,6 +1830,9 @@ pub async fn api_tmux_recovery_status(
 
     let mut rows = Vec::new();
     for spec in sessions {
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            continue;
+        }
         if let Some(ref pid) = q.project_id {
             if spec.project_id.as_deref() != Some(pid.as_str()) {
                 continue;

@@ -6,8 +6,8 @@
 //!   Native Agent Client Protocol (`initialize`, `session/new|load`, `session/prompt`, `session/update`,
 //!   `session/request_permission`, `session/cancel`, `session/close`).
 //! - **Claude Code** (`claude --print --verbose --input-format=stream-json --output-format=stream-json
-//!   --include-partial-messages --permission-prompts=host`, or an optional `METRODECK_CLAUDE_ACP_BIN`
-//!   standard ACP adapter):
+//!   --include-partial-messages --permission-prompt-tool stdio`, or `--dangerously-skip-permissions`
+//!   in YOLO mode, or an optional `METRODECK_CLAUDE_ACP_BIN` standard ACP adapter):
 //!   Native streaming `text_delta`/`thinking_delta`/`tool_use` and native `control_request`
 //!   (`can_use_tool`) -> `control_response` approvals.
 //! - **Codex** (`codex app-server`, or an optional `METRODECK_CODEX_ACP_BIN` standard ACP adapter):
@@ -36,7 +36,7 @@ use crate::transcript::{TranscriptMessage, TranscriptToolCall};
 pub enum AcpProtocolKind {
     /// Standard ACP JSON-RPC stdio (`agy acp --stdio`, `gemini --experimental-acp`, custom ACP).
     StandardAcp,
-    /// Native Claude Code bidirectional `stream-json` stdio (`--permission-prompts=host`).
+    /// Native Claude Code bidirectional `stream-json` stdio (`--permission-prompt-tool stdio`).
     ClaudeStreamJson,
     /// Native Codex `app-server` JSON-RPC 2.0 stdio.
     CodexAppServer,
@@ -114,6 +114,7 @@ pub struct AcpSessionHandle {
     /// when the current turn finishes (`result` / `turn/completed`).
     turn_waiter: Mutex<Option<oneshot::Sender<Result<(String, String), String>>>>,
     live: Mutex<AcpLiveState>,
+    stderr_tail: Mutex<String>,
     closed: AtomicBool,
 }
 
@@ -269,10 +270,23 @@ impl AcpManager {
         cmd.args(&spawn_cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(ref dir) = spawn_cfg.cwd {
             cmd.current_dir(dir);
+        }
+        // Scrub ambient host provider/git secrets before applying MetroDeck's isolated env map.
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+        ] {
+            cmd.env_remove(key);
         }
         for (k, v) in &spawn_cfg.env_map {
             cmd.env(k, v);
@@ -293,6 +307,7 @@ impl AcpManager {
             .stdout
             .take()
             .ok_or_else(|| "ACP child missing stdout pipe".to_string())?;
+        let stderr = child.stderr.take();
 
         let initial_cid = spec
             .conversation_id
@@ -317,8 +332,16 @@ impl AcpManager {
                 status: Some(spec.status),
                 ..Default::default()
             }),
+            stderr_tail: Mutex::new(String::new()),
             closed: AtomicBool::new(false),
         });
+
+        if let Some(stderr_pipe) = stderr {
+            let err_handle = Arc::clone(&handle);
+            tokio::spawn(async move {
+                acp_stderr_reader_loop(err_handle, stderr_pipe).await;
+            });
+        }
 
         let reader_handle = Arc::clone(&handle);
         let reader_state = state.clone();
@@ -1073,11 +1096,51 @@ async fn acp_stdout_reader_loop(
     }
 
     handle.closed.store(true, Ordering::Relaxed);
-    handle.fail_all_pending("ACP stdio stream closed").await;
+    // Give stderr drain task a brief moment to capture any final CLI error line before failing waiters.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let stderr_snippet = handle.stderr_tail.lock().await.trim().to_string();
+    let close_reason = if stderr_snippet.is_empty() {
+        "ACP stdio stream closed".to_string()
+    } else {
+        format!("ACP stdio stream closed: {stderr_snippet}")
+    };
+    handle.fail_all_pending(&close_reason).await;
     let mut sessions = state.acp.sessions.write().await;
     if let Some(cur) = sessions.get(&handle.agent_id) {
         if Arc::ptr_eq(cur, &handle) {
             sessions.remove(&handle.agent_id);
+        }
+    }
+}
+
+async fn acp_stderr_reader_loop(
+    handle: Arc<AcpSessionHandle>,
+    stderr: tokio::process::ChildStderr,
+) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tracing::warn!(
+            agent_id = %handle.agent_id,
+            protocol = handle.protocol.as_str(),
+            stderr = %trimmed,
+            "ACP process stderr"
+        );
+        let mut buf = handle.stderr_tail.lock().await;
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(trimmed);
+        if buf.len() > 1500 {
+            let cut = buf.len() - 1500;
+            let mut idx = cut;
+            while idx < buf.len() && !buf.is_char_boundary(idx) {
+                idx += 1;
+            }
+            buf.drain(..idx);
         }
     }
 }
@@ -2214,10 +2277,18 @@ async fn build_acp_spawn_config(
     let base_path_env = std::env::var("PATH")
         .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
 
+    let mcp_session_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
     env_map.insert("AE_DAEMON_URL".into(), daemon_url);
     env_map.insert("AE_AGENT_ID".into(), spec.entity_id.clone());
     env_map.insert("AE_AGENT_NAME".into(), spec.name.clone());
     env_map.insert("AE_AGENT_ROLE".into(), spec.role.clone());
+    env_map.insert("AE_MCP_TOKEN".into(), mcp_session_token);
     env_map.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
     env_map.insert("AE_REAL_GIT".into(), real_git_bin);
     if let Some(ref mode_file) = pipeline_mode_file {
@@ -2285,17 +2356,19 @@ async fn build_acp_spawn_config(
                     "--input-format=stream-json".into(),
                     "--output-format=stream-json".into(),
                     "--include-partial-messages".into(),
-                    "--permission-prompts=host".into(),
                     "--add-dir".into(),
                     uploads_arg,
                 ];
                 if yolo_enabled {
                     args.push("--dangerously-skip-permissions".into());
-                } else if let Some(mode) = spec.permission_mode.as_deref() {
-                    match mode {
-                        "auto" => args.extend(["--permission-mode".into(), "auto".into()]),
-                        "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
-                        _ => {}
+                } else {
+                    args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+                    if let Some(mode) = spec.permission_mode.as_deref() {
+                        match mode {
+                            "auto" => args.extend(["--permission-mode".into(), "auto".into()]),
+                            "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
+                            _ => {}
+                        }
                     }
                 }
                 if let Some(model) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -2309,7 +2382,7 @@ async fn build_acp_spawn_config(
                 {
                     if claude_conversation_exists_on_disk(&env_map, cid) {
                         args.extend(["--resume".into(), cid.to_string()]);
-                    } else {
+                    } else if uuid::Uuid::parse_str(cid).is_ok() {
                         args.extend(["--session-id".into(), cid.to_string()]);
                     }
                 }
@@ -2769,6 +2842,58 @@ for line in sys.stdin:
         );
 
         state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn claude_acp_spawn_config_uses_valid_permission_prompt_tool_flag_and_surfaces_stderr() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-claude-flags-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+
+        // Non-YOLO Claude ACP uses `--permission-prompt-tool stdio` and NEVER unknown `--permission-prompts=host`
+        let spec_std = make_acp_spec("agt_claude_std", AgentRuntime::Claude);
+        let spawn_std = build_acp_spawn_config(&state, &spec_std, None).await.unwrap();
+        assert!(!spawn_std.args.iter().any(|a| a.contains("--permission-prompts=")));
+        assert!(spawn_std.args.windows(2).any(|w| w[0] == "--permission-prompt-tool" && w[1] == "stdio"));
+        assert!(spawn_std.env_map.contains_key("AE_MCP_TOKEN"));
+
+        // YOLO Claude ACP uses `--dangerously-skip-permissions` without `--permission-prompt-tool`
+        let mut spec_yolo = make_acp_spec("agt_claude_yolo", AgentRuntime::Claude);
+        spec_yolo.yolo = true;
+        let spawn_yolo = build_acp_spawn_config(&state, &spec_yolo, None).await.unwrap();
+        assert!(spawn_yolo.args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(!spawn_yolo.args.iter().any(|a| a == "--permission-prompt-tool"));
+        assert!(!spawn_yolo.args.iter().any(|a| a.contains("--permission-prompts=")));
+
+        // Failing child stderr is surfaced instead of bare "ACP stdio stream closed"
+        let failing_bin = write_exec_script(
+            &tmp_dir,
+            "mock-fail-claude",
+            "#!/usr/bin/env bash\necho 'error: simulated bad cli flag' >&2\nexit 1\n",
+        );
+        state
+            .acp
+            .set_bin_override(Some(failing_bin.to_string_lossy().into_owned()))
+            .await;
+        state.store.upsert_agent_session(spec_yolo.clone()).unwrap();
+        let err = state
+            .acp
+            .run_prompt(&state, &spec_yolo.entity_id, "hello")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("simulated bad cli flag"),
+            "expected stderr details in ACP error, got: {err}"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
