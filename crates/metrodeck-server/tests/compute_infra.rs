@@ -1,0 +1,563 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use chrono::Utc;
+use metrodeck_protocol::{
+    ComputeAccessTier, ComputeExecRequest, ComputeHostPolicy, ComputeIsolationMode,
+    ComputeJobStatus, ComputeWorkspaceSyncMode, HealthState, InfraAuthMode,
+    InfraConnectivityMode, ManagedInfraMode, ManagedInfraSpec, PermissionRule, PolicyEffect,
+    SessionAllocationMode,
+};
+use metrodeck_server::{build_router, AppConfig, AppState};
+use metrodeck_store::Store;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+fn test_state() -> AppState {
+    let store = Store::open_in_memory().expect("in-memory sqlite store");
+    AppState::new(AppConfig::default(), store)
+}
+
+async fn json_request(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let req_body = if let Some(v) = body {
+        builder = builder.header("content-type", "application/json");
+        Body::from(v.to_string())
+    } else {
+        Body::empty()
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .expect("oneshot request");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        json!({ "raw": String::from_utf8_lossy(&bytes).to_string() })
+    });
+    (status, parsed)
+}
+
+fn seed_remote_station(state: &AppState, id: &str, name: &str, allow_direct_ssh: bool) {
+    let now = Utc::now();
+    let mut policy = ComputeHostPolicy::default();
+    policy.allow_direct_ssh = allow_direct_ssh;
+    let spec = ManagedInfraSpec {
+        id: id.into(),
+        name: name.into(),
+        mode: ManagedInfraMode::HostNode,
+        endpoint: "http://127.0.0.1:19999".into(),
+        endpoints: vec![],
+        connectivity: InfraConnectivityMode::Tailscale,
+        auth_mode: InfraAuthMode::Disabled,
+        oidc: None,
+        allocation_mode: SessionAllocationMode::SharedHost,
+        drivers: vec!["docker".into(), "local".into()],
+        has_credentials: false,
+        health: HealthState::Healthy,
+        version: Some("0.2.5".into()),
+        last_seen_at: Some(now),
+        setup_state: None,
+        setup_error: None,
+        setup_steps: vec![],
+        last_setup_at: None,
+        strict_mode: false,
+        ssh_target: Some("builder@10.99.0.10".into()),
+        ssh_port: Some(22),
+        ssh_secret_id: Some("sec_ssh_secret_hidden".into()),
+        compute_policy: policy,
+        tags: vec!["homelab".into(), "builder".into()],
+        metadata: BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    state.store.upsert_managed_infra(spec).unwrap();
+}
+
+#[tokio::test]
+async fn catalog_is_fail_closed_by_default_and_never_leaks_ssh_secrets() {
+    let state = test_state();
+    seed_remote_station(&state, "homelab-1", "Homelab Builder", false);
+    let app = build_router(state.clone());
+
+    // 1. Agent without catalog permission sees 0 entries and 2 gated hosts (local-pc + homelab-1)
+    let (status, mcp_res) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=agent-alpha",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_catalog",
+                "arguments": {}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = mcp_res["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["catalog_authorized"], json!(false));
+    assert_eq!(payload["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(payload["gated_station_count"], json!(2));
+
+    // 2. Agent requests catalog access via MCP -> operator approves -> agent sees full catalog (without raw ssh_target!)
+    let (_, req_res) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=agent-alpha",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_request_access",
+                "arguments": {
+                    "access_tier": "catalog",
+                    "reason": "Need to find a fast Linux host with Rust toolchain for release compile"
+                }
+            }
+        })),
+    )
+    .await;
+    let req_payload: Value =
+        serde_json::from_str(req_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let approval_id = req_payload["approval_id"].as_str().unwrap().to_string();
+
+    let (dec_status, dec_body) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/approvals/{approval_id}/decide"),
+        Some(json!({ "approve": true, "note": "Approved catalog browse" })),
+    )
+    .await;
+    assert_eq!(dec_status, StatusCode::OK, "decide failed: {dec_body}");
+    assert_eq!(dec_body["approval"]["status"], json!("fulfilled"));
+
+    // 3. Re-query catalog as agent-alpha -> now authorized and sees both stations, zero leaked SSH strings
+    let (_, cat2_res) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=agent-alpha",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_catalog",
+                "arguments": {}
+            }
+        })),
+    )
+    .await;
+    let cat2_text = cat2_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !cat2_text.contains("builder@10.99.0.10"),
+        "agent catalog MUST NOT expose raw ssh_target"
+    );
+    assert!(
+        !cat2_text.contains("sec_ssh_secret_hidden"),
+        "agent catalog MUST NOT expose vault secret IDs"
+    );
+    let cat2: Value = serde_json::from_str(cat2_text).unwrap();
+    assert_eq!(cat2["catalog_authorized"], json!(true));
+    assert_eq!(cat2["entries"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn direct_ssh_cannot_be_bypassed_by_wildcard_rule_and_requires_host_opt_in() {
+    let state = test_state();
+    seed_remote_station(&state, "homelab-locked", "Locked Box", false);
+    seed_remote_station(&state, "homelab-ssh", "SSH Opt-In Box", true);
+
+    // Even if a broad "*" allow rule exists, DirectSsh MUST still be denied!
+    state
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "broad-wildcard".into(),
+            subject: "*".into(),
+            capability: "*".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: None,
+            reason: "broad tool allow".into(),
+        })
+        .unwrap();
+
+    let dec = metrodeck_server::compute::check_compute_authorization(
+        &state,
+        Some("agent-beta"),
+        None,
+        ComputeAccessTier::DirectSsh,
+        Some("homelab-ssh"),
+    );
+    assert_eq!(
+        dec.effect,
+        PolicyEffect::Deny,
+        "generic '*' allow rule must NEVER authorize direct_ssh"
+    );
+
+    // Attempting compute_run with direct_ssh on locked box fails with 403 allow_direct_ssh=false
+    let res_locked = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "homelab-locked".into(),
+            command: "whoami".into(),
+            access_tier: ComputeAccessTier::DirectSsh,
+            isolation: ComputeIsolationMode::DirectSsh,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("agent-beta".into()),
+            workspace_patch: None,
+            wait: true,
+        },
+        false,
+    )
+    .await;
+    let err_locked = res_locked.expect_err("locked host must reject direct_ssh");
+    assert_eq!(err_locked.0, StatusCode::FORBIDDEN);
+    assert!(err_locked.1.contains("allow_direct_ssh=false"));
+
+    // Requesting direct_ssh on homelab-ssh via Inbox approval grants a STRICTLY time-bounded rule
+    let app = build_router(state.clone());
+    let (_, req_res) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=agent-beta",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_request_access",
+                "arguments": {
+                    "access_tier": "direct_ssh",
+                    "infra_id": "homelab-ssh",
+                    "reason": "Inspect systemd build service logs directly on box"
+                }
+            }
+        })),
+    )
+    .await;
+    let req_payload: Value =
+        serde_json::from_str(req_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let approval_id = req_payload["approval_id"].as_str().unwrap();
+
+    let (dec_status, dec_body) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/approvals/{approval_id}/decide"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(dec_status, StatusCode::OK);
+    assert!(
+        dec_body["approval"]["execution_result"]["expires_at"].is_string(),
+        "Direct SSH grant MUST always carry a finite expiration timestamp"
+    );
+
+    let dec_after = metrodeck_server::compute::check_compute_authorization(
+        &state,
+        Some("agent-beta"),
+        None,
+        ComputeAccessTier::DirectSsh,
+        Some("homelab-ssh"),
+    );
+    assert_eq!(dec_after.effect, PolicyEffect::Allow);
+}
+
+#[tokio::test]
+async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
+    let state = test_state();
+    let app = build_router(state.clone());
+
+    // Grant isolated_build on local-pc to agent-gamma
+    state
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "rule_iso_local".into(),
+            subject: "entity:agent-gamma".into(),
+            capability: "compute.exec.isolated.local-pc".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: None,
+            reason: "approved isolated build".into(),
+        })
+        .unwrap();
+
+    // Verify isolated build runs and strips secret env vars
+    let mut env = BTreeMap::new();
+    env.insert("SAFE_BUILD_FLAG".into(), "ok_value".into());
+    env.insert("ANTHROPIC_API_KEY".into(), "sk-secret-must-not-appear".into());
+    env.insert("LD_PRELOAD".into(), "/tmp/bad.so".into());
+
+    let fast_job = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "echo SAFE=$SAFE_BUILD_FLAG SECRET=$ANTHROPIC_API_KEY PRELOAD=$LD_PRELOAD".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env,
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("agent-gamma".into()),
+            workspace_patch: None,
+            wait: true,
+        },
+        false,
+    )
+    .await
+    .expect("fast isolated build should succeed");
+    assert_eq!(fast_job.status, ComputeJobStatus::Succeeded);
+    assert!(fast_job.stdout_tail.contains("SAFE=ok_value"));
+    assert!(!fast_job.stdout_tail.contains("sk-secret-must-not-appear"));
+    assert!(!fast_job.stdout_tail.contains("/tmp/bad.so"));
+
+    // Start an async long-running job (simulating heavy compile)
+    let long_job = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "sleep 30".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(60),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("agent-gamma".into()),
+            workspace_patch: None,
+            wait: false,
+        },
+        false,
+    )
+    .await
+    .expect("async job should start");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Pull the Emergency Kill Switch on local-pc!
+    let (ks_status, ks_body) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/local-infra/kill-switch",
+        Some(json!({
+            "engage": true,
+            "revoke_grants": true,
+            "reason": "Need my laptop CPU back immediately"
+        })),
+    )
+    .await;
+    assert_eq!(ks_status, StatusCode::OK, "kill switch failed: {ks_body}");
+    assert_eq!(ks_body["kill_switch_engaged"], json!(true));
+    assert_eq!(ks_body["compute_mode"], json!("paused"));
+    assert_eq!(ks_body["jobs_terminated"], json!(1));
+    assert_eq!(ks_body["grants_revoked"], json!(1));
+
+    // Wait briefly for killed job state transition
+    let mut final_status = None;
+    for _ in 0..30 {
+        if let Some(j) = state.compute.get_job(&long_job.job_id) {
+            if j.status.is_terminal() {
+                final_status = Some(j.status);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        final_status,
+        Some(ComputeJobStatus::KilledBySwitch),
+        "running job must immediately transition to killed_by_switch"
+    );
+
+    // Subsequent job attempts are unconditionally blocked even with operator_bypass=true!
+    let blocked = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "echo should-not-run".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: None,
+            workspace_patch: None,
+            wait: true,
+        },
+        true,
+    )
+    .await
+    .expect_err("kill switch must unconditionally block new compute jobs");
+    assert_eq!(blocked.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(blocked.1.contains("host_paused_or_cut_off"));
+}
+
+#[tokio::test]
+async fn laptop_idle_only_mode_reclaims_active_jobs_when_owner_returns() {
+    let state = test_state();
+    let app = build_router(state.clone());
+
+    // Configure local-pc as Away/Idle-Only with owner currently away
+    let (st, _) = json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/local-infra/compute-policy",
+        Some(json!({
+            "compute_mode": "idle_only",
+            "owner_present": false,
+            "reclaim_on_owner_active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Start an async job while owner is away
+    let job = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "sleep 20".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(60),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: None,
+            workspace_patch: None,
+            wait: false,
+        },
+        true,
+    )
+    .await
+    .expect("job should run while owner is away");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Owner returns to laptop -> report owner_present = true -> auto-reclaims running job!
+    let (act_status, act_body) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/local-infra/owner-activity",
+        Some(json!({ "owner_present": true, "note": "User resumed keyboard activity" })),
+    )
+    .await;
+    assert_eq!(act_status, StatusCode::OK);
+    assert_eq!(act_body["accepting_jobs"], json!(false));
+    assert_eq!(act_body["jobs_terminated"], json!(1));
+
+    let mut terminated = false;
+    for _ in 0..30 {
+        if let Some(j) = state.compute.get_job(&job.job_id) {
+            if j.status == ComputeJobStatus::KilledBySwitch {
+                terminated = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(terminated, "IdleOnly auto-reclaim must terminate active agent jobs when owner returns");
+}
+
+#[tokio::test]
+async fn artifact_path_traversal_is_rejected() {
+    let state = test_state();
+    let res = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "echo hi".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec!["../../etc/passwd".into()],
+            project_id: None,
+            requester_entity_id: None,
+            workspace_patch: None,
+            wait: true,
+        },
+        true,
+    )
+    .await;
+    let err = res.expect_err("path traversal artifact must be rejected");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mcp_exposes_all_compute_tools_and_hardened_instructions() {
+    let state = test_state();
+    let app = build_router(state);
+
+    let (st_init, init_body) = json_request(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_init, StatusCode::OK);
+    let instructions = init_body["result"]["instructions"].as_str().unwrap_or("");
+    assert!(instructions.contains("compute_catalog"));
+    assert!(instructions.contains("compute_request_access"));
+    assert!(instructions.contains("host_paused_or_cut_off"));
+
+    let (st_list, list_body) = json_request(
+        &app,
+        Method::POST,
+        "/mcp",
+        Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let names: Vec<&str> = list_body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "compute_catalog",
+        "compute_request_access",
+        "compute_run",
+        "compute_job_status",
+        "compute_cancel_job",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+}

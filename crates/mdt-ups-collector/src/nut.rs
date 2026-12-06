@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 const UPSC_TIMEOUT: Duration = Duration::from_secs(15);
+const SAFE_UPSC_ENV_VARS: &[&str] = &["PATH", "LANG", "LC_ALL"];
 
 /// Validate a `upsc` executable path/name (non-empty, no leading `-`, no control chars, no `..`).
 pub fn validate_upsc_bin(upsc_bin: &str) -> Result<&str> {
@@ -159,7 +160,13 @@ pub async fn collect_ups_telemetry(upsc_bin: &str, ups_name: &str) -> Result<Ups
     let name = validate_ups_name(ups_name)?;
 
     let mut cmd = Command::new(bin);
-    cmd.kill_on_drop(true).arg(name);
+    cmd.env_clear().kill_on_drop(true);
+    for key in SAFE_UPSC_ENV_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.arg(name);
 
     let output = tokio::time::timeout(UPSC_TIMEOUT, cmd.output())
         .await

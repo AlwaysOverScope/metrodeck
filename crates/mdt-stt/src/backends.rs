@@ -1,17 +1,29 @@
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use mdt_sdk::{build_safe_http_client, read_response_text_capped, validate_outbound_url};
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
 const SAFE_WHISPER_ENV_VARS: &[&str] = &["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"];
 const WHISPER_CLI_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_STT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_stream_capped<R: AsyncRead + Unpin>(reader: R, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() > max_bytes {
+        bail!("whisper CLI output exceeded maximum allowed size of {max_bytes} bytes");
+    }
+    Ok(buf)
+}
 
 /// RAII guard that removes a private temporary audio file even if the async future is
 /// cancelled or times out.
@@ -322,36 +334,53 @@ async fn transcribe_whisper_cli(
     }
     cmd.arg("-nt") // suppress timestamps for whisper.cpp CLI if supported
         .arg("-f")
-        .arg(&temp_path);
+        .arg(&temp_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
 
-    let run_result = tokio::time::timeout(WHISPER_CLI_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "whisper CLI '{}' timed out after {}s",
-                config.whisper_bin,
-                WHISPER_CLI_TIMEOUT.as_secs()
-            )
-        })?;
-
-    let output = run_result.with_context(|| {
+    let mut child = cmd.spawn().with_context(|| {
         format!(
             "failed to spawn whisper CLI binary '{}' (install whisper-cli or set --whisper-bin)",
             config.whisper_bin
         )
     })?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing whisper CLI stdout pipe"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing whisper CLI stderr pipe"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(WHISPER_CLI_TIMEOUT, async {
+        let (out_res, err_res) = tokio::join!(
+            read_stream_capped(stdout_pipe, MAX_STT_RESPONSE_BYTES),
+            read_stream_capped(stderr_pipe, MAX_STT_RESPONSE_BYTES),
+        );
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((status, out_res?, err_res?))
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "whisper CLI '{}' timed out after {}s",
+            config.whisper_bin,
+            WHISPER_CLI_TIMEOUT.as_secs()
+        )
+    })??;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         bail!(
             "whisper CLI '{}' exited {}: {}",
             config.whisper_bin,
-            output.status,
+            status,
             stderr.trim()
         );
     }
 
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     Ok(TranscriptResult {
         text,
         backend: SttBackend::WhisperCli.as_str().to_string(),
@@ -374,6 +403,14 @@ async fn transcribe_openai_compat(
     input: TranscribeInput,
     started: Instant,
 ) -> Result<TranscriptResult> {
+    let has_api_key = config
+        .openai_api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|k| !k.is_empty());
+    let validated_url = validate_outbound_url(&config.openai_url, has_api_key, false)
+        .with_context(|| format!("invalid or blocked STT_OPENAI_URL '{}'", config.openai_url))?;
+
     let bytes_processed = input.audio_bytes.len();
     let file_part = Part::bytes(input.audio_bytes).file_name(input.filename.clone());
 
@@ -388,7 +425,14 @@ async fn transcribe_openai_compat(
         form = form.text("prompt", prompt.trim().to_string());
     }
 
-    let mut builder = http.post(&config.openai_url).multipart(form);
+    let loopback_client;
+    let effective_client = if has_api_key && validated_url.starts_with("http://") {
+        loopback_client = build_safe_http_client(Duration::from_secs(120), true)?;
+        &loopback_client
+    } else {
+        http
+    };
+    let mut builder = effective_client.post(&validated_url).multipart(form);
     if let Some(key) = config.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
         builder = builder.bearer_auth(key);
     }
@@ -396,9 +440,11 @@ async fn transcribe_openai_compat(
     let resp = builder
         .send()
         .await
-        .with_context(|| format!("POST multipart audio to {}", config.openai_url))?;
+        .with_context(|| format!("POST multipart audio to {validated_url}"))?;
     let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = read_response_text_capped(resp, MAX_STT_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
     if !status.is_success() {
         bail!(
             "openai_compat STT endpoint '{}' returned HTTP {status}: {body_text}",

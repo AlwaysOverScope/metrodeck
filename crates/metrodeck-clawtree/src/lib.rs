@@ -3,14 +3,19 @@
 //! Lets operators view and message coding-agent sessions (`agy`, `claude`, `codex`)
 //! both through `metrodeck`'s primary app/dashboard AND via Clawtree as an alternative view.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use metrodeck_protocol::{
     ClawtreeSendRequest, ClawtreeSendResponse, ClawtreeSession, ClawtreeStatus, EntityStatus,
 };
 use metrodeck_store::Store;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::json;
+
+const MAX_EXTERNAL_SESSIONS: usize = 256;
+const MAX_EXTERNAL_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -36,6 +41,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated IPv6)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
     if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() {
         return true;
     }
@@ -43,6 +52,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         && segs[1] == 0xff9b
         && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
     {
+        return true;
+    }
+    // 2001:0000::/32 (Teredo tunneling)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
         return true;
     }
     if segs[0] == 0x2002 {
@@ -133,6 +146,54 @@ async fn verify_external_endpoint_dns(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct ClawtreeSafeDnsResolver;
+
+impl Resolve for ClawtreeSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+            ) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked metadata host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((unbracketed, 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect()
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_blocked_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("clawtree host '{host}' resolved to blocked IP '{}'", addr.ip()),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct ClawtreeBridge {
     store: Store,
@@ -154,10 +215,11 @@ impl ClawtreeBridge {
             store,
             external_endpoint: validated_endpoint,
             http: reqwest::Client::builder()
+                .dns_resolver(Arc::new(ClawtreeSafeDnsResolver))
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .expect("clawtree reqwest client build"),
         }
     }
 
@@ -214,11 +276,30 @@ impl ClawtreeBridge {
             if let Ok(valid_ep) = validate_external_endpoint(ep) {
                 if verify_external_endpoint_dns(&valid_ep).await.is_ok() {
                     let url = format!("{valid_ep}/sessions");
-                    if let Ok(resp) = self.http.get(&url).send().await {
-                        if let Ok(external) = resp.json::<Vec<ClawtreeSession>>().await {
-                            for ext in external {
-                                if !sessions.iter().any(|s| s.name == ext.name) {
-                                    sessions.push(ext);
+                    if let Ok(mut resp) = self.http.get(&url).send().await {
+                        let mut buf = Vec::new();
+                        let mut within_cap = true;
+                        while let Ok(Some(chunk)) = resp.chunk().await {
+                            if buf.len().saturating_add(chunk.len()) > MAX_EXTERNAL_BODY_BYTES {
+                                within_cap = false;
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        if within_cap {
+                            if let Ok(external) = serde_json::from_slice::<Vec<ClawtreeSession>>(&buf)
+                            {
+                                for mut ext in external.into_iter().take(MAX_EXTERNAL_SESSIONS) {
+                                    // Namespace external entity_id so an external bridge cannot
+                                    // impersonate internal MetroDeck entity IDs.
+                                    ext.entity_id = ext.entity_id.map(|id| {
+                                        let trimmed =
+                                            id.strip_prefix("clawtree:").unwrap_or(&id);
+                                        format!("clawtree:{trimmed}")
+                                    });
+                                    if !sessions.iter().any(|s| s.name == ext.name) {
+                                        sessions.push(ext);
+                                    }
                                 }
                             }
                         }
@@ -324,6 +405,8 @@ mod tests {
         assert!(validate_external_endpoint("http://127.0.0.1:7900#frag").is_err());
         assert!(validate_external_endpoint("http://169.254.169.254/latest").is_err());
         assert!(validate_external_endpoint("http://[64:ff9b::169.254.169.254]").is_err());
+        assert!(validate_external_endpoint("http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]").is_err());
+        assert!(validate_external_endpoint("http://[::ffff:0:169.254.169.254]").is_err());
         assert!(validate_external_endpoint("http://[fe80::1]:7900").is_err());
         assert!(validate_external_endpoint("http://metadata.google.internal").is_err());
         assert!(validate_external_endpoint("ftp://127.0.0.1:7900").is_err());

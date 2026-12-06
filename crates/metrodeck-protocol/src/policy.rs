@@ -66,6 +66,8 @@ pub enum ApprovalKind {
     AccessRequest,
     /// An agent searched the extension catalog and requested installing & approving an extension.
     ExtensionInstall,
+    /// An agent requested compute catalog discovery, isolated VM/build offload, or elevated Direct SSH access.
+    ComputeAccess,
     /// Generic operator confirmation gate.
     Custom(String),
 }
@@ -202,6 +204,16 @@ pub enum ApprovalContinuation {
         manifest_url: Option<String>,
         #[serde(default)]
         name: Option<String>,
+    },
+    /// Grant an approved compute infrastructure access request (`catalog`, `isolated_build`, or `direct_ssh`).
+    GrantComputeAccess {
+        access_tier: crate::ComputeAccessTier,
+        #[serde(default)]
+        infra_id: Option<String>,
+        #[serde(default)]
+        isolation: Option<crate::ComputeIsolationMode>,
+        #[serde(default)]
+        ttl_seconds: Option<u64>,
     },
 }
 

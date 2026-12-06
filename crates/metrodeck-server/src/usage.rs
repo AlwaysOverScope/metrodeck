@@ -227,10 +227,8 @@ pub async fn build_usage_summary_live(
     force_refresh: bool,
 ) -> Result<UsageSummaryResponse, String> {
     let integrations = state.integrations.list()?;
-    let client = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(5))
-        .build()
-        .ok();
+    let client =
+        crate::net_security::build_remote_http_client(StdDuration::from_secs(5)).ok();
 
     if let Some(http) = client {
         let mut futs = Vec::new();

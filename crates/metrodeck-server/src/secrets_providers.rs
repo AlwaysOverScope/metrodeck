@@ -42,18 +42,8 @@ fn write_provider_secret(
     value: &str,
 ) -> Result<(), String> {
     let path = provider_vault_file(state, provider, name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("mkdir {provider} vault dir failed: {e}"))?;
-    }
-    std::fs::write(&path, value.trim())
-        .map_err(|e| format!("write {provider} vault secret failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::net_security::write_secret_file_atomic(&path, value.trim().as_bytes())
+        .map_err(|e| format!("write {provider} vault secret failed: {e}"))
 }
 
 fn read_provider_secret(state: &AppState, provider: &str, name: &str) -> Option<String> {
@@ -68,12 +58,7 @@ fn remove_provider_secret(state: &AppState, provider: &str, name: &str) {
 }
 
 fn build_http_client(tls_skip_verify: bool) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(tls_skip_verify)
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))
+    crate::net_security::build_lan_http_client(Duration::from_secs(15), tls_skip_verify)
 }
 
 fn validate_vault_path_segments(raw: &str, label: &str, allow_slashes: bool) -> Result<String, String> {
@@ -657,6 +642,7 @@ pub async fn api_onepassword_configure(
     Json(req): Json<ConfigureOnePasswordRequest>,
 ) -> ApiResult<Value> {
     let mut cfg = load_onepassword_config(&state);
+    let old_connect_host = cfg.connect_host.clone();
     if let Some(m) = req.mode.as_deref().map(str::trim) {
         if matches!(m, "connect" | "service_account" | "desktop_cli") {
             cfg.mode = m.to_string();
@@ -668,7 +654,12 @@ pub async fn api_onepassword_configure(
         }
     }
     if let Some(h) = req.connect_host {
-        cfg.connect_host = h.trim().trim_end_matches('/').to_string();
+        let trimmed = h.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            crate::extensions::validate_outbound_http_url(&trimmed, &[])
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid connect_host: {e}")))?;
+        }
+        cfg.connect_host = trimmed;
     }
     if let Some(v) = req.default_vault {
         let trimmed = v.trim();
@@ -684,7 +675,15 @@ pub async fn api_onepassword_configure(
     if let Some(skip) = req.tls_skip_verify {
         cfg.tls_skip_verify = skip;
     }
-    if let Some(tok) = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let origin_changed = crate::net_security::endpoint_origin_changed(
+        Some(&old_connect_host),
+        Some(&cfg.connect_host),
+    );
+    let provided_tok = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if origin_changed && provided_tok.is_none() {
+        remove_provider_secret(&state, "onepassword", "token.secret");
+    }
+    if let Some(tok) = provided_tok {
         write_provider_secret(&state, "onepassword", "token.secret", tok)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
@@ -1263,8 +1262,8 @@ pub async fn write_hashicorp_vault_secret(
         return Ok(format!("vault://{eff_mount}/{subpath}#{field}"));
     }
 
-    // Fallback to `vault` / `bao` CLI
-    let kv_arg = format!("{field}={value}");
+    // Fallback to `vault` / `bao` CLI — pass payload as JSON over stdin (`-`) to eliminate
+    // argv secret leaks and Vault's `@file` local-file read syntax.
     let bin = if cli_available("vault") {
         "vault"
     } else if cli_available("bao") {
@@ -1275,15 +1274,29 @@ pub async fn write_hashicorp_vault_secret(
                 .into(),
         );
     };
-    let output = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new(bin)
-            .args(["kv", "put", &full_path, &kv_arg])
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("`{bin} kv put` timed out"))?
-    .map_err(|e| format!("Failed to invoke `{bin}`: {e}"))?;
+    let mut payload_map = Map::new();
+    payload_map.insert(field.clone(), Value::String(value.to_string()));
+    let payload_bytes = serde_json::to_vec(&Value::Object(payload_map))
+        .map_err(|e| format!("failed to serialize Vault payload: {e}"))?;
+    let mut child = Command::new(bin)
+        .args(["kv", "put", &full_path, "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to invoke `{bin}`: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt as _;
+        stdin
+            .write_all(&payload_bytes)
+            .await
+            .map_err(|e| format!("Failed writing secret JSON to `{bin}` stdin: {e}"))?;
+        let _ = stdin.shutdown().await;
+    }
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .map_err(|_| format!("`{bin} kv put` timed out"))?
+        .map_err(|e| format!("Failed waiting on `{bin}`: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!("`{bin} kv put` failed: {stderr}"));
@@ -1441,6 +1454,7 @@ pub async fn api_hashicorp_vault_configure(
     Json(req): Json<ConfigureHashiCorpVaultRequest>,
 ) -> ApiResult<Value> {
     let mut cfg = load_hashicorp_vault_config(&state);
+    let old_address = cfg.address.clone();
     if let Some(a) = req.address {
         cfg.address = a.trim().trim_end_matches('/').to_string();
     }
@@ -1450,22 +1464,33 @@ pub async fn api_hashicorp_vault_configure(
             "Vault / OpenBao server address (e.g. https://vault.example.com:8200) is required",
         ));
     }
+    crate::extensions::validate_outbound_http_url(&cfg.address, &[])
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid Vault address: {e}")))?;
     if let Some(ns) = req.namespace {
         cfg.namespace = ns.trim().to_string();
     }
     if let Some(m) = req.kv_mount {
         let trimmed = m.trim().trim_matches('/');
-        cfg.kv_mount = if trimmed.is_empty() {
-            "secret".to_string()
+        if trimmed.is_empty() {
+            cfg.kv_mount = "secret".to_string();
         } else {
-            trimmed.to_string()
-        };
+            let valid = crate::net_security::validate_url_subpath("kv_mount", trimmed)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+            cfg.kv_mount = valid.to_string();
+        }
     }
     if let Some(v) = req.kv_version {
         cfg.kv_version = if v == 1 { 1 } else { 2 };
     }
     if let Some(p) = req.path_prefix {
-        cfg.path_prefix = p.trim().trim_matches('/').to_string();
+        let trimmed = p.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            cfg.path_prefix = String::new();
+        } else {
+            let valid = crate::net_security::validate_url_subpath("path_prefix", trimmed)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+            cfg.path_prefix = valid.to_string();
+        }
     }
     if let Some(m) = req.auth_method.as_deref().map(str::trim) {
         if matches!(m, "token" | "approle") {
@@ -1479,11 +1504,13 @@ pub async fn api_hashicorp_vault_configure(
     }
     if let Some(am) = req.approle_mount {
         let trimmed = am.trim().trim_matches('/');
-        cfg.approle_mount = if trimmed.is_empty() {
-            "approle".to_string()
+        if trimmed.is_empty() {
+            cfg.approle_mount = "approle".to_string();
         } else {
-            trimmed.to_string()
-        };
+            let valid = crate::net_security::validate_url_subpath("approle_mount", trimmed)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+            cfg.approle_mount = valid.to_string();
+        }
     }
     if let Some(rid) = req.role_id {
         cfg.role_id = rid.trim().to_string();
@@ -1492,12 +1519,19 @@ pub async fn api_hashicorp_vault_configure(
         cfg.tls_skip_verify = skip;
     }
 
+    let origin_changed = crate::net_security::endpoint_origin_changed(
+        Some(&old_address),
+        Some(&cfg.address),
+    );
     let provided_secret = req
         .token
         .as_deref()
         .or(req.secret_id.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if origin_changed && provided_secret.is_none() {
+        remove_provider_secret(&state, "hashicorp-vault", "token.secret");
+    }
     if let Some(sec) = provided_secret {
         write_provider_secret(&state, "hashicorp-vault", "token.secret", sec)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;

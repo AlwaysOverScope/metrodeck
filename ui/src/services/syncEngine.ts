@@ -9,7 +9,7 @@ import type {
 } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from './api';
 import { isAndroidNativeApp } from './androidBridge';
-import { isLocalhostUrl } from './endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from './endpointRace';
 import { durableStorage } from './storage';
 import { generateUuidV7 } from './uuid7';
 import {
@@ -135,6 +135,9 @@ export class DurableSyncEngine {
   private syncPendingAfterCurrent = false;
   private needsReconnectOnVisible = false;
   private started = false;
+  private pendingSseEventsToPersist: ServerEvent[] = [];
+  private ssePersistTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseMetaDirty = false;
 
   constructor(private cb: SyncEngineCallbacks) {
     this.api = new AeApiClient(() => ({
@@ -257,6 +260,7 @@ export class DurableSyncEngine {
     this.syncPendingAfterCurrent = false;
     this.needsReconnectOnVisible = false;
     this.stopLivenessWatchdog();
+    this.flushSsePersistenceNow();
     this.stopSse();
     this.clearTimers();
     if (typeof window !== 'undefined') {
@@ -342,6 +346,7 @@ export class DurableSyncEngine {
       // Suspend SSE stream, idle watchdog, liveness timer, and reconnect timers while
       // backgrounded/minimized so mobile radios and CPUs enter deep sleep with zero periodic wakeups.
       this.stopSse();
+      this.flushSsePersistenceNow();
       this.clearTimers();
       this.stopLivenessWatchdog();
       this.needsReconnectOnVisible = true;
@@ -415,6 +420,7 @@ export class DurableSyncEngine {
     }
     if (this.isOfflineNow()) {
       this.stopSse();
+      this.flushSsePersistenceNow();
       this.clearTimers();
       this.setState('offline');
       return;
@@ -455,6 +461,7 @@ export class DurableSyncEngine {
   handleSimulatedOfflineChange(simulated: boolean): void {
     if (simulated) {
       this.stopSse();
+      this.flushSsePersistenceNow();
       this.clearTimers();
       this.setState('offline');
     } else {
@@ -773,6 +780,41 @@ export class DurableSyncEngine {
     }, delaySec * 1000);
   }
 
+  private flushSsePersistenceNow() {
+    if (this.ssePersistTimer) {
+      clearTimeout(this.ssePersistTimer);
+      this.ssePersistTimer = null;
+    }
+    if (this.sseMetaDirty) {
+      this.sseMetaDirty = false;
+      void durableStorage
+        .setSyncMeta({
+          lastSeenSeq: this.lastSeenSeq,
+          lastSyncedAt: this.lastSyncedAt,
+          seqByServer: { ...this.seqByServer },
+        })
+        .catch(() => {});
+    }
+    if (this.pendingSseEventsToPersist.length > 0) {
+      const batch = this.pendingSseEventsToPersist.splice(0, this.pendingSseEventsToPersist.length);
+      void durableStorage.appendCachedEvents(batch).catch(() => {});
+    }
+  }
+
+  private scheduleSsePersistence(ev: ServerEvent, metaUpdated: boolean) {
+    if (metaUpdated) this.sseMetaDirty = true;
+    this.pendingSseEventsToPersist.push(ev);
+    if (this.pendingSseEventsToPersist.length >= 25) {
+      this.flushSsePersistenceNow();
+      return;
+    }
+    if (this.ssePersistTimer === null) {
+      this.ssePersistTimer = setTimeout(() => {
+        this.flushSsePersistenceNow();
+      }, 350);
+    }
+  }
+
   private stopSse() {
     if (this.sseConnectTimer) {
       clearTimeout(this.sseConnectTimer);
@@ -824,7 +866,7 @@ export class DurableSyncEngine {
       Accept: 'text/event-stream',
       'Last-Event-ID': String(this.lastSeenSeq),
     };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && isSafeBearerEndpoint(baseUrl)) headers.Authorization = `Bearer ${token}`;
 
     // Handshake guard: 25s (safely above 12s-15s server keepalives even on older nodes)
     this.sseConnectTimer = setTimeout(() => {
@@ -923,21 +965,17 @@ export class DurableSyncEngine {
             try {
               const ev = JSON.parse(raw) as ServerEvent;
               if (typeof ev.seq === 'number') {
+                let metaUpdated = false;
                 if (ev.seq > this.lastSeenSeq) {
                   this.lastSeenSeq = ev.seq;
                   if (this.activeServerKey) {
                     this.seqByServer[this.activeServerKey] = this.lastSeenSeq;
                   }
                   this.lastSyncedAt = new Date().toISOString();
-                  await durableStorage
-                    .setSyncMeta({
-                      lastSeenSeq: this.lastSeenSeq,
-                      lastSyncedAt: this.lastSyncedAt,
-                      seqByServer: { ...this.seqByServer },
-                    })
-                    .catch(() => {});
+                  metaUpdated = true;
                 }
-                await durableStorage.appendCachedEvents([ev]).catch(() => {});
+                // Batch IndexedDB writes (350ms) so high-frequency SSE bursts never stall Android main thread
+                this.scheduleSsePersistence(ev, metaUpdated);
                 this.emitSnapshot();
                 this.cb.onEvents([ev], true);
               }

@@ -1,10 +1,14 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use crate::{HostError, HostResult};
 
 /// Allowed environment variable prefixes for reading host-side provider tokens.
 /// Narrow provider prefixes prevent arbitrary host secrets (e.g. `AWS_SECRET_ACCESS_KEY`,
 /// `METRODECK_VAULT_PASSPHRASE`, `METRODECK_API_TOKEN`) from ever being read via host config.
+#[allow(dead_code)]
 pub const ALLOWED_SECRET_ENV_PREFIXES: &[&str] = &[
     "PVE_",
     "PROXMOX_",
@@ -236,6 +240,7 @@ pub fn validate_secret_env_name_with_prefixes<'a>(
 
 /// Validate an environment variable name used for reading provider secrets.
 /// Only allows explicit infra prefixes (`PVE_`, `PROXMOX_`, `CLOUD_`, `DO_`, `DIGITALOCEAN_`, `AE_INFRA_`).
+#[allow(dead_code)]
 pub fn validate_secret_env_name(env_name: &str) -> HostResult<&str> {
     validate_secret_env_name_with_prefixes(env_name, ALLOWED_SECRET_ENV_PREFIXES)
 }
@@ -357,6 +362,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated IPv6)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
     // ::/96 (deprecated IPv4-compatible IPv6; allow ::1 loopback)
     if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() {
         return true;
@@ -366,6 +375,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         && segs[1] == 0xff9b
         && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
     {
+        return true;
+    }
+    // 2001:0000::/32 (Teredo tunneling)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
         return true;
     }
     // 2002::/16 (6to4 tunneling)
@@ -546,6 +559,140 @@ pub async fn verify_endpoint_dns(raw_url: &str) -> HostResult<()> {
     Ok(())
 }
 
+/// DNS-pinning `reqwest::dns::Resolve` implementation that inspects every resolved IP
+/// immediately prior to dialing, eliminating DNS rebinding TOCTOU windows.
+#[derive(Debug, Clone, Default)]
+pub struct SafeDnsResolver {
+    loopback_only: bool,
+}
+
+impl SafeDnsResolver {
+    pub fn new() -> Self {
+        Self {
+            loopback_only: false,
+        }
+    }
+
+    pub fn loopback_only() -> Self {
+        Self {
+            loopback_only: true,
+        }
+    }
+
+    pub fn arc() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
+    pub fn arc_loopback_only() -> Arc<Self> {
+        Arc::new(Self::loopback_only())
+    }
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let loopback_only = self.loopback_only;
+        Box::pin(async move {
+            if is_blocked_host_str(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((unbracketed, 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect()
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("host '{host}' resolved to blocked address '{ip}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if loopback_only && !ip.is_loopback() {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("HTTP host '{host}' resolved to non-loopback address '{ip}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Read an HTTP response body with a strict upper bound to prevent memory exhaustion.
+pub(crate) async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> HostResult<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| HostError::Http(format!("reading response chunk: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HostError::Http(format!(
+                "response body exceeded maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn read_response_text_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> String {
+    match read_response_bytes_capped(resp, max_bytes).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => format!("<body truncated or unreadable: {e}>"),
+    }
+}
+
+pub(crate) async fn read_response_json_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> serde_json::Value {
+    match read_response_bytes_capped(resp, max_bytes).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
+/// Validate a Docker/Podman container name managed by MetroDeck:
+/// must satisfy `validate_docker_name` AND start with `"lockai-"`.
+pub fn validate_lockai_docker_name(name: &str) -> HostResult<&str> {
+    let valid = validate_docker_name(name)?;
+    if !valid.starts_with("lockai-") {
+        return Err(HostError::Config(format!(
+            "disallowed container_name '{valid}': must start with 'lockai-'"
+        )));
+    }
+    Ok(valid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +774,8 @@ mod tests {
         assert!(validate_https_endpoint("https://[64:ff9b::169.254.169.254]/latest").is_err());
         assert!(validate_https_endpoint("https://[::169.254.169.254]/latest").is_err());
         assert!(validate_https_endpoint("https://[2002:a9fe:a9fe::1]/latest").is_err());
+        assert!(validate_https_endpoint("https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/latest").is_err());
+        assert!(validate_https_endpoint("https://[::ffff:0:169.254.169.254]/latest").is_err());
         assert!(validate_https_endpoint("https://198.18.0.1/api").is_err());
         assert!(validate_https_endpoint("https://100.100.100.200/latest").is_err());
         assert!(validate_https_endpoint("https://metadata.google.internal/computeMetadata").is_err());

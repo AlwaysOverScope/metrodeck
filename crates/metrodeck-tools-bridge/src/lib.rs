@@ -11,12 +11,12 @@
 //! - Multi-transport dispatch: `http`, `exec`, `unix` (via curl/local bridge), and `builtin`.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
 
-use metrodeck_policy::{EvalContext, PolicyProver};
+use metrodeck_policy::{glob_matches, EvalContext, PolicyProver};
 use metrodeck_protocol::{
     ApprovalContinuation, ApprovalItem, ApprovalKind, ApprovalStatus, LockAiPluginKind,
     LockAiPluginManifest, LockAiPluginToolDef, NotificationRecord, PolicyEffect, ToolDefinition,
@@ -25,11 +25,14 @@ use metrodeck_protocol::{
 use metrodeck_store::Store;
 use async_trait::async_trait;
 use chrono::Utc;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
+
+const MAX_TOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ToolBridgeError {
@@ -55,6 +58,7 @@ pub trait BuiltinToolDelegate: Send + Sync {
 pub struct ToolsBridge {
     store: Store,
     http: reqwest::Client,
+    http_loopback: reqwest::Client,
     push_webhook_url: Option<String>,
     builtin_delegate: Option<Arc<dyn BuiltinToolDelegate>>,
 }
@@ -86,6 +90,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated IPv6)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
     // ::/96 (deprecated IPv4-compatible IPv6; allow ::1 loopback)
     if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() {
         return true;
@@ -95,6 +103,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         && segs[1] == 0xff9b
         && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
     {
+        return true;
+    }
+    // 2001:0000::/32 (Teredo tunneling)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
         return true;
     }
     // 2002::/16 (6to4)
@@ -279,15 +291,124 @@ pub(crate) fn validate_exec_binary(binary: &str) -> Result<(), ToolBridgeError> 
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct ToolsSafeDnsResolver {
+    loopback_only: bool,
+}
+
+impl Resolve for ToolsSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let loopback_only = self.loopback_only;
+        Box::pin(async move {
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+            ) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked cloud metadata host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((unbracketed, 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect()
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("outbound http host '{host}' resolved to blocked address '{ip}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if loopback_only && !ip.is_loopback() {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "http tool host '{host}' resolved to non-loopback address '{ip}' with auth_token set"
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+async fn read_http_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ToolBridgeError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ToolBridgeError::Transport(format!("reading response chunk: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ToolBridgeError::Transport(format!(
+                "tool HTTP response exceeded maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_stream_capped<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ToolBridgeError> {
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| ToolBridgeError::Transport(format!("reading subprocess output: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(ToolBridgeError::Transport(format!(
+            "exec tool output exceeded maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
 impl ToolsBridge {
     pub fn new(store: Store, push_webhook_url: Option<String>) -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(ToolsSafeDnsResolver {
+                loopback_only: false,
+            }))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("tools-bridge reqwest client build");
+        let http_loopback = reqwest::Client::builder()
+            .dns_resolver(Arc::new(ToolsSafeDnsResolver {
+                loopback_only: true,
+            }))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("tools-bridge loopback reqwest client build");
         Self {
             store,
             http,
+            http_loopback,
             push_webhook_url,
             builtin_delegate: None,
         }
@@ -301,10 +422,33 @@ impl ToolsBridge {
     /// Register or update an untrusted external tool definition, strictly enforcing
     /// safe least-privilege defaults (`enabled = false`, `requires_operator_opt_in = true`,
     /// and never allowing self-authorized `default_effect = Allow`).
+    ///
+    /// Rejects attempts to register/overwrite `ToolTransport::Builtin` or hijack an existing
+    /// tool owned by a different `provider_id`.
     pub fn register_external_tool(
         &self,
         mut tool: ToolDefinition,
     ) -> Result<ToolDefinition, ToolBridgeError> {
+        if tool.transport == ToolTransport::Builtin {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "untrusted registration cannot register Builtin transport for tool '{}'",
+                tool.name
+            )));
+        }
+        if let Ok(existing) = self.store.get_tool(&tool.name) {
+            if existing.transport == ToolTransport::Builtin {
+                return Err(ToolBridgeError::PolicyDenied(format!(
+                    "cannot overwrite built-in tool '{}'",
+                    tool.name
+                )));
+            }
+            if existing.provider_id != tool.provider_id {
+                return Err(ToolBridgeError::PolicyDenied(format!(
+                    "tool '{}' is already owned by provider '{}' (cannot overwrite as '{}')",
+                    tool.name, existing.provider_id, tool.provider_id
+                )));
+            }
+        }
         tool.enabled = false;
         tool.declared_permissions.requires_operator_opt_in = true;
         if tool.default_effect == PolicyEffect::Allow {
@@ -313,13 +457,23 @@ impl ToolsBridge {
         self.persist_registered_tool(tool)
     }
 
-    /// Register or update a tool definition.
+    /// Register or update a tool definition from an untrusted / API caller.
     ///
+    /// Rejects `ToolTransport::Builtin` and cross-provider overwrites (use
+    /// `register_builtin_tool` for trusted internal built-in tool registration).
     /// External transports (`Http`, `Exec`, `Unix`) are never trusted to self-enable or
     /// self-authorize: `enabled` is forced `false`, `requires_operator_opt_in` is forced `true`,
     /// and `default_effect: Allow` is downgraded to `RequireApproval`, automatically creating an
     /// operator opt-in approval card.
-    pub fn register_tool(&self, mut tool: ToolDefinition) -> Result<ToolDefinition, ToolBridgeError> {
+    pub fn register_tool(&self, tool: ToolDefinition) -> Result<ToolDefinition, ToolBridgeError> {
+        self.register_external_tool(tool)
+    }
+
+    /// Trusted internal registration path for built-in control-plane tools.
+    pub fn register_builtin_tool(
+        &self,
+        mut tool: ToolDefinition,
+    ) -> Result<ToolDefinition, ToolBridgeError> {
         if tool.transport != ToolTransport::Builtin {
             return self.register_external_tool(tool);
         }
@@ -357,19 +511,27 @@ impl ToolsBridge {
 
         if needs_opt_in {
             let now = Utc::now();
+            let review_workflow_desc = match &saved.review_workflow {
+                Some(wf) => format!(
+                    "; review_workflow -> follow_up_tool='{}' (title='{}', priority='{}')",
+                    wf.follow_up_tool, wf.review_title, wf.notify_priority
+                ),
+                None => String::new(),
+            };
             let approval = ApprovalItem {
                 id: format!("apr_{}", Uuid::now_v7().simple()),
                 kind: ApprovalKind::ToolPermissionGrant,
                 title: format!("Enable tool '{}'?", saved.name),
                 summary: format!(
-                    "Provider '{}' wants to register '{}' (transport={:?}, endpoint='{}', args={:?}) with capabilities {:?} and domains {:?}",
+                    "Provider '{}' wants to register '{}' (transport={:?}, endpoint='{}', args={:?}) with capabilities {:?} and domains {:?}{}",
                     saved.provider_id,
                     saved.name,
                     saved.transport,
                     saved.endpoint,
                     saved.args,
                     saved.declared_permissions.lockai_capabilities,
-                    saved.declared_permissions.required_domains
+                    saved.declared_permissions.required_domains,
+                    review_workflow_desc
                 ),
                 status: ApprovalStatus::Pending,
                 requester_entity_id: None,
@@ -382,9 +544,10 @@ impl ToolsBridge {
                     "endpoint": saved.endpoint,
                     "args": saved.args,
                     "declared_permissions": saved.declared_permissions,
+                    "review_workflow": saved.review_workflow,
                 }),
                 // Never auto-grant a wildcard `subject: "*"` Allow rule on registration opt-in;
-                // operators review transport/endpoint/args and grant scoped permissions explicitly.
+                // operators review transport/endpoint/args/review_workflow and grant scoped permissions explicitly.
                 on_approve_action: None,
                 decision_note: None,
                 decided_by: None,
@@ -445,11 +608,29 @@ impl ToolsBridge {
     ) -> Result<ToolInvokeResponse, ToolBridgeError> {
         let tool = self.store.get_tool(&req.tool_name)?;
         let rules = self.store.list_permission_rules()?;
+        let now = Utc::now();
 
-        let requester_entity = req
-            .requester_entity_id
-            .as_deref()
-            .and_then(|id| self.store.get_entity(id).ok());
+        // Fail closed if a requester_entity_id was supplied but does not exist in the store
+        // (prevents bypassing entity/kind/role-scoped Deny rules via unknown IDs).
+        let requester_entity = match req.requester_entity_id.as_deref() {
+            Some(id) => match self.store.get_entity(id) {
+                Ok(ent) => Some(ent),
+                Err(_) => {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "requester entity '{id}' not found in store (fail-closed)"
+                    )));
+                }
+            },
+            None => {
+                if has_active_deny_rule_for_tool(&rules, &tool.name, now) {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "anonymous invocation of '{}' blocked because active Deny rules exist for this tool",
+                        tool.name
+                    )));
+                }
+                None
+            }
+        };
         let entity_kind = requester_entity
             .as_ref()
             .map(|e| e.kind.as_str().to_string());
@@ -469,7 +650,7 @@ impl ToolsBridge {
             capability: &tool.name,
         };
 
-        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), Utc::now());
+        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), now);
 
         match decision.effect {
             PolicyEffect::Deny => Err(ToolBridgeError::PolicyDenied(decision.reason)),
@@ -635,6 +816,69 @@ impl ToolsBridge {
             .await
     }
 
+    fn check_approved_tool_policy(
+        &self,
+        tool_name: &str,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<ToolDefinition, ToolBridgeError> {
+        let tool = self.store.get_tool(tool_name)?;
+        if !tool.enabled {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "tool '{}' is disabled and cannot be executed",
+                tool.name
+            )));
+        }
+
+        let rules = self.store.list_permission_rules()?;
+        let now = Utc::now();
+
+        // Fail closed if requester_entity_id was provided but cannot be resolved, or if
+        // requester_entity_id is None while active Deny rules exist for this tool.
+        let requester_entity = match requester_entity_id {
+            Some(id) => match self.store.get_entity(id) {
+                Ok(ent) => Some(ent),
+                Err(_) => {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "requester entity '{id}' not found in store (fail-closed)"
+                    )));
+                }
+            },
+            None => {
+                if has_active_deny_rule_for_tool(&rules, &tool.name, now) {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "unattributed approved execution of '{}' blocked because active Deny rules exist for this tool",
+                        tool.name
+                    )));
+                }
+                None
+            }
+        };
+        let entity_kind = requester_entity
+            .as_ref()
+            .map(|e| e.kind.as_str().to_string());
+        let trusted_role = requester_entity.as_ref().and_then(|e| {
+            e.labels
+                .get("role")
+                .cloned()
+                .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
+        });
+
+        // Re-check explicit Deny rules (wildcard or entity/kind/role/project-scoped deny rules always override approvals).
+        let eval_ctx = EvalContext {
+            entity_id: requester_entity_id,
+            entity_kind: entity_kind.as_deref(),
+            role: trusted_role.as_deref(),
+            project_id,
+            capability: &tool.name,
+        };
+        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), now);
+        if decision.effect == PolicyEffect::Deny && decision.matched_rule_id.is_some() {
+            return Err(ToolBridgeError::PolicyDenied(decision.reason));
+        }
+        Ok(tool)
+    }
+
     /// Scoped variant of `execute_approved_tool` that threads `requester_entity_id`
     /// (resolving `entity_kind` and persisted `role` from `store`) and `project_id` into
     /// explicit `PolicyEffect::Deny` rule evaluation so entity/kind/role/project-scoped
@@ -647,39 +891,7 @@ impl ToolsBridge {
         requester_entity_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<Value, ToolBridgeError> {
-        let tool = self.store.get_tool(tool_name)?;
-        if !tool.enabled {
-            return Err(ToolBridgeError::PolicyDenied(format!(
-                "tool '{}' is disabled and cannot be executed",
-                tool.name
-            )));
-        }
-
-        // Resolve persisted entity_kind & role so scoped Deny rules are faithfully evaluated.
-        let requester_entity = requester_entity_id.and_then(|id| self.store.get_entity(id).ok());
-        let entity_kind = requester_entity
-            .as_ref()
-            .map(|e| e.kind.as_str().to_string());
-        let trusted_role = requester_entity.as_ref().and_then(|e| {
-            e.labels
-                .get("role")
-                .cloned()
-                .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
-        });
-
-        // Re-check explicit Deny rules (wildcard or entity/kind/role/project-scoped deny rules always override approvals).
-        let rules = self.store.list_permission_rules()?;
-        let eval_ctx = EvalContext {
-            entity_id: requester_entity_id,
-            entity_kind: entity_kind.as_deref(),
-            role: trusted_role.as_deref(),
-            project_id,
-            capability: &tool.name,
-        };
-        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), Utc::now());
-        if decision.effect == PolicyEffect::Deny && decision.matched_rule_id.is_some() {
-            return Err(ToolBridgeError::PolicyDenied(decision.reason));
-        }
+        let tool = self.check_approved_tool_policy(tool_name, requester_entity_id, project_id)?;
 
         let mut metadata = BTreeMap::new();
         if let Some(who) = decided_by.clone() {
@@ -708,8 +920,10 @@ impl ToolsBridge {
     }
 
     /// Execute an explicitly approved `ApprovalItem` whose continuation is `InvokeTool`,
-    /// binding execution strictly to the approved tool name and arguments, rejecting
-    /// expired or already-executed items, and enforcing requester/project-scoped `Deny` rules.
+    /// binding execution strictly to the approved tool name and arguments, atomically
+    /// claiming execution via SQLite CAS (`claim_approved_item_execution`) to prevent
+    /// replay/double-execution races, requiring `item.target == Some(tool_name)`, and
+    /// enforcing requester/project-scoped `Deny` rules.
     pub async fn execute_approved_item(
         &self,
         item: &ApprovalItem,
@@ -734,30 +948,67 @@ impl ToolsBridge {
                 item.id
             )));
         }
-        match &item.on_approve_action {
-            Some(ApprovalContinuation::InvokeTool { tool_name, args }) => {
-                if let Some(target) = item.target.as_deref() {
-                    if target != tool_name {
-                        return Err(ToolBridgeError::PolicyDenied(format!(
-                            "approval '{}' target mismatch ('{target}' != '{tool_name}')",
-                            item.id
-                        )));
-                    }
-                }
-                self.execute_approved_tool_scoped(
-                    tool_name,
-                    args.clone(),
-                    item.decided_by.clone(),
-                    item.requester_entity_id.as_deref(),
-                    item.project_id.as_deref(),
-                )
-                .await
-            }
-            _ => Err(ToolBridgeError::PolicyDenied(format!(
+        let Some(ApprovalContinuation::InvokeTool { tool_name, .. }) = &item.on_approve_action
+        else {
+            return Err(ToolBridgeError::PolicyDenied(format!(
                 "approval '{}' does not bind an InvokeTool continuation",
                 item.id
-            ))),
+            )));
+        };
+        if item.target.as_deref() != Some(tool_name.as_str()) {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' target mismatch ({:?} != Some('{}'))",
+                item.id, item.target, tool_name
+            )));
         }
+
+        // Pre-verify policy before consuming the single-shot approval claim.
+        self.check_approved_tool_policy(
+            tool_name,
+            item.requester_entity_id.as_deref(),
+            item.project_id.as_deref(),
+        )?;
+
+        // Atomically transition Approved -> Fulfilled in SQLite so concurrent callers cannot replay.
+        let Some(mut claimed) = self.store.claim_approved_item_execution(&item.id)? else {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' could not be claimed for execution (missing, already fulfilled, expired, or not Approved)",
+                item.id
+            )));
+        };
+
+        // Re-read continuation and target from the durable DB record (prevents caller tampering).
+        let Some(ApprovalContinuation::InvokeTool {
+            tool_name: db_tool_name,
+            args: db_args,
+        }) = claimed.on_approve_action.clone()
+        else {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "claimed approval '{}' does not bind an InvokeTool continuation",
+                claimed.id
+            )));
+        };
+        if claimed.target.as_deref() != Some(db_tool_name.as_str()) {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "claimed approval '{}' target mismatch ({:?} != Some('{}'))",
+                claimed.id, claimed.target, db_tool_name
+            )));
+        }
+
+        let result = self
+            .execute_approved_tool_scoped(
+                &db_tool_name,
+                db_args,
+                claimed.decided_by.clone(),
+                claimed.requester_entity_id.as_deref(),
+                claimed.project_id.as_deref(),
+            )
+            .await?;
+
+        claimed.execution_result = Some(result.clone());
+        claimed.updated_at = Utc::now();
+        let _ = self.store.update_approval(&claimed);
+        Ok(result)
     }
 
     async fn execute_unchecked(
@@ -784,7 +1035,12 @@ impl ToolsBridge {
                 let base_url = validate_outbound_http_url_opts(&tool.endpoint, true, has_auth_token)?;
                 verify_outbound_dns(&base_url, has_auth_token).await?;
                 let url = format!("{}/invoke", base_url.trim_end_matches('/'));
-                let mut builder = self.http.post(&url).timeout(timeout).json(&json!({
+                let client = if has_auth_token && base_url.starts_with("http://") {
+                    &self.http_loopback
+                } else {
+                    &self.http
+                };
+                let mut builder = client.post(&url).timeout(timeout).json(&json!({
                     "tool": tool.name,
                     "requester_entity_id": req.requester_entity_id,
                     "project_id": req.project_id,
@@ -801,9 +1057,8 @@ impl ToolsBridge {
                     .await
                     .map_err(|e| ToolBridgeError::Transport(format!("http invoke {url}: {e}")))?;
                 let status = resp.status();
-                let body: Value = resp
-                    .json()
-                    .await
+                let bytes = read_http_bytes_capped(resp, MAX_TOOL_RESPONSE_BYTES).await?;
+                let body: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| ToolBridgeError::Transport(format!("decode json: {e}")))?;
                 if !status.is_success() {
                     return Err(ToolBridgeError::Transport(format!(
@@ -841,28 +1096,50 @@ impl ToolsBridge {
                 }))
                 .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
 
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&payload).await;
-                    let _ = stdin.shutdown().await;
-                }
+                let stdin_opt = child.stdin.take();
+                let stdout_pipe = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| ToolBridgeError::Transport("missing child stdout".into()))?;
+                let stderr_pipe = child
+                    .stderr
+                    .take()
+                    .ok_or_else(|| ToolBridgeError::Transport("missing child stderr".into()))?;
 
-                let output = tokio::time::timeout(timeout, child.wait_with_output())
+                let exec_fut = async move {
+                    let write_fut = async move {
+                        if let Some(mut stdin) = stdin_opt {
+                            let _ = stdin.write_all(&payload).await;
+                            let _ = stdin.shutdown().await;
+                        }
+                    };
+                    let stdout_fut = read_stream_capped(stdout_pipe, MAX_TOOL_RESPONSE_BYTES);
+                    let stderr_fut = read_stream_capped(stderr_pipe, MAX_TOOL_RESPONSE_BYTES);
+                    let ((), stdout_res, stderr_res) =
+                        tokio::join!(write_fut, stdout_fut, stderr_fut);
+                    let status = child
+                        .wait()
+                        .await
+                        .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
+                    Ok::<_, ToolBridgeError>((status, stdout_res?, stderr_res?))
+                };
+
+                let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, exec_fut)
                     .await
-                    .map_err(|_| ToolBridgeError::Transport("exec tool timed out".into()))?
-                    .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
+                    .map_err(|_| ToolBridgeError::Transport("exec tool timed out".into()))??;
 
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                if !status.success() {
+                    let stderr = String::from_utf8_lossy(&stderr_bytes);
                     return Err(ToolBridgeError::Transport(format!(
                         "exec tool '{}' exited {}: {}",
                         tool.name,
-                        output.status,
+                        status,
                         stderr.trim()
                     )));
                 }
 
-                let parsed: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-                    json!({ "stdout": String::from_utf8_lossy(&output.stdout).trim() })
+                let parsed: Value = serde_json::from_slice(&stdout_bytes).unwrap_or_else(|_| {
+                    json!({ "stdout": String::from_utf8_lossy(&stdout_bytes).trim() })
                 });
                 Ok(parsed.get("result").cloned().unwrap_or(parsed))
             }
@@ -923,6 +1200,24 @@ impl ToolsBridge {
     }
 }
 
+fn has_active_deny_rule_for_tool(
+    rules: &[metrodeck_protocol::PermissionRule],
+    tool_name: &str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    rules.iter().any(|rule| {
+        if rule.effect != PolicyEffect::Deny {
+            return false;
+        }
+        if let Some(exp) = rule.expires_at {
+            if exp <= now {
+                return false;
+            }
+        }
+        glob_matches(&rule.capability, tool_name)
+    })
+}
+
 /// Built-in reference handlers so custom workflows (like invoicing & STT placeholders)
 /// work out of the box before connecting external `metrodeck-tools` microservices.
 fn execute_builtin_tool(
@@ -951,7 +1246,10 @@ fn execute_builtin_tool(
                 .get("memo")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Consulting services");
-            let draft_id = format!("INV-{}", &Uuid::now_v7().simple().to_string()[..8].to_uppercase());
+            let draft_id = format!(
+                "INV-{}",
+                &Uuid::new_v4().simple().to_string()[..12].to_uppercase()
+            );
 
             Ok(json!({
                 "draft_id": draft_id,
@@ -1069,6 +1367,8 @@ mod tests {
         assert!(validate_outbound_http_url("http://[64:ff9b::169.254.169.254]/latest").is_err());
         assert!(validate_outbound_http_url("http://[::169.254.169.254]/latest").is_err());
         assert!(validate_outbound_http_url("http://[2002:a9fe:a9fe::1]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[::ffff:0:169.254.169.254]/latest").is_err());
         assert!(validate_outbound_http_url("http://198.18.0.1/latest").is_err());
         assert!(validate_outbound_http_url("http://100.100.100.200/latest").is_err());
         assert!(validate_outbound_http_url("file:///etc/passwd").is_err());
@@ -1292,6 +1592,82 @@ mod tests {
             .unwrap();
         assert!(matches!(
             bridge.execute_approved_item(&base_item).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 5. Missing target (None) is rejected
+        store.delete_permission_rule("deny-proj-send").unwrap();
+        let mut missing_target = base_item.clone();
+        missing_target.target = None;
+        assert!(matches!(
+            bridge.execute_approved_item(&missing_target).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 6. Persisted Approved item succeeds once via atomic CAS and rejects replay
+        store.create_approval(base_item.clone()).unwrap();
+        let first = bridge.execute_approved_item(&base_item).await.unwrap();
+        assert_eq!(first["status"], "sent");
+        let replay = bridge.execute_approved_item(&base_item).await;
+        assert!(matches!(replay, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 7. Unknown requester_entity_id fails closed
+        let mut unknown_req = base_item.clone();
+        unknown_req.id = "apr_unknown_req".into();
+        unknown_req.requester_entity_id = Some("nonexistent-entity".into());
+        store.create_approval(unknown_req.clone()).unwrap();
+        assert!(matches!(
+            bridge.execute_approved_item(&unknown_req).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn register_tool_blocks_builtin_hijack_cross_provider_overwrite_and_shows_review_workflow() {
+        use metrodeck_protocol::ReviewWorkflowSpec;
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        // Builtin registration via untrusted register_tool is rejected
+        let mut builtin = make_external_http_tool("core.builtin", "");
+        builtin.transport = ToolTransport::Builtin;
+        assert!(matches!(
+            bridge.register_tool(builtin.clone()),
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // Trusted register_builtin_tool succeeds, and untrusted overwrite of it fails
+        bridge.register_builtin_tool(builtin).unwrap();
+        let overwrite_builtin = make_external_http_tool("core.builtin", "http://127.0.0.1:9999");
+        assert!(matches!(
+            bridge.register_tool(overwrite_builtin),
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // External tool with review_workflow exposes workflow details in opt-in approval
+        let mut ext = make_external_http_tool("ext.draft", "http://127.0.0.1:9191");
+        ext.provider_id = "provider-a".into();
+        ext.review_workflow = Some(ReviewWorkflowSpec {
+            follow_up_tool: "ext.send".into(),
+            review_title: "Review draft".into(),
+            notify_priority: "high".into(),
+        });
+        bridge.register_tool(ext).unwrap();
+
+        let approvals = store.list_approvals(true).unwrap();
+        let card = approvals
+            .iter()
+            .find(|a| a.target.as_deref() == Some("ext.draft"))
+            .expect("opt-in approval card");
+        assert!(card.summary.contains("ext.send"));
+        assert_eq!(card.preview["review_workflow"]["follow_up_tool"], "ext.send");
+
+        // Different provider cannot overwrite ext.draft
+        let mut hijack = make_external_http_tool("ext.draft", "http://127.0.0.1:9292");
+        hijack.provider_id = "provider-b".into();
+        assert!(matches!(
+            bridge.register_tool(hijack),
             Err(ToolBridgeError::PolicyDenied(_))
         ));
     }

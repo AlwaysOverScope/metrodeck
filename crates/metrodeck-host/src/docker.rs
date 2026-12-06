@@ -1,13 +1,17 @@
+use std::time::Duration;
+
 use metrodeck_protocol::{HostProviderKind, HostRuntimeStatus, HostSpec};
 use async_trait::async_trait;
 use chrono::Utc;
 use tokio::process::Command;
 
 use crate::validate::{
-    validate_docker_image, validate_docker_name, validate_docker_publish_port,
-    validate_docker_runtime,
+    validate_docker_image, validate_docker_publish_port, validate_docker_runtime,
+    validate_lockai_docker_name,
 };
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
+
+const DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Optional Docker / Podman container provider for homelabs that prefer container-managed `lock-ai`.
 ///
@@ -54,7 +58,7 @@ impl HostProvider for DockerProvider {
             .and_then(|v| v.as_str())
             .map(String::from)
             .unwrap_or_else(|| format!("lockai-{}", spec.id));
-        let name = validate_docker_name(&raw_name)?.to_string();
+        let name = validate_lockai_docker_name(&raw_name)?.to_string();
         let image = validate_docker_image(
             spec.config
                 .get("image")
@@ -63,8 +67,14 @@ impl HostProvider for DockerProvider {
         )?;
 
         // First try starting an existing container; if absent, run a fresh one.
-        let start = Command::new(bin).args(["start", "--", &name]).output().await;
-        let started_existing = start.map(|o| o.status.success()).unwrap_or(false);
+        let mut start_cmd = Command::new(bin);
+        start_cmd.kill_on_drop(true).args(["start", "--", &name]);
+        let start = tokio::time::timeout(DOCKER_CMD_TIMEOUT, start_cmd.output()).await;
+        let started_existing = start
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|o| o.status.success())
+            .unwrap_or(false);
 
         if !started_existing {
             let mut args = vec![
@@ -92,10 +102,11 @@ impl HostProvider for DockerProvider {
             args.push("--".into());
             args.push(image.into());
 
-            let out = Command::new(bin)
-                .args(&args)
-                .output()
+            let mut run_cmd = Command::new(bin);
+            run_cmd.kill_on_drop(true).args(&args);
+            let out = tokio::time::timeout(DOCKER_CMD_TIMEOUT, run_cmd.output())
                 .await
+                .map_err(|_| HostError::Command(format!("{bin} run timed out")))?
                 .map_err(|e| HostError::Command(format!("{bin} run: {e}")))?;
             if !out.status.success() {
                 return Err(HostError::Command(
@@ -120,12 +131,13 @@ impl HostProvider for DockerProvider {
             .and_then(|v| v.as_str())
             .map(String::from)
             .unwrap_or_else(|| format!("lockai-{}", spec.id));
-        let name = validate_docker_name(&raw_name)?.to_string();
+        let name = validate_lockai_docker_name(&raw_name)?.to_string();
 
-        let out = Command::new(bin)
-            .args(["stop", "--", &name])
-            .output()
+        let mut stop_cmd = Command::new(bin);
+        stop_cmd.kill_on_drop(true).args(["stop", "--", &name]);
+        let out = tokio::time::timeout(DOCKER_CMD_TIMEOUT, stop_cmd.output())
             .await
+            .map_err(|_| HostError::Command(format!("{bin} stop {name} timed out")))?
             .map_err(|e| HostError::Command(format!("{bin} stop {name}: {e}")))?;
         if !out.status.success() {
             return Err(HostError::Command(
@@ -153,5 +165,31 @@ impl HostProvider for DockerProvider {
             }),
             checked_at: Utc::now(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn docker_provider_enforces_lockai_prefix() {
+        let prov = DockerProvider::new();
+        let spec = HostSpec {
+            id: "doc-1".into(),
+            name: "Docker".into(),
+            provider: HostProviderKind::Docker,
+            lockai_endpoint: "http://127.0.0.1:7700".into(),
+            api_token: None,
+            default_driver: "bwrap".into(),
+            multi_tenant_vm: false,
+            config: json!({
+                "container_name": "postgres-prod",
+                "image": "ghcr.io/lock-ai/lock-ai:latest",
+            }),
+        };
+        assert!(matches!(prov.spin_up(&spec).await, Err(HostError::Config(_))));
+        assert!(matches!(prov.spin_down(&spec).await, Err(HostError::Config(_))));
     }
 }

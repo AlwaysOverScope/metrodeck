@@ -1,0 +1,2729 @@
+//! Compute Infrastructure Catalog, Host Availability / Yield Mode, Emergency Kill Switch,
+//! and Hardened Offloaded Execution (Isolated VM/Container/Sandbox vs Elevated Direct SSH).
+//!
+//! Security Invariants:
+//! 1. Fail-closed least privilege: catalog browsing (when `catalog_requires_approval` is set),
+//!    isolated build offloading (`compute.exec.isolated.<infra_id>`), and elevated direct box SSH
+//!    (`compute.ssh.direct.<infra_id>`) are all evaluated through `PolicyProver`.
+//! 2. Zero credential exposure: agents NEVER see SSH private keys, vault tokens, or raw host
+//!    credentials. All SSH execution is host-brokered using ephemeral `0600` key files wiped on drop.
+//! 3. Unconditional Kill Switch: when `kill_switch_engaged == true` or the host is `Paused` /
+//!    `Draining` / `IdleOnly` with `owner_present == true`, ALL compute execution is hard-denied
+//!    regardless of active permission rules, and engaging the switch immediately SIGKILLs the
+//!    entire process group (`kill -KILL -<pgid>`) of every active job targeting that host.
+//! 4. Direct SSH elevation can never be satisfied by a generic `"*"` wildcard rule and requires
+//!    explicit host opt-in (`allow_direct_ssh == true`) plus explicit operator approval with TTL.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use metrodeck_policy::{EvalContext, PolicyProver};
+use metrodeck_protocol::{
+    ComputeAccessTier, ComputeCapabilities, ComputeCatalogEntry, ComputeCatalogResponse,
+    ComputeExecRequest, ComputeHostPolicy, ComputeIsolationMode, ComputeJobRecord,
+    ComputeJobStatus, ComputeWorkspaceSyncMode, HealthState, HostComputeMode, KillSwitchRequest,
+    KillSwitchResponse, ManagedInfraMode, ManagedInfraSpec, OwnerActivityRequest, PolicyDecision,
+    PolicyEffect, UpdateComputePolicyRequest,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::infra_registry::{
+    check_local_infra_auth, collect_local_compute_telemetry, get_local_infra_config,
+    resolve_infra_auth_token_fresh, shell_single_quote, validate_ssh_target,
+    LOCAL_INFRA_SETTING_KEY,
+};
+use crate::state::AppState;
+
+const MAX_RETAINED_JOBS: usize = 250;
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_TIMEOUT_SECS: u64 = 3600;
+const MIN_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_TIMEOUT_SECS: u64 = 600;
+const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_BUILD_CONTAINER_IMAGE: &str = "ubuntu:24.04";
+
+/// Drop guard that securely deletes an ephemeral `0600` SSH key file once a brokered command ends.
+struct EphemeralFileGuard(Option<PathBuf>);
+
+impl EphemeralFileGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+}
+
+impl Drop for EphemeralFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Drop guard that cleans up an ephemeral local sandbox directory after job completion.
+struct EphemeralDirGuard(Option<PathBuf>);
+
+impl EphemeralDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+}
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
+struct ActiveJobEntry {
+    infra_id: String,
+    requester_entity_id: Option<String>,
+    cancel_tx: watch::Sender<Option<(ComputeJobStatus, String)>>,
+}
+
+/// Runtime manager tracking live offloaded compute jobs, kill switch signals, and local capability cache.
+#[derive(Clone, Default)]
+pub struct ComputeManager {
+    active: Arc<Mutex<HashMap<String, ActiveJobEntry>>>,
+    jobs: Arc<Mutex<VecDeque<ComputeJobRecord>>>,
+    local_caps_cache: Arc<Mutex<Option<(DateTime<Utc>, ComputeCapabilities)>>>,
+}
+
+impl ComputeManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn list_jobs(
+        &self,
+        infra_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Vec<ComputeJobRecord> {
+        let guard = self.jobs.lock().unwrap();
+        let mut out: Vec<ComputeJobRecord> = guard
+            .iter()
+            .filter(|j| {
+                infra_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| j.infra_id == id)
+                    .unwrap_or(true)
+            })
+            .filter(|j| {
+                project_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|pid| j.project_id.as_deref() == Some(pid))
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Option<ComputeJobRecord> {
+        let guard = self.jobs.lock().unwrap();
+        guard.iter().find(|j| j.job_id == job_id).cloned()
+    }
+
+    pub fn active_count_for_infra(&self, infra_id: &str) -> u32 {
+        let guard = self.active.lock().unwrap();
+        guard.values().filter(|e| e.infra_id == infra_id).count() as u32
+    }
+
+    fn insert_job(&self, record: ComputeJobRecord) {
+        let mut guard = self.jobs.lock().unwrap();
+        guard.push_front(record);
+        while guard.len() > MAX_RETAINED_JOBS {
+            guard.pop_back();
+        }
+    }
+
+    fn update_job<F>(&self, job_id: &str, f: F) -> Option<ComputeJobRecord>
+    where
+        F: FnOnce(&mut ComputeJobRecord),
+    {
+        let mut guard = self.jobs.lock().unwrap();
+        if let Some(rec) = guard.iter_mut().find(|j| j.job_id == job_id) {
+            f(rec);
+            Some(rec.clone())
+        } else {
+            None
+        }
+    }
+
+    fn register_active(
+        &self,
+        job_id: &str,
+        infra_id: &str,
+        requester_entity_id: Option<String>,
+    ) -> watch::Receiver<Option<(ComputeJobStatus, String)>> {
+        let (tx, rx) = watch::channel(None);
+        let mut guard = self.active.lock().unwrap();
+        guard.insert(
+            job_id.to_string(),
+            ActiveJobEntry {
+                infra_id: infra_id.to_string(),
+                requester_entity_id,
+                cancel_tx: tx,
+            },
+        );
+        rx
+    }
+
+    fn unregister_active(&self, job_id: &str) {
+        let mut guard = self.active.lock().unwrap();
+        guard.remove(job_id);
+    }
+
+    /// Immediately terminate all active compute jobs targeting `infra_id`.
+    pub fn kill_all_for_infra(
+        &self,
+        infra_id: &str,
+        status: ComputeJobStatus,
+        reason: &str,
+    ) -> usize {
+        let targets: Vec<watch::Sender<Option<(ComputeJobStatus, String)>>> = {
+            let guard = self.active.lock().unwrap();
+            guard
+                .values()
+                .filter(|e| e.infra_id == infra_id)
+                .map(|e| e.cancel_tx.clone())
+                .collect()
+        };
+        let mut count = 0;
+        for tx in targets {
+            let _ = tx.send(Some((status, reason.to_string())));
+            count += 1;
+        }
+        count
+    }
+
+    /// Cancel a single active compute job. If `requester_entity_id` is supplied (agent caller),
+    /// only allows cancelling jobs started by that same agent.
+    pub fn cancel_job(
+        &self,
+        job_id: &str,
+        requester_entity_id: Option<&str>,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let tx = {
+            let guard = self.active.lock().unwrap();
+            let Some(entry) = guard.get(job_id) else {
+                return Ok(false);
+            };
+            if let Some(req_id) = requester_entity_id {
+                if entry.requester_entity_id.as_deref() != Some(req_id) {
+                    return Err("cannot cancel a compute job started by another session".into());
+                }
+            }
+            entry.cancel_tx.clone()
+        };
+        let _ = tx.send(Some((ComputeJobStatus::Cancelled, reason.to_string())));
+        Ok(true)
+    }
+
+    /// Probe local hardware, OS, arch, and installed build toolchains (cached for 60 seconds).
+    pub fn probe_local_capabilities(&self) -> ComputeCapabilities {
+        {
+            let guard = self.local_caps_cache.lock().unwrap();
+            if let Some((ts, ref caps)) = *guard {
+                if Utc::now().signed_duration_since(ts).num_seconds() < 60 {
+                    return caps.clone();
+                }
+            }
+        }
+
+        let caps = detect_local_capabilities_fresh();
+        {
+            let mut guard = self.local_caps_cache.lock().unwrap();
+            *guard = Some((Utc::now(), caps.clone()));
+        }
+        caps
+    }
+}
+
+// =============================================================================
+// Input Hardening & Policy Evaluation
+// =============================================================================
+
+/// Dangerous environment variable prefixes/names that must NEVER be forwarded into build jobs.
+const BLOCKED_ENV_EXACT: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "IFS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "BW_SESSION",
+    "BWS_ACCESS_TOKEN",
+    "OP_SERVICE_ACCOUNT_TOKEN",
+    "VAULT_TOKEN",
+];
+
+const BLOCKED_ENV_PREFIXES: &[&str] = &[
+    "DYLD_",
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_APPLICATION_",
+    "BITWARDEN_",
+    "METRODECK_",
+    "AE_",
+    "BASH_FUNC_",
+];
+
+/// Strip dangerous injection and credential variables from caller-supplied environment overrides.
+pub fn sanitize_env_vars(input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in input {
+        let key = k.trim();
+        if key.is_empty() || key.len() > 64 {
+            continue;
+        }
+        let first = key.chars().next().unwrap_or('0');
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            continue;
+        }
+        if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        if v.len() > 4096 || v.contains('\0') {
+            continue;
+        }
+        let upper = key.to_ascii_uppercase();
+        if BLOCKED_ENV_EXACT.iter().any(|b| *b == upper) {
+            continue;
+        }
+        if BLOCKED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+            continue;
+        }
+        out.insert(key.to_string(), v.clone());
+    }
+    out
+}
+
+/// Validate a relative artifact path to prevent directory traversal, absolute escapes, or shell injection.
+pub fn validate_artifact_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return Err("artifact path must be 1..=240 characters".into());
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('-')
+    {
+        return Err(format!("artifact path '{trimmed}' contains disallowed characters"));
+    }
+    if trimmed.chars().any(|c| matches!(c, '`' | '$' | ';' | '|' | '&' | '>' | '<')) {
+        return Err(format!("artifact path '{trimmed}' contains shell metacharacters"));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Err(format!("artifact path '{trimmed}' must be relative"));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "artifact path '{trimmed}' must not traverse parent directories"
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err("artifact path cannot resolve to empty".into());
+    }
+    Ok(normalized)
+}
+
+/// Validate an OCI container image reference against flag/shell injection.
+pub fn validate_container_image(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 180 {
+        return Err("container image must be 1..=180 characters".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("container image must not start with '-'".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
+    {
+        return Err(format!(
+            "container image '{trimmed}' contains disallowed characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_infra_id(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("infra_id must be 1..=128 characters".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("invalid infra_id '{trimmed}'"));
+    }
+    Ok(trimmed)
+}
+
+/// Evaluate least-privilege compute authorization via `PolicyProver`.
+///
+/// Extra hardening for `ComputeAccessTier::DirectSsh`:
+/// - Generic `"*"` capability wildcard rules are stripped before evaluation so a broad
+///   tool allow rule can NEVER accidentally grant direct SSH access to a machine.
+pub fn check_compute_authorization(
+    state: &AppState,
+    requester_entity_id: Option<&str>,
+    project_id: Option<&str>,
+    tier: ComputeAccessTier,
+    infra_id: Option<&str>,
+) -> PolicyDecision {
+    let mut rules = state.store.list_permission_rules().unwrap_or_default();
+    if tier == ComputeAccessTier::DirectSsh {
+        // Direct SSH elevation MUST have an explicit compute.ssh.* allow rule — never wildcard "*".
+        rules.retain(|r| {
+            r.effect == PolicyEffect::Deny
+                || r.capability.trim().to_ascii_lowercase().starts_with("compute.ssh.")
+        });
+    }
+
+    let cap = tier.capability_for(infra_id);
+    let ctx = EvalContext {
+        entity_id: requester_entity_id,
+        entity_kind: Some("agent"),
+        role: None,
+        project_id,
+        capability: &cap,
+    };
+    let decision = PolicyProver::evaluate(&ctx, &rules, None, Utc::now());
+    if decision.effect == PolicyEffect::Allow {
+        return decision;
+    }
+
+    // For Catalog queries scoped to a specific station, also accept a global `compute.catalog` grant.
+    if tier == ComputeAccessTier::Catalog && infra_id.is_some() {
+        let global_ctx = EvalContext {
+            entity_id: requester_entity_id,
+            entity_kind: Some("agent"),
+            role: None,
+            project_id,
+            capability: "compute.catalog",
+        };
+        let global_dec = PolicyProver::evaluate(&global_ctx, &rules, None, Utc::now());
+        if global_dec.effect == PolicyEffect::Allow {
+            return global_dec;
+        }
+    }
+
+    decision
+}
+
+/// Revoke all persisted compute `PermissionRule`s targeting `infra_id` (used when engaging Kill Switch).
+pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usize {
+    let Ok(rules) = state.store.list_permission_rules() else {
+        return 0;
+    };
+    let isolated_cap = ComputeAccessTier::IsolatedBuild.capability_for(Some(infra_id));
+    let ssh_cap = ComputeAccessTier::DirectSsh.capability_for(Some(infra_id));
+    let catalog_cap = ComputeAccessTier::Catalog.capability_for(Some(infra_id));
+    let mut revoked = 0;
+    for rule in rules {
+        if rule.effect == PolicyEffect::Deny {
+            continue;
+        }
+        let cap = rule.capability.trim().to_ascii_lowercase();
+        if cap == isolated_cap.to_ascii_lowercase()
+            || cap == ssh_cap.to_ascii_lowercase()
+            || cap == catalog_cap.to_ascii_lowercase()
+            || cap == "compute.exec.isolated.*"
+            || cap == "compute.ssh.direct.*"
+        {
+            if state.store.delete_permission_rule(&rule.id).is_ok() {
+                revoked += 1;
+            }
+        }
+    }
+    revoked
+}
+
+// =============================================================================
+// Local Capability Detection
+// =============================================================================
+
+fn which_exists(bin: &str) -> bool {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{bin}.exe"));
+                if exe.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_local_capabilities_fresh() -> ComputeCapabilities {
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let hostname = std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".into());
+
+    let probes: &[(&str, &str)] = &[
+        ("cargo", "rust"),
+        ("rustc", "rustc"),
+        ("node", "node"),
+        ("npm", "npm"),
+        ("pnpm", "pnpm"),
+        ("python3", "python3"),
+        ("go", "go"),
+        ("gcc", "gcc"),
+        ("clang", "clang"),
+        ("cmake", "cmake"),
+        ("make", "make"),
+        ("java", "java"),
+        ("javac", "jdk"),
+        ("gradle", "gradle"),
+        ("adb", "android-adb"),
+        ("docker", "docker"),
+        ("podman", "podman"),
+        ("git", "git"),
+        ("rsync", "rsync"),
+    ];
+
+    let mut toolchains = Vec::new();
+    for (bin, label) in probes {
+        if which_exists(bin) && !toolchains.iter().any(|t: &String| t == label) {
+            toolchains.push((*label).to_string());
+        }
+    }
+    if std::env::var_os("ANDROID_HOME").is_some()
+        || std::env::var_os("ANDROID_SDK_ROOT").is_some()
+    {
+        if !toolchains.iter().any(|t| t == "android-sdk") {
+            toolchains.push("android-sdk".into());
+        }
+    }
+
+    let docker_available = which_exists("docker") || which_exists("podman");
+    let lockai_available = which_exists("lock-ai");
+    let proxmox_available = which_exists("qm") || which_exists("pvesh");
+
+    // Best-effort NVIDIA GPU detection (fast timeout via non-blocking check)
+    let (gpu_name, gpu_vram_mb) = if which_exists("nvidia-smi") {
+        std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let line = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()?
+                    .trim()
+                    .to_string();
+                let mut parts = line.split(',').map(str::trim);
+                let name = parts.next()?.to_string();
+                let vram = parts.next().and_then(|v| v.parse::<u64>().ok());
+                if name.is_empty() {
+                    None
+                } else {
+                    Some((Some(name), vram))
+                }
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    ComputeCapabilities {
+        arch: std::env::consts::ARCH.to_string(),
+        os: std::env::consts::OS.to_string(),
+        hostname,
+        cpu_cores,
+        toolchains,
+        gpu_name,
+        gpu_vram_mb,
+        docker_available,
+        proxmox_available,
+        lockai_available,
+        probed_at: Utc::now(),
+    }
+}
+
+// =============================================================================
+// Host Policy Persistence & Kill Switch Controls
+// =============================================================================
+
+pub fn apply_compute_policy_patch(policy: &mut ComputeHostPolicy, req: &UpdateComputePolicyRequest) {
+    if let Some(mode) = req.compute_mode {
+        policy.compute_mode = mode;
+        if mode != HostComputeMode::Paused {
+            policy.kill_switch_engaged = false;
+            policy.kill_switch_reason = None;
+        }
+    }
+    if let Some(owner_present) = req.owner_present {
+        policy.owner_present = owner_present;
+    }
+    if let Some(reclaim) = req.reclaim_on_owner_active {
+        policy.reclaim_on_owner_active = reclaim;
+    }
+    if let Some(vis) = req.catalog_visible {
+        policy.catalog_visible = vis;
+    }
+    if let Some(cat_req) = req.catalog_requires_approval {
+        policy.catalog_requires_approval = cat_req;
+    }
+    if let Some(allow_iso) = req.allow_isolated_builds {
+        policy.allow_isolated_builds = allow_iso;
+    }
+    if let Some(allow_ssh) = req.allow_direct_ssh {
+        policy.allow_direct_ssh = allow_ssh;
+    }
+    if let Some(allow_net) = req.allow_container_network {
+        policy.allow_container_network = allow_net;
+    }
+    if let Some(cpu) = req.max_cpu_pct {
+        policy.max_cpu_pct = cpu.clamp(10, 100);
+    }
+    if let Some(mem_opt) = req.max_memory_mb {
+        policy.max_memory_mb = mem_opt.map(|m| m.clamp(256, 1_048_576));
+    }
+    if let Some(jobs) = req.max_concurrent_jobs {
+        policy.max_concurrent_jobs = jobs.clamp(1, 32);
+    }
+    if let Some(ttl) = req.default_grant_ttl_secs {
+        policy.default_grant_ttl_secs = ttl.clamp(60, 86_400 * 7);
+    }
+    if let Some(max_ssh_ttl) = req.max_direct_ssh_ttl_secs {
+        policy.max_direct_ssh_ttl_secs = max_ssh_ttl.clamp(60, 86_400);
+    }
+    if let Some(ref tc) = req.allowed_toolchains {
+        policy.allowed_toolchains = tc
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(ref img_opt) = req.default_container_image {
+        policy.default_container_image = img_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| validate_container_image(s).ok())
+            .map(String::from);
+    }
+    policy.updated_at = Some(Utc::now());
+}
+
+/// Persist updated `ComputeHostPolicy` for `local-pc` (syncing both `LocalHostInfraConfig` and
+/// the matching `local-pc` `ManagedInfraSpec` if present) and auto-reclaim active jobs if paused
+/// or if `IdleOnly && owner_present && reclaim_on_owner_active`.
+pub fn update_local_compute_policy(
+    state: &AppState,
+    req: &UpdateComputePolicyRequest,
+) -> Result<(ComputeHostPolicy, usize), String> {
+    let mut cfg = get_local_infra_config(state);
+    apply_compute_policy_patch(&mut cfg.compute_policy, req);
+    cfg.updated_at = Utc::now();
+
+    state
+        .store
+        .set_system_setting(LOCAL_INFRA_SETTING_KEY, &cfg)
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(mut spec) = state.store.get_managed_infra("local-pc") {
+        spec.compute_policy = cfg.compute_policy.clone();
+        spec.updated_at = Utc::now();
+        let _ = state.store.upsert_managed_infra(spec);
+    }
+
+    let mut terminated = 0usize;
+    let should_reclaim = cfg.compute_policy.kill_switch_engaged
+        || cfg.compute_policy.compute_mode == HostComputeMode::Paused
+        || (cfg.compute_policy.compute_mode == HostComputeMode::IdleOnly
+            && cfg.compute_policy.owner_present
+            && cfg.compute_policy.reclaim_on_owner_active);
+    if should_reclaim {
+        let reason = if cfg.compute_policy.compute_mode == HostComputeMode::IdleOnly
+            && cfg.compute_policy.owner_present
+        {
+            "Host owner returned (IdleOnly auto-reclaim)"
+        } else {
+            "Host compute policy switched to paused/cut-off"
+        };
+        terminated = state
+            .compute
+            .kill_all_for_infra("local-pc", ComputeJobStatus::KilledBySwitch, reason);
+    }
+
+    let _ = state.store.append_event(
+        "compute.policy_updated",
+        Some("local-pc".into()),
+        None,
+        json!({
+            "infra_id": "local-pc",
+            "policy": cfg.compute_policy,
+            "jobs_terminated": terminated,
+        }),
+    );
+
+    Ok((cfg.compute_policy, terminated))
+}
+
+/// Engage or disengage the instant Compute Kill Switch on `local-pc` or any remote `ManagedInfraSpec`.
+pub async fn set_host_kill_switch(
+    state: &AppState,
+    infra_id: &str,
+    req: &KillSwitchRequest,
+) -> Result<KillSwitchResponse, String> {
+    let clean_id = validate_infra_id(infra_id)?;
+    let now = Utc::now();
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Emergency kill switch engaged by host owner")
+        .to_string();
+
+    let (policy, remote_infra): (ComputeHostPolicy, Option<ManagedInfraSpec>) =
+        if clean_id == "local-pc" {
+            let mut cfg = get_local_infra_config(state);
+            if req.engage {
+                cfg.compute_policy.kill_switch_engaged = true;
+                cfg.compute_policy.compute_mode = HostComputeMode::Paused;
+                cfg.compute_policy.kill_switch_reason = Some(reason.clone());
+                cfg.compute_policy.kill_switch_engaged_at = Some(now);
+            } else {
+                cfg.compute_policy.kill_switch_engaged = false;
+                cfg.compute_policy.kill_switch_reason = None;
+                cfg.compute_policy.kill_switch_engaged_at = None;
+                cfg.compute_policy.compute_mode =
+                    req.resume_mode.unwrap_or(HostComputeMode::Active);
+            }
+            cfg.compute_policy.updated_at = Some(now);
+            cfg.updated_at = now;
+            state
+                .store
+                .set_system_setting(LOCAL_INFRA_SETTING_KEY, &cfg)
+                .map_err(|e| e.to_string())?;
+            if let Ok(mut spec) = state.store.get_managed_infra("local-pc") {
+                spec.compute_policy = cfg.compute_policy.clone();
+                spec.updated_at = now;
+                let _ = state.store.upsert_managed_infra(spec);
+            }
+            (cfg.compute_policy, None)
+        } else {
+            let mut spec = state
+                .store
+                .get_managed_infra(clean_id)
+                .map_err(|_| format!("managed infra '{clean_id}' not found"))?;
+            if req.engage {
+                spec.compute_policy.kill_switch_engaged = true;
+                spec.compute_policy.compute_mode = HostComputeMode::Paused;
+                spec.compute_policy.kill_switch_reason = Some(reason.clone());
+                spec.compute_policy.kill_switch_engaged_at = Some(now);
+            } else {
+                spec.compute_policy.kill_switch_engaged = false;
+                spec.compute_policy.kill_switch_reason = None;
+                spec.compute_policy.kill_switch_engaged_at = None;
+                spec.compute_policy.compute_mode =
+                    req.resume_mode.unwrap_or(HostComputeMode::Active);
+            }
+            spec.compute_policy.updated_at = Some(now);
+            spec.updated_at = now;
+            let (saved, _) = state
+                .store
+                .upsert_managed_infra(spec)
+                .map_err(|e| e.to_string())?;
+            let pol = saved.compute_policy.clone();
+            (pol, Some(saved))
+        };
+
+    let mut jobs_terminated = 0usize;
+    let mut grants_revoked = 0usize;
+    if req.engage {
+        jobs_terminated = state.compute.kill_all_for_infra(
+            clean_id,
+            ComputeJobStatus::KilledBySwitch,
+            &reason,
+        );
+        if req.revoke_grants {
+            grants_revoked = revoke_compute_grants_for_infra(state, clean_id);
+        }
+    }
+
+    // Best-effort remote notification so a remote MetroDeck station engages its own local Kill Switch too.
+    let mut remote_notified = None;
+    if let Some(ref infra) = remote_infra {
+        let base = infra.endpoint.trim().trim_end_matches('/');
+        if !base.is_empty() && (base.starts_with("http://") || base.starts_with("https://")) {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build();
+            if let Ok(http) = client {
+                let mut r = http
+                    .post(format!("{base}/infra/v1/compute/kill-switch"))
+                    .json(req);
+                if let Some(tok) = resolve_infra_auth_token_fresh(state, infra, false).await {
+                    r = r.bearer_auth(tok);
+                }
+                remote_notified = Some(
+                    r.send()
+                        .await
+                        .map(|resp| resp.status().is_success())
+                        .unwrap_or(false),
+                );
+            }
+        }
+    }
+
+    let _ = state.store.append_event(
+        "compute.kill_switch",
+        Some(clean_id.to_string()),
+        None,
+        json!({
+            "infra_id": clean_id,
+            "engage": req.engage,
+            "reason": if req.engage { Some(&reason) } else { None },
+            "compute_mode": policy.compute_mode,
+            "jobs_terminated": jobs_terminated,
+            "grants_revoked": grants_revoked,
+            "remote_notified": remote_notified,
+        }),
+    );
+
+    Ok(KillSwitchResponse {
+        ok: true,
+        infra_id: clean_id.to_string(),
+        kill_switch_engaged: policy.kill_switch_engaged,
+        compute_mode: policy.compute_mode,
+        jobs_terminated,
+        grants_revoked,
+        remote_notified,
+        policy,
+    })
+}
+
+// =============================================================================
+// Permission-Aware Compute Infrastructure Catalog
+// =============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogQueryOptions {
+    pub requester_entity_id: Option<String>,
+    pub project_id: Option<String>,
+    pub toolchain: Option<String>,
+    pub min_memory_mb: Option<u64>,
+    pub include_paused: bool,
+    /// True for operator REST UI calls (always sees full fleet); false for agent MCP calls.
+    pub operator_mode: bool,
+}
+
+fn score_catalog_entry(
+    health: HealthState,
+    accepting_jobs: bool,
+    active_jobs: u32,
+    max_concurrent_jobs: u32,
+    telemetry: Option<&metrodeck_protocol::ComputeTelemetry>,
+    caps: Option<&ComputeCapabilities>,
+    requested_toolchain: Option<&str>,
+    min_memory_mb: Option<u64>,
+    supported_isolations: &[ComputeIsolationMode],
+) -> u8 {
+    if !accepting_jobs || health == HealthState::Offline || active_jobs >= max_concurrent_jobs {
+        return 0;
+    }
+
+    let mut score: i32 = match health {
+        HealthState::Healthy => 55,
+        HealthState::Warning => 35,
+        HealthState::Unknown => 30,
+        HealthState::Critical | HealthState::Offline => 0,
+    };
+    if score == 0 {
+        return 0;
+    }
+
+    if let Some(t) = telemetry {
+        if let Some(cpu) = t.cpu_usage_pct {
+            let free_cpu = (100.0 - cpu).clamp(0.0, 100.0);
+            score += ((free_cpu / 100.0) * 15.0) as i32;
+        }
+        if let (Some(total), Some(used)) = (t.memory_total_mb, t.memory_used_mb) {
+            let free_mb = total.saturating_sub(used);
+            if let Some(req_mem) = min_memory_mb {
+                if free_mb < req_mem {
+                    score -= 30;
+                } else {
+                    score += 10;
+                }
+            } else if total > 0 {
+                score += (((free_mb as f64) / (total as f64)) * 10.0) as i32;
+            }
+        }
+    }
+
+    if let Some(tc) = requested_toolchain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let tc_lower = tc.to_ascii_lowercase();
+        let has_tc = caps
+            .map(|c| {
+                c.toolchains
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(&tc_lower))
+            })
+            .unwrap_or(false);
+        if has_tc {
+            score += 15;
+        } else {
+            score -= 15;
+        }
+    }
+
+    if supported_isolations
+        .iter()
+        .any(|m| matches!(m, ComputeIsolationMode::Vm | ComputeIsolationMode::Container))
+    {
+        score += 10;
+    }
+
+    score.clamp(0, 100) as u8
+}
+
+async fn fetch_remote_capabilities(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    http: &reqwest::Client,
+) -> Option<ComputeCapabilities> {
+    let base = infra.endpoint.trim().trim_end_matches('/');
+    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
+        return None;
+    }
+    let mut req = http.get(format!("{base}/infra/v1/compute/capabilities"));
+    if let Some(tok) = resolve_infra_auth_token_fresh(state, infra, false).await {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    if let Some(caps_val) = body.get("capabilities") {
+        serde_json::from_value::<ComputeCapabilities>(caps_val.clone()).ok()
+    } else {
+        serde_json::from_value::<ComputeCapabilities>(body).ok()
+    }
+}
+
+pub async fn build_compute_catalog(
+    state: &AppState,
+    opts: &CatalogQueryOptions,
+) -> ComputeCatalogResponse {
+    let local_cfg = get_local_infra_config(state);
+    let managed_infras = state.store.list_managed_infras().unwrap_or_default();
+    let snapshots = state.store.list_infra_snapshots().unwrap_or_default();
+
+    let global_catalog_decision = if opts.operator_mode {
+        PolicyDecision {
+            effect: PolicyEffect::Allow,
+            matched_rule_id: None,
+            reason: "operator mode".into(),
+        }
+    } else {
+        check_compute_authorization(
+            state,
+            opts.requester_entity_id.as_deref(),
+            opts.project_id.as_deref(),
+            ComputeAccessTier::Catalog,
+            None,
+        )
+    };
+
+    let mut entries: Vec<ComputeCatalogEntry> = Vec::new();
+    let mut gated_station_count = 0usize;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok();
+
+    // Helper to check if caller can inspect a specific host in the catalog.
+    let can_view_host = |infra_id: &str, policy: &ComputeHostPolicy, strict_mode: bool| -> bool {
+        if opts.operator_mode {
+            return true;
+        }
+        if !policy.catalog_visible {
+            return false;
+        }
+        if !policy.catalog_requires_approval && !strict_mode {
+            return true;
+        }
+        if global_catalog_decision.effect == PolicyEffect::Allow {
+            return true;
+        }
+        check_compute_authorization(
+            state,
+            opts.requester_entity_id.as_deref(),
+            opts.project_id.as_deref(),
+            ComputeAccessTier::Catalog,
+            Some(infra_id),
+        )
+        .effect
+            == PolicyEffect::Allow
+    };
+
+    // 1. Local PC Station (`local-pc`)
+    {
+        let policy = &local_cfg.compute_policy;
+        let visible = can_view_host("local-pc", policy, false);
+        if !visible {
+            if policy.catalog_visible {
+                gated_station_count += 1;
+            }
+        } else {
+            let (accepting, avail_reason) = policy.availability();
+            if opts.include_paused || accepting || opts.operator_mode {
+                let mut caps = state.compute.probe_local_capabilities();
+                if !policy.allowed_toolchains.is_empty() {
+                    caps.toolchains
+                        .retain(|t| policy.allowed_toolchains.contains(&t.to_ascii_lowercase()));
+                }
+                let telemetry = collect_local_compute_telemetry();
+                let mut supported = Vec::new();
+                if policy.allow_isolated_builds {
+                    if caps.docker_available {
+                        supported.push(ComputeIsolationMode::Container);
+                    }
+                    if caps.lockai_available || caps.proxmox_available {
+                        supported.push(ComputeIsolationMode::Vm);
+                    }
+                    supported.push(ComputeIsolationMode::SandboxDir);
+                }
+                if policy.allow_direct_ssh {
+                    supported.push(ComputeIsolationMode::DirectSsh);
+                }
+
+                let active_jobs = state.compute.active_count_for_infra("local-pc");
+                let mut authorized_tiers = vec![ComputeAccessTier::Catalog];
+                let iso_ok = opts.operator_mode
+                    || check_compute_authorization(
+                        state,
+                        opts.requester_entity_id.as_deref(),
+                        opts.project_id.as_deref(),
+                        ComputeAccessTier::IsolatedBuild,
+                        Some("local-pc"),
+                    )
+                    .effect
+                        == PolicyEffect::Allow;
+                if iso_ok && policy.allow_isolated_builds {
+                    authorized_tiers.push(ComputeAccessTier::IsolatedBuild);
+                }
+                let ssh_ok = opts.operator_mode
+                    || check_compute_authorization(
+                        state,
+                        opts.requester_entity_id.as_deref(),
+                        opts.project_id.as_deref(),
+                        ComputeAccessTier::DirectSsh,
+                        Some("local-pc"),
+                    )
+                    .effect
+                        == PolicyEffect::Allow;
+                if ssh_ok && policy.allow_direct_ssh {
+                    authorized_tiers.push(ComputeAccessTier::DirectSsh);
+                }
+
+                let score = score_catalog_entry(
+                    HealthState::Healthy,
+                    accepting,
+                    active_jobs,
+                    policy.max_concurrent_jobs,
+                    Some(&telemetry),
+                    Some(&caps),
+                    opts.toolchain.as_deref(),
+                    opts.min_memory_mb,
+                    &supported,
+                );
+
+                entries.push(ComputeCatalogEntry {
+                    infra_id: "local-pc".into(),
+                    name: "Local Host (This Machine)".into(),
+                    is_local: true,
+                    mode: ManagedInfraMode::LocalHosted,
+                    health: HealthState::Healthy,
+                    compute_mode: policy.compute_mode,
+                    kill_switch_engaged: policy.kill_switch_engaged,
+                    accepting_jobs: accepting && active_jobs < policy.max_concurrent_jobs,
+                    availability_reason: avail_reason,
+                    owner_present: policy.owner_present,
+                    capabilities: Some(caps),
+                    compute_telemetry: Some(telemetry),
+                    supported_isolations: supported,
+                    allow_isolated_builds: policy.allow_isolated_builds,
+                    allow_direct_ssh: policy.allow_direct_ssh,
+                    active_jobs,
+                    max_concurrent_jobs: policy.max_concurrent_jobs,
+                    max_cpu_pct: policy.max_cpu_pct,
+                    max_memory_mb: policy.max_memory_mb,
+                    authorized_tiers,
+                    requires_approval_for_isolated: !iso_ok,
+                    requires_approval_for_direct_ssh: !ssh_ok,
+                    recommendation_score: score,
+                    tags: vec!["local".into(), "host".into()],
+                    ssh_configured: false,
+                });
+            }
+        }
+    }
+
+    // 2. Remote Managed Infras (VMs, Homelab Servers, Cloud Control Planes, Shared Hosts)
+    for infra in &managed_infras {
+        if infra.id == "local-pc" {
+            continue;
+        }
+        let policy = &infra.compute_policy;
+        let visible = can_view_host(&infra.id, policy, infra.strict_mode);
+        if !visible {
+            if policy.catalog_visible {
+                gated_station_count += 1;
+            }
+            continue;
+        }
+
+        let (accepting, avail_reason) = policy.availability();
+        if !opts.include_paused && !accepting && !opts.operator_mode {
+            continue;
+        }
+
+        let snap = snapshots
+            .iter()
+            .find(|s| s.node_id == infra.id || s.name.eq_ignore_ascii_case(&infra.name));
+
+        let mut caps = if matches!(infra.health, HealthState::Healthy | HealthState::Warning) {
+            if let Some(ref client) = http {
+                fetch_remote_capabilities(state, infra, client).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref mut c) = caps {
+            if !policy.allowed_toolchains.is_empty() {
+                c.toolchains
+                    .retain(|t| policy.allowed_toolchains.contains(&t.to_ascii_lowercase()));
+            }
+        }
+
+        let ssh_configured = resolve_ssh_target_for_infra(infra).is_some();
+        let mut supported = Vec::new();
+        if policy.allow_isolated_builds {
+            if infra.drivers.iter().any(|d| d == "proxmox" || d == "cloud_vm" || d == "lock-ai")
+                || caps.as_ref().map(|c| c.proxmox_available || c.lockai_available).unwrap_or(false)
+            {
+                supported.push(ComputeIsolationMode::Vm);
+            }
+            if infra.drivers.iter().any(|d| d == "docker")
+                || caps.as_ref().map(|c| c.docker_available).unwrap_or(false)
+            {
+                supported.push(ComputeIsolationMode::Container);
+            }
+            supported.push(ComputeIsolationMode::SandboxDir);
+        }
+        if policy.allow_direct_ssh && ssh_configured {
+            supported.push(ComputeIsolationMode::DirectSsh);
+        }
+
+        let active_jobs = state.compute.active_count_for_infra(&infra.id);
+        let mut authorized_tiers = vec![ComputeAccessTier::Catalog];
+        let iso_ok = opts.operator_mode
+            || check_compute_authorization(
+                state,
+                opts.requester_entity_id.as_deref(),
+                opts.project_id.as_deref(),
+                ComputeAccessTier::IsolatedBuild,
+                Some(&infra.id),
+            )
+            .effect
+                == PolicyEffect::Allow;
+        if iso_ok && policy.allow_isolated_builds {
+            authorized_tiers.push(ComputeAccessTier::IsolatedBuild);
+        }
+        let ssh_ok = opts.operator_mode
+            || check_compute_authorization(
+                state,
+                opts.requester_entity_id.as_deref(),
+                opts.project_id.as_deref(),
+                ComputeAccessTier::DirectSsh,
+                Some(&infra.id),
+            )
+            .effect
+                == PolicyEffect::Allow;
+        if ssh_ok && policy.allow_direct_ssh && ssh_configured {
+            authorized_tiers.push(ComputeAccessTier::DirectSsh);
+        }
+
+        let telemetry = snap.and_then(|s| s.compute.clone());
+        let score = score_catalog_entry(
+            infra.health,
+            accepting,
+            active_jobs,
+            policy.max_concurrent_jobs,
+            telemetry.as_ref(),
+            caps.as_ref(),
+            opts.toolchain.as_deref(),
+            opts.min_memory_mb,
+            &supported,
+        );
+
+        entries.push(ComputeCatalogEntry {
+            infra_id: infra.id.clone(),
+            name: infra.name.clone(),
+            is_local: false,
+            mode: infra.mode,
+            health: infra.health,
+            compute_mode: policy.compute_mode,
+            kill_switch_engaged: policy.kill_switch_engaged,
+            accepting_jobs: accepting
+                && infra.health != HealthState::Offline
+                && active_jobs < policy.max_concurrent_jobs,
+            availability_reason: avail_reason,
+            owner_present: policy.owner_present,
+            capabilities: caps,
+            compute_telemetry: telemetry,
+            supported_isolations: supported,
+            allow_isolated_builds: policy.allow_isolated_builds,
+            allow_direct_ssh: policy.allow_direct_ssh,
+            active_jobs,
+            max_concurrent_jobs: policy.max_concurrent_jobs,
+            max_cpu_pct: policy.max_cpu_pct,
+            max_memory_mb: policy.max_memory_mb,
+            authorized_tiers,
+            requires_approval_for_isolated: !iso_ok,
+            requires_approval_for_direct_ssh: !ssh_ok,
+            recommendation_score: score,
+            tags: infra.tags.clone(),
+            ssh_configured,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.recommendation_score
+            .cmp(&a.recommendation_score)
+            .then_with(|| a.is_local.cmp(&b.is_local))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let recommended_infra_id = entries
+        .iter()
+        .find(|e| e.accepting_jobs && e.recommendation_score > 0)
+        .map(|e| e.infra_id.clone());
+
+    let catalog_authorized = opts.operator_mode
+        || global_catalog_decision.effect == PolicyEffect::Allow
+        || !entries.is_empty();
+
+    let catalog_policy_reason = if opts.operator_mode {
+        "Operator view: all compute hosts visible".into()
+    } else if gated_station_count > 0 && entries.is_empty() {
+        format!(
+            "Permission required: {gated_station_count} compute host(s) are gated. Call compute_request_access(access_tier='catalog', reason='...') to prompt the operator for catalog access."
+        )
+    } else if gated_station_count > 0 {
+        format!(
+            "Showing {} visible host(s); {} additional host(s) require catalog approval.",
+            entries.len(),
+            gated_station_count
+        )
+    } else {
+        "Catalog access authorized".into()
+    };
+
+    ComputeCatalogResponse {
+        ok: true,
+        catalog_authorized,
+        catalog_policy_reason,
+        entries,
+        gated_station_count,
+        recommended_infra_id,
+        generated_at: Utc::now(),
+    }
+}
+
+fn resolve_ssh_target_for_infra(infra: &ManagedInfraSpec) -> Option<String> {
+    infra
+        .ssh_target
+        .as_deref()
+        .or_else(|| infra.metadata.get("ssh_target").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn resolve_project_workspace_dir(state: &AppState, project_id: Option<&str>) -> Option<PathBuf> {
+    let pid = project_id?.trim();
+    if pid.is_empty() {
+        return None;
+    }
+    let proj = state.store.get_project(pid).ok()?;
+    let raw = proj.workspace_seed.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+async fn export_project_git_patch(ws_dir: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(ws_dir)
+        .output()
+        .await
+        .map_err(|e| format!("git diff failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if out.stdout.len() > MAX_PATCH_BYTES {
+        return Err(format!(
+            "git patch exceeds {} MiB safety limit",
+            MAX_PATCH_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+// =============================================================================
+// Child Process Execution with Process-Group Kill Switch
+// =============================================================================
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        if p <= 1 || p == std::process::id() {
+            return;
+        }
+        // On Linux, verify via /proc/<pid>/stat that the child is truly its own process-group
+        // leader (pgid == pid) and distinct from our daemon's process group before signaling -pgid.
+        #[cfg(target_os = "linux")]
+        {
+            let pgid_of = |target_pid: u32| -> Option<u32> {
+                let raw = std::fs::read_to_string(format!("/proc/{target_pid}/stat")).ok()?;
+                let rparen = raw.rfind(')')?;
+                let fields: Vec<&str> = raw[rparen + 1..].split_whitespace().collect();
+                // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
+                fields.get(2)?.parse::<u32>().ok()
+            };
+            let own_pgid = pgid_of(std::process::id());
+            let target_pgid = pgid_of(p);
+            if target_pgid != Some(p) || target_pgid == own_pgid {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{p}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_OUTPUT_BYTES {
+                    let overflow = buf.len() - MAX_OUTPUT_BYTES;
+                    buf.drain(..overflow);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+struct ExecOutcome {
+    status: ComputeJobStatus,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    kill_reason: Option<String>,
+    error: Option<String>,
+}
+
+async fn spawn_and_watch_command(
+    mut cmd: Command,
+    timeout: Duration,
+    mut cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
+    stdin_payload: Option<Vec<u8>>,
+) -> ExecOutcome {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ExecOutcome {
+                status: ComputeJobStatus::Failed,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                kill_reason: None,
+                error: Some(format!("failed to spawn compute process: {e}")),
+            };
+        }
+    };
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let pid = child.id();
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_bounded_stream(s)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_bounded_stream(s)));
+
+    // Check if already cancelled before awaiting (bind outside `if let` so watch::Ref drops before `.await`)
+    let pre_cancel = cancel_rx.borrow().clone();
+    if let Some((status, reason)) = pre_cancel {
+        kill_process_group(pid);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stdout = match stdout_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let stderr = match stderr_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return ExecOutcome {
+            status,
+            exit_code: None,
+            stdout,
+            stderr,
+            kill_reason: Some(reason),
+            error: None,
+        };
+    }
+
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+
+    let (status, exit_code, kill_reason, error) = tokio::select! {
+        res = child.wait() => {
+            match res {
+                Ok(exit) => {
+                    let code = exit.code();
+                    if exit.success() {
+                        (ComputeJobStatus::Succeeded, code, None, None)
+                    } else {
+                        (ComputeJobStatus::Failed, code, None, None)
+                    }
+                }
+                Err(e) => (ComputeJobStatus::Failed, None, None, Some(format!("wait failed: {e}"))),
+            }
+        }
+        _ = &mut sleep => {
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (
+                ComputeJobStatus::TimedOut,
+                None,
+                Some(format!("compute job exceeded {}s timeout", timeout.as_secs())),
+                Some(format!("timed out after {}s", timeout.as_secs())),
+            )
+        }
+        _ = cancel_rx.changed() => {
+            let cancel_val = cancel_rx.borrow().clone();
+            let (st, reason) = cancel_val
+                .unwrap_or((ComputeJobStatus::Cancelled, "cancelled".into()));
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (st, None, Some(reason), None)
+        }
+    };
+
+    let stdout = match stdout_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr = match stderr_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    ExecOutcome {
+        status,
+        exit_code,
+        stdout,
+        stderr,
+        kill_reason,
+        error,
+    }
+}
+
+// =============================================================================
+// Hardened Offloaded Compute Execution Engine
+// =============================================================================
+
+/// Start (and optionally await) a hardened offloaded compute or elevated SSH job.
+///
+/// Enforces:
+/// 1. Target host lookup & health check
+/// 2. Unconditional Kill Switch / Host Availability Mode check
+/// 3. Host policy check (`allow_isolated_builds` / `allow_direct_ssh` + `max_concurrent_jobs`)
+/// 4. `PolicyProver` fail-closed authorization (unless `operator_bypass == true`)
+/// 5. Input & environment sanitization + process-group kill switch tracking + immutable audit log
+pub async fn start_compute_job(
+    state: &AppState,
+    req: ComputeExecRequest,
+    operator_bypass: bool,
+) -> Result<ComputeJobRecord, (StatusCode, String)> {
+    let infra_id = validate_infra_id(&req.infra_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .to_string();
+    let command_text = req.command.trim().to_string();
+    if command_text.is_empty() || command_text.len() > 16_384 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "command must be 1..=16384 characters".into(),
+        ));
+    }
+
+    // Validate requested artifact paths upfront before touching any host
+    let mut validated_artifacts = Vec::new();
+    for art in &req.fetch_artifacts {
+        let norm =
+            validate_artifact_path(art).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        validated_artifacts.push(norm);
+    }
+
+    if let Some(ref img) = req.container_image {
+        validate_container_image(img).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    let safe_env = sanitize_env_vars(&req.env);
+
+    // 1. Resolve target host policy & metadata
+    let is_local = infra_id == "local-pc";
+    let (infra_name, policy, remote_spec): (String, ComputeHostPolicy, Option<ManagedInfraSpec>) =
+        if is_local {
+            let cfg = get_local_infra_config(state);
+            ("Local Host (This Machine)".into(), cfg.compute_policy, None)
+        } else {
+            let spec = state
+                .store
+                .get_managed_infra(&infra_id)
+                .map_err(|_| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("compute host '{infra_id}' not found"),
+                    )
+                })?;
+            if spec.health == HealthState::Offline {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("compute host '{}' is offline", spec.name),
+                ));
+            }
+            let name = spec.name.clone();
+            let pol = spec.compute_policy.clone();
+            (name, pol, Some(spec))
+        };
+
+    // 2. Unconditional Kill Switch & Host Availability Mode check (cannot be bypassed by rules!)
+    let (accepting, avail_reason) = policy.availability();
+    if !accepting {
+        let _ = state.store.append_event(
+            "compute.denied",
+            Some(infra_id.clone()),
+            req.project_id.clone(),
+            json!({
+                "infra_id": infra_id,
+                "reason": avail_reason,
+                "access_tier": req.access_tier,
+                "requester": req.requester_entity_id,
+            }),
+        );
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("host_paused_or_cut_off: '{infra_name}' is not accepting compute jobs ({avail_reason})"),
+        ));
+    }
+
+    // 3. Host Policy Tier & Concurrency Check
+    match req.access_tier {
+        ComputeAccessTier::Catalog => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "access_tier for compute execution must be 'isolated_build' or 'direct_ssh'".into(),
+            ));
+        }
+        ComputeAccessTier::IsolatedBuild => {
+            if !policy.allow_isolated_builds {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "host '{infra_name}' does not permit isolated build offloading (allow_isolated_builds=false)"
+                    ),
+                ));
+            }
+        }
+        ComputeAccessTier::DirectSsh => {
+            if !policy.allow_direct_ssh {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "host '{infra_name}' has Direct SSH elevation disabled (allow_direct_ssh=false). Enable it in Machines settings first."
+                    ),
+                ));
+            }
+            if is_local {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "direct_ssh tier is only valid for remote SSH hosts/VMs; use isolated_build on local-pc".into(),
+                ));
+            }
+        }
+    }
+
+    let active_count = state.compute.active_count_for_infra(&infra_id);
+    if active_count >= policy.max_concurrent_jobs {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "host '{infra_name}' is at max_concurrent_jobs ({}/{})",
+                active_count, policy.max_concurrent_jobs
+            ),
+        ));
+    }
+
+    // 4. Fail-Closed PolicyProver Authorization Check
+    if !operator_bypass {
+        let dec = check_compute_authorization(
+            state,
+            req.requester_entity_id.as_deref(),
+            req.project_id.as_deref(),
+            req.access_tier,
+            Some(&infra_id),
+        );
+        if dec.effect != PolicyEffect::Allow {
+            let _ = state.store.append_event(
+                "compute.denied",
+                Some(infra_id.clone()),
+                req.project_id.clone(),
+                json!({
+                    "infra_id": infra_id,
+                    "access_tier": req.access_tier,
+                    "reason": dec.reason,
+                    "requester": req.requester_entity_id,
+                }),
+            );
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required: {} — call compute_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
+                    dec.reason,
+                    req.access_tier.as_str(),
+                    infra_id
+                ),
+            ));
+        }
+    }
+
+    // Resolve concrete isolation mode
+    let isolation_used = match req.access_tier {
+        ComputeAccessTier::DirectSsh => ComputeIsolationMode::DirectSsh,
+        ComputeAccessTier::IsolatedBuild => match req.isolation {
+            ComputeIsolationMode::DirectSsh => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "isolation='direct_ssh' requires access_tier='direct_ssh' elevation".into(),
+                ));
+            }
+            ComputeIsolationMode::Auto => {
+                if is_local {
+                    let caps = state.compute.probe_local_capabilities();
+                    if caps.docker_available && req.container_image.is_some() {
+                        ComputeIsolationMode::Container
+                    } else if caps.docker_available && policy.default_container_image.is_some() {
+                        ComputeIsolationMode::Container
+                    } else {
+                        ComputeIsolationMode::SandboxDir
+                    }
+                } else {
+                    ComputeIsolationMode::SandboxDir
+                }
+            }
+            other => other,
+        },
+        ComputeAccessTier::Catalog => unreachable!(),
+    };
+
+    let job_id = format!("cjob_{}", &Uuid::now_v7().simple().to_string()[..12]);
+    let now = Utc::now();
+    let record = ComputeJobRecord {
+        job_id: job_id.clone(),
+        infra_id: infra_id.clone(),
+        infra_name: infra_name.clone(),
+        project_id: req.project_id.clone(),
+        requester_entity_id: req.requester_entity_id.clone(),
+        access_tier: req.access_tier,
+        isolation_used,
+        command: command_text.clone(),
+        workdir: req.workdir.clone(),
+        status: ComputeJobStatus::Queued,
+        exit_code: None,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        artifacts_fetched: Vec::new(),
+        error: None,
+        kill_reason: None,
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+        duration_ms: None,
+    };
+
+    state.compute.insert_job(record.clone());
+    let cancel_rx = state.compute.register_active(
+        &job_id,
+        &infra_id,
+        req.requester_entity_id.clone(),
+    );
+
+    let _ = state.store.append_event(
+        "compute.job_started",
+        Some(infra_id.clone()),
+        req.project_id.clone(),
+        json!({
+            "job_id": job_id,
+            "infra_id": infra_id,
+            "infra_name": infra_name,
+            "access_tier": req.access_tier,
+            "isolation_used": isolation_used,
+            "requester_entity_id": req.requester_entity_id,
+            "command_preview": command_text.chars().take(200).collect::<String>(),
+        }),
+    );
+
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+    let req_bg = req.clone();
+    let handle = tokio::spawn(async move {
+        let started = Utc::now();
+        state_bg.compute.update_job(&job_id_bg, |j| {
+            j.status = ComputeJobStatus::Running;
+            j.started_at = Some(started);
+        });
+
+        let (outcome, fetched) = if is_local {
+            run_local_compute_job(
+                &state_bg,
+                &job_id_bg,
+                &req_bg,
+                &policy,
+                isolation_used,
+                &safe_env,
+                &validated_artifacts,
+                Duration::from_secs(timeout_secs),
+                cancel_rx,
+            )
+            .await
+        } else if let Some(ref spec) = remote_spec {
+            run_remote_compute_job(
+                &state_bg,
+                &job_id_bg,
+                spec,
+                &req_bg,
+                &policy,
+                isolation_used,
+                &safe_env,
+                &validated_artifacts,
+                Duration::from_secs(timeout_secs),
+                cancel_rx,
+            )
+            .await
+        } else {
+            (
+                ExecOutcome {
+                    status: ComputeJobStatus::Failed,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    kill_reason: None,
+                    error: Some("target host disappeared".into()),
+                },
+                Vec::new(),
+            )
+        };
+
+        let finished = Utc::now();
+        let duration_ms = finished
+            .signed_duration_since(started)
+            .num_milliseconds()
+            .max(0) as u64;
+
+        let final_rec = state_bg.compute.update_job(&job_id_bg, |j| {
+            j.status = outcome.status;
+            j.exit_code = outcome.exit_code;
+            j.stdout_tail = outcome.stdout;
+            j.stderr_tail = outcome.stderr;
+            j.artifacts_fetched = fetched;
+            j.kill_reason = outcome.kill_reason;
+            j.error = outcome.error;
+            j.finished_at = Some(finished);
+            j.duration_ms = Some(duration_ms);
+        });
+        state_bg.compute.unregister_active(&job_id_bg);
+
+        if let Some(ref rec) = final_rec {
+            let _ = state_bg.store.append_event(
+                "compute.job_finished",
+                Some(rec.infra_id.clone()),
+                rec.project_id.clone(),
+                json!({
+                    "job_id": rec.job_id,
+                    "infra_id": rec.infra_id,
+                    "status": rec.status,
+                    "exit_code": rec.exit_code,
+                    "duration_ms": rec.duration_ms,
+                    "kill_reason": rec.kill_reason,
+                    "error": rec.error,
+                }),
+            );
+        }
+    });
+
+    if req.wait {
+        let _ = handle.await;
+        Ok(state
+            .compute
+            .get_job(&job_id)
+            .unwrap_or(record))
+    } else {
+        Ok(record)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_local_compute_job(
+    state: &AppState,
+    job_id: &str,
+    req: &ComputeExecRequest,
+    policy: &ComputeHostPolicy,
+    isolation: ComputeIsolationMode,
+    safe_env: &BTreeMap<String, String>,
+    validated_artifacts: &[PathBuf],
+    timeout: Duration,
+    cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
+) -> (ExecOutcome, Vec<String>) {
+    let sandbox_dir = std::env::temp_dir().join("mdt-compute").join(job_id);
+    if let Err(e) = std::fs::create_dir_all(&sandbox_dir) {
+        return (
+            ExecOutcome {
+                status: ComputeJobStatus::Failed,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                kill_reason: None,
+                error: Some(format!("failed to create isolated sandbox dir: {e}")),
+            },
+            Vec::new(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let _cleanup = EphemeralDirGuard::new(sandbox_dir.clone());
+
+    let project_ws = resolve_project_workspace_dir(state, req.project_id.as_deref());
+
+    // Optional workspace patch or lightweight copy into ephemeral sandbox
+    if let Some(ref patch_text) = req.workspace_patch {
+        if !patch_text.trim().is_empty() {
+            let patch_file = sandbox_dir.join(".mdt-input.patch");
+            let _ = std::fs::write(&patch_file, patch_text);
+        }
+    } else if req.sync_workspace == ComputeWorkspaceSyncMode::GitPatch {
+        if let Some(ref ws) = project_ws {
+            if let Ok(patch) = export_project_git_patch(ws).await {
+                if !patch.trim().is_empty() {
+                    let _ = std::fs::write(sandbox_dir.join(".mdt-input.patch"), patch);
+                }
+            }
+        }
+    }
+
+    let outcome = match isolation {
+        ComputeIsolationMode::Container => {
+            let image = req
+                .container_image
+                .as_deref()
+                .or(policy.default_container_image.as_deref())
+                .unwrap_or(DEFAULT_BUILD_CONTAINER_IMAGE);
+            let runtime = if which_exists("docker") {
+                "docker"
+            } else {
+                "podman"
+            };
+            let mut cmd = Command::new(runtime);
+            cmd.args([
+                "run",
+                "--rm",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=512",
+            ]);
+            if !policy.allow_container_network {
+                cmd.arg("--network=none");
+            }
+            if let Some(mem_mb) = policy.max_memory_mb {
+                cmd.arg(format!("--memory={mem_mb}m"));
+            }
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(2.0);
+            let cpu_quota = ((cores * (policy.max_cpu_pct as f64)) / 100.0).max(0.5);
+            cmd.arg(format!("--cpus={cpu_quota:.2}"));
+            cmd.arg("-v")
+                .arg(format!("{}:/workspace", sandbox_dir.display()))
+                .arg("-w")
+                .arg("/workspace");
+            for (k, v) in safe_env {
+                cmd.arg("-e").arg(format!("{k}={v}"));
+            }
+            cmd.arg(image).args(["sh", "-lc", &req.command]);
+            spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
+        }
+        _ => {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-lc", &req.command]);
+            cmd.current_dir(&sandbox_dir);
+            cmd.env_clear();
+            if let Ok(path) = std::env::var("PATH") {
+                cmd.env("PATH", path);
+            }
+            cmd.env("HOME", &sandbox_dir);
+            cmd.env("TMPDIR", &sandbox_dir);
+            cmd.env("TERM", "dumb");
+            for (k, v) in safe_env {
+                cmd.env(k, v);
+            }
+            spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
+        }
+    };
+
+    // Safely copy requested artifacts back to the project workspace under `.metrodeck/artifacts/<job_id>/`
+    let mut fetched = Vec::new();
+    if outcome.status == ComputeJobStatus::Succeeded && !validated_artifacts.is_empty() {
+        if let Some(ref ws) = project_ws {
+            let dest_root = ws.join(".metrodeck").join("artifacts").join(job_id);
+            for rel in validated_artifacts {
+                let src = sandbox_dir.join(rel);
+                if src.is_file() {
+                    let dst = dest_root.join(rel);
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::copy(&src, &dst).is_ok() {
+                        fetched.push(dst.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    (outcome, fetched)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_compute_job(
+    state: &AppState,
+    job_id: &str,
+    spec: &ManagedInfraSpec,
+    req: &ComputeExecRequest,
+    policy: &ComputeHostPolicy,
+    isolation: ComputeIsolationMode,
+    safe_env: &BTreeMap<String, String>,
+    validated_artifacts: &[PathBuf],
+    timeout: Duration,
+    mut cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
+) -> (ExecOutcome, Vec<String>) {
+    // Path A: For IsolatedBuild, prefer remote MetroDeck station HTTP `/infra/v1/compute/exec`
+    // so the remote station enforces its own local Kill Switch & isolation natively!
+    if req.access_tier == ComputeAccessTier::IsolatedBuild {
+        let base = spec.endpoint.trim().trim_end_matches('/');
+        if !base.is_empty() && (base.starts_with("http://") || base.starts_with("https://")) {
+            let mut forwarded = req.clone();
+            forwarded.infra_id = "local-pc".into();
+            forwarded.env = safe_env.clone();
+            if req.sync_workspace == ComputeWorkspaceSyncMode::GitPatch
+                && forwarded.workspace_patch.is_none()
+            {
+                if let Some(ws) = resolve_project_workspace_dir(state, req.project_id.as_deref()) {
+                    if let Ok(patch) = export_project_git_patch(&ws).await {
+                        forwarded.workspace_patch = Some(patch);
+                    }
+                }
+            }
+
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(timeout + Duration::from_secs(15))
+                .build()
+            {
+                let mut http_req = client
+                    .post(format!("{base}/infra/v1/compute/exec"))
+                    .json(&forwarded);
+                if let Some(tok) = resolve_infra_auth_token_fresh(state, spec, false).await {
+                    http_req = http_req.bearer_auth(tok);
+                }
+
+                let send_fut = http_req.send();
+                tokio::pin!(send_fut);
+                let http_outcome = tokio::select! {
+                    resp = &mut send_fut => Some(resp),
+                    _ = cancel_rx.changed() => None,
+                };
+
+                match http_outcome {
+                    None => {
+                        let cancel_val = cancel_rx.borrow().clone();
+                        let (st, reason) = cancel_val
+                            .unwrap_or((ComputeJobStatus::KilledBySwitch, "killed".into()));
+                        return (
+                            ExecOutcome {
+                                status: st,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                kill_reason: Some(reason),
+                                error: None,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                    Some(Ok(resp)) if resp.status().is_success() => {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(job_val) = val.get("job") {
+                                if let Ok(remote_job) =
+                                    serde_json::from_value::<ComputeJobRecord>(job_val.clone())
+                                {
+                                    return (
+                                        ExecOutcome {
+                                            status: remote_job.status,
+                                            exit_code: remote_job.exit_code,
+                                            stdout: remote_job.stdout_tail,
+                                            stderr: remote_job.stderr_tail,
+                                            kill_reason: remote_job.kill_reason,
+                                            error: remote_job.error,
+                                        },
+                                        remote_job.artifacts_fetched,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(resp)) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                        let txt = resp.text().await.unwrap_or_default();
+                        return (
+                            ExecOutcome {
+                                status: ComputeJobStatus::KilledBySwitch,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: txt.clone(),
+                                kill_reason: Some("remote host paused or cut off".into()),
+                                error: Some(txt),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                    _ => {
+                        // Fall through to Host-Brokered SSH if remote doesn't support `/infra/v1/compute/exec` yet
+                    }
+                }
+            }
+        }
+    }
+
+    // Path B: Host-Brokered Vault SSH (both for SSH-only build hosts and for elevated DirectSsh!)
+    let Some(raw_ssh_target) = resolve_ssh_target_for_infra(spec) else {
+        return (
+            ExecOutcome {
+                status: ComputeJobStatus::Failed,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                kill_reason: None,
+                error: Some(format!(
+                    "host '{}' has no reachable /infra/v1/compute/exec endpoint and no ssh_target configured",
+                    spec.name
+                )),
+            },
+            Vec::new(),
+        );
+    };
+    let ssh_target = match validate_ssh_target(&raw_ssh_target) {
+        Ok(t) => t.to_string(),
+        Err(e) => {
+            return (
+                ExecOutcome {
+                    status: ComputeJobStatus::Failed,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    kill_reason: None,
+                    error: Some(e),
+                },
+                Vec::new(),
+            );
+        }
+    };
+    let ssh_port = spec
+        .ssh_port
+        .or_else(|| {
+            spec.metadata
+                .get("ssh_port")
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(22);
+
+    // Resolve SSH key strictly from MetroDeck Vault — agent NEVER sees this key!
+    let explicit_secret_id = spec
+        .ssh_secret_id
+        .as_deref()
+        .or_else(|| spec.metadata.get("ssh_secret_id").map(String::as_str));
+    let key_guard = if let Some((_name, pem)) = crate::secrets::resolve_ssh_key_for_target(
+        state,
+        req.project_id.as_deref(),
+        &ssh_target,
+        explicit_secret_id,
+    )
+    .await
+    {
+        EphemeralFileGuard::new(crate::secrets::write_ephemeral_ssh_key(state, &pem).ok())
+    } else {
+        EphemeralFileGuard::new(None)
+    };
+
+    // Build safe remote shell script depending on access_tier + isolation
+    let env_exports: String = safe_env
+        .iter()
+        .filter_map(|(k, v)| shell_single_quote(v).ok().map(|qv| format!("export {k}={qv}; ")))
+        .collect();
+    let quoted_cmd = match shell_single_quote(&req.command) {
+        Ok(q) => q,
+        Err(e) => {
+            return (
+                ExecOutcome {
+                    status: ComputeJobStatus::Failed,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    kill_reason: None,
+                    error: Some(e),
+                },
+                Vec::new(),
+            );
+        }
+    };
+
+    let remote_script = match req.access_tier {
+        ComputeAccessTier::DirectSsh => {
+            if let Some(wd) = req.workdir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let qwd = match shell_single_quote(wd) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        return (
+                            ExecOutcome {
+                                status: ComputeJobStatus::Failed,
+                                exit_code: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                kill_reason: None,
+                                error: Some(e),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                };
+                format!("cd {qwd} && {env_exports}sh -lc {quoted_cmd}")
+            } else {
+                format!("{env_exports}sh -lc {quoted_cmd}")
+            }
+        }
+        ComputeAccessTier::IsolatedBuild => {
+            let remote_dir = format!("/tmp/mdt-compute/{job_id}");
+            if isolation == ComputeIsolationMode::Container {
+                let img = req
+                    .container_image
+                    .as_deref()
+                    .or(policy.default_container_image.as_deref())
+                    .unwrap_or(DEFAULT_BUILD_CONTAINER_IMAGE);
+                let qimg = shell_single_quote(img).unwrap_or_else(|_| "'ubuntu:24.04'".into());
+                let net_flag = if policy.allow_container_network {
+                    ""
+                } else {
+                    "--network=none "
+                };
+                let mem_flag = policy
+                    .max_memory_mb
+                    .map(|m| format!("--memory={m}m "))
+                    .unwrap_or_default();
+                format!(
+                    "set -e; mkdir -p -m 700 '{remote_dir}'; trap 'rm -rf \"{remote_dir}\"' EXIT; \
+                     docker run --rm --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=512 {net_flag}{mem_flag}\
+                     -v '{remote_dir}:/workspace' -w /workspace {qimg} sh -lc {quoted_cmd}"
+                )
+            } else {
+                format!(
+                    "set -e; mkdir -p -m 700 '{remote_dir}'; trap 'rm -rf \"{remote_dir}\"' EXIT; \
+                     cd '{remote_dir}'; env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                     HOME='{remote_dir}' TMPDIR='{remote_dir}' TERM=dumb sh -lc {quoted_cmd}"
+                )
+            }
+        }
+        ComputeAccessTier::Catalog => unreachable!(),
+    };
+
+    let mut ssh = Command::new("ssh");
+    ssh.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-p",
+        &ssh_port.to_string(),
+    ]);
+    if let Some(kp) = key_guard.path() {
+        ssh.arg("-i").arg(kp);
+    }
+    ssh.arg("--").arg(&ssh_target).arg(&remote_script);
+
+    let outcome = spawn_and_watch_command(ssh, timeout, cancel_rx, None).await;
+    let _ = validated_artifacts; // Remote SSH ephemeral cleanup already ran via EXIT trap
+    drop(key_guard);
+    (outcome, Vec::new())
+}
+
+// =============================================================================
+// HTTP REST & Embedded `/infra/v1/compute/*` Endpoints
+// =============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ComputeCatalogQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub toolchain: Option<String>,
+    #[serde(default)]
+    pub min_memory_mb: Option<u64>,
+    #[serde(default)]
+    pub include_paused: Option<bool>,
+}
+
+/// `GET /api/v1/compute/catalog` — Operator view of the full compute catalog.
+pub async fn api_compute_catalog(
+    State(state): State<AppState>,
+    Query(q): Query<ComputeCatalogQuery>,
+) -> Json<ComputeCatalogResponse> {
+    let catalog = build_compute_catalog(
+        &state,
+        &CatalogQueryOptions {
+            requester_entity_id: None,
+            project_id: q.project_id,
+            toolchain: q.toolchain,
+            min_memory_mb: q.min_memory_mb,
+            include_paused: q.include_paused.unwrap_or(true),
+            operator_mode: true,
+        },
+    )
+    .await;
+    Json(catalog)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ComputeJobsQuery {
+    #[serde(default)]
+    pub infra_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+/// `GET /api/v1/compute/jobs` — List active & recent offloaded compute jobs.
+pub async fn api_list_compute_jobs(
+    State(state): State<AppState>,
+    Query(q): Query<ComputeJobsQuery>,
+) -> Json<Value> {
+    let jobs = state
+        .compute
+        .list_jobs(q.infra_id.as_deref(), q.project_id.as_deref());
+    let active_count = jobs.iter().filter(|j| !j.status.is_terminal()).count();
+    Json(json!({
+        "ok": true,
+        "active_count": active_count,
+        "jobs": jobs,
+    }))
+}
+
+/// `POST /api/v1/compute/jobs` — Start a compute job (operator API).
+pub async fn api_start_compute_job(
+    State(state): State<AppState>,
+    Json(req): Json<ComputeExecRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let is_agent = req
+        .requester_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    match start_compute_job(&state, req, !is_agent).await {
+        Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
+        Err((status, err)) => Err((status, Json(json!({ "ok": false, "error": err })))),
+    }
+}
+
+/// `GET /api/v1/compute/jobs/{id}` — Inspect a single compute job.
+pub async fn api_get_compute_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.compute.get_job(&job_id) {
+        Some(job) => Ok(Json(json!({ "ok": true, "job": job }))),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("compute job '{job_id}' not found") })),
+        )),
+    }
+}
+
+/// `DELETE /api/v1/compute/jobs/{id}` — Cancel/kill a running compute job immediately.
+pub async fn api_cancel_compute_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state
+        .compute
+        .cancel_job(&job_id, None, "Terminated by operator")
+    {
+        Ok(cancelled) => Ok(Json(json!({
+            "ok": true,
+            "job_id": job_id,
+            "cancelled": cancelled,
+        }))),
+        Err(e) => Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e })))),
+    }
+}
+
+/// `GET /api/v1/compute/audit` — Recent compute security & execution audit events.
+pub async fn api_compute_audit(State(state): State<AppState>) -> Json<Value> {
+    let events = state
+        .store
+        .list_events_after(0, 500)
+        .map(|(ev, _, _)| ev)
+        .unwrap_or_default();
+    let compute_events: Vec<_> = events
+        .into_iter()
+        .filter(|e| e.event_type.starts_with("compute."))
+        .rev()
+        .take(100)
+        .collect();
+    Json(json!({
+        "ok": true,
+        "audit": compute_events,
+    }))
+}
+
+/// `GET /api/v1/local-infra/compute-policy` — Inspect local host compute mode, kill switch & capabilities.
+pub async fn api_get_local_compute_policy(State(state): State<AppState>) -> Json<Value> {
+    let cfg = get_local_infra_config(&state);
+    let caps = state.compute.probe_local_capabilities();
+    let active_jobs = state.compute.active_count_for_infra("local-pc");
+    let (accepting, reason) = cfg.compute_policy.availability();
+    Json(json!({
+        "ok": true,
+        "infra_id": "local-pc",
+        "policy": cfg.compute_policy,
+        "accepting_jobs": accepting && active_jobs < cfg.compute_policy.max_concurrent_jobs,
+        "availability_reason": reason,
+        "active_jobs": active_jobs,
+        "capabilities": caps,
+    }))
+}
+
+/// `PUT /api/v1/local-infra/compute-policy` — Update local host compute availability mode & quotas.
+pub async fn api_update_local_compute_policy(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateComputePolicyRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (policy, terminated) = update_local_compute_policy(&state, &req).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let (accepting, reason) = policy.availability();
+    Ok(Json(json!({
+        "ok": true,
+        "infra_id": "local-pc",
+        "policy": policy,
+        "accepting_jobs": accepting,
+        "availability_reason": reason,
+        "jobs_terminated": terminated,
+    })))
+}
+
+/// `POST /api/v1/local-infra/kill-switch` — Engage or disengage emergency Kill Switch on this PC/laptop.
+pub async fn api_local_kill_switch(
+    State(state): State<AppState>,
+    Json(req): Json<KillSwitchRequest>,
+) -> Result<Json<KillSwitchResponse>, (StatusCode, Json<Value>)> {
+    set_host_kill_switch(&state, "local-pc", &req)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })
+}
+
+/// `POST /api/v1/local-infra/owner-activity` — Signal laptop/workstation owner active vs away.
+pub async fn api_local_owner_activity(
+    State(state): State<AppState>,
+    Json(req): Json<OwnerActivityRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let patch = UpdateComputePolicyRequest {
+        owner_present: Some(req.owner_present),
+        ..Default::default()
+    };
+    let (policy, terminated) = update_local_compute_policy(&state, &patch).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let (accepting, reason) = policy.availability();
+    Ok(Json(json!({
+        "ok": true,
+        "owner_present": policy.owner_present,
+        "accepting_jobs": accepting,
+        "availability_reason": reason,
+        "jobs_terminated": terminated,
+        "policy": policy,
+        "note": req.note,
+    })))
+}
+
+/// `PUT /api/v1/infras/{id}/compute-policy` — Update a Managed Station's compute mode & policy.
+pub async fn api_update_infra_compute_policy(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateComputePolicyRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if id == "local-pc" {
+        return api_update_local_compute_policy(State(state), Json(req)).await;
+    }
+    let mut spec = state.store.get_managed_infra(&id).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("managed infra '{id}' not found") })),
+        )
+    })?;
+    apply_compute_policy_patch(&mut spec.compute_policy, &req);
+    spec.updated_at = Utc::now();
+    let (saved, seq) = state.store.upsert_managed_infra(spec).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+    })?;
+
+    let mut terminated = 0usize;
+    let (accepting, reason) = saved.compute_policy.availability();
+    if !accepting && saved.compute_policy.compute_mode != HostComputeMode::Draining {
+        terminated = state.compute.kill_all_for_infra(
+            &saved.id,
+            ComputeJobStatus::KilledBySwitch,
+            &reason,
+        );
+    }
+
+    let _ = state.store.append_event(
+        "compute.policy_updated",
+        Some(saved.id.clone()),
+        None,
+        json!({
+            "infra_id": saved.id,
+            "policy": saved.compute_policy,
+            "jobs_terminated": terminated,
+        }),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "infra": saved,
+        "policy": saved.compute_policy,
+        "accepting_jobs": accepting,
+        "availability_reason": reason,
+        "jobs_terminated": terminated,
+        "seq": seq,
+    })))
+}
+
+/// `POST /api/v1/infras/{id}/kill-switch` — Engage or disengage emergency Kill Switch on a Managed Station.
+pub async fn api_infra_kill_switch(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<KillSwitchRequest>,
+) -> Result<Json<KillSwitchResponse>, (StatusCode, Json<Value>)> {
+    set_host_kill_switch(&state, &id, &req)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            let code = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "ok": false, "error": e })))
+        })
+}
+
+// =============================================================================
+// Embedded `/infra/v1/compute/*` Remote Station Protocol Endpoints
+// =============================================================================
+
+/// `GET /infra/v1/compute/capabilities` — Advertise local arch, toolchains, and compute mode to remote peers.
+pub async fn infra_v1_compute_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    let cfg = get_local_infra_config(&state);
+    let caps = state.compute.probe_local_capabilities();
+    let (accepting, reason) = cfg.compute_policy.availability();
+    Ok(Json(json!({
+        "ok": true,
+        "capabilities": caps,
+        "compute_mode": cfg.compute_policy.compute_mode,
+        "kill_switch_engaged": cfg.compute_policy.kill_switch_engaged,
+        "accepting_jobs": accepting,
+        "availability_reason": reason,
+        "active_jobs": state.compute.active_count_for_infra("local-pc"),
+        "max_concurrent_jobs": cfg.compute_policy.max_concurrent_jobs,
+    })))
+}
+
+/// `POST /infra/v1/compute/exec` — Execute an authenticated offloaded isolated compute job on this host.
+pub async fn infra_v1_compute_exec(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<ComputeExecRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    // Remote `/infra/v1/compute/exec` ALWAYS targets this host as `local-pc` and NEVER accepts DirectSsh over HTTP.
+    req.infra_id = "local-pc".into();
+    req.access_tier = ComputeAccessTier::IsolatedBuild;
+    match start_compute_job(&state, req, true).await {
+        Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
+        Err((status, err)) => Err((status, Json(json!({ "ok": false, "error": err })))),
+    }
+}
+
+/// `POST /infra/v1/compute/kill-switch` — Remote peer notification to engage/disengage local Kill Switch.
+pub async fn infra_v1_compute_kill_switch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<KillSwitchRequest>,
+) -> Result<Json<KillSwitchResponse>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    set_host_kill_switch(&state, "local-pc", &req)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_env_strips_injection_and_secret_vars() {
+        let mut raw = BTreeMap::new();
+        raw.insert("CARGO_TERM_COLOR".into(), "always".into());
+        raw.insert("RUSTFLAGS".into(), "-C target-cpu=native".into());
+        raw.insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+        raw.insert("LD_LIBRARY_PATH".into(), "/tmp/lib".into());
+        raw.insert("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into());
+        raw.insert("SSH_AUTH_SOCK".into(), "/tmp/ssh-agent.sock".into());
+        raw.insert("AWS_SECRET_ACCESS_KEY".into(), "supersecret".into());
+        raw.insert("ANTHROPIC_API_KEY".into(), "sk-ant-123".into());
+        raw.insert("METRODECK_AUTH_TOKEN".into(), "secret".into());
+        raw.insert("123_INVALID".into(), "nope".into());
+        raw.insert("BAD;KEY".into(), "nope".into());
+        raw.insert("NUL_VAL".into(), "abc\0def".into());
+
+        let clean = sanitize_env_vars(&raw);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean.get("CARGO_TERM_COLOR").map(String::as_str), Some("always"));
+        assert_eq!(
+            clean.get("RUSTFLAGS").map(String::as_str),
+            Some("-C target-cpu=native")
+        );
+    }
+
+    #[test]
+    fn validate_artifact_path_blocks_traversal_and_shell_chars() {
+        assert!(validate_artifact_path("target/release/metrodeck-daemon").is_ok());
+        assert!(validate_artifact_path("dist/app.apk").is_ok());
+        assert!(validate_artifact_path("../etc/passwd").is_err());
+        assert!(validate_artifact_path("foo/../../bar").is_err());
+        assert!(validate_artifact_path("/etc/shadow").is_err());
+        assert!(validate_artifact_path("~/.ssh/id_rsa").is_err());
+        assert!(validate_artifact_path("out;rm -rf /").is_err());
+        assert!(validate_artifact_path("-rf").is_err());
+    }
+
+    #[test]
+    fn validate_container_image_blocks_flags_and_metachars() {
+        assert!(validate_container_image("rust:1.85-slim").is_ok());
+        assert!(validate_container_image("ghcr.io/org/builder:latest").is_ok());
+        assert!(validate_container_image("--privileged").is_err());
+        assert!(validate_container_image("ubuntu;whoami").is_err());
+    }
+
+    #[test]
+    fn host_policy_availability_enforces_modes_and_kill_switch() {
+        let mut pol = ComputeHostPolicy::default();
+        assert!(pol.availability().0);
+
+        pol.compute_mode = HostComputeMode::IdleOnly;
+        pol.owner_present = true;
+        assert!(!pol.availability().0);
+        pol.owner_present = false;
+        assert!(pol.availability().0);
+
+        pol.compute_mode = HostComputeMode::Draining;
+        assert!(!pol.availability().0);
+
+        pol.compute_mode = HostComputeMode::Active;
+        pol.kill_switch_engaged = true;
+        pol.kill_switch_reason = Some("reclaiming laptop".into());
+        let (ok, reason) = pol.availability();
+        assert!(!ok);
+        assert!(reason.contains("reclaiming laptop"));
+    }
+}
