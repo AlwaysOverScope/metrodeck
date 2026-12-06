@@ -81,10 +81,16 @@ test('android-apply-overlay.mjs transforms a bare tauri android init stub into a
     const appDir = path.join(tmpDir, 'app');
     const javaDir = path.join(appDir, 'src/main/java/dev/metrodeck/app');
     const valDir = path.join(appDir, 'src/main/res/values');
+    const drawableV24Dir = path.join(appDir, 'src/main/res/drawable-v24');
     fs.mkdirSync(javaDir, { recursive: true });
     fs.mkdirSync(valDir, { recursive: true });
+    fs.mkdirSync(drawableV24Dir, { recursive: true });
 
-    // Simulate bare `npx tauri android init --ci` outputs
+    // Simulate bare `npx tauri android init --ci` outputs (including stock Android robot drawable-v24)
+    fs.writeFileSync(
+      path.join(drawableV24Dir, 'ic_launcher_foreground.xml'),
+      '<vector><path android:pathData="M65.3,45.828"/></vector>\n'
+    );
     fs.writeFileSync(
       path.join(javaDir, 'MainActivity.kt'),
       'package dev.metrodeck.app\nclass MainActivity : TauriActivity()\n'
@@ -147,6 +153,18 @@ test('android-apply-overlay.mjs transforms a bare tauri android init stub into a
 
     const bg = fs.readFileSync(path.join(valDir, 'ic_launcher_background.xml'), 'utf8');
     assert.ok(bg.includes('#101116'));
+
+    // Stock Android robot drawable-v24 must be deleted so MetroDeck's adaptive icon foreground is never shadowed
+    assert.equal(
+      fs.existsSync(path.join(drawableV24Dir, 'ic_launcher_foreground.xml')),
+      false,
+      'drawable-v24/ic_launcher_foreground.xml must be removed so MetroDeck icon is not shadowed'
+    );
+    const fg = fs.readFileSync(
+      path.join(appDir, 'src/main/res/drawable/ic_launcher_foreground.xml'),
+      'utf8'
+    );
+    assert.ok(fg.includes('#F3F4FA') && fg.includes('#34D399'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

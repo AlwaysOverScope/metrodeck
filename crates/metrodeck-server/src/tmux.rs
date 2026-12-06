@@ -2138,6 +2138,26 @@ pub struct TmuxEnsureResult {
     pub mode: Option<String>,
 }
 
+/// Parse the first line of `tmux list-panes -t =<session> -F "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}"`.
+/// Returns `Some((is_dead_pane, pane_pid, pane_cmd))` ONLY if the reported `session_name` strictly
+/// matches `expected_session` (guards against tmux 3.2a returning exit 0 with empty fields or a
+/// bystander session when a target session does not exist).
+fn parse_tmux_pane_probe(stdout: &str, expected_session: &str) -> Option<(bool, u32, String)> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.split('\t');
+    let probed_session = parts.next()?.trim();
+    if probed_session != expected_session {
+        return None;
+    }
+    let is_dead_pane = parts.next().map(str::trim) == Some("1");
+    let pane_pid = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let pane_cmd = parts.next().map(str::trim).unwrap_or("").to_string();
+    Some((is_dead_pane, pane_pid, pane_cmd))
+}
+
 /// Ensure a persistent detached `tmux` session exists for `agent_id`.
 ///
 /// If the session does not yet exist (or died / was idle-reaped), rebuilds it using
@@ -2196,32 +2216,29 @@ pub async fn ensure_tmux_session_detailed(
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref());
 
-    // Single fast `display-message` probe replaces 3 sequential subprocesses
+    // Single fast `list-panes` probe replaces 3 sequential subprocesses
     // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).
+    // NOTE: Do NOT use `display-message -p -t =name` here — on tmux 3.2a (Ubuntu 22.04),
+    // `display-message` returns exit code 0 with empty `\t\t\t` when the target session does
+    // not exist as long as any other tmux session is running on the server! `list-panes` exits
+    // non-zero on missing targets AND we verify `#{session_name} == sess_name` strictly.
     let pane_probe = tmux_command_for(exec_target, exec_distro)
         .args([
-            "display-message",
-            "-p",
+            "list-panes",
             "-t",
             &exact_target,
-            "#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+            "-F",
+            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
         ])
         .output()
         .await;
-    let exists = pane_probe.as_ref().map(|o| o.status.success()).unwrap_or(false);
+    let probed = pane_probe
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name));
 
-    if exists {
-        let probe_line = pane_probe
-            .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let mut probe_parts = probe_line.split('\t');
-        let is_dead_pane = probe_parts.next().map(str::trim) == Some("1");
-        let pane_pid = probe_parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let pane_cmd = probe_parts.next().map(str::trim).unwrap_or("");
+    if let Some((is_dead_pane, pane_pid, pane_cmd)) = probed {
+        let pane_cmd = pane_cmd.as_str();
 
         if is_dead_pane {
             mark_tmux_session_unconfigured(&sess_name);
@@ -4685,5 +4702,25 @@ esc to cancel            auto · Gemini";
             agy_working_pane,
             "Line 1\nLine 2"
         ));
+    }
+
+    #[test]
+    fn parse_tmux_pane_probe_rejects_empty_or_bystander_sessions() {
+        assert_eq!(
+            parse_tmux_pane_probe("ae-worker-1\t0\t4242\tclaude\n", "ae-worker-1"),
+            Some((false, 4242, "claude".into()))
+        );
+        assert_eq!(
+            parse_tmux_pane_probe("ae-worker-1\t1\t4242\tbash\n", "ae-worker-1"),
+            Some((true, 4242, "bash".into()))
+        );
+        // tmux 3.2a empty probe output when target session is missing
+        assert_eq!(parse_tmux_pane_probe("\t\t\t\n", "ae-worker-1"), None);
+        assert_eq!(parse_tmux_pane_probe("", "ae-worker-1"), None);
+        // Bystander session on the same tmux server must never match another agent's session
+        assert_eq!(
+            parse_tmux_pane_probe("hvctl-ci\t0\t1234\tsleep\n", "ae-worker-1"),
+            None
+        );
     }
 }
