@@ -324,7 +324,7 @@ jobs:
         run: cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
 
   test-ui:
-    name: Typecheck, Unit Test & Build UI (ui/)
+    name: Typecheck & Build UI (ui/)
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
