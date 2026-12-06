@@ -367,7 +367,7 @@ def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarn
         == before_projects
     ), "Empty project name must not create a project"
 
-    # Positive check: valid name creates project and updates tabs + backend
+    # Positive check: valid name creates project, opens it immediately as active tab, and persists in backend
     name_input.fill("E2E Flight Deck")
     submit_btn.click()
     expect(modal).not_to_be_visible(timeout=10_000)
@@ -375,11 +375,29 @@ def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarn
     projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
     created = next((p for p in projects if p.get("name") == "E2E Flight Deck"), None)
     assert created is not None, f"Project 'E2E Flight Deck' missing in backend: {projects}"
-    expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+    expect(page.locator(".chrome-tab--active").first).to_contain_text(
+        "E2E Flight Deck", timeout=10_000
+    )
 
     # Navigate to Notepad view and ensure it renders cleanly for the new project
     h.goto_hash(page, "/projects")
     expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+
+    # Creating another project from a secondary Work view must also open it and switch to Workspace
+    new_proj_btn = page.locator("button[aria-label='New Project']").first
+    expect(new_proj_btn).to_be_visible(timeout=10_000)
+    new_proj_btn.click()
+    modal2 = page.locator("form.ae-modal").first
+    expect(modal2).to_be_visible(timeout=5_000)
+    modal2.locator("input[type='text']").first.fill("E2E Second Deck")
+    modal2.locator("button[type='submit']").first.click()
+    expect(modal2).not_to_be_visible(timeout=10_000)
+    expect(page.locator(".chrome-tab--active").first).to_contain_text(
+        "E2E Second Deck", timeout=10_000
+    )
+    assert page.url.endswith("#/") or page.url.endswith("#/work"), (
+        f"Creating a project should open it on Workspace, got {page.url}"
+    )
     h.assert_no_runtime_errors("project_create_and_notepad")
 
 
