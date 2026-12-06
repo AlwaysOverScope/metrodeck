@@ -269,6 +269,10 @@ pub fn router(state: AppState) -> Router {
             patch(api::set_agent_integration).post(api::set_agent_integration),
         )
         .route(
+            "/api/v1/agents/{id}/transport",
+            post(api::set_agent_transport).patch(api::set_agent_transport),
+        )
+        .route(
             "/api/v1/agents/{id}/tmux/ensure",
             post(crate::tmux::api_tmux_ensure),
         )
@@ -319,6 +323,44 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/local-infra/netbird/setup",
             post(crate::infra_registry::api_setup_local_netbird),
+        )
+        // Compute Infrastructure Catalog, Host Yield Mode, Offloaded Jobs & Emergency Kill Switch
+        .route(
+            "/api/v1/compute/catalog",
+            get(crate::compute::api_compute_catalog),
+        )
+        .route(
+            "/api/v1/compute/jobs",
+            get(crate::compute::api_list_compute_jobs).post(crate::compute::api_start_compute_job),
+        )
+        .route(
+            "/api/v1/compute/jobs/{id}",
+            get(crate::compute::api_get_compute_job).delete(crate::compute::api_cancel_compute_job),
+        )
+        .route(
+            "/api/v1/compute/audit",
+            get(crate::compute::api_compute_audit),
+        )
+        .route(
+            "/api/v1/local-infra/compute-policy",
+            get(crate::compute::api_get_local_compute_policy)
+                .put(crate::compute::api_update_local_compute_policy),
+        )
+        .route(
+            "/api/v1/local-infra/kill-switch",
+            post(crate::compute::api_local_kill_switch),
+        )
+        .route(
+            "/api/v1/local-infra/owner-activity",
+            post(crate::compute::api_local_owner_activity),
+        )
+        .route(
+            "/api/v1/infras/{id}/compute-policy",
+            put(crate::compute::api_update_infra_compute_policy),
+        )
+        .route(
+            "/api/v1/infras/{id}/kill-switch",
+            post(crate::compute::api_infra_kill_switch),
         )
         .route(
             "/api/v1/stack/topology",
@@ -388,6 +430,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/infra/v1/environments",
             get(crate::infra_registry::infra_v1_environments),
+        )
+        .route(
+            "/infra/v1/compute/capabilities",
+            get(crate::compute::infra_v1_compute_capabilities),
+        )
+        .route(
+            "/infra/v1/compute/exec",
+            post(crate::compute::infra_v1_compute_exec),
+        )
+        .route(
+            "/infra/v1/compute/kill-switch",
+            post(crate::compute::infra_v1_compute_kill_switch),
         )
         // Pluggable Secret-Free Portable Storage & Private GitHub Sync
         .route(

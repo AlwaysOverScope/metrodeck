@@ -25,7 +25,7 @@ use tokio::process::Command;
 
 use crate::state::AppState;
 
-const LOCAL_INFRA_SETTING_KEY: &str = "local_host_infra_config";
+pub(crate) const LOCAL_INFRA_SETTING_KEY: &str = "local_host_infra_config";
 
 // -----------------------------------------------------------------------------
 // Local Secrets Vault (strictly separated from `portable/`)
@@ -815,6 +815,7 @@ pub async fn api_update_local_infra(
             ssh_target: existing.as_ref().and_then(|e| e.ssh_target.clone()),
             ssh_port: existing.as_ref().and_then(|e| e.ssh_port),
             ssh_secret_id: existing.as_ref().and_then(|e| e.ssh_secret_id.clone()),
+            compute_policy: cfg.compute_policy.clone(),
             tags: vec!["local".into(), "host".into()],
             metadata: Default::default(),
             created_at: existing.map(|e| e.created_at).unwrap_or(now),
@@ -842,7 +843,7 @@ pub async fn api_update_local_infra(
 // Embedded `/infra/v1/*` Protocol Endpoints (same wire contract as `ae-infra`!)
 // -----------------------------------------------------------------------------
 
-async fn check_local_infra_auth(
+pub(crate) async fn check_local_infra_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, Json<Value>)> {
@@ -1234,6 +1235,7 @@ pub async fn api_connect_infra(
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: req.tags,
         metadata: Default::default(),
         created_at: now,
@@ -2248,6 +2250,10 @@ async fn run_install_infra_ssh(
         ssh_target: Some(target.clone()),
         ssh_port: Some(req.ssh_port),
         ssh_secret_id: initial_ssh_secret_id.clone(),
+        compute_policy: existing_spec
+            .as_ref()
+            .map(|s| s.compute_policy.clone())
+            .unwrap_or_default(),
         tags: req.tags.clone(),
         metadata: initial_metadata.clone(),
         created_at,
@@ -2969,6 +2975,10 @@ async fn run_install_infra_ssh(
         ssh_target: Some(target),
         ssh_port: Some(req.ssh_port),
         ssh_secret_id: linked_secret_id_for_meta.clone(),
+        compute_policy: existing_spec
+            .as_ref()
+            .map(|s| s.compute_policy.clone())
+            .unwrap_or_default(),
         tags: req.tags,
         metadata,
         created_at,
@@ -3842,6 +3852,7 @@ pub async fn api_install_infra_provider(
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: req.tags,
         metadata,
         created_at: now,
@@ -5699,6 +5710,7 @@ mod tests {
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             tags: vec![],
             metadata: Default::default(),
             created_at: now,
@@ -6029,6 +6041,7 @@ mod tests {
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             last_seen_at: None,
             created_at: now,
             updated_at: now,

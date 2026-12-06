@@ -12,7 +12,8 @@ pub mod routes;
 pub mod state;
 pub mod updater;
 
-// Agent execution, tmux/PTY lifecycle, session recovery, transcripts, usage quotas, and MCP
+// Agent execution, ACP/tmux/PTY lifecycle, session recovery, transcripts, usage quotas, and MCP
+pub mod acp;
 pub mod engine;
 pub mod mcp;
 pub mod orchestrator;
@@ -37,7 +38,8 @@ pub mod secrets;
 pub mod secrets_providers;
 pub mod storage_sync;
 
-// Multi-machine homelab fleet, rotating infra leases, peer federation, and WSL/Windows interop
+// Multi-machine homelab fleet, compute catalog/kill switch, rotating infra leases, peer federation, and WSL/Windows interop
+pub mod compute;
 pub mod infra_leases;
 pub mod infra_registry;
 pub mod interop;
