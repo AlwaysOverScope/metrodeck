@@ -2491,7 +2491,7 @@ pub async fn interrupt_agent(
 
     engine::cancel_watcher(&id);
     let sent_to_transport = if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        state.acp.cancel_turn(&id).await.unwrap_or(false)
+        state.acp.cancel_turn(&state, &id).await.unwrap_or(false)
     } else {
         crate::tmux::interrupt_tmux_session(&state, &id)
             .await

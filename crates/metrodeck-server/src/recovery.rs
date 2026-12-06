@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, EntityStatus};
+use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, AgentTransport, EntityStatus};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -1512,6 +1512,17 @@ pub async fn run_supervisor_pass(state: &AppState) {
     let now = now_secs();
 
     for mut spec in sessions {
+        // Native ACP sessions never run under tmux: their child process is owned by `AcpManager`,
+        // so every tmux probe below reports `SessionMissing` for them. Left unguarded that means
+        // (a) `reconcile_working_status_from_tmux` force-heals a live ACP turn to `Idle` with
+        // reason `tmux_unavailable` and cancels its turn watcher mid-stream, and (b) crash
+        // recovery "resurrects" the agent by spawning a duplicate tmux CLI resuming the very
+        // conversation id the live ACP child already owns. Any pane parked by a tmux -> ACP
+        // transport switch is already killed at switch time, so there is nothing here to reap.
+        if spec.transport == AgentTransport::Acp {
+            continue;
+        }
+
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
         let mut live_snap = live_map.get(&sess_name).cloned();
         let manifest_entry = manifest
@@ -2190,6 +2201,47 @@ mod tests {
             last_recovered_at: None,
             last_crash_reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn supervisor_pass_never_tmux_reconciles_a_live_acp_session() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-recovery-acp-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let store = metrodeck_store::Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+
+        // A live ACP turn: `Working`, no tmux session, and older than the 15s staleness window
+        // (ACP streaming only appends events — it never bumps `updated_at`).
+        let mut acp_spec = dummy_spec("acp-live-1", AgentRuntime::Claude, EntityStatus::Working);
+        acp_spec.transport = AgentTransport::Acp;
+        acp_spec.updated_at = Utc::now() - chrono::Duration::seconds(120);
+        state.store.upsert_agent_session(acp_spec).unwrap();
+
+        // A pending ACP permission card must survive the sweep too.
+        let mut acp_prompt = dummy_spec("acp-live-2", AgentRuntime::Claude, EntityStatus::NeedsInput);
+        acp_prompt.transport = AgentTransport::Acp;
+        acp_prompt.updated_at = Utc::now() - chrono::Duration::seconds(120);
+        state.store.upsert_agent_session(acp_prompt).unwrap();
+
+        run_supervisor_pass(&state).await;
+
+        assert_eq!(
+            state.store.get_agent_session("acp-live-1").unwrap().status,
+            EntityStatus::Working,
+            "a live ACP turn must not be healed to Idle by the tmux supervisor"
+        );
+        assert_eq!(
+            state.store.get_agent_session("acp-live-2").unwrap().status,
+            EntityStatus::NeedsInput,
+            "a pending ACP permission must not be cleared by the tmux supervisor"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
