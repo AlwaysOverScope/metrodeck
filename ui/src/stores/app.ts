@@ -426,6 +426,22 @@ export const useAppStore = defineStore('app', () => {
   const syncError = ref<string | null>(null);
   const syncAuthExpired = ref<boolean>(false);
   const autoStartingLocalDaemon = ref<boolean>(false);
+  const loginModalRequested = ref<boolean>(false);
+
+  function requestLoginModal() {
+    loginModalRequested.value = true;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('ae_first_run_dismissed');
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  function clearLoginModalRequest() {
+    loginModalRequested.value = false;
+  }
 
   // Unified browser/deep-link OAuth sign-in progress overlay state (Android + Desktop)
   const initialPendingPkce = isAndroidNativeApp() ? loadPendingPkce() : null;
@@ -4314,18 +4330,64 @@ export const useAppStore = defineStore('app', () => {
     await revokeDeviceSession(settings.serverUrl).catch(() => {});
     clearAllDeviceSessions();
     enrolledDeviceOrigins.clear();
-    const res = await api.signOutAccount().catch(() => ({ ok: true, profile: accountProfile.value }));
+    let res: Awaited<ReturnType<typeof api.signOutAccount>> | null = null;
+    try {
+      res = await api.signOutAccount();
+    } catch {
+      // Best-effort server sign-out: if the token is already expired (HTTP 401) or the daemon
+      // is unreachable, still wipe all local credentials so the user is never trapped signed in.
+    }
     clearCloudSyncSession();
     clearPendingPkce();
     clearPendingOAuthCallbackState();
     clearSavedInfraTokens();
     cloudSession.value = null;
     desktopSetupMissing.value = false;
+    syncAuthExpired.value = false;
     settings.clearAuthToken();
     await durableStorage.clearAllLocalData().catch(() => {});
-    await refreshAccountProfile().catch(() => {});
-    addToast('info', 'Signed out to Local Only', 'All local projects & data remain safe.');
+
+    if (res?.profile) {
+      if (accountProfileRes.value) {
+        accountProfileRes.value = { ...accountProfileRes.value, profile: res.profile };
+      }
+      await refreshAccountProfile().catch(() => null);
+    } else {
+      accountProfileRes.value = null;
+    }
+
+    if (isAndroidNativeApp()) {
+      settings.setupComplete = false;
+      settings.setServerUrl('http://127.0.0.1:8420');
+      syncEngine.stop();
+    } else {
+      if (!isLocalhostUrl(settings.serverUrl)) {
+        syncEngine.stop();
+      }
+      requestLoginModal();
+    }
+
+    addToast(
+      'info',
+      res ? 'Signed out' : 'Signed out locally',
+      'Choose Local Only or sign in again to continue.'
+    );
     return res;
+  }
+
+  async function switchToLocalWorkspace(): Promise<boolean> {
+    settings.clearAuthToken();
+    syncAuthExpired.value = false;
+    settings.setServerUrl('http://127.0.0.1:8420');
+    settings.setupComplete = true;
+    settings.setSimulatedOffline(false);
+    if (isTauriRuntime() && !isAndroidNativeApp()) {
+      await tryAutoStartDesktopLocalDaemon().catch(() => false);
+    }
+    syncEngine.start();
+    const ok = await syncEngine.forceReconnectNow().catch(() => false);
+    await refreshAll(true).catch(() => {});
+    return ok;
   }
 
   const lastOAuthError = ref<string | null>(null);
@@ -5358,6 +5420,10 @@ export const useAppStore = defineStore('app', () => {
     syncError,
     syncAuthExpired,
     autoStartingLocalDaemon,
+    loginModalRequested,
+    requestLoginModal,
+    clearLoginModalRequest,
+    switchToLocalWorkspace,
     outbox,
     recentAcks,
     outboxDrawerOpen,

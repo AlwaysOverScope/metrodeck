@@ -476,3 +476,42 @@ test('ci-release.yml gates macOS Developer ID signing to tag and main release bu
   );
   assert.ok(yml.includes('Authority=Developer ID Application:'));
 });
+
+test('signOutAccount catches server 401/offline failures and always clears local auth/cloud credentials', () => {
+  const appStorePath = path.resolve(import.meta.dirname, '../src/stores/app.ts');
+  const popoverPath = path.resolve(import.meta.dirname, '../src/components/AeAccountPopover.vue');
+  const appSrc = fs.readFileSync(appStorePath, 'utf8');
+  const popoverSrc = fs.readFileSync(popoverPath, 'utf8');
+
+  const start = appSrc.indexOf('async function signOutAccount()');
+  assert.ok(start > 0);
+  const fnBody = appSrc.slice(start, start + 1400);
+  assert.ok(fnBody.includes('try {') && fnBody.includes('api.signOutAccount()'));
+  assert.ok(fnBody.includes('clearCloudSyncSession()'));
+  assert.ok(fnBody.includes('clearPendingPkce()'));
+  assert.ok(fnBody.includes('clearPendingOAuthCallbackState()'));
+  assert.ok(fnBody.includes('clearSavedInfraTokens()'));
+  assert.ok(fnBody.includes('settings.clearAuthToken()'));
+  assert.ok(fnBody.includes('requestLoginModal()'));
+
+  assert.ok(popoverSrc.includes('canSignOut'));
+  assert.ok(popoverSrc.includes('finally {'));
+
+  const modalPath = path.resolve(import.meta.dirname, '../src/components/AeFirstRunSyncModal.vue');
+  const modalSrc = fs.readFileSync(modalPath, 'utf8');
+  assert.ok(modalSrc.includes('app.switchToLocalWorkspace()'));
+});
+
+test('401 sync errors preserve daemon detail and expose direct Sign in / Switch Mode recovery', () => {
+  const syncSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/services/syncEngine.ts'), 'utf8');
+  assert.ok(syncSrc.includes('function formatUnauthorizedError('));
+  assert.ok(syncSrc.includes('Authentication required (HTTP 401): ${clean}'));
+
+  const bannerSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/AeSyncBanner.vue'), 'utf8');
+  assert.ok(bannerSrc.includes('app.syncAuthExpired && app.syncState !== \'live_sse\''));
+  assert.ok(bannerSrc.includes('app.requestLoginModal()'));
+
+  const drawerSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/AeOutboxDrawer.vue'), 'utf8');
+  assert.ok(drawerSrc.includes('Sign in / Switch Mode'));
+  assert.ok(drawerSrc.includes('app.requestLoginModal()'));
+});
