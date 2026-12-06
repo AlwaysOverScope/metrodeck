@@ -91,6 +91,12 @@ function handleGlobalZoomKeydown(ev: KeyboardEvent) {
   const primaryMod = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
   if (!primaryMod) return;
 
+  if (!ev.shiftKey && (ev.key === '.' || ev.code === 'Period')) {
+    ev.preventDefault();
+    app.outboxDrawerOpen = !app.outboxDrawerOpen;
+    return;
+  }
+
   const isZoomIn =
     ev.key === '+' || ev.key === '=' || ev.code === 'Equal' || ev.code === 'NumpadAdd';
   const isZoomOut =

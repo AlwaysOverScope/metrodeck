@@ -29,7 +29,12 @@ fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
 pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
     let latest_seq = state.store.latest_seq().unwrap_or(0);
     let auth_mode = state.config.auth_mode;
-    Ok(Json(json!({
+    let oidc_audience_configured = if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc {
+        Some(crate::auth::daemon_oidc_audience_configured(&state))
+    } else {
+        None
+    };
+    let mut payload = json!({
         "ok": true,
         "service": "metrodeck",
         "instance_id": crate::peer_federation::daemon_instance_id(),
@@ -43,7 +48,11 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "protocol_version": 1,
         "latest_seq": latest_seq,
         "time": Utc::now(),
-    })))
+    });
+    if let Some(configured) = oidc_audience_configured {
+        payload["oidc_audience_configured"] = json!(configured);
+    }
+    Ok(Json(payload))
 }
 
 pub async fn dashboard_overview(State(state): State<AppState>) -> ApiResult<DashboardOverview> {

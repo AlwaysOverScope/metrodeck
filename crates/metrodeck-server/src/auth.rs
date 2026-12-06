@@ -403,6 +403,45 @@ impl DaemonOidcVerifier {
     }
 }
 
+/// Public Google OAuth Client ID for MetroDeck's hosted auth broker (`https://auth.metrodeck.app`).
+/// Used as the default expected `aud` when `issuer_url == https://accounts.google.com` and no
+/// custom `METRODECK_OIDC_AUDIENCE` / `GOOGLE_OAUTH_CLIENT_ID` / `--oidc-audience` override is set.
+pub(crate) const DEFAULT_METRODECK_GOOGLE_CLIENT_ID: &str =
+    "976143710117-kbnp4hmk6eotlvr370td6d06nulq1h14.apps.googleusercontent.com";
+
+pub(crate) fn daemon_oidc_issuer(state: &AppState) -> &str {
+    state
+        .config
+        .oidc_issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://accounts.google.com")
+}
+
+/// Resolve the effective expected OIDC audiences for the daemon (env + CLI/config + linked profile +
+/// default MetroDeck Google OAuth Client ID when issuer is Google). Used identically by both
+/// `daemon_auth_middleware` and `/health` readiness checks so misconfigurations are caught immediately.
+pub(crate) fn daemon_effective_oidc_audiences(state: &AppState) -> Vec<String> {
+    let issuer = daemon_oidc_issuer(state);
+    let mut extra_audiences = state.config.oidc_audiences.clone();
+    if extra_audiences.is_empty() {
+        let prof = crate::account_sync::get_or_init_profile(state);
+        for acct in prof.linked_accounts {
+            if let Some(cid) = acct.oidc_client_id.filter(|s| !s.trim().is_empty()) {
+                if !extra_audiences.iter().any(|a| a == &cid) {
+                    extra_audiences.push(cid);
+                }
+            }
+        }
+    }
+    resolve_expected_oidc_audiences(issuer, &configured_oidc_audiences(), &extra_audiences)
+}
+
+pub fn daemon_oidc_audience_configured(state: &AppState) -> bool {
+    !daemon_effective_oidc_audiences(state).is_empty()
+}
+
 /// Shared cryptographic OIDC JWT verifier (signature via JWKS + `iss` + `aud` + `exp` + `nbf` +
 /// `email_verified` + fail-closed allowlist). Returns the verified `sub` claim.
 pub(crate) async fn verify_oidc_bearer_token(
@@ -412,13 +451,11 @@ pub(crate) async fn verify_oidc_bearer_token(
     allowed_emails: &[String],
     extra_audiences: &[String],
 ) -> Result<String, (StatusCode, String)> {
-    let mut expected_audiences = configured_oidc_audiences();
-    for aud in extra_audiences {
-        let clean = aud.trim();
-        if !clean.is_empty() && !expected_audiences.iter().any(|x| x == clean) {
-            expected_audiences.push(clean.to_string());
-        }
-    }
+    let expected_audiences = resolve_expected_oidc_audiences(
+        issuer_url,
+        &configured_oidc_audiences(),
+        extra_audiences,
+    );
     oidc_verifier()
         .verify_rs256_jwt(
             token,
@@ -428,6 +465,29 @@ pub(crate) async fn verify_oidc_bearer_token(
             &expected_audiences,
         )
         .await
+}
+
+fn resolve_expected_oidc_audiences(
+    issuer_url: &str,
+    env_audiences: &[String],
+    extra_audiences: &[String],
+) -> Vec<String> {
+    let mut expected_audiences = Vec::new();
+    for aud in env_audiences.iter().chain(extra_audiences.iter()) {
+        let clean = aud.trim();
+        if !clean.is_empty() && !expected_audiences.iter().any(|x| x == clean) {
+            expected_audiences.push(clean.to_string());
+        }
+    }
+    if expected_audiences.is_empty()
+        && issuer_url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("https://accounts.google.com")
+    {
+        expected_audiences.push(DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string());
+    }
+    expected_audiences
 }
 
 fn configured_oidc_audiences() -> Vec<String> {
@@ -902,13 +962,7 @@ pub async fn daemon_auth_middleware(
                 }
             }
 
-            let issuer = state
-                .config
-                .oidc_issuer
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("https://accounts.google.com");
+            let issuer = daemon_oidc_issuer(&state);
 
             let mut allowed_subs = state.config.oidc_allowed_subs.clone();
             let mut allowed_emails = state.config.oidc_allowed_emails.clone();
@@ -930,7 +984,16 @@ pub async fn daemon_auth_middleware(
                 }
             }
 
-            match verify_oidc_bearer_token(&token, issuer, &allowed_subs, &allowed_emails, &[]).await
+            let extra_audiences = daemon_effective_oidc_audiences(&state);
+
+            match verify_oidc_bearer_token(
+                &token,
+                issuer,
+                &allowed_subs,
+                &allowed_emails,
+                &extra_audiences,
+            )
+            .await
             {
                 Ok(_) => next.run(req).await,
                 Err((status, msg)) => auth_error_response(status, msg),
@@ -1576,6 +1639,131 @@ mod tests {
                 .is_none(),
             "untrusted origin must not receive Access-Control-Allow-Private-Network"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_expected_oidc_audiences_defaults_to_metrodeck_google_client_and_fails_closed_for_custom_idps() {
+        // Google issuer with no overrides defaults to MetroDeck's public Google OAuth Client ID
+        assert_eq!(
+            resolve_expected_oidc_audiences("https://accounts.google.com", &[], &[]),
+            vec![DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string()]
+        );
+        assert_eq!(
+            resolve_expected_oidc_audiences("https://accounts.google.com/", &[], &[]),
+            vec![DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string()]
+        );
+
+        // Explicit env or config overrides replace the default rather than widening it
+        assert_eq!(
+            resolve_expected_oidc_audiences(
+                "https://accounts.google.com",
+                &["custom-google-client.apps.googleusercontent.com".into()],
+                &[],
+            ),
+            vec!["custom-google-client.apps.googleusercontent.com".to_string()]
+        );
+        assert_eq!(
+            resolve_expected_oidc_audiences(
+                "https://accounts.google.com",
+                &[],
+                &["config-client.apps.googleusercontent.com".into()],
+            ),
+            vec!["config-client.apps.googleusercontent.com".to_string()]
+        );
+
+        // Non-Google issuers remain strictly fail-closed when unconfigured
+        assert!(resolve_expected_oidc_audiences("https://idp.corp.example", &[], &[]).is_empty());
+
+        // Validate claims against resolved default Google audience: accepts MetroDeck client, rejects third-party Google app
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 600;
+        let google_default_aud =
+            resolve_expected_oidc_audiences("https://accounts.google.com", &[], &[]);
+        let metrodeck_google_claims = JwtClaims {
+            sub: "111711769917431407201".into(),
+            iss: Some("https://accounts.google.com".into()),
+            aud: Some(JwtAudience::Single(DEFAULT_METRODECK_GOOGLE_CLIENT_ID.into())),
+            exp: Some(future_exp),
+            nbf: None,
+            email: Some("owner@gmail.com".into()),
+            email_verified: Some(true),
+        };
+        assert!(validate_jwt_claims(
+            &metrodeck_google_claims,
+            "https://accounts.google.com",
+            &["111711769917431407201".into()],
+            &[],
+            &google_default_aud,
+        )
+        .is_ok());
+
+        let third_party_google_claims = JwtClaims {
+            aud: Some(JwtAudience::Single("other-app.apps.googleusercontent.com".into())),
+            ..metrodeck_google_claims
+        };
+        assert_eq!(
+            validate_jwt_claims(
+                &third_party_google_claims,
+                "https://accounts.google.com",
+                &["111711769917431407201".into()],
+                &[],
+                &google_default_aud,
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_reports_oidc_audience_readiness_for_google_and_custom_idps() {
+        let tmp = std::env::temp_dir().join(format!("ae-oidc-health-{}", uuid::Uuid::now_v7().simple()));
+        let google_cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("google.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://accounts.google.com".into()),
+            oidc_allowed_subs: vec!["111711769917431407201".into()],
+            ..AppConfig::default()
+        };
+        let app = build_router(AppState::new(google_cfg, Store::open_in_memory().unwrap()));
+        let resp = app
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["auth_mode"], "oidc");
+        assert_eq!(json["oidc_audience_configured"], true);
+
+        let custom_cfg = AppConfig {
+            credentials_dir: tmp.join("credentials2"),
+            workspaces_dir: tmp.join("workspaces2"),
+            db_path: tmp.join("custom.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://idp.corp.example".into()),
+            oidc_allowed_subs: vec!["user-1".into()],
+            ..AppConfig::default()
+        };
+        let app2 = build_router(AppState::new(custom_cfg, Store::open_in_memory().unwrap()));
+        let resp2 = app2
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body2 = axum::body::to_bytes(resp2.into_body(), 1024 * 64).await.unwrap();
+        let json2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(json2["auth_mode"], "oidc");
+        // Only false when no ambient METRODECK_OIDC_AUDIENCE/AE_OIDC_AUDIENCE/GOOGLE_OAUTH_CLIENT_ID is set in test env
+        if configured_oidc_audiences().is_empty() {
+            assert_eq!(json2["oidc_audience_configured"], false);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

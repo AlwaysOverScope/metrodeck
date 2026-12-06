@@ -88,14 +88,26 @@ systemctl --user restart "$SERVICE_NAME"
 
 echo "==> [5/5] Verifying live daemon health..."
 LIVE_OK=0
+LIVE_HEALTH=""
 for _ in $(seq 1 40); do
-  if systemctl --user is-active --quiet "$SERVICE_NAME" && \
-     (curl -fsS http://127.0.0.1:8420/healthz >/dev/null 2>&1 || curl -fsS http://127.0.0.1:8420/health >/dev/null 2>&1); then
-    LIVE_OK=1
-    break
+  if systemctl --user is-active --quiet "$SERVICE_NAME"; then
+    LIVE_HEALTH="$(curl -fsS http://127.0.0.1:8420/health 2>/dev/null || curl -fsS http://127.0.0.1:8420/healthz 2>/dev/null || true)"
+    if [[ -n "$LIVE_HEALTH" ]]; then
+      LIVE_OK=1
+      break
+    fi
   fi
   sleep 0.25
 done
+
+# Fail-closed OIDC readiness guard: if the daemon runs in OIDC mode without a configured
+# expected audience (`aud`), every remote client would get HTTP 401 — roll back immediately.
+if [[ "$LIVE_OK" == "1" ]] && echo "$LIVE_HEALTH" | grep -q '"auth_mode":"oidc"'; then
+  if echo "$LIVE_HEALTH" | grep -q '"oidc_audience_configured":false'; then
+    echo "ERROR: Live daemon is in auth_mode=oidc with oidc_audience_configured=false! Refusing to leave OIDC broken." >&2
+    LIVE_OK=0
+  fi
+fi
 
 if [[ "$LIVE_OK" != "1" ]]; then
   echo "ERROR: Live daemon failed health check! Rolling back to ${LIVE_BIN}.prev..." >&2
