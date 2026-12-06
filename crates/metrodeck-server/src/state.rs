@@ -59,6 +59,9 @@ pub struct AppConfig {
     /// Allowed OIDC subject (`sub`) identifiers when `auth_mode == Oidc`.
     #[serde(default)]
     pub oidc_allowed_subs: Vec<String>,
+    /// Expected OIDC audience (`aud` / OAuth client ID) values when `auth_mode == Oidc`.
+    #[serde(default)]
+    pub oidc_audiences: Vec<String>,
     /// Optional shared pairing bearer token when `auth_mode == PairingToken` (or machine override in OIDC mode).
     #[serde(default)]
     pub pairing_token: Option<String>,
@@ -116,6 +119,7 @@ impl Default for AppConfig {
             oidc_issuer: None,
             oidc_allowed_emails: Vec::new(),
             oidc_allowed_subs: Vec::new(),
+            oidc_audiences: Vec::new(),
             pairing_token: None,
             hub_url: None,
             hub_refresh_token: None,
