@@ -105,12 +105,12 @@ const kindBadge = computed<{ label: string; cls: string } | null>(() => {
   if (isAccessRequest.value) return { label: 'Access Request', cls: 'ae-pill--amber' };
   if (isComputeAccess.value) {
     if (computeAccessTier.value === 'direct_ssh') {
-      return { label: 'ELEVATED · Direct SSH', cls: 'ae-pill--rose' };
+      return { label: 'Elevated · Direct Machine SSH', cls: 'ae-pill--rose' };
     }
     if (computeAccessTier.value === 'isolated_build') {
-      return { label: 'Isolated Compute', cls: 'ae-pill--amber' };
+      return { label: 'Machine Build (Isolated)', cls: 'ae-pill--amber' };
     }
-    return { label: 'Compute Catalog', cls: 'ae-pill--cyan' };
+    return { label: 'Machine Catalog', cls: 'ae-pill--cyan' };
   }
   if (isExtensionInstall.value) return { label: 'Extension Request', cls: 'ae-pill--indigo' };
   if (isCodeReview.value) return { label: 'Code Review', cls: 'ae-pill--cyan' };
@@ -265,6 +265,25 @@ const computeInfraName = computed(() =>
 const computeIsolation = computed(() =>
   pickString(previewObj.value.isolation, onApproveRec.value.isolation, 'auto')
 );
+const computeTierLabel = computed(() => {
+  if (computeAccessTier.value === 'direct_ssh') return 'Direct Machine SSH (Elevated)';
+  if (computeAccessTier.value === 'isolated_build') return 'Isolated Build (Resources Only)';
+  return 'Browse Available Machines';
+});
+const computeIsolationLabel = computed(() => {
+  switch (computeIsolation.value) {
+    case 'vm':
+      return 'Isolated VM';
+    case 'container':
+      return 'Hardened Container';
+    case 'sandbox_dir':
+      return 'Isolated Sandbox';
+    case 'direct_ssh':
+      return 'Direct Machine SSH';
+    default:
+      return 'Best Available Isolation';
+  }
+});
 const computeReason = computed(() =>
   pickString(previewObj.value.reason, props.item.summary)
 );
@@ -403,9 +422,9 @@ const approveButtonLabel = computed(() => {
   if (isSuggestion.value) return 'Approve & Create PR';
   if (isAccessRequest.value) return 'Grant Access';
   if (isComputeAccess.value) {
-    if (computeAccessTier.value === 'direct_ssh') return 'Approve Elevated SSH';
-    if (computeAccessTier.value === 'isolated_build') return 'Approve Build Access';
-    return 'Grant Catalog Access';
+    if (computeAccessTier.value === 'direct_ssh') return 'Approve Direct SSH';
+    if (computeAccessTier.value === 'isolated_build') return 'Allow Isolated Builds';
+    return 'Allow Machine Catalog';
   }
   if (isExtensionInstall.value) return 'Install & Approve Extension';
   if (isInvoice.value) return 'Approve & Send';
@@ -668,24 +687,24 @@ function formatDate(iso: string) {
         "
       >
         <strong style="color: var(--ae-rose, #f43f5e); display: block; margin-bottom: 2px">
-          ELEVATED PERMISSION: Direct Host SSH Access
+          Elevated Access: Direct Machine SSH
         </strong>
         <span>
-          Grants time-bounded direct shell commands on this box. SSH keys remain strictly in MetroDeck's
-          Host-Brokered Vault (never exposed to the agent) and the host Kill Switch can terminate access immediately.
+          Lets this agent run shell commands directly on this machine for the duration below. Your SSH keys stay
+          strictly in MetroDeck's Vault (never shown to the agent), and you can cut off access anytime from Machines.
         </span>
         <label
           v-if="!computeHostAllowsDirectSsh && isPending"
           style="display: flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; font-weight: 500"
         >
           <input v-model="computeEnableDirectSshOverride" type="checkbox" />
-          <span>Also enable Direct SSH hosting on {{ computeInfraName }} (currently disabled)</span>
+          <span>Also turn on Direct SSH requests for {{ computeInfraName }} (currently off)</span>
         </label>
       </div>
 
       <div class="rich-kv-grid mono">
         <div class="rich-kv">
-          <span class="overline">Access Tier</span>
+          <span class="overline">Access Level</span>
           <span
             class="ae-pill"
             :class="
@@ -696,19 +715,19 @@ function formatDate(iso: string) {
                   : 'ae-pill--cyan'
             "
           >
-            {{ computeAccessTier }}
+            {{ computeTierLabel }}
           </span>
         </div>
         <div class="rich-kv">
-          <span class="overline">Target Host</span>
+          <span class="overline">Machine</span>
           <span class="rich-kv__val">{{ computeInfraName }}</span>
         </div>
         <div class="rich-kv">
-          <span class="overline">Isolation</span>
-          <span class="rich-kv__val">{{ computeIsolation }}</span>
+          <span class="overline">Environment</span>
+          <span class="rich-kv__val">{{ computeIsolationLabel }}</span>
         </div>
         <div class="rich-kv">
-          <span class="overline">Grant TTL</span>
+          <span class="overline">Duration</span>
           <span class="rich-kv__val">{{ formatTtlLabel(selectedComputeTtl) }}</span>
         </div>
       </div>
