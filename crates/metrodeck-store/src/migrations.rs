@@ -58,13 +58,10 @@ pub fn current_user_version(conn: &Connection) -> StoreResult<u32> {
 /// Create a safety backup copy of an on-disk SQLite file before running pending schema migrations.
 /// Keeps at most the 3 most recent `.pre-v*.bak` backups alongside the database file.
 pub fn backup_db_before_migration(db_path: &Path, from_version: u32, to_version: u32) {
-    if !db_path.is_file() {
-        return;
-    }
-    let Ok(meta) = std::fs::metadata(db_path) else {
+    let Ok(sym_meta) = std::fs::symlink_metadata(db_path) else {
         return;
     };
-    if meta.len() == 0 {
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() || sym_meta.len() == 0 {
         return;
     }
     let Some(parent) = db_path.parent() else {
@@ -76,7 +73,23 @@ pub fn backup_db_before_migration(db_path: &Path, from_version: u32, to_version:
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let bak_name = format!("{fname}.pre-v{to_version}-from-v{from_version}-{stamp}.bak");
     let bak_path = parent.join(&bak_name);
-    let _ = std::fs::copy(db_path, &bak_path);
+    if let Ok(mut src) = std::fs::File::open(db_path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut dst) = opts.open(&bak_path) {
+            let _ = std::io::copy(&mut src, &mut dst);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
 
     // Prune older pre-migration backups to keep disk usage tidy (retain newest 3).
     let prefix = format!("{fname}.pre-v");

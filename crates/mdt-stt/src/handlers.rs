@@ -1,6 +1,6 @@
 use mdt_sdk::{
     CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
-    ToolManifest, ToolTransport, health_router, verify_bearer_token,
+    ToolManifest, ToolTransport, build_safe_http_client, health_router, verify_bearer_token,
 };
 use axum::{
     Json, Router,
@@ -37,10 +37,7 @@ pub struct SttAppState {
 
 impl SttAppState {
     pub fn new(config: SttConfig) -> Self {
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()
+        let http = build_safe_http_client(Duration::from_secs(120), false)
             .expect("build STT HTTP client");
         Self { config, http }
     }
@@ -243,13 +240,13 @@ async fn handle_invoke(
                     )),
                 );
             }
-            // Open once with O_NOFOLLOW to close TOCTOU symlink-swap windows between
-            // canonicalization, metadata check, and file read.
+            // Open once with O_NOFOLLOW | O_NONBLOCK so symlink swaps are blocked and
+            // FIFOs / named pipes cannot hang open() before metadata().is_file() rejects them.
             let mut open_opts = tokio::fs::OpenOptions::new();
             open_opts.read(true);
             #[cfg(unix)]
             {
-                open_opts.custom_flags(libc::O_NOFOLLOW);
+                open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             }
             let file = match open_opts.open(&canon_target).await {
                 Ok(f) => f,

@@ -5,7 +5,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
-import { isLocalhostUrl } from '@/services/endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
   resolveActiveTerminalTheme,
@@ -114,7 +114,8 @@ const transportBadge = computed(() => {
 function buildWsUrl(id: string, cols: number, rows: number): string {
   const base = settings.serverUrl.replace(/\/+$/, '');
   const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-  const tokenParam = settings.authToken ? `&token=${encodeURIComponent(settings.authToken)}` : '';
+  const tok = settings.authToken?.trim() ?? '';
+  const tokenParam = tok && isSafeBearerEndpoint(base) ? `&token=${encodeURIComponent(tok)}` : '';
   return `${wsBase}/api/v1/terminals/${encodeURIComponent(id)}/ws?cols=${cols}&rows=${rows}${tokenParam}`;
 }
 

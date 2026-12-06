@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::extensions::{
-    core_catalog_definitions, semver_is_newer, sync_extension_to_tools_and_policy,
+    core_catalog_definitions, is_compat_auto_disabled, is_extension_trust_pending,
+    mark_extension_trust_pending, semver_is_newer, sync_extension_to_tools_and_policy,
+    COMPAT_AUTO_DISABLED_PREFIX,
 };
 use crate::state::{AppConfig, AppState};
 use crate::updater::{SemVer, DAEMON_VERSION, PROTOCOL_VERSION};
@@ -396,13 +398,33 @@ pub fn evaluate_tool_compatibility(
     }
 }
 
-async fn fetch_remote_manifest(url: &str) -> Result<ExtensionPackage, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+const MAX_REMOTE_MANIFEST_BYTES: usize = 1024 * 1024;
+
+async fn fetch_remote_manifest(
+    url: &str,
+    allowed_selftest_addr: Option<std::net::SocketAddr>,
+) -> Result<ExtensionPackage, String> {
+    let trimmed = url.trim();
+    let is_selftest_target = allowed_selftest_addr.is_some_and(|addr| {
+        reqwest::Url::parse(trimmed)
+            .ok()
+            .is_some_and(|u| {
+                u.scheme() == "http"
+                    && u.host_str() == Some("127.0.0.1")
+                    && u.port() == Some(addr.port())
+            })
+    });
+    let (parsed, client) = if is_selftest_target {
+        let parsed = crate::extensions::validate_outbound_http_url(trimmed, &[])?;
+        let client = crate::net_security::build_lan_http_client(Duration::from_secs(8), false)?;
+        (parsed, client)
+    } else {
+        let parsed = crate::extensions::validate_outbound_remote_http_url(trimmed, &[])?;
+        let client = crate::net_security::build_remote_http_client(Duration::from_secs(8))?;
+        (parsed, client)
+    };
     let resp = client
-        .get(url.trim())
+        .get(parsed)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
@@ -410,8 +432,9 @@ async fn fetch_remote_manifest(url: &str) -> Result<ExtensionPackage, String> {
     if !resp.status().is_success() {
         return Err(format!("manifest returned HTTP {}", resp.status()));
     }
-    resp.json::<ExtensionPackage>()
-        .await
+    let bytes =
+        crate::net_security::read_bounded_response_bytes(resp, MAX_REMOTE_MANIFEST_BYTES).await?;
+    serde_json::from_slice::<ExtensionPackage>(&bytes)
         .map_err(|e| format!("invalid manifest JSON: {e}"))
 }
 
@@ -505,10 +528,8 @@ fn apply_remote_upgrade_fields(ext: &mut ExtensionPackage, remote: &ExtensionPac
     ext.required_domains = remote.required_domains.clone();
     ext.compatibility = remote.compatibility.clone();
     ext.tags = remote.tags.clone();
-    if !remote.endpoint.trim().is_empty() {
-        ext.endpoint = remote.endpoint.clone();
-        ext.args = remote.args.clone();
-    }
+    // Security (SRV-R3-C3): NEVER overwrite operator-approved `endpoint` or `args` during
+    // automated remote compatibility reconciliation.
     for field in &remote.config_schema {
         if !ext.config_values.contains_key(&field.key) {
             if let Some(dv) = &field.default_value {
@@ -535,6 +556,25 @@ pub async fn reconcile_compatibility(
     catalog_override: Option<&[ExtensionCatalogItem]>,
     apply_changes: bool,
     fetch_remote_manifests: bool,
+) -> CompatibilityReconciliationResult {
+    reconcile_compatibility_inner(
+        state,
+        target,
+        catalog_override,
+        apply_changes,
+        fetch_remote_manifests,
+        None,
+    )
+    .await
+}
+
+async fn reconcile_compatibility_inner(
+    state: &AppState,
+    target: &DaemonCompatProfile,
+    catalog_override: Option<&[ExtensionCatalogItem]>,
+    apply_changes: bool,
+    fetch_remote_manifests: bool,
+    allowed_selftest_addr: Option<std::net::SocketAddr>,
 ) -> CompatibilityReconciliationResult {
     let owned_catalog;
     let catalog: &[ExtensionCatalogItem] = match catalog_override {
@@ -565,7 +605,7 @@ pub async fn reconcile_compatibility(
             && prelim.state == CompatibilityState::Incompatible
         {
             if let Some(url) = ext.source_url.as_deref().filter(|u| !u.trim().is_empty()) {
-                fetch_remote_manifest(url).await.ok()
+                fetch_remote_manifest(url, allowed_selftest_addr).await.ok()
             } else {
                 None
             }
@@ -587,7 +627,11 @@ pub async fn reconcile_compatibility(
 
         match report.state {
             CompatibilityState::Compatible => {
-                if ext.auto_disabled_reason.is_some() {
+                // Only auto-re-enable when disabled solely for compatibility — NEVER clear
+                // `trust_pending` or non-compatibility quarantine states!
+                if !is_extension_trust_pending(&ext)
+                    && is_compat_auto_disabled(ext.auto_disabled_reason.as_deref())
+                {
                     if apply_changes {
                         ext.enabled = true;
                         ext.auto_disabled_reason = None;
@@ -612,8 +656,21 @@ pub async fn reconcile_compatibility(
             CompatibilityState::AutoUpgradeAvailable => {
                 let target_ver = report.auto_upgrade_version.clone().unwrap_or_default();
                 upgraded_to = Some(target_ver.clone());
+                let was_trust_pending = is_extension_trust_pending(&ext);
+                let was_compat_auto_disabled =
+                    !was_trust_pending && is_compat_auto_disabled(ext.auto_disabled_reason.as_deref());
+                let is_remote_local_exec = report.auto_upgrade_source.as_deref()
+                    != Some("core_catalog")
+                    && (matches!(
+                        ext.runtime,
+                        ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+                    ) || remote_candidate.as_ref().is_some_and(|r| {
+                        matches!(
+                            r.runtime,
+                            ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+                        )
+                    }));
                 if apply_changes {
-                    let was_auto_disabled = ext.auto_disabled_reason.is_some();
                     if report.auto_upgrade_source.as_deref() == Some("core_catalog") {
                         if let Some(item) = catalog.iter().find(|c| c.id == ext.id) {
                             apply_catalog_upgrade_fields(&mut ext, item);
@@ -621,15 +678,32 @@ pub async fn reconcile_compatibility(
                     } else if let Some(ref remote) = remote_candidate {
                         apply_remote_upgrade_fields(&mut ext, remote);
                     }
-                    ext.auto_disabled_reason = None;
-                    if enabled_before || was_auto_disabled {
-                        ext.enabled = true;
+                    if is_remote_local_exec {
+                        // Never auto-enable Script/McpStdio extensions during remote reconciliation.
+                        mark_extension_trust_pending(
+                            &mut ext,
+                            "remote upgrade for local-exec extension requires explicit operator confirmation",
+                        );
+                        ext.health = HealthState::Warning;
+                        ext.health_detail = Some(format!(
+                            "Updated metadata v{} → v{} (quarantined pending operator confirmation)",
+                            current_version, ext.version
+                        ));
+                    } else if was_trust_pending {
+                        // Preserve quarantine state across upgrades!
+                        ext.enabled = false;
+                        ext.health = HealthState::Warning;
+                    } else {
+                        ext.auto_disabled_reason = None;
+                        if enabled_before || was_compat_auto_disabled {
+                            ext.enabled = true;
+                        }
+                        ext.health = HealthState::Healthy;
+                        ext.health_detail = Some(format!(
+                            "Auto-updated v{} → v{} for daemon v{} compatibility",
+                            current_version, ext.version, target.daemon_version
+                        ));
                     }
-                    ext.health = HealthState::Healthy;
-                    ext.health_detail = Some(format!(
-                        "Auto-updated v{} → v{} for daemon v{} compatibility",
-                        current_version, ext.version, target.daemon_version
-                    ));
                     enabled_after = ext.enabled;
                     if let Ok((saved, _)) = state.store.upsert_extension(ext.clone()) {
                         let _ = sync_extension_to_tools_and_policy(state, &saved);
@@ -649,7 +723,9 @@ pub async fn reconcile_compatibility(
                     );
                     action_taken = "upgraded".to_string();
                 } else {
-                    enabled_after = enabled_before || ext.auto_disabled_reason.is_some();
+                    enabled_after = !is_remote_local_exec
+                        && !was_trust_pending
+                        && (enabled_before || was_compat_auto_disabled);
                     action_taken = "would_upgrade".to_string();
                 }
                 if ext.kind == ExtensionKind::Core {
@@ -660,8 +736,12 @@ pub async fn reconcile_compatibility(
                 enabled_after = false;
                 let reason_text = report.reasons.join("; ");
                 if apply_changes {
+                    let was_trust_pending = is_extension_trust_pending(&ext);
                     ext.enabled = false;
-                    ext.auto_disabled_reason = Some(reason_text.clone());
+                    if !was_trust_pending {
+                        ext.auto_disabled_reason =
+                            Some(format!("{COMPAT_AUTO_DISABLED_PREFIX}{reason_text}"));
+                    }
                     ext.health = HealthState::Warning;
                     ext.health_detail = Some(format!(
                         "Auto-disabled (incompatible with daemon v{}): {}",
@@ -736,7 +816,7 @@ pub async fn reconcile_compatibility(
         let mut enabled_after = enabled_before;
 
         if report.compatible {
-            if tool.auto_disabled_reason.is_some() && apply_changes {
+            if is_compat_auto_disabled(tool.auto_disabled_reason.as_deref()) && apply_changes {
                 tool.enabled = true;
                 tool.auto_disabled_reason = None;
                 let _ = state.store.upsert_tool(tool.clone());
@@ -747,7 +827,8 @@ pub async fn reconcile_compatibility(
             enabled_after = false;
             if apply_changes {
                 tool.enabled = false;
-                tool.auto_disabled_reason = Some(report.reasons.join("; "));
+                tool.auto_disabled_reason =
+                    Some(format!("{COMPAT_AUTO_DISABLED_PREFIX}{}", report.reasons.join("; ")));
                 let _ = state.store.upsert_tool(tool.clone());
                 if enabled_before {
                     let _ = state.store.append_event(
@@ -858,7 +939,9 @@ pub fn reconcile_compatibility_sync_on_startup(state: &AppState) {
             evaluate_extension_compatibility(&ext, &target, &catalog, &core_status_map, None);
         match report.state {
             CompatibilityState::Compatible => {
-                if ext.auto_disabled_reason.is_some() {
+                if !is_extension_trust_pending(&ext)
+                    && is_compat_auto_disabled(ext.auto_disabled_reason.as_deref())
+                {
                     ext.enabled = true;
                     ext.auto_disabled_reason = None;
                     ext.health = HealthState::Healthy;
@@ -878,17 +961,23 @@ pub fn reconcile_compatibility_sync_on_startup(state: &AppState) {
                 if report.auto_upgrade_source.as_deref() == Some("core_catalog") {
                     if let Some(item) = catalog.iter().find(|c| c.id == ext.id) {
                         let prev = ext.version.clone();
-                        let was_auto_disabled = ext.auto_disabled_reason.is_some();
+                        let was_trust_pending = is_extension_trust_pending(&ext);
+                        let was_compat_auto_disabled = !was_trust_pending
+                            && is_compat_auto_disabled(ext.auto_disabled_reason.as_deref());
                         apply_catalog_upgrade_fields(&mut ext, item);
-                        ext.auto_disabled_reason = None;
-                        if ext.enabled || was_auto_disabled {
-                            ext.enabled = true;
+                        if !was_trust_pending {
+                            ext.auto_disabled_reason = None;
+                            if ext.enabled || was_compat_auto_disabled {
+                                ext.enabled = true;
+                            }
+                            ext.health = HealthState::Healthy;
+                            ext.health_detail = Some(format!(
+                                "Auto-updated v{} → v{} on startup for daemon v{}",
+                                prev, ext.version, target.daemon_version
+                            ));
+                        } else {
+                            ext.enabled = false;
                         }
-                        ext.health = HealthState::Healthy;
-                        ext.health_detail = Some(format!(
-                            "Auto-updated v{} → v{} on startup for daemon v{}",
-                            prev, ext.version, target.daemon_version
-                        ));
                         if let Ok((saved, _)) = state.store.upsert_extension(ext.clone()) {
                             let _ = sync_extension_to_tools_and_policy(state, &saved);
                         }
@@ -902,9 +991,13 @@ pub fn reconcile_compatibility_sync_on_startup(state: &AppState) {
                 // If it has a `source_url`, still disable immediately on boot so broken actions
                 // cannot fire before the async remote manifest check upgrades/re-enables it!
                 if ext.enabled || ext.auto_disabled_reason.is_none() {
+                    let was_trust_pending = is_extension_trust_pending(&ext);
                     let reason_text = report.reasons.join("; ");
                     ext.enabled = false;
-                    ext.auto_disabled_reason = Some(reason_text.clone());
+                    if !was_trust_pending {
+                        ext.auto_disabled_reason =
+                            Some(format!("{COMPAT_AUTO_DISABLED_PREFIX}{reason_text}"));
+                    }
                     ext.health = HealthState::Warning;
                     ext.health_detail = Some(format!(
                         "Auto-disabled (incompatible with daemon v{}): {}",
@@ -928,9 +1021,10 @@ pub fn reconcile_compatibility_sync_on_startup(state: &AppState) {
         let report = evaluate_tool_compatibility(&tool, &target);
         if !report.compatible && (tool.enabled || tool.auto_disabled_reason.is_none()) {
             tool.enabled = false;
-            tool.auto_disabled_reason = Some(report.reasons.join("; "));
+            tool.auto_disabled_reason =
+                Some(format!("{COMPAT_AUTO_DISABLED_PREFIX}{}", report.reasons.join("; ")));
             let _ = state.store.upsert_tool(tool);
-        } else if report.compatible && tool.auto_disabled_reason.is_some() {
+        } else if report.compatible && is_compat_auto_disabled(tool.auto_disabled_reason.as_deref()) {
             tool.enabled = true;
             tool.auto_disabled_reason = None;
             let _ = state.store.upsert_tool(tool);
@@ -1343,12 +1437,13 @@ pub async fn run_compatibility_self_test() -> CompatibilitySelfTestReport {
     let _ = test_state.store.upsert_tool(standalone_tool);
 
     // Execute real reconciliation with apply_changes=true & fetch_remote_manifests=true!
-    let result = reconcile_compatibility(
+    let result = reconcile_compatibility_inner(
         &test_state,
         &target,
         Some(&simulated_catalog),
         true,
         true,
+        Some(addr),
     )
     .await;
 

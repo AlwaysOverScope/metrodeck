@@ -1,11 +1,11 @@
 use metrodeck_protocol::{
     AgentRuntime, ApprovalStatus, ClientCommand, CommandAction, CreateProjectRequest,
     CreateTaskRequest, DashboardOverview, DecideApprovalRequest, DeclaredToolPermissions,
-    HealthState, InfraKind, InfraTelemetryIngest, LinkProjectResourceRequest, LockAiAgentRequest,
-    LockAiInvokeRequest, LockAiInvokeResponse, LockAiPluginRequestDecision,
-    LockAiPluginRequestEvent, PermissionRule, PolicyEffect, ProjectResourceKind,
-    PromptAgentRequest, ReviewWorkflowSpec, SpawnAgentRequest, SyncRequest, SyncResponse,
-    TaskPriority, ToolDefinition, ToolTransport, UpsTelemetry,
+    EntityKind, EntityStatus, HealthState, InfraKind, InfraTelemetryIngest,
+    LinkProjectResourceRequest, LockAiAgentRequest, LockAiInvokeRequest, LockAiInvokeResponse,
+    LockAiPluginRequestDecision, LockAiPluginRequestEvent, PermissionRule, PolicyEffect,
+    ProjectResourceKind, PromptAgentRequest, ReviewWorkflowSpec, SpawnAgentRequest, SyncRequest,
+    SyncResponse, TaskPriority, ToolDefinition, ToolTransport, UpsertEntityRequest, UpsTelemetry,
 };
 use metrodeck_server::{build_router, AppConfig, AppState};
 use metrodeck_store::Store;
@@ -169,7 +169,22 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Step 1: Client queues CreateProject offline on the NYC subway
     let sync_batch_1 = SyncRequest {
@@ -277,8 +292,9 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
                     permission_mode: None,
                     execution_target: Default::default(),
                     execution_distro: None,
-                model: None,
-                effort: None,
+                    model: None,
+                    effort: None,
+                    transport: Default::default(),
                 }),
             },
         ],
@@ -354,6 +370,7 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
                 execution_distro: None,
                 model: None,
                 effort: None,
+                transport: Default::default(),
             })
             .unwrap(),
         ),
@@ -372,7 +389,22 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
     cfg.spi_auth_token = "test-spi-token".into();
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Register invoice.create_draft (2-phase review workflow) and invoice.send (host-only)
     let draft_tool = ToolDefinition {
@@ -433,28 +465,8 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
         registered_at: Utc::now(),
     };
 
-    assert_eq!(
-        json_req(
-            &app,
-            "POST",
-            "/api/v1/tools",
-            Some(serde_json::to_value(&draft_tool).unwrap())
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        json_req(
-            &app,
-            "POST",
-            "/api/v1/tools",
-            Some(serde_json::to_value(&send_tool).unwrap())
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    state.tools.register_builtin_tool(draft_tool).unwrap();
+    state.tools.register_builtin_tool(send_tool).unwrap();
 
     // 1. Before granting permission, calling invoice.create_draft MUST fail closed (Deny)
     let spi_req = LockAiInvokeRequest {
@@ -586,7 +598,22 @@ async fn lockai_permission_request_and_infra_ups_dashboard_overview() {
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
     cfg.spi_auth_token = "test-spi-token".into();
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Sandboxed agent submits a permission request via lock-ai SPI -> deferred to human phone
     let req_ev = LockAiPluginRequestEvent {
@@ -662,7 +689,22 @@ async fn project_linked_resources_roundtrip_via_durable_sync() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Create project
     let (st, pv) = json_req(
@@ -801,7 +843,22 @@ async fn isolated_provider_integrations_wire_credentials_to_lockai_sessions() {
     cfg.credentials_dir = tmp_creds.clone();
 
     let store = Store::open_in_memory().unwrap();
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Default catalog starts strictly Disconnected & isolated from host user creds.
     let (st_list, lv) = json_req(&app, "GET", "/api/v1/integrations", None).await;
@@ -911,7 +968,22 @@ async fn per_session_and_bulk_account_sync_across_multiple_accounts() {
     cfg.credentials_dir = tmp_creds.clone();
 
     let store = Store::open_in_memory().unwrap();
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Connect two Anthropic (Claude Code) accounts + one Gemini account.
     assert_eq!(
@@ -1529,6 +1601,27 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
             "POST",
             &format!("/api/v1/projects/{project_id}/git/push"),
             Some(json!({})),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Register git-coder entity so fail-closed ToolsBridge requester policy checks recognize it
+    assert_eq!(
+        json_req(
+            &app,
+            "POST",
+            "/api/v1/entities",
+            Some(serde_json::to_value(&UpsertEntityRequest {
+                id: Some("git-coder".into()),
+                kind: EntityKind::Agent,
+                name: "Git Coder".into(),
+                status: EntityStatus::Idle,
+                parent_id: Some(mirror_id.clone()),
+                labels: Default::default(),
+                attributes: Default::default(),
+            }).unwrap()),
         )
         .await
         .0,
@@ -2206,6 +2299,27 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         .unwrap()
         .to_string();
 
+    // Register coder entity so fail-closed ToolsBridge requester policy checks recognize it
+    assert_eq!(
+        json_req(
+            &app,
+            "POST",
+            "/api/v1/entities",
+            Some(serde_json::to_value(&UpsertEntityRequest {
+                id: Some("coder".into()),
+                kind: EntityKind::Agent,
+                name: "Coder".into(),
+                status: EntityStatus::Idle,
+                parent_id: Some(project_id.clone()),
+                labels: Default::default(),
+                attributes: Default::default(),
+            }).unwrap()),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
     // 3. Sandboxed agent calls `git.add_repo` via lock-ai SPI with mode="clone" ->
     //    clones into a Clawtree `.bare` worktree and links it on the project!
     let spi_add = LockAiInvokeRequest {
@@ -2353,7 +2467,22 @@ async fn cross_boundary_wsl_windows_environments_and_targets() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Probe environment capabilities
     let (st_env, env_v) = json_req(&app, "GET", "/api/v1/system/environments", None).await;
@@ -2545,6 +2674,7 @@ async fn remote_infra_environments_reuse_local_pc_override_and_target_aware_work
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: vec![],
         metadata: BTreeMap::new(),
         created_at: now,
@@ -2811,6 +2941,7 @@ async fn list_project_vms_links_managed_infras_via_bindings_and_lock_ai_host_res
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             tags: vec![],
             metadata,
             created_at: now,
@@ -2915,7 +3046,22 @@ async fn list_project_vms_links_managed_infras_via_bindings_and_lock_ai_host_res
 
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     let (st, v) = json_req(&app, "GET", "/api/v1/projects/proj_vm_links/vms", None).await;
     assert_eq!(st, StatusCode::OK, "list_project_vms failed: {v}");
@@ -3250,7 +3396,22 @@ async fn extension_and_tool_compatibility_endpoints_simulate_self_test_and_gate_
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. GET /api/v1/extensions includes declared uses_apis, compatibility_report, and daemon_supported_apis
     let (st_list, list_body) = json_req(&app, "GET", "/api/v1/extensions", None).await;
@@ -3360,7 +3521,22 @@ async fn rename_agent_session_persists_across_agents_entities_and_clawtree() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Spawn an agent session
     let (st_spawn, spawn_v) = json_req(
@@ -3442,7 +3618,22 @@ async fn tmux_recovery_status_reports_pane_health_and_auto_recover_telemetry() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     let (st_spawn, spawn_v) = json_req(
         &app,

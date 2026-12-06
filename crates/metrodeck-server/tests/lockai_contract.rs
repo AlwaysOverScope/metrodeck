@@ -527,6 +527,7 @@ async fn lockai_sandbox_spawn_session_and_prompt_contract() {
         effort: None,
         execution_target: Default::default(),
         execution_distro: None,
+        transport: Default::default(),
     };
     let (st_spawn, spawn_val) = json_req(
         &app,
@@ -590,7 +591,20 @@ async fn lockai_sandbox_spawn_session_and_prompt_contract() {
 
 #[tokio::test]
 async fn lockai_spi_invoke_auth_and_tool_dispatch_contract() {
-    let (app, _state) = build_test_app("spi-invoke-secret");
+    let (app, state) = build_test_app("spi-invoke-secret");
+
+    state
+        .store
+        .upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+            id: Some("sandbox-agent".into()),
+            kind: metrodeck_protocol::EntityKind::Agent,
+            name: "Sandbox Agent".into(),
+            status: metrodeck_protocol::EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Register a safe builtin tool exposed to lock-ai and grant permission
     let tool = ToolDefinition {
@@ -616,18 +630,7 @@ async fn lockai_spi_invoke_auth_and_tool_dispatch_contract() {
         metadata: Default::default(),
         registered_at: Utc::now(),
     };
-    assert_eq!(
-        json_req(
-            &app,
-            "POST",
-            "/api/v1/tools",
-            None,
-            Some(serde_json::to_value(&tool).unwrap()),
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    state.tools.register_builtin_tool(tool).unwrap();
     let rule = PermissionRule {
         id: "rule-contract-ping".into(),
         subject: "entity:sandbox-agent".into(),
@@ -738,6 +741,7 @@ async fn lockai_spi_request_approve_and_deny_e2e_contract() {
         effort: None,
         execution_target: Default::default(),
         execution_distro: None,
+        transport: Default::default(),
     };
     let (st_spawn, spawn_val) = json_req(
         &app,

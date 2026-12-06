@@ -105,6 +105,7 @@ import type {
   VmTerminalSession,
   VsCodeStatusResponse,
 } from '@/types/protocol';
+import { isSafeBearerEndpoint } from './endpointRace';
 
 export class ApiHttpError extends Error {
   constructor(
@@ -136,7 +137,7 @@ export class AeApiClient {
       Accept: 'application/json',
     };
     const token = (tokenOverride ?? this.getConfig().authToken)?.trim();
-    if (token) {
+    if (token && isSafeBearerEndpoint(this.base())) {
       h.Authorization = `Bearer ${token}`;
     }
     return h;
@@ -532,9 +533,22 @@ export class AeApiClient {
     });
   }
 
-  async getAgentTranscript(id: string): Promise<AgentTranscriptResponse> {
+  async getAgentTranscript(
+    id: string,
+    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+  ): Promise<AgentTranscriptResponse> {
+    const params = new URLSearchParams();
+    if (typeof opts?.limit === 'number' && opts.limit > 0) {
+      params.set('limit', String(Math.floor(opts.limit)));
+    }
+    if (typeof opts?.beforeIndex === 'number' && opts.beforeIndex >= 0) {
+      params.set('before_index', String(Math.floor(opts.beforeIndex)));
+    }
+    const qs = params.toString();
+    const suffix = qs ? `?${qs}` : '';
     return this.request<AgentTranscriptResponse>(
-      `/api/v1/agents/${encodeURIComponent(id)}/transcript`
+      `/api/v1/agents/${encodeURIComponent(id)}/transcript${suffix}`,
+      opts?.signal ? { signal: opts.signal } : undefined
     );
   }
 
@@ -728,6 +742,19 @@ export class AeApiClient {
           integration_id: integrationId,
           restart_tmux: restartTmux,
         }),
+      }
+    );
+  }
+
+  async setAgentTransport(
+    agentId: string,
+    transport: 'acp' | 'tmux'
+  ): Promise<{ ok: boolean; agent: AgentSessionSpec; seq: number }> {
+    return this.request<{ ok: boolean; agent: AgentSessionSpec; seq: number }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/transport`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ transport }),
       }
     );
   }

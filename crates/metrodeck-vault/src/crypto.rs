@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -91,21 +91,83 @@ impl Drop for BoundedKeyCache {
     }
 }
 
+/// Maximum concurrent Argon2id derivations process-wide to prevent memory exhaustion DoS.
+const MAX_CONCURRENT_ARGON2: usize = 2;
+
+struct Argon2ConcurrencyGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct Argon2Permit<'a>(&'a Argon2ConcurrencyGate);
+
+impl Drop for Argon2Permit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.active.lock() {
+            *guard = guard.saturating_sub(1);
+            self.0.cv.notify_one();
+        }
+    }
+}
+
+fn acquire_argon2_permit() -> Argon2Permit<'static> {
+    static GATE: OnceLock<Argon2ConcurrencyGate> = OnceLock::new();
+    let gate = GATE.get_or_init(|| Argon2ConcurrencyGate {
+        active: Mutex::new(0),
+        cv: Condvar::new(),
+    });
+    let mut guard = gate.active.lock().unwrap_or_else(|e| e.into_inner());
+    while *guard >= MAX_CONCURRENT_ARGON2 {
+        guard = gate.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    *guard += 1;
+    Argon2Permit(gate)
+}
+
 /// Build length-prefixed canonical v3 AAD binding all security-relevant envelope metadata:
-/// `entry_id`, `rel_path`, `org_id`, `updated_at`, and `deleted`.
+/// `version`, `entry_id`, `rel_path`, `org_id_present`, `org_id`, `updated_at`, and `deleted`.
 fn entry_aad_v3(
+    version: u8,
     entry_id: &str,
     rel_path: &str,
     org_id: Option<&str>,
     updated_at: DateTime<Utc>,
     deleted: bool,
 ) -> Vec<u8> {
+    let ver = version.to_string();
+    let org_present = if org_id.is_some() { "1" } else { "0" };
     let org = org_id.unwrap_or("");
     let ts = updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let del = if deleted { "1" } else { "0" };
-    let mut aad = Vec::with_capacity(64 + entry_id.len() + rel_path.len() + org.len() + ts.len());
+    let mut aad = Vec::with_capacity(
+        72 + ver.len() + entry_id.len() + rel_path.len() + org.len() + ts.len(),
+    );
     aad.extend_from_slice(b"metrodeck-vault-entry-v3");
-    for field in [entry_id, rel_path, org, ts.as_str(), del] {
+    for field in [ver.as_str(), entry_id, rel_path, org_present, org, ts.as_str(), del] {
+        aad.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        aad.extend_from_slice(field.as_bytes());
+    }
+    aad
+}
+
+/// Build length-prefixed canonical v3 AAD for encrypted archives, binding:
+/// `(version, org_id_present, org_id, created_at, entry_count)`.
+pub(crate) fn archive_aad_v3(
+    domain: &[u8],
+    version: u8,
+    org_id: Option<&str>,
+    created_at: &str,
+    entry_count: usize,
+) -> Vec<u8> {
+    let ver = version.to_string();
+    let org_present = if org_id.is_some() { "1" } else { "0" };
+    let org = org_id.unwrap_or("");
+    let count = entry_count.to_string();
+    let mut aad = Vec::with_capacity(
+        domain.len() + 32 + ver.len() + org.len() + created_at.len() + count.len(),
+    );
+    aad.extend_from_slice(domain);
+    for field in [ver.as_str(), org_present, org, created_at, count.as_str()] {
         aad.extend_from_slice(&(field.len() as u32).to_be_bytes());
         aad.extend_from_slice(field.as_bytes());
     }
@@ -271,6 +333,7 @@ impl PassphraseArgon2Provider {
                 let a2_params = Params::new(m, t, p, Some(32))
                     .map_err(|e| VaultError::Crypto(format!("invalid Argon2id params: {e}")))?;
                 let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, a2_params);
+                let _permit = acquire_argon2_permit();
                 argon2
                     .hash_password_into(self.passphrase.as_bytes(), salt, &mut key_bytes)
                     .map_err(|e| VaultError::Crypto(format!("Argon2id derivation failed: {e}")))?;
@@ -363,7 +426,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         let entry_id = entry_id_for_rel_path(&normalized);
         let params = self.default_kdf_params();
         let mut key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
-        let aad = entry_aad_v3(&entry_id, &normalized, org_id.as_deref(), updated_at, false);
+        let aad = entry_aad_v3(3, &entry_id, &normalized, org_id.as_deref(), updated_at, false);
         let sealed = Self::seal_bytes(&key_bytes, &aad, plaintext);
         key_bytes.zeroize();
         let (nonce_bytes, ciphertext) = sealed?;
@@ -394,7 +457,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         let entry_id = entry_id_for_rel_path(&normalized);
         let params = self.default_kdf_params();
         let mut key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
-        let aad = entry_aad_v3(&entry_id, &normalized, org_id.as_deref(), updated_at, true);
+        let aad = entry_aad_v3(3, &entry_id, &normalized, org_id.as_deref(), updated_at, true);
         let sealed = Self::seal_bytes(&key_bytes, &aad, TOMBSTONE_PLAINTEXT_V3);
         key_bytes.zeroize();
         let (nonce_bytes, ciphertext) = sealed?;
@@ -461,6 +524,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
 
         let result = if entry.version >= 3 {
             let aad = entry_aad_v3(
+                entry.version,
                 &entry.entry_id,
                 &entry.rel_path,
                 entry.org_id.as_deref(),
@@ -492,13 +556,21 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         org_id: Option<String>,
     ) -> VaultResult<EncryptedVaultArchive> {
         let params = self.default_kdf_params();
+        let created_at = Utc::now().to_rfc3339();
+        let aad = archive_aad_v3(
+            b"metrodeck-vault-archive-v3",
+            3,
+            org_id.as_deref(),
+            &created_at,
+            entry_count,
+        );
         let mut key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
-        let sealed = Self::seal_bytes(&key_bytes, b"metrodeck-vault-v2", entries_json);
+        let sealed = Self::seal_bytes(&key_bytes, &aad, entries_json);
         key_bytes.zeroize();
         let (nonce_bytes, ciphertext) = sealed?;
 
         Ok(EncryptedVaultArchive {
-            version: 2,
+            version: 3,
             org_id,
             kdf: "argon2id".into(),
             kdf_params: Some(params),
@@ -507,7 +579,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
             salt_b64: B64.encode(self.default_salt),
             nonce_b64: B64.encode(nonce_bytes),
             ciphertext_b64: B64.encode(ciphertext),
-            created_at: Utc::now().to_rfc3339(),
+            created_at,
             entry_count,
         })
     }
@@ -536,12 +608,20 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
             archive.iterations.max(100_000),
         )?;
 
-        let aad: &[u8] = if archive.version >= 2 {
-            b"metrodeck-vault-v2"
+        let aad_buf: Vec<u8> = if archive.version >= 3 {
+            archive_aad_v3(
+                b"metrodeck-vault-archive-v3",
+                archive.version,
+                archive.org_id.as_deref(),
+                &archive.created_at,
+                archive.entry_count,
+            )
+        } else if archive.version == 2 {
+            b"metrodeck-vault-v2".to_vec()
         } else {
-            b"metrodeck-vault-v1"
+            b"metrodeck-vault-v1".to_vec()
         };
-        let res = Self::open_bytes(&key_bytes, aad, &nonce, &ct);
+        let res = Self::open_bytes(&key_bytes, &aad_buf, &nonce, &ct);
         key_bytes.zeroize();
         res
     }
@@ -580,6 +660,30 @@ mod tests {
         let mut bad_del = entry.clone();
         bad_del.deleted = true;
         assert!(prov.open_entry(&bad_del).is_err());
+
+        // Tampering version fails
+        let mut bad_ver = entry.clone();
+        bad_ver.version = 4;
+        assert!(prov.open_entry(&bad_ver).is_err());
+
+        // v3 archive binds (version, org_id_present, org_id, created_at, entry_count)
+        let arch = prov
+            .seal_archive(b"[{\"k\":1}]", 1, Some("org-1".into()))
+            .unwrap();
+        assert_eq!(arch.version, 3);
+        assert_eq!(prov.open_archive(&arch).unwrap(), b"[{\"k\":1}]");
+
+        let mut bad_count = arch.clone();
+        bad_count.entry_count = 99;
+        assert!(prov.open_archive(&bad_count).is_err());
+
+        let mut bad_created = arch.clone();
+        bad_created.created_at = "2020-01-01T00:00:00Z".into();
+        assert!(prov.open_archive(&bad_created).is_err());
+
+        let mut bad_org_arch = arch.clone();
+        bad_org_arch.org_id = None;
+        assert!(prov.open_archive(&bad_org_arch).is_err());
     }
 
     #[test]

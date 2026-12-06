@@ -243,7 +243,7 @@ function openExternal() {
           :src="safeIframeSrc"
           class="browser-iframe"
           :title="tab.title || safeIframeSrc"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+          sandbox="allow-scripts allow-forms allow-popups"
           allow="fullscreen; autoplay"
           referrerpolicy="no-referrer"
           @load="isLoading = false"

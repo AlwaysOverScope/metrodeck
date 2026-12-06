@@ -6,7 +6,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
-import { isLocalhostUrl } from '@/services/endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
 import {
   resolveActiveTerminalTheme,
@@ -76,7 +76,9 @@ function adjustTermFontSize(delta: number) {
   requestAnimationFrame(() => scheduleActiveResize());
 }
 
-const MAX_WARM_PANES = 8;
+const MAX_WARM_PANES = isAndroid ? 3 : 8;
+const MOBILE_SCROLLBACK = 1500;
+const DESKTOP_SCROLLBACK = 5000;
 const ENSURE_TIMEOUT_MS = 6000;
 const WS_CONNECT_TIMEOUT_MS = 8000;
 const TMUX_HISTORY_SETTLE_MS = 240;
@@ -112,6 +114,8 @@ interface TerminalPane {
   lastReclaimAt: number;
   lastUsedAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
+  pendingWrites: Array<Uint8Array | string>;
+  writeRafId: number | null;
   termDataSeq: number;
   cleanupFns: Array<() => void>;
   disposed: boolean;
@@ -228,7 +232,7 @@ function buildWsUrl(
   const base = (baseOverride || settings.serverUrl).replace(/\/+$/, '');
   const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
   const tok = (tokenOverride ?? settings.authToken ?? '').trim();
-  const tokenParam = tok ? `&token=${encodeURIComponent(tok)}` : '';
+  const tokenParam = tok && isSafeBearerEndpoint(base) ? `&token=${encodeURIComponent(tok)}` : '';
   return `${wsBase}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ws?cols=${cols}&rows=${rows}${tokenParam}`;
 }
 
@@ -417,7 +421,66 @@ function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true, immediateWs = fa
   }
 }
 
+function flushPaneWrites(pane: TerminalPane) {
+  pane.writeRafId = null;
+  if (pane.disposed || pane.pendingWrites.length === 0) {
+    pane.pendingWrites.length = 0;
+    return;
+  }
+  const batch = pane.pendingWrites.splice(0, pane.pendingWrites.length);
+  // Coalesce contiguous binary frames into a single Uint8Array write so xterm.js parses once per frame
+  let binAcc: Uint8Array[] = [];
+  let binTotal = 0;
+  const flushBin = () => {
+    if (binAcc.length === 0) return;
+    if (binAcc.length === 1) {
+      pane.term.write(binAcc[0]);
+    } else {
+      const merged = new Uint8Array(binTotal);
+      let offset = 0;
+      for (const b of binAcc) {
+        merged.set(b, offset);
+        offset += b.byteLength;
+      }
+      pane.term.write(merged);
+    }
+    binAcc = [];
+    binTotal = 0;
+  };
+  for (const chunk of batch) {
+    if (chunk instanceof Uint8Array) {
+      binAcc.push(chunk);
+      binTotal += chunk.byteLength;
+    } else {
+      flushBin();
+      pane.term.write(chunk);
+    }
+  }
+  flushBin();
+}
+
+function enqueuePaneWrite(pane: TerminalPane, data: Uint8Array | string) {
+  if (pane.disposed) return;
+  pane.pendingWrites.push(data);
+  if (pane.writeRafId === null) {
+    if (typeof requestAnimationFrame === 'function') {
+      pane.writeRafId = requestAnimationFrame(() => flushPaneWrites(pane));
+    } else {
+      flushPaneWrites(pane);
+    }
+  }
+}
+
+function clearPanePendingWrites(pane: TerminalPane) {
+  pane.pendingWrites.length = 0;
+  if (pane.writeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pane.writeRafId);
+    pane.writeRafId = null;
+  }
+}
+
 function closePaneSocket(pane: TerminalPane) {
+  clearPanePendingWrites(pane);
   clearPaneHistoryTimers(pane);
   if (pane.wsResizeTimer) {
     clearTimeout(pane.wsResizeTimer);
@@ -495,12 +558,17 @@ async function resolveWsTargetForAgent(
   if (!agent?.infra_id || agent.infra_id === 'local-pc') {
     return activeToken ? { authToken: activeToken } : {};
   }
+  // Skip redundant POST /tmux/ensure round-trip when the agent is already hosted on the
+  // currently connected daemon (e.g. mobile connected directly to homelab) — `/tmux/ws` ensures it!
+  if (app.lastConnectedInfraId && agent.infra_id === app.lastConnectedInfraId) {
+    return activeToken ? { authToken: activeToken } : {};
+  }
   const controller = new AbortController();
   const ensureTimer = setTimeout(() => controller.abort(), ENSURE_TIMEOUT_MS);
   try {
     const base = settings.serverUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = {};
-    if (activeToken) headers.Authorization = `Bearer ${activeToken}`;
+    if (activeToken && isSafeBearerEndpoint(base)) headers.Authorization = `Bearer ${activeToken}`;
     const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
       method: 'POST',
       headers,
@@ -511,10 +579,18 @@ async function resolveWsTargetForAgent(
         peer_base_url?: string;
         peer_auth_token?: string;
       } | null;
-      if (data?.peer_base_url) {
+      if (data?.peer_base_url && isSafeBearerEndpoint(data.peer_base_url)) {
+        let sameOrigin = false;
+        try {
+          sameOrigin = new URL(data.peer_base_url).origin === new URL(base).origin;
+        } catch {
+          sameOrigin = false;
+        }
+        const peerToken = data.peer_auth_token?.trim() || undefined;
         return {
           baseUrl: data.peer_base_url,
-          authToken: data.peer_auth_token || activeToken || undefined,
+          // Never forward the user's OIDC JWT (activeToken) to a different-origin peer_base_url.
+          authToken: peerToken || (sameOrigin ? activeToken || undefined : undefined),
         };
       }
     }
@@ -624,9 +700,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       if (ev.data instanceof ArrayBuffer) {
         if (pane.pendingResetOnFirstFrame) {
           pane.pendingResetOnFirstFrame = false;
+          clearPanePendingWrites(pane);
           pane.term.reset();
         }
-        pane.term.write(new Uint8Array(ev.data));
+        enqueuePaneWrite(pane, new Uint8Array(ev.data));
         notePaneHistoryFrame(pane, seq);
       } else if (typeof ev.data === 'string') {
         // Intercept server JSON metadata frame (`attached`) without writing it to xterm.
@@ -667,9 +744,10 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
         }
         if (pane.pendingResetOnFirstFrame) {
           pane.pendingResetOnFirstFrame = false;
+          clearPanePendingWrites(pane);
           pane.term.reset();
         }
-        pane.term.write(ev.data);
+        enqueuePaneWrite(pane, ev.data);
         notePaneHistoryFrame(pane, seq);
       }
     };
@@ -1019,7 +1097,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   poolEl.value.appendChild(el);
 
   const term = new Terminal({
-    cursorBlink: true,
+    cursorBlink: !isAndroid,
     cursorStyle: 'bar',
     fontFamily: settings.resolvedMonoFontStack,
     fontSize: termFontSize.value,
@@ -1027,7 +1105,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     fontWeight: '500',
     fontWeightBold: '700',
     minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
-    scrollback: 5000,
+    scrollback: isAndroid ? MOBILE_SCROLLBACK : DESKTOP_SCROLLBACK,
     theme: currentTerminalTheme(),
   });
 
@@ -1060,6 +1138,8 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     lastReclaimAt: 0,
     lastUsedAt: Date.now(),
     reconnectTimer: null,
+    pendingWrites: [],
+    writeRafId: null,
     termDataSeq: 0,
     cleanupFns: [],
     disposed: false,

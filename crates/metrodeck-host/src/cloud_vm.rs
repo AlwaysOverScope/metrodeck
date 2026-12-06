@@ -5,8 +5,13 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
 
-use crate::validate::{validate_https_endpoint, validate_secret_env_name, verify_endpoint_dns};
+use crate::validate::{
+    read_response_text_capped, validate_https_endpoint, validate_secret_env_name_with_prefixes,
+    verify_endpoint_dns, SafeDnsResolver, MAX_ERROR_BODY_BYTES,
+};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
+
+const CLOUD_SECRET_ENV_PREFIXES: &[&str] = &["CLOUD_"];
 
 /// Generic external Cloud VM host provider (Hetzner, Vultr, Linode, AWS, GCP, Fly, or custom).
 ///
@@ -24,10 +29,11 @@ pub struct CloudVmProvider {
 impl CloudVmProvider {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(SafeDnsResolver::arc())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("cloud_vm reqwest client build");
         Self {
             lockai: LockAiClient::new(),
             http,
@@ -55,7 +61,8 @@ impl CloudVmProvider {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let valid_env = validate_secret_env_name(env_name)?;
+            let valid_env =
+                validate_secret_env_name_with_prefixes(env_name, CLOUD_SECRET_ENV_PREFIXES)?;
             if let Ok(tok) = std::env::var(valid_env) {
                 if !tok.trim().is_empty() {
                     req = req.bearer_auth(tok);
@@ -67,7 +74,7 @@ impl CloudVmProvider {
             .await
             .map_err(|e| HostError::Http(format!("cloud_vm {key} webhook: {e}")))?;
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(HostError::Http(format!("cloud_vm {key} failed: {body}")));
         }
         Ok(())
