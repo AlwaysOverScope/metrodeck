@@ -124,7 +124,8 @@ if [[ "$ALL_ABIS" == "true" ]]; then
   build_abi "x86_64-linux-android" "x86_64" "x86_64-linux-android" "x86_64-linux-android"
 fi
 
-echo "==> [3/4] Assembling Android APK via Gradle ($MODE)..."
+echo "==> [3/4] Applying Android native overlay & assembling APK via Gradle ($MODE)..."
+node "$ROOT_DIR/scripts/android-apply-overlay.mjs"
 GRADLE_TASK="assembleDebug"
 APK_SUBPATH="debug/app-debug.apk"
 if [[ "$MODE" == "release" ]]; then
