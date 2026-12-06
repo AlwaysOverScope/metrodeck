@@ -34,6 +34,7 @@ import {
   collectInfraCandidates,
   DesktopNotSetUpError,
   isLocalhostUrl,
+  isSafeBearerEndpoint,
   raceInfraEndpoints,
 } from '@/services/endpointRace';
 import {
@@ -1331,6 +1332,54 @@ const configHasAlert = computed(
 const hasLowBatteryEmergency = computed(() =>
   app.criticalUpsNodes.some((n) => (n.ups?.status ?? '').toUpperCase().includes('LB'))
 );
+
+const returningFromBranch = ref(false);
+
+// Bootstrap device-local Branch Preview context when opened via `/branch-ui/<slug>/#/?branch_server=...`
+watch(
+  () => [route.query.branch_server, route.query.branch_name, route.query.branch_mode] as const,
+  ([bServer, bName, bMode]) => {
+    const serverStr = typeof bServer === 'string' ? bServer.trim() : '';
+    const nameStr = typeof bName === 'string' ? bName.trim() : '';
+    const modeStr = typeof bMode === 'string' ? bMode.trim() : '';
+    if (!nameStr && !serverStr) return;
+    if (serverStr && isSafeBearerEndpoint(serverStr)) {
+      if (!settings.branchReturnServerUrl && settings.serverUrl !== serverStr) {
+        settings.branchReturnServerUrl = settings.serverUrl;
+      }
+      settings.setServerUrl(serverStr);
+    }
+    if (nameStr) {
+      settings.activeBranchName = nameStr;
+      settings.activeBranchMode = modeStr || 'ui_only';
+    }
+    const nextQuery = { ...route.query };
+    delete nextQuery.branch_server;
+    delete nextQuery.branch_name;
+    delete nextQuery.branch_mode;
+    void router.replace({ path: route.path, query: nextQuery });
+  },
+  { immediate: true }
+);
+
+async function handleReturnToAlphaFromBanner() {
+  if (returningFromBranch.value) return;
+  returningFromBranch.value = true;
+  try {
+    const restoreLive = Boolean(app.branchesOverview?.alpha_fallback_available);
+    await app.stopBranchAndReturnToAlpha(restoreLive);
+    // If we are running inside a browser `/branch-ui/<slug>/` preview tab, redirect cleanly to /updates
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/branch-ui/')) {
+      settings.activeBranchName = null;
+      settings.activeBranchMode = null;
+    }
+    void router.push('/updates');
+  } catch (err) {
+    app.addToast('danger', 'Could not return to Alpha', String(err));
+  } finally {
+    returningFromBranch.value = false;
+  }
+}
 function reopenOAuthBrowser() {
   const url = app.oauthFlow.authUrl;
   if (url) {
@@ -1407,6 +1456,33 @@ function cancelOAuthFlow() {
       >
         Inspect Machines →
       </button>
+    </div>
+
+    <!-- Device-local Branch Mode Strip (never synced to Android or other desktops) -->
+    <div v-if="settings.activeBranchName" class="branch-dev-banner" role="status">
+      <span class="mono branch-dev-banner__label">
+        <strong>BRANCH</strong> {{ settings.activeBranchName }}
+        <span class="ae-pill ae-pill--emerald mono" style="font-size: 10px; margin-left: 6px">
+          {{ settings.activeBranchMode || 'preview' }}
+        </span>
+      </span>
+      <div style="display: flex; align-items: center; gap: 6px">
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="router.push('/updates')"
+        >
+          Manage
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--sm"
+          :disabled="returningFromBranch"
+          @click="handleReturnToAlphaFromBanner"
+        >
+          {{ returningFromBranch ? 'Returning…' : 'Return to Alpha' }}
+        </button>
+      </div>
     </div>
 
     <div class="app-viewport">
@@ -2087,6 +2163,28 @@ function cancelOAuthFlow() {
   padding: 10px 8px;
   gap: 8px;
   overflow-y: auto;
+}
+
+.branch-dev-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 14px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--ae-emerald-fg) 12%, var(--ae-bg-surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--ae-emerald-fg) 35%, transparent);
+  color: var(--ae-text-primary);
+  flex-shrink: 0;
+}
+
+.branch-dev-banner__label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-top-row {

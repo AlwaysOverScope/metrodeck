@@ -1,11 +1,15 @@
 import type {
   AccountProfileResponse,
+  ActivateBranchRequest,
+  ActiveBranchSession,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentSessionSpec,
   AgentTranscriptResponse,
   ApplyUpdateRequest,
   ApprovalItem,
+  BranchesOverviewResponse,
+  BranchJobStatus,
   BrowserPreviewTab,
   BuildVersionInfo,
   ClawtreeSendRequest,
@@ -83,6 +87,7 @@ import type {
   StartOAuthLinkRequest,
   StartProviderLoginRequest,
   StorageStatusResponse,
+  StopBranchRequest,
   SubmitCodeReviewRequest,
   SyncRequest,
   SyncResponse,
@@ -1982,6 +1987,40 @@ export class AeApiClient {
     restart_required: boolean;
   }> {
     return this.request('/api/v1/system/update/rollback', { method: 'POST' });
+  }
+
+  async listBranches(refresh = false): Promise<BranchesOverviewResponse> {
+    const qs = refresh ? '?refresh=true' : '';
+    return this.request(`/api/v1/system/branches${qs}`);
+  }
+
+  async getBranchStatus(): Promise<{
+    ok: boolean;
+    is_sandbox_daemon: boolean;
+    sandbox_branch_name?: string | null;
+    alpha_fallback_available: boolean;
+    active?: ActiveBranchSession | null;
+    job: BranchJobStatus;
+  }> {
+    return this.request('/api/v1/system/branches/status');
+  }
+
+  async activateBranch(
+    req: ActivateBranchRequest
+  ): Promise<{ ok: boolean; job: BranchJobStatus }> {
+    return this.request('/api/v1/system/branches/activate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async stopBranch(
+    req: StopBranchRequest = {}
+  ): Promise<{ ok: boolean; restored_live_alpha: boolean }> {
+    return this.request('/api/v1/system/branches/stop', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
   }
 
   async restartSystemDaemon(): Promise<{
