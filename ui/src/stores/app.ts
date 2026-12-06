@@ -1752,6 +1752,19 @@ export const useAppStore = defineStore('app', () => {
 
       overview.value = ov;
       projects.value = projList;
+      // If the active project was an optimistic offline creation that has now synced to the daemon,
+      // seamlessly hand off activeProjectId to the canonical server project ID so it stays open.
+      if (
+        settings.activeProjectId &&
+        pendingOfflineProjectCreations.has(settings.activeProjectId)
+      ) {
+        const expectedName = pendingOfflineProjectCreations.get(settings.activeProjectId)!;
+        const syncedMatch = projList.find((p) => p.name === expectedName);
+        if (syncedMatch) {
+          pendingOfflineProjectCreations.delete(settings.activeProjectId);
+          setActiveProject(syncedMatch.id);
+        }
+      }
       tasks.value = taskList;
       agents.value = mergedAgents;
       entities.value = entList;
@@ -1996,6 +2009,8 @@ export const useAppStore = defineStore('app', () => {
     return await syncEngine.enqueueCommand(action, summary);
   }
 
+  const pendingOfflineProjectCreations = new Map<string, string>();
+
   async function createProject(req: CreateProjectRequest) {
     // Serverless Cloud Sync Mode (Google Drive appDataFolder, zero core service needed)
     if (isCloudSyncMode.value) {
@@ -2021,26 +2036,42 @@ export const useAppStore = defineStore('app', () => {
         updated_at: now,
       };
       projects.value.unshift(proj);
-      settings.activeProjectId = id;
+      setActiveProject(id);
       void pushCloudBundleToDrive(true);
       addToast('success', `Project "${proj.name}" saved`, 'Synced to Google Drive');
       return { project: proj };
     }
 
-    // When creating a project hooked up to Git while online, call the direct endpoint
-    // so git clone / remote repo creation progress and any errors surface immediately.
-    if (req.git && !settings.simulatedOffline && syncState.value !== 'offline') {
-      const res = await api.createProjectDirect(req);
-      await refreshAll(true);
-      settings.activeProjectId = res.project.id;
-      addToast(
-        'success',
-        `Project "${res.project.name}" created`,
-        res.project.workspace_seed
-          ? `Git hooked up at ${res.project.workspace_seed}`
-          : 'Hooked up to Git.'
-      );
-      return res;
+    // Online: call POST /api/v1/projects directly so we receive the canonical project ID
+    // immediately (avoiding races with async outbox sync) and open the new project right away.
+    if (!settings.simulatedOffline && syncState.value !== 'offline') {
+      try {
+        const res = await api.createProjectDirect(req);
+        if (!projects.value.some((p) => p.id === res.project.id)) {
+          projects.value = [...projects.value, res.project];
+        }
+        setActiveProject(res.project.id);
+        await refreshAll(true);
+        setActiveProject(res.project.id);
+        if (req.git) {
+          addToast(
+            'success',
+            `Project "${res.project.name}" created`,
+            res.project.workspace_seed
+              ? `Git hooked up at ${res.project.workspace_seed}`
+              : 'Hooked up to Git.'
+          );
+        }
+        return res;
+      } catch (err) {
+        const isClientValidationErr =
+          err instanceof ApiHttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
+        // Surface validation errors and Git setup failures directly; fall back to offline outbox
+        // only on genuine network/transport unavailability for plain project creation.
+        if (req.git || isClientValidationErr) {
+          throw err;
+        }
+      }
     }
 
     const now = new Date().toISOString();
@@ -2048,29 +2079,25 @@ export const useAppStore = defineStore('app', () => {
       { type: 'create_project', ...req },
       `Create project "${req.name}"`
     );
-    if (settings.simulatedOffline || syncState.value !== 'live_sse') {
-      const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
-      projects.value.unshift({
-        id: localId,
-        name: req.name,
-        description: req.description ?? '',
-        category: req.category ?? 'ops',
-        status: 'active',
-        workspace_seed: req.workspace_seed ?? null,
-        default_host_id: req.default_host_id ?? null,
-        allowed_capabilities: req.allowed_capabilities ?? [],
-        resources: req.resources ?? [],
-        metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
-        created_at: now,
-        updated_at: now,
-      });
-      settings.activeProjectId = localId;
-    } else {
-      await refreshAll(true);
-      const created = projects.value.find((p) => p.name === req.name);
-      if (created) settings.activeProjectId = created.id;
-    }
-    return entry;
+    const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
+    const optimisticProject: Project = {
+      id: localId,
+      name: req.name,
+      description: req.description ?? '',
+      category: req.category ?? 'ops',
+      status: 'active',
+      workspace_seed: req.workspace_seed ?? null,
+      default_host_id: req.default_host_id ?? null,
+      allowed_capabilities: req.allowed_capabilities ?? [],
+      resources: req.resources ?? [],
+      metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
+      created_at: now,
+      updated_at: now,
+    };
+    projects.value.unshift(optimisticProject);
+    pendingOfflineProjectCreations.set(localId, req.name);
+    setActiveProject(localId);
+    return { project: optimisticProject, entry };
   }
 
   async function updateProject(

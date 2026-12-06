@@ -7558,13 +7558,23 @@ async function submitProject() {
   createProjectError.value = null;
   try {
     const git = buildProjectGitSetup(projectGitForm.value);
-    await app.createProject({
+    const created = await app.createProject({
       name: projectForm.name.trim(),
       description: projectForm.description.trim(),
       workspace_seed: null,
       resources: [],
       git,
     });
+    const createdId = created && 'project' in created ? created.project?.id : null;
+    if (createdId) {
+      if (
+        settings.favoriteProjectIds.length > 0 &&
+        !settings.favoriteProjectIds.includes(createdId)
+      ) {
+        settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+      }
+      app.setActiveProject(createdId);
+    }
     projectForm.name = '';
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
