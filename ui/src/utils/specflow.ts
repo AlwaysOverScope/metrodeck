@@ -39,7 +39,10 @@ export function defaultSpecMeta(): SpecFlowSpecMeta {
 export function defaultSpecFlowState(): SpecFlowState {
   return {
     version: 1,
+    schema_version: 1,
+    min_reader_version: 1,
     revision: 0,
+    updated_at: new Date().toISOString(),
     routing_prefs: {
       router_model: 'Gemini 2.5 Flash (fast team-matcher)',
       policy: 'auto_warm',

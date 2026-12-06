@@ -23,8 +23,45 @@ use crate::state::AppState;
 
 const SPECFLOW_DIR_NAME: &str = ".specflow";
 const SPECFLOW_STATE_FILE: &str = "state.json";
+pub const SPECFLOW_STATE_REL_PATH: &str = ".specflow/state.json";
+pub const SPECFLOW_SCHEMA_VERSION: u32 = 1;
+pub const SPECFLOW_MIN_READER_VERSION: u32 = 1;
 const MAX_MEMORY_ITEMS_PER_DOMAIN: usize = 30;
 const MAX_AUTO_UPDATES_PER_SPEC: usize = 40;
+
+fn default_schema_version() -> u32 {
+    SPECFLOW_SCHEMA_VERSION
+}
+
+fn default_min_reader_version() -> u32 {
+    SPECFLOW_MIN_READER_VERSION
+}
+
+fn default_updated_at() -> String {
+    Utc::now().to_rfc3339()
+}
+
+/// Allowlist for files inside `<workspace>/.metrodeck/notes/` that participate in portable and
+/// multi-device sync. Explicitly permits `.specflow/state.json` (never arbitrary dotfiles or
+/// migration `.bak.json` files) alongside `.md` notes and `.board.json` spatial canvases.
+pub fn is_syncable_notes_rel_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    if trimmed == SPECFLOW_STATE_REL_PATH {
+        return true;
+    }
+    if trimmed.split('/').any(|seg| seg.is_empty() || seg.starts_with('.')) {
+        return false;
+    }
+    let low = trimmed.to_lowercase();
+    low.ends_with(".md") || low.ends_with(".board.json")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -279,8 +316,15 @@ impl Default for SpecFlowSpecMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpecFlowState {
+    #[serde(default = "default_schema_version")]
     pub version: u32,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_min_reader_version")]
+    pub min_reader_version: u32,
     pub revision: u64,
+    #[serde(default = "default_updated_at")]
+    pub updated_at: String,
     pub routing_prefs: SpecFlowRoutingPrefs,
     pub agent_meta: BTreeMap<String, SpecFlowAgentMeta>,
     pub domain_memory: Vec<SpecFlowDomainMemory>,
@@ -290,33 +334,40 @@ pub struct SpecFlowState {
 impl Default for SpecFlowState {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: SPECFLOW_SCHEMA_VERSION,
+            schema_version: SPECFLOW_SCHEMA_VERSION,
+            min_reader_version: SPECFLOW_MIN_READER_VERSION,
             revision: 0,
+            updated_at: Utc::now().to_rfc3339(),
             routing_prefs: SpecFlowRoutingPrefs::default(),
             agent_meta: BTreeMap::new(),
-            domain_memory: vec![
-                SpecFlowDomainMemory {
-                    id: "mem-core".to_string(),
-                    domain: "Core & Backend".to_string(),
-                    files: "crates/**, src/**, server/**".to_string(),
-                    items: Vec::new(),
-                },
-                SpecFlowDomainMemory {
-                    id: "mem-ui".to_string(),
-                    domain: "UI & Client".to_string(),
-                    files: "ui/**, web/**, app/**".to_string(),
-                    items: Vec::new(),
-                },
-                SpecFlowDomainMemory {
-                    id: "mem-ops".to_string(),
-                    domain: "Infra & CI".to_string(),
-                    files: ".github/**, scripts/**, deploy/**".to_string(),
-                    items: Vec::new(),
-                },
-            ],
+            domain_memory: default_domain_memory(),
             specs: BTreeMap::new(),
         }
     }
+}
+
+fn default_domain_memory() -> Vec<SpecFlowDomainMemory> {
+    vec![
+        SpecFlowDomainMemory {
+            id: "mem-core".to_string(),
+            domain: "Core & Backend".to_string(),
+            files: "crates/**, src/**, server/**".to_string(),
+            items: Vec::new(),
+        },
+        SpecFlowDomainMemory {
+            id: "mem-ui".to_string(),
+            domain: "UI & Client".to_string(),
+            files: "ui/**, web/**, app/**".to_string(),
+            items: Vec::new(),
+        },
+        SpecFlowDomainMemory {
+            id: "mem-ops".to_string(),
+            domain: "Infra & CI".to_string(),
+            files: ".github/**, scripts/**, deploy/**".to_string(),
+            items: Vec::new(),
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -391,6 +442,98 @@ fn specflow_state_path(notes_root: &Path) -> PathBuf {
     notes_root.join(SPECFLOW_DIR_NAME).join(SPECFLOW_STATE_FILE)
 }
 
+/// Parse a raw SpecFlow state JSON document, verify reader compatibility, and run sequential
+/// schema migrations (`v0 -> v1`, extensible for future `v1 -> v2`, ...).
+///
+/// Fails closed if `min_reader_version > SPECFLOW_SCHEMA_VERSION` so an older MetroDeck daemon
+/// never silently strips or corrupts a newer SpecFlow state file.
+pub fn parse_and_migrate_specflow_state(raw: &str) -> Result<(SpecFlowState, bool, u32), String> {
+    if raw.trim().is_empty() {
+        return Ok((SpecFlowState::default(), false, SPECFLOW_SCHEMA_VERSION));
+    }
+    let mut val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("failed to parse SpecFlow state JSON: {e}"))?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err("SpecFlow state root must be a JSON object".to_string());
+    };
+
+    let min_reader = obj
+        .get("min_reader_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    if min_reader > SPECFLOW_SCHEMA_VERSION {
+        return Err(format!(
+            "SpecFlow state requires min_reader_version {min_reader}, but this daemon supports up to {SPECFLOW_SCHEMA_VERSION} — upgrade MetroDeck before modifying"
+        ));
+    }
+
+    let source_version = obj
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("version").and_then(|v| v.as_u64()))
+        .unwrap_or(0) as u32;
+
+    let mut cur_version = source_version;
+    let mut migrated = false;
+
+    // Migration v0 -> v1: backfill version metadata & default memory buckets
+    if cur_version < 1 {
+        obj.insert("version".to_string(), json!(1));
+        obj.insert("schema_version".to_string(), json!(1));
+        obj.insert("min_reader_version".to_string(), json!(1));
+        if !obj.contains_key("updated_at") {
+            obj.insert("updated_at".to_string(), json!(Utc::now().to_rfc3339()));
+        }
+        cur_version = 1;
+        migrated = true;
+    }
+
+    // Backfill `schema_version` / `min_reader_version` on pre-migration v1 files cleanly
+    if !obj.contains_key("schema_version") || !obj.contains_key("min_reader_version") {
+        obj.insert("schema_version".to_string(), json!(cur_version));
+        obj.insert(
+            "min_reader_version".to_string(),
+            json!(SPECFLOW_MIN_READER_VERSION),
+        );
+        migrated = true;
+    }
+
+    let mut sf: SpecFlowState = serde_json::from_value(val)
+        .map_err(|e| format!("failed to deserialize SpecFlow state: {e}"))?;
+    sf.version = sf.schema_version.max(SPECFLOW_SCHEMA_VERSION);
+    sf.schema_version = sf.version;
+    sf.min_reader_version = sf.min_reader_version.max(SPECFLOW_MIN_READER_VERSION);
+    if sf.domain_memory.is_empty() {
+        sf.domain_memory = default_domain_memory();
+    }
+    clamp_state_limits(&mut sf);
+
+    Ok((sf, migrated, source_version))
+}
+
+/// Revision- and schema-safe merge used by multi-device sync (`storage_sync::merge_remote_bundle`).
+/// Returns `Ok(Some(canonical_json))` when `remote_raw` should replace `local_raw`, or `Ok(None)`
+/// when the local state is already equal or newer.
+pub fn merge_specflow_state_json(
+    local_raw: Option<&str>,
+    remote_raw: &str,
+) -> Result<Option<String>, String> {
+    let (remote, _, _) = parse_and_migrate_specflow_state(remote_raw)?;
+    if let Some(local_str) = local_raw {
+        if !local_str.trim().is_empty() {
+            let (local, _, _) = parse_and_migrate_specflow_state(local_str)?;
+            let remote_rank = (remote.schema_version, remote.revision, remote.updated_at.as_str());
+            let local_rank = (local.schema_version, local.revision, local.updated_at.as_str());
+            if remote_rank <= local_rank {
+                return Ok(None);
+            }
+        }
+    }
+    let encoded = serde_json::to_string_pretty(&remote)
+        .map_err(|e| format!("failed to encode merged SpecFlow state: {e}"))?;
+    Ok(Some(encoded))
+}
+
 fn read_state_from_path(path: &Path) -> Result<SpecFlowState, String> {
     if !path.exists() {
         return Ok(SpecFlowState::default());
@@ -400,8 +543,16 @@ fn read_state_from_path(path: &Path) -> Result<SpecFlowState, String> {
     if raw.trim().is_empty() {
         return Ok(SpecFlowState::default());
     }
-    serde_json::from_str::<SpecFlowState>(&raw)
-        .map_err(|e| format!("failed to parse SpecFlow state: {e}"))
+    let (sf, migrated, source_version) = parse_and_migrate_specflow_state(&raw)?;
+    if migrated && source_version < SPECFLOW_SCHEMA_VERSION {
+        // Preserve a one-time pre-migration backup beside state.json (like SQLite v0->v1 backup)
+        let backup = path.with_file_name(format!("state.v{source_version}.bak.json"));
+        if !backup.exists() {
+            let _ = fs::write(&backup, &raw);
+        }
+        let _ = write_state_atomic(path, &sf);
+    }
+    Ok(sf)
 }
 
 fn write_state_atomic(path: &Path, state: &SpecFlowState) -> Result<(), String> {
@@ -451,8 +602,11 @@ pub fn save_specflow_state(
     let notes_root = resolve_notes_root(state, project_id)?;
     let path = specflow_state_path(&notes_root);
     let current_rev = read_state_from_path(&path).map(|s| s.revision).unwrap_or(0);
-    sf.version = 1;
+    sf.version = SPECFLOW_SCHEMA_VERSION;
+    sf.schema_version = SPECFLOW_SCHEMA_VERSION;
+    sf.min_reader_version = SPECFLOW_MIN_READER_VERSION;
     sf.revision = current_rev.saturating_add(1);
+    sf.updated_at = Utc::now().to_rfc3339();
     clamp_state_limits(&mut sf);
     write_state_atomic(&path, &sf)?;
     crate::storage_sync::mark_storage_dirty("specflow_write");
@@ -884,5 +1038,87 @@ mod tests {
         assert_eq!(core.items.len(), MAX_MEMORY_ITEMS_PER_DOMAIN);
         assert_eq!(core.items[0], "Rule #34");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_v0_state_with_backup_and_rejects_future_min_reader_version() {
+        let (state, dir) = test_state();
+        let notes_root = resolve_notes_root(&state, None).unwrap();
+        let sf_path = specflow_state_path(&notes_root);
+        fs::create_dir_all(sf_path.parent().unwrap()).unwrap();
+
+        // Write a legacy v0 SpecFlow file (no schema_version / version = 0)
+        let legacy_raw = r#"{
+            "version": 0,
+            "revision": 4,
+            "specs": {
+                "Legacy.md": { "status": "ready_review" }
+            }
+        }"#;
+        fs::write(&sf_path, legacy_raw).unwrap();
+
+        let (_, loaded) = load_specflow_state(&state, None).unwrap();
+        assert_eq!(loaded.schema_version, SPECFLOW_SCHEMA_VERSION);
+        assert_eq!(loaded.version, SPECFLOW_SCHEMA_VERSION);
+        assert_eq!(loaded.min_reader_version, SPECFLOW_MIN_READER_VERSION);
+        assert_eq!(loaded.revision, 4);
+        assert_eq!(loaded.specs["Legacy.md"].status, "ready_review");
+        assert!(sf_path.with_file_name("state.v0.bak.json").is_file());
+
+        // Future incompatible min_reader_version must fail closed
+        let future_raw = r#"{
+            "schema_version": 99,
+            "min_reader_version": 99,
+            "revision": 10
+        }"#;
+        let err = parse_and_migrate_specflow_state(future_raw).unwrap_err();
+        assert!(err.contains("min_reader_version 99"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_specflow_state_prefers_higher_revision_and_validates_sync_allowlist() {
+        let local = r#"{
+            "version": 1,
+            "schema_version": 1,
+            "min_reader_version": 1,
+            "revision": 5,
+            "updated_at": "2026-12-06T16:00:00Z",
+            "specs": { "A.md": { "status": "ready_review" } }
+        }"#;
+        let older_remote = r#"{
+            "version": 1,
+            "schema_version": 1,
+            "min_reader_version": 1,
+            "revision": 3,
+            "updated_at": "2026-12-06T15:00:00Z",
+            "specs": { "A.md": { "status": "draft" } }
+        }"#;
+        let newer_remote = r#"{
+            "version": 1,
+            "schema_version": 1,
+            "min_reader_version": 1,
+            "revision": 7,
+            "updated_at": "2026-12-06T16:30:00Z",
+            "specs": { "A.md": { "status": "completed" } }
+        }"#;
+
+        assert!(merge_specflow_state_json(Some(local), older_remote)
+            .unwrap()
+            .is_none());
+        let merged = merge_specflow_state_json(Some(local), newer_remote)
+            .unwrap()
+            .expect("newer remote revision should win");
+        assert!(merged.contains("\"revision\": 7"));
+        assert!(merged.contains("\"status\": \"completed\""));
+
+        // Sync allowlist checks
+        assert!(is_syncable_notes_rel_path("Spec.md"));
+        assert!(is_syncable_notes_rel_path("Arch/Flow.board.json"));
+        assert!(is_syncable_notes_rel_path(".specflow/state.json"));
+        assert!(!is_syncable_notes_rel_path(".specflow/state.v0.bak.json"));
+        assert!(!is_syncable_notes_rel_path(".env"));
+        assert!(!is_syncable_notes_rel_path("../escape.md"));
     }
 }

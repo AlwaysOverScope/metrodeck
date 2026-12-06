@@ -96,7 +96,10 @@ export interface SpecFlowSpecMeta {
 
 export interface SpecFlowState {
   version: number;
+  schema_version?: number;
+  min_reader_version?: number;
   revision: number;
+  updated_at?: string;
   routing_prefs: SpecFlowRoutingPrefs;
   agent_meta: Record<string, SpecFlowAgentMeta>;
   domain_memory: SpecFlowDomainMemory[];
