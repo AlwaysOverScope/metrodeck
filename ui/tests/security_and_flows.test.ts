@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   extractLoopbackRedirectTarget,
   shouldRequestRemoteOAuthClient,
@@ -12,6 +14,14 @@ import {
   safePreviewIframeUrl,
   stripAnsiControlSequences,
 } from '../src/utils/urlSafety.ts';
+import { isSafeBearerEndpoint } from '../src/services/endpointRace.ts';
+import {
+  clearPendingPkce,
+  consumePendingOAuthCallbackState,
+  createBrokerOAuthStartUrl,
+  createPendingOAuthCallbackState,
+  loadPendingPkce,
+} from '../src/services/authBroker.ts';
 
 test('extractLoopbackRedirectTarget parses Claude, Gemini, and Codex loopback redirect URIs', () => {
   const claudeUrl =
@@ -252,4 +262,117 @@ test('formatServerSwitchConfirmMessage shows target origin and warns on plaintex
   assert.ok(httpsMsg && !httpsMsg.includes('unencrypted http://'));
 
   assert.equal(formatServerSwitchConfirmMessage('javascript:alert(1)', 'Pairing Deep Link'), null);
+});
+
+test('isSafeBearerEndpoint allows HTTPS, loopback, WireGuard mesh, and RFC1918 LAN while blocking public HTTP and metadata IPs', () => {
+  for (const okUrl of [
+    'https://deck.example.com',
+    'https://homelab.example.com:8420/api/v1/overview',
+    'http://localhost:8420',
+    'http://127.0.0.1:8420',
+    'http://[::1]:8420',
+    'http://homelab.tail1234.ts.net:8420',
+    'http://100.70.189.55:8420',
+    'http://[fd7a:115c:a1e0::1]:8420',
+    'http://node.netbird.cloud:8420',
+    'http://192.168.50.95:8420',
+    'http://10.0.0.12:8420',
+    'http://172.16.5.2:8420',
+    'http://homelab.local:8420',
+  ]) {
+    assert.equal(isSafeBearerEndpoint(okUrl), true, `expected safe bearer endpoint: ${okUrl}`);
+  }
+
+  for (const badUrl of [
+    '',
+    'http://example.com',
+    'http://8.8.8.8:8420',
+    'http://100.128.0.1:8420',
+    'http://172.32.0.1:8420',
+    'http://169.254.169.254/latest/meta-data',
+    'http://[fe80::1]:8420',
+    'http://0.0.0.0:8420',
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+  ]) {
+    assert.equal(isSafeBearerEndpoint(badUrl), false, `expected blocked bearer endpoint: ${badUrl}`);
+  }
+});
+
+test('authBroker PKCE and daemon OAuth state survive sessionStorage wipe (Android WebView reload) and clear both stores on consume', async () => {
+  const makeStorage = (): Storage => {
+    const map = new Map<string, string>();
+    return {
+      get length() {
+        return map.size;
+      },
+      clear: () => map.clear(),
+      getItem: (k: string) => map.get(k) ?? null,
+      key: (i: number) => Array.from(map.keys())[i] ?? null,
+      removeItem: (k: string) => {
+        map.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        map.set(k, String(v));
+      },
+    };
+  };
+
+  const prevSession = (globalThis as Record<string, unknown>).sessionStorage;
+  const prevLocal = (globalThis as Record<string, unknown>).localStorage;
+  const sess = makeStorage();
+  const loc = makeStorage();
+  (globalThis as Record<string, unknown>).sessionStorage = sess;
+  (globalThis as Record<string, unknown>).localStorage = loc;
+
+  try {
+    const { state } = await createBrokerOAuthStartUrl('google', {
+      targetServerUrl: 'http://192.168.50.95:8420',
+    });
+    // Simulate Android killing/reloading WebView during Chrome Custom Tab round-trip
+    sess.clear();
+    const restored = loadPendingPkce();
+    assert.ok(restored, 'PKCE session should survive sessionStorage wipe via localStorage fallback');
+    assert.equal(restored?.state, state);
+    assert.equal(restored?.targetServerUrl, 'http://192.168.50.95:8420');
+    clearPendingPkce();
+    assert.equal(loadPendingPkce(), null);
+    assert.equal(loc.length, 0);
+
+    const daemonState = createPendingOAuthCallbackState('http://homelab.tail1234.ts.net:8420');
+    sess.clear();
+    assert.deepEqual(consumePendingOAuthCallbackState('wrong-state'), { valid: false });
+    // Consuming with wrong state already wiped both stores (single-use anti-CSRF)
+    assert.equal(loc.length, 0);
+
+    const daemonState2 = createPendingOAuthCallbackState('http://homelab.tail1234.ts.net:8420');
+    sess.clear();
+    assert.deepEqual(consumePendingOAuthCallbackState(daemonState2), {
+      valid: true,
+      targetServerUrl: 'http://homelab.tail1234.ts.net:8420',
+    });
+    assert.equal(loc.length, 0);
+    assert.equal(sess.length, 0);
+  } finally {
+    if (prevSession === undefined) delete (globalThis as Record<string, unknown>).sessionStorage;
+    else (globalThis as Record<string, unknown>).sessionStorage = prevSession;
+    if (prevLocal === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+    else (globalThis as Record<string, unknown>).localStorage = prevLocal;
+  }
+});
+
+test('ci-release.yml gates macOS Developer ID signing to tag and main release builds while blocking PRs', () => {
+  const workflowPath = path.resolve(import.meta.dirname, '../../.github/workflows/ci-release.yml');
+  const yml = fs.readFileSync(workflowPath, 'utf8');
+  const signedIdx = yml.indexOf('Build Tauri v2 desktop bundle (signed release)');
+  const unsignedIdx = yml.indexOf('Build Tauri v2 desktop bundle (unsigned verification)');
+  assert.ok(signedIdx > 0 && unsignedIdx > signedIdx);
+  const signedBlock = yml.slice(signedIdx, unsignedIdx);
+  assert.ok(signedBlock.includes("github.event_name != 'pull_request'"));
+  assert.ok(signedBlock.includes("startsWith(github.ref, 'refs/tags/v')"));
+  assert.ok(
+    signedBlock.includes("github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'"),
+    'signed macOS release build must trigger on push-to-main release bumps (is_release == true)'
+  );
+  assert.ok(yml.includes('Authority=Developer ID Application:'));
 });
