@@ -2518,7 +2518,81 @@ export interface PushExternalSecretRequest {
 // updater.rs (Unified Versioning, Release Channels, Self-Update & Rollback)
 // ----------------------------------------------------------------------------
 
-export type UpdateChannel = 'stable' | 'beta' | 'nightly' | 'git';
+export type UpdateChannel = 'alpha' | 'branch';
+
+export interface BranchInfo {
+  name: string;
+  git_ref: string;
+  sha: string;
+  subject: string;
+  committer_date: string;
+  ahead_of_main: number;
+  behind_main: number;
+  touches_backend: boolean;
+  touches_ui: boolean;
+  touches_migrations: boolean;
+  is_remote_only: boolean;
+  is_main: boolean;
+  recommended_mode: 'ui_only' | 'sandbox' | string;
+}
+
+export interface ActiveBranchSession {
+  branch: string;
+  slug: string;
+  sha: string;
+  mode: 'ui_only' | 'sandbox' | 'live' | string;
+  worktree_path: string;
+  ui_dist_path?: string | null;
+  ui_preview_path?: string | null;
+  sandbox_port?: number | null;
+  sandbox_pid?: number | null;
+  sandbox_tmux_socket?: string | null;
+  started_at: string;
+}
+
+export interface BranchJobStatus {
+  state:
+    | 'idle'
+    | 'preparing'
+    | 'building_ui'
+    | 'building_daemon'
+    | 'starting_sandbox'
+    | 'swapping_live'
+    | 'active'
+    | 'stopping'
+    | 'failed'
+    | string;
+  branch?: string | null;
+  mode?: string | null;
+  message?: string | null;
+  error?: string | null;
+  logs: string[];
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface BranchesOverviewResponse {
+  ok: boolean;
+  repo_dir?: string | null;
+  current_daemon_branch: string;
+  current_daemon_sha: string;
+  is_sandbox_daemon: boolean;
+  sandbox_branch_name?: string | null;
+  alpha_fallback_available: boolean;
+  branches: BranchInfo[];
+  active?: ActiveBranchSession | null;
+  job: BranchJobStatus;
+}
+
+export interface ActivateBranchRequest {
+  branch: string;
+  mode?: 'auto' | 'ui_only' | 'sandbox' | 'live';
+  allow_migrations?: boolean;
+}
+
+export interface StopBranchRequest {
+  restore_live_alpha?: boolean;
+}
 
 export interface RepoVersionSnapshot {
   path: string;
