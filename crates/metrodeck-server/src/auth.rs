@@ -461,6 +461,68 @@ pub fn daemon_oidc_audience_configured(state: &AppState) -> bool {
     !daemon_effective_oidc_audiences(state).is_empty()
 }
 
+/// Returns `true` if `token` is a 3-segment JWT whose `exp` claim is within 30s of expiry or already expired.
+/// Non-JWT strings (or JWTs without an `exp` claim) return `false`.
+pub(crate) fn jwt_is_expired(token: &str) -> bool {
+    let mut parts = token.trim().split('.');
+    let (Some(_h), Some(payload_b64), Some(_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64.trim_end_matches('=')) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = val.get("exp").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    now >= exp.saturating_sub(30)
+}
+
+static LATEST_VERIFIED_OIDC_JWT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+/// Cache the latest cryptographically verified OIDC JWT in memory (keyed by issuer) so
+/// daemon -> infra control-plane requests automatically self-heal when the daemon's own
+/// vaulted refresh token has expired or been rotated.
+pub(crate) fn record_verified_oidc_jwt(issuer: &str, token: &str) {
+    let clean_tok = token.trim();
+    if clean_tok.split('.').count() != 3 || jwt_is_expired(clean_tok) {
+        return;
+    }
+    let norm_iss = issuer.trim().trim_end_matches('/').to_ascii_lowercase();
+    let lock = LATEST_VERIFIED_OIDC_JWT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((norm_iss, clean_tok.to_string()));
+    }
+}
+
+/// Return the latest in-memory verified OIDC JWT if it is still non-expired and matches `expected_issuer`.
+pub(crate) fn latest_verified_oidc_jwt(expected_issuer: Option<&str>) -> Option<String> {
+    let lock = LATEST_VERIFIED_OIDC_JWT.get_or_init(|| Mutex::new(None));
+    let guard = lock.lock().ok()?;
+    let (iss, tok) = guard.as_ref()?;
+    if jwt_is_expired(tok) {
+        return None;
+    }
+    if let Some(exp_iss) = expected_issuer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm_exp = exp_iss.trim_end_matches('/').to_ascii_lowercase();
+        if !norm_exp.is_empty() && iss != &norm_exp {
+            return None;
+        }
+    }
+    Some(tok.clone())
+}
+
 /// Shared cryptographic OIDC JWT verifier (signature via JWKS + `iss` + `aud` + `exp` + `nbf` +
 /// `email_verified` + fail-closed allowlist). Returns the verified `VerifiedOidcIdentity`.
 pub(crate) async fn verify_oidc_bearer_identity(
@@ -1554,6 +1616,7 @@ pub async fn daemon_auth_middleware(
             .await
             {
                 Ok(identity) => {
+                    record_verified_oidc_jwt(issuer, &token);
                     req.extensions_mut().insert(identity);
                     next.run(req).await
                 }
