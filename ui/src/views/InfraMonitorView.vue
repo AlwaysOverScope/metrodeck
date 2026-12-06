@@ -26,6 +26,7 @@ import AeAllocationModePicker, {
 } from '@/components/AeAllocationModePicker.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -1850,6 +1851,65 @@ async function runInfraPower(id: string, action: string) {
   }
 }
 
+function openInfraCardContextMenu(ev: MouseEvent, inf: ManagedInfraSpec) {
+  const endpoint = app.infraLiveEndpoints[inf.id]?.online
+    ? app.infraLiveEndpoints[inf.id].url
+    : inf.endpoint;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'configure',
+      label: getStationSetupState(inf) === 'failed' ? 'Fix & Retry Setup' : 'Configure Machine',
+      icon: 'settings',
+      action: () => openInfraInspector(inf),
+    },
+    {
+      id: 'probe',
+      label: 'Probe Live Health',
+      icon: 'refresh',
+      disabled: busyInfraId.value === inf.id,
+      action: () => void probeInfra(inf.id),
+    },
+    {
+      id: 'ssh',
+      label: 'Open SSH Terminal',
+      icon: 'terminal',
+      action: () => void router.push({ path: '/terminals', query: { open: '1' } }),
+    },
+  ];
+  if (endpoint) {
+    items.push({
+      id: 'copy-endpoint',
+      label: 'Copy Endpoint URL',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(endpoint, 'Endpoint URL', app.addToast),
+    });
+  }
+  items.push(
+    {
+      id: 'copy-id',
+      label: 'Copy Machine ID',
+      hint: inf.id.slice(0, 14),
+      icon: 'copy',
+      action: () => void copyTextWithToast(inf.id, 'Machine ID', app.addToast),
+    },
+    {
+      id: 'remove',
+      label: confirmRemoveInfraId.value === inf.id ? 'Confirm Remove Machine' : 'Remove Machine',
+      icon: 'trash',
+      danger: true,
+      separatorBefore: true,
+      disabled: busyInfraId.value === inf.id,
+      action: () => void removeInfra(inf.id),
+    }
+  );
+  openContextMenu(ev, {
+    title: inf.name,
+    subtitle: `${modeLabel(inf)} · ${inf.health}`,
+    items,
+  });
+}
+
 async function submitAddInfra() {
   addInfraBusy.value = true;
   addInfraOutput.value = null;
@@ -3082,6 +3142,7 @@ onUnmounted(() => {
           :key="inf.id"
           class="ae-card device-card"
           @click="openInfraInspector(inf)"
+          @contextmenu="openInfraCardContextMenu($event, inf)"
         >
           <div class="device-top">
             <div class="device-name">{{ inf.name }}</div>
@@ -3225,6 +3286,7 @@ onUnmounted(() => {
           :key="inf.id"
           class="ae-card device-card"
           @click="openInfraInspector(inf)"
+          @contextmenu="openInfraCardContextMenu($event, inf)"
         >
           <div class="device-top">
             <div class="device-name">{{ inf.name }}</div>

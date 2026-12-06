@@ -12,6 +12,7 @@ import { formatKind } from '@/types/protocol';
 import AeStatusBadge from './AeStatusBadge.vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { safeHttpUrl } from '@/utils/urlSafety';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const router = useRouter();
 const app = useAppStore();
@@ -508,6 +509,96 @@ function formatDate(iso: string) {
     return iso;
   }
 }
+
+function openApprovalContextMenu(ev: MouseEvent) {
+  const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+  if (sel) return;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'toggle-details',
+      label: expanded.value ? 'Hide Details' : 'Expand Details',
+      icon: 'info',
+      action: () => {
+        expanded.value = !expanded.value;
+      },
+    },
+  ];
+  if (isPending.value) {
+    items.push(
+      {
+        id: 'approve',
+        label: approveButtonLabel.value,
+        icon: 'check',
+        disabled: approveDisabled.value,
+        separatorBefore: true,
+        action: () => submitDecision(true),
+      },
+      {
+        id: 'deny',
+        label: denyButtonLabel.value,
+        icon: 'deny',
+        danger: true,
+        disabled: Boolean(props.queuedCommandId),
+        action: () => submitDecision(false),
+      }
+    );
+  }
+  if (isCodeReview.value) {
+    items.push({
+      id: 'open-review',
+      label: 'Open in Code Review Workbench',
+      icon: 'code',
+      separatorBefore: true,
+      action: () => openCodeReviewWorkbench(),
+    });
+    if (!isAndroid) {
+      items.push({
+        id: 'open-vscode',
+        label: 'Open Repo in VS Code',
+        icon: 'external',
+        action: () => openReviewInVsCode(),
+      });
+    }
+  }
+  if (props.item.project_id) {
+    items.push({
+      id: 'open-project',
+      label: 'Open Project Workspace',
+      icon: 'open',
+      separatorBefore: !isCodeReview.value,
+      action: () => {
+        app.setActiveProject(props.item.project_id!);
+        void router.push('/');
+      },
+    });
+  }
+  items.push(
+    {
+      id: 'copy-summary',
+      label: 'Copy Summary',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () =>
+        void copyTextWithToast(
+          `${props.item.title}\n${props.item.summary || ''}`.trim(),
+          'Approval Summary',
+          app.addToast
+        ),
+    },
+    {
+      id: 'copy-id',
+      label: 'Copy Approval ID',
+      hint: props.item.id.slice(0, 12),
+      icon: 'copy',
+      action: () => void copyTextWithToast(props.item.id, 'Approval ID', app.addToast),
+    }
+  );
+  openContextMenu(ev, {
+    title: props.item.title,
+    subtitle: kindBadge.value?.label || kindStr.value,
+    items,
+  });
+}
 </script>
 
 <template>
@@ -517,6 +608,7 @@ function formatDate(iso: string) {
       'ae-card--rail-warning': isPending,
       'ae-card--optimistic': Boolean(queuedCommandId),
     }"
+    @contextmenu="openApprovalContextMenu"
   >
     <div class="approval-head">
       <div class="approval-badges">
