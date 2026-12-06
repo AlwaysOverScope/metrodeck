@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- MetroDeck Chamfered Swiss Monoliths (centered in 66dp Android adaptive safe zone) -->
+    <!-- Left Chamfered Monolith -->
+    <path
+        android:fillColor="#F3F4FA"
+        android:pathData="M35,39C35,37.3 36.3,36 38,36H39.5L44.5,41V69C44.5,70.7 43.2,72 41.5,72H38C36.3,72 35,70.7 35,69V39Z" />
+    <!-- Center Deck Monolith -->
+    <path
+        android:fillColor="#9A8CFF"
+        android:pathData="M52.45,46H55.55C57.32,46 58.75,47.43 58.75,49.2V68.8C58.75,70.57 57.32,72 55.55,72H52.45C50.68,72 49.25,70.57 49.25,68.8V49.2C49.25,47.43 50.68,46 52.45,46Z" />
+    <!-- Right Chamfered Monolith -->
+    <path
+        android:fillColor="#8B7DFF"
+        android:pathData="M63.5,41L68.5,36H70C71.7,36 73,37.3 73,39V69C73,70.7 71.7,72 70,72H66.5C64.8,72 63.5,70.7 63.5,69V41Z" />
+    <!-- Live Emerald Signal Beacon -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M54,33.9A4.6,4.6 0,1 0,54.01 33.9Z" />
+</vector>
