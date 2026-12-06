@@ -205,6 +205,32 @@ fn default_true() -> bool {
     true
 }
 
+/// Validate that neither `<canon_proj>/.metrodeck` nor `<canon_proj>/.metrodeck/notes`
+/// is a symlink and that if present, the canonical notes root remains inside `canon_proj`.
+pub(crate) fn validate_project_notes_root(canon_proj: &Path) -> Result<PathBuf, String> {
+    let dot_md = canon_proj.join(".metrodeck");
+    if let Ok(meta) = fs::symlink_metadata(&dot_md) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing symlinked '.metrodeck' directory in project".into());
+        }
+    }
+    let notes_dir = dot_md.join("notes");
+    if let Ok(meta) = fs::symlink_metadata(&notes_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing symlinked '.metrodeck/notes' directory in project".into());
+        }
+    }
+    if notes_dir.exists() {
+        let canon_notes = fs::canonicalize(&notes_dir)
+            .map_err(|e| format!("failed to canonicalize notes directory: {e}"))?;
+        if !canon_notes.starts_with(canon_proj) {
+            return Err("notes directory escaped project root via symlink".into());
+        }
+        return Ok(canon_notes);
+    }
+    Ok(notes_dir)
+}
+
 /// Compute the canonical notes vault root path on disk without creating files.
 pub fn notes_root_path(state: &AppState, project_id: Option<&str>) -> PathBuf {
     let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
@@ -215,7 +241,10 @@ pub fn notes_root_path(state: &AppState, project_id: Option<&str>) -> PathBuf {
             if is_local {
                 if let Some(proj_root) = root_opt.filter(|p| p.is_dir()) {
                     let canon_proj = fs::canonicalize(&proj_root).unwrap_or(proj_root);
-                    canon_proj.join(".metrodeck").join("notes")
+                    match validate_project_notes_root(&canon_proj) {
+                        Ok(safe_notes) => safe_notes,
+                        Err(_) => fallback_notes_dir(state, Some(id)),
+                    }
                 } else {
                     fallback_notes_dir(state, Some(id))
                 }
@@ -234,10 +263,39 @@ pub fn notes_root_path(state: &AppState, project_id: Option<&str>) -> PathBuf {
 
 /// Resolve and ensure the canonical notes vault root directory on disk.
 pub fn resolve_notes_root(state: &AppState, project_id: Option<&str>) -> Result<PathBuf, String> {
-    let root = notes_root_path(state, project_id);
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut expected_proj_root: Option<PathBuf> = None;
+
+    let root = if let Some(id) = pid {
+        if let Ok(project) = state.store.get_project(id) {
+            let (is_local, root_opt) = resolve_project_local_root(&project);
+            if is_local {
+                if let Some(proj_root) = root_opt.filter(|p| p.is_dir()) {
+                    let canon_proj = fs::canonicalize(&proj_root).unwrap_or(proj_root);
+                    let safe_notes = validate_project_notes_root(&canon_proj)?;
+                    expected_proj_root = Some(canon_proj);
+                    safe_notes
+                } else {
+                    fallback_notes_dir(state, Some(id))
+                }
+            } else {
+                fallback_notes_dir(state, Some(id))
+            }
+        } else {
+            fallback_notes_dir(state, Some(id))
+        }
+    } else {
+        fallback_notes_dir(state, None)
+    };
 
     fs::create_dir_all(&root).map_err(|e| format!("create notes vault {}: {e}", root.display()))?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
+    if let Some(ref canon_proj) = expected_proj_root {
+        validate_project_notes_root(canon_proj)?;
+        if !canonical.starts_with(canon_proj) {
+            return Err("notes directory escaped project root via symlink".into());
+        }
+    }
 
     // Ensure at least a blank Scratchpad.md exists when vault is freshly created (ignoring .history)
     let has_visible = fs::read_dir(&canonical)
@@ -1647,15 +1705,15 @@ pub async fn api_sync_notes_google_drive(
         })));
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("http client: {e}") })),
-            )
-        })?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(20)).map_err(
+            |e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("http client: {e}") })),
+                )
+            },
+        )?;
 
     // Ensure root folder "MetroDeck Notes", retrying once with a refreshed token on 401.
     let root_folder_res =

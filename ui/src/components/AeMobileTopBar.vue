@@ -763,12 +763,11 @@ onBeforeUnmount(() => {
 <style scoped>
 .mobile-topbar {
   background: var(--ae-bg-chrome);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--ae-border-subtle);
   padding-top: var(--ae-safe-top, env(safe-area-inset-top, 0px));
   flex-shrink: 0;
   z-index: 40;
+  contain: layout style;
 }
 
 .mobile-topbar__inner {

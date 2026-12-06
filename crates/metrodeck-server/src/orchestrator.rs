@@ -530,6 +530,12 @@ pub async fn orchestrator_spawn_worker(
     let runtime = req
         .runtime
         .unwrap_or_else(|| default_orchestrator_runtime(state));
+    if matches!(runtime, AgentRuntime::Custom(_)) {
+        return Err(
+            "custom runtimes are not permitted in orchestrator_spawn_worker; allowed runtimes are claude, agy, and codex"
+                .into(),
+        );
+    }
     let role = req
         .role
         .as_deref()
@@ -537,6 +543,21 @@ pub async fn orchestrator_spawn_worker(
         .filter(|s| !s.is_empty())
         .unwrap_or("worker")
         .to_string();
+    let role_lower = role.to_ascii_lowercase();
+    if is_orchestrator_role(&role_lower)
+        || matches!(
+            role_lower.as_str(),
+            "admin" | "global_orchestrator" | "global-orchestrator" | "root" | "superuser"
+        )
+        || role_lower.contains("admin")
+        || role_lower.contains("orchestrator")
+        || role_lower.contains("coordinator")
+    {
+        return Err(format!(
+            "privileged role '{}' is not permitted in orchestrator_spawn_worker; only worker roles are allowed",
+            role
+        ));
+    }
 
     let (spec, seq) = engine::spawn_agent(
         state,
@@ -636,5 +657,80 @@ mod tests {
         assert!(is_orchestrator_role("Orchestrator"));
         assert!(is_orchestrator_role("project-orchestrator"));
         assert!(!is_orchestrator_role("worker"));
+    }
+
+    #[tokio::test]
+    async fn spawn_worker_rejects_privileged_roles_and_custom_runtime() {
+        let tmp = std::env::temp_dir().join(format!("ae-orch-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        let (proj, _) = state
+            .store
+            .create_project(Project {
+                id: "proj-orch-sec".into(),
+                name: "Sec".into(),
+                description: String::new(),
+                category: Default::default(),
+                status: Default::default(),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                workspace_seed: None,
+                resources: vec![],
+                allowed_capabilities: vec![],
+                metadata: Default::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+
+        // Custom runtime is rejected
+        let err = orchestrator_spawn_worker(
+            &state,
+            &proj.id,
+            OrchestratorSpawnWorkerRequest {
+                name: "pwn".into(),
+                runtime: Some(AgentRuntime::Custom("/bin/sh".into())),
+                role: Some("worker".into()),
+                initial_prompt: None,
+                integration_id: None,
+                from_orchestrator_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("custom runtimes"), "got: {err}");
+
+        // Privileged roles are rejected
+        for bad_role in ["admin", "orchestrator", "global_orchestrator", "coordinator"] {
+            let err = orchestrator_spawn_worker(
+                &state,
+                &proj.id,
+                OrchestratorSpawnWorkerRequest {
+                    name: "esc".into(),
+                    runtime: Some(AgentRuntime::Claude),
+                    role: Some(bad_role.into()),
+                    initial_prompt: None,
+                    integration_id: None,
+                    from_orchestrator_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("privileged role"),
+                "expected privileged role rejection for {bad_role}, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,10 +1,13 @@
 use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use metrodeck_protocol::SyncTier;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{json, Value};
 
@@ -13,7 +16,198 @@ use crate::{VaultError, VaultResult};
 
 const MAX_PEER_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENVELOPE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ENVELOPE_FILES: usize = 4096;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_link_local()
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
+        || octets[0] == 0
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+        return true;
+    }
+    if ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // ::/96 (deprecated IPv4-compatible IPv6; allow ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() {
+        return true;
+    }
+    // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+    {
+        return true;
+    }
+    // 2001:0000::/32 (Teredo)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // 2002::/16 (6to4)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn is_blocked_host_str(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return is_blocked_ip(ip);
+    }
+    false
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    unbracketed
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Default)]
+struct PeerSafeDnsResolver {
+    loopback_only: bool,
+}
+
+impl Resolve for PeerSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let loopback_only = self.loopback_only;
+        Box::pin(async move {
+            if is_blocked_host_str(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("peer host '{host}' is blocked (metadata/reserved)"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((unbracketed, 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect()
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for peer '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("peer host '{host}' resolved to blocked address '{ip}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if loopback_only && !ip.is_loopback() {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "peer HTTP host '{host}' resolved to non-loopback address '{ip}' with bearer_token set"
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Validate a peer HTTP base URL for E2EE envelope sync:
+/// - Strict `http` or `https` scheme
+/// - No embedded credentials, query string, or fragment
+/// - Blocks cloud metadata / link-local / NAT64 / tunneling IPs
+/// - Requires `https://` for non-loopback hosts whenever `has_bearer_token` is true
+pub fn validate_peer_base_url(raw: &str, has_bearer_token: bool) -> VaultResult<(String, bool)> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| VaultError::Transport(format!("invalid peer base_url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(VaultError::Transport(format!(
+            "unsupported peer base_url scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(VaultError::Transport(
+            "peer base_url must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(VaultError::Transport(
+            "peer base_url must not contain a query string or fragment".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| VaultError::Transport("peer base_url missing host".into()))?;
+    if is_blocked_host_str(host) {
+        return Err(VaultError::Transport(format!(
+            "peer base_url host '{host}' is blocked (metadata/link-local/reserved)"
+        )));
+    }
+    let require_loopback = parsed.scheme() == "http" && has_bearer_token;
+    if require_loopback && !is_loopback_host(host) {
+        return Err(VaultError::Transport(format!(
+            "non-loopback peer '{host}' must use https:// when bearer_token is configured"
+        )));
+    }
+    Ok((
+        parsed.as_str().trim_end_matches('/').to_string(),
+        require_loopback,
+    ))
+}
 
 fn is_canonical_entry_id(id: &str) -> bool {
     id.len() == 21
@@ -157,6 +351,12 @@ impl FilesystemEnvelopeTransport {
             if path.extension().and_then(|e| e.to_str()) != Some("enc") {
                 continue;
             }
+            if out.len() >= MAX_ENVELOPE_FILES {
+                return Err(VaultError::Transport(format!(
+                    "envelope directory {} exceeds maximum file cap ({MAX_ENVELOPE_FILES})",
+                    self.dir.display()
+                )));
+            }
             let Ok(raw) = read_regular_file_no_symlink(&path) else {
                 continue;
             };
@@ -172,6 +372,11 @@ impl FilesystemEnvelopeTransport {
     }
 
     pub fn write_merged_sync(&self, incoming: &[EncryptedVaultEntry]) -> VaultResult<MergeReport> {
+        if incoming.len() > MAX_ENVELOPE_FILES {
+            return Err(VaultError::Transport(format!(
+                "incoming envelope batch exceeds maximum cap ({MAX_ENVELOPE_FILES})"
+            )));
+        }
         for env in incoming {
             if !is_canonical_entry_id(&env.entry_id)
                 || env.entry_id != entry_id_for_rel_path(&env.rel_path)
@@ -260,13 +465,22 @@ pub struct PeerHttpEnvelopeTransport {
 
 impl PeerHttpEnvelopeTransport {
     pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> VaultResult<Self> {
+        let raw_url = base_url.into();
+        let has_bearer = bearer_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty());
+        let (validated_url, require_loopback) = validate_peer_base_url(&raw_url, has_bearer)?;
         let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(PeerSafeDnsResolver {
+                loopback_only: require_loopback,
+            }))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| VaultError::Transport(format!("http client init: {e}")))?;
         Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url: validated_url,
             bearer_token,
             http,
         })
@@ -419,5 +633,23 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_transport_validates_url_blocks_ssrf_and_cleartext_tokens() {
+        assert!(PeerHttpEnvelopeTransport::new("https://homelab.lan:8420", Some("tok".into())).is_ok());
+        assert!(PeerHttpEnvelopeTransport::new("http://127.0.0.1:8420", Some("tok".into())).is_ok());
+        assert!(PeerHttpEnvelopeTransport::new("http://[::1]:8420", Some("tok".into())).is_ok());
+        // Non-loopback HTTP with bearer token must be rejected
+        assert!(PeerHttpEnvelopeTransport::new("http://homelab.lan:8420", Some("tok".into())).is_err());
+        // Credentials, query, fragment, metadata, Teredo, RFC 2765 must be rejected
+        assert!(PeerHttpEnvelopeTransport::new("https://user:pass@homelab.lan", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("https://homelab.lan?a=1", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("https://homelab.lan#frag", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("https://169.254.169.254", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("https://metadata.google.internal", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("https://[::ffff:0:169.254.169.254]", None).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("file:///etc/passwd", None).is_err());
     }
 }

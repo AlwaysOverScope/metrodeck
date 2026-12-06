@@ -5,7 +5,10 @@ use metrodeck_protocol::LockAiPluginManifest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::validate::{validate_lockai_endpoint, validate_path_id, verify_endpoint_dns};
+use crate::validate::{
+    read_response_json_capped, validate_lockai_endpoint, validate_path_id, verify_endpoint_dns,
+    SafeDnsResolver, MAX_HTTP_BODY_BYTES,
+};
 use crate::{HostError, HostResult};
 
 /// Read-only mount specification forwarded to `lock-ai` (`runtime.Mount`).
@@ -19,16 +22,35 @@ pub struct LockAiMount {
 #[derive(Clone)]
 pub struct LockAiClient {
     http: reqwest::Client,
+    http_loopback: reqwest::Client,
 }
 
 impl LockAiClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(SafeDnsResolver::arc())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
+            .expect("lockai https reqwest client build");
+        let http_loopback = reqwest::Client::builder()
+            .dns_resolver(SafeDnsResolver::arc_loopback_only())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("lockai loopback reqwest client build");
+        Self {
+            http,
+            http_loopback,
+        }
+    }
+
+    fn client_for_base(&self, base: &str) -> &reqwest::Client {
+        if base.starts_with("http://") {
+            &self.http_loopback
+        } else {
+            &self.http
+        }
     }
 
     fn apply_bearer(
@@ -55,7 +77,9 @@ impl LockAiClient {
         }
         let url = format!("{base}/api/health");
         Self::apply_bearer(
-            self.http.get(&url).timeout(Duration::from_secs(3)),
+            self.client_for_base(&base)
+                .get(&url)
+                .timeout(Duration::from_secs(3)),
             api_token,
         )
         .send()
@@ -82,12 +106,15 @@ impl LockAiClient {
         let base = validate_lockai_endpoint(endpoint)?;
         verify_endpoint_dns(&base).await?;
         let url = format!("{base}/api/plugins");
-        let resp = Self::apply_bearer(self.http.post(&url).json(manifest), api_token)
+        let resp = Self::apply_bearer(
+            self.client_for_base(&base).post(&url).json(manifest),
+            api_token,
+        )
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
         if !status.is_success() {
             return Err(HostError::Http(format!("lock-ai HTTP {status}: {body}")));
         }
@@ -146,12 +173,15 @@ impl LockAiClient {
         if !extra_env.is_empty() {
             payload["extra_env"] = serde_json::to_value(extra_env).unwrap_or(Value::Null);
         }
-        let resp = Self::apply_bearer(self.http.post(&url).json(&payload), api_token)
+        let resp = Self::apply_bearer(
+            self.client_for_base(&base).post(&url).json(&payload),
+            api_token,
+        )
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
         if !status.is_success() {
             return Err(HostError::Http(format!(
                 "lock-ai create_sandbox HTTP {status}: {body}"
@@ -208,12 +238,15 @@ impl LockAiClient {
         if !env.is_empty() {
             payload["env"] = serde_json::to_value(env).unwrap_or(Value::Null);
         }
-        let resp = Self::apply_bearer(self.http.post(&url).json(&payload), api_token)
+        let resp = Self::apply_bearer(
+            self.client_for_base(&base).post(&url).json(&payload),
+            api_token,
+        )
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
         if !status.is_success() {
             return Err(HostError::Http(format!(
                 "lock-ai create_session HTTP {status}: {body}"
@@ -248,14 +281,16 @@ impl LockAiClient {
         let session_id = validate_path_id("session_id", session_id)?;
         let url = format!("{base}/api/sandboxes/{sandbox_id}/sessions/{session_id}/input");
         let resp = Self::apply_bearer(
-            self.http.post(&url).json(&json!({ "input": input })),
+            self.client_for_base(&base)
+                .post(&url)
+                .json(&json!({ "input": input })),
             api_token,
         )
         .send()
         .await
         .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
         if !status.is_success() {
             return Err(HostError::Http(format!(
                 "lock-ai send_session_input HTTP {status}: {body}"
@@ -291,12 +326,15 @@ impl LockAiClient {
         if let Some(ttl) = ttl_seconds {
             payload["ttl_seconds"] = json!(ttl);
         }
-        let resp = Self::apply_bearer(self.http.post(&url).json(&payload), api_token)
+        let resp = Self::apply_bearer(
+            self.client_for_base(&base).post(&url).json(&payload),
+            api_token,
+        )
             .send()
             .await
             .map_err(|e| HostError::Http(format!("POST {url}: {e}")))?;
         let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
         if !status.is_success() {
             return Err(HostError::Http(format!(
                 "lock-ai decide_request HTTP {status}: {body}"

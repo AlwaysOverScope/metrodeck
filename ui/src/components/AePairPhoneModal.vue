@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import QRCode from 'qrcode';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
-import { collectInfraCandidates, isLocalhostUrl } from '@/services/endpointRace';
+import { collectInfraCandidates, isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 
 const props = defineProps<{
   open: boolean;
@@ -90,11 +90,19 @@ const effectiveUrl = computed(() => {
 });
 
 const isLocalOnly = computed(() => !effectiveUrl.value || isLocalhostUrl(effectiveUrl.value));
+const isTokenOmittedForPlaintextHttp = computed(
+  () =>
+    Boolean(effectiveUrl.value) &&
+    !isLocalOnly.value &&
+    Boolean(settings.authToken?.trim()) &&
+    !isSafeBearerEndpoint(effectiveUrl.value)
+);
 
 const pairingUri = computed(() => {
   const target = effectiveUrl.value;
   if (!target) return '';
 
+  const allowBearerInQr = isSafeBearerEndpoint(target);
   const params = new URLSearchParams();
   params.set('url', target);
 
@@ -104,6 +112,7 @@ const pairingUri = computed(() => {
     try {
       const parsed = new URL(rawSync);
       for (const key of ['profile_id', 'name', 'auth_mode', 'email', 'oidc_issuer', 'token']) {
+        if (key === 'token' && !allowBearerInQr) continue;
         const v = parsed.searchParams.get(key);
         if (v && !params.has(key)) {
           params.set(key, v);
@@ -121,7 +130,7 @@ const pairingUri = computed(() => {
       params.set('name', 'MetroDeck');
     }
   }
-  if (!params.has('token') && settings.authToken?.trim()) {
+  if (!params.has('token') && allowBearerInQr && settings.authToken?.trim()) {
     params.set('token', settings.authToken.trim());
   }
   if (!params.has('email') && app.accountProfile?.primary_email) {
@@ -220,6 +229,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
         <div v-if="isLocalOnly" class="qr-warn">
           This URL points to <code>localhost</code>, which your phone cannot reach. Enter your LAN or Tailscale URL below.
+        </div>
+        <div v-else-if="isTokenOmittedForPlaintextHttp" class="qr-warn">
+          Auth token omitted from QR code because this URL uses unencrypted <code>http://</code>. Use <code>https://</code> or sign in on your phone after scanning.
         </div>
 
         <div v-if="endpointOptions.length > 1" class="qr-chips">

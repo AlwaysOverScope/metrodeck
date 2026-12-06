@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
-import { safeHttpUrl } from '@/utils/urlSafety';
+import { safeHttpUrl, safeVsCodeIframeUrl } from '@/utils/urlSafety';
 import type {
   ApprovalItem,
   CodeFileDiffResponse,
@@ -73,6 +73,13 @@ let vsTickTimer: ReturnType<typeof setInterval> | null = null;
 
 const isVsCodeBootstrapping = computed(() =>
   Boolean(vsStatus.value?.web_running && vsStatus.value?.web_ready === false)
+);
+
+const safeVsCodeUrl = computed(() =>
+  safeVsCodeIframeUrl(
+    vsStatus.value?.folder_url,
+    typeof window !== 'undefined' ? window.location.origin : null
+  )
 );
 
 function stopVsCodePolling() {
@@ -1415,14 +1422,20 @@ function fileStatusClass(st: string): string {
             <span class="mono">Loading VS Code Workbench…</span>
           </div>
           <iframe
-            :key="`${iframeKey}-${safeHttpUrl(vsStatus.folder_url) ?? 'about:blank'}`"
-            :src="safeHttpUrl(vsStatus.folder_url) ?? 'about:blank'"
+            v-if="safeVsCodeUrl"
+            :key="`${iframeKey}-${safeVsCodeUrl}`"
+            :src="safeVsCodeUrl"
             class="vscode-iframe"
             :class="{ 'vscode-iframe--ready': iframeLoaded }"
             title="Integrated VS Code"
-            allow="clipboard-read; clipboard-write"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+            allow="clipboard-write"
+            referrerpolicy="no-referrer"
             @load="iframeLoaded = true"
           />
+          <div v-else class="vscode-iframe-veil">
+            <span class="mono">Blocked unsafe or same-origin VS Code URL</span>
+          </div>
         </div>
       </div>
 

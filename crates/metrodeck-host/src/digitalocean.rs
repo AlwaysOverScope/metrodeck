@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::validate::validate_secret_env_name_with_prefixes;
+use crate::validate::{
+    read_response_json_capped, read_response_text_capped, validate_secret_env_name_with_prefixes,
+    SafeDnsResolver, MAX_ERROR_BODY_BYTES, MAX_HTTP_BODY_BYTES,
+};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 const DO_SECRET_ENV_PREFIXES: &[&str] = &["DO_", "DIGITALOCEAN_"];
@@ -26,10 +29,11 @@ pub struct DigitalOceanProvider {
 impl DigitalOceanProvider {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(SafeDnsResolver::arc())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("digitalocean reqwest client build");
         Self {
             lockai: LockAiClient::new(),
             http,
@@ -80,7 +84,7 @@ impl DigitalOceanProvider {
             .map_err(|e| HostError::Http(format!("DigitalOcean {action_type}: {e}")))?;
 
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(HostError::Http(format!(
                 "DigitalOcean {action_type} failed: {body}"
             )));
@@ -128,7 +132,7 @@ impl HostProvider for DigitalOceanProvider {
                 let url = format!("https://api.digitalocean.com/v2/droplets/{id}");
                 match self.http.get(&url).bearer_auth(token).send().await {
                     Ok(resp) if resp.status().is_success() => {
-                        let body: Value = resp.json().await.unwrap_or(Value::Null);
+                        let body: Value = read_response_json_capped(resp, MAX_HTTP_BODY_BYTES).await;
                         let st = body
                             .pointer("/droplet/status")
                             .and_then(|v| v.as_str())

@@ -40,7 +40,11 @@ import {
   exchangeBrokerOAuthCode,
   loadPendingPkce,
 } from '@/services/authBroker';
-import { formatServerSwitchConfirmMessage, safeHttpUrl } from '@/utils/urlSafety';
+import {
+  formatServerSwitchConfirmMessage,
+  isExpectedOAuthCallbackOrigin,
+  safeHttpUrl,
+} from '@/utils/urlSafety';
 import {
   createInitialCloudBundle,
   fetchGoogleUserInfo,
@@ -229,7 +233,7 @@ function startDriveAutoSyncTimer() {
     if (app.isCloudSyncMode && !app.cloudSyncing) {
       void app.syncFromGoogleDrive(true);
     } else if (app.cloudSession) {
-      void getFreshCloudSession(false).catch(() => null);
+      void app.ensureFreshSessionTokens(false).catch(() => null);
     }
   }, 60_000);
 }
@@ -256,8 +260,8 @@ async function handleVisibilityOrOnlineSync() {
     app.handleForegroundResume();
     void app.syncFromGoogleDrive(true);
   } else {
-    if (app.cloudSession) {
-      await getFreshCloudSession(false).catch(() => null);
+    if (app.cloudSession || settings.authToken) {
+      await app.ensureFreshSessionTokens(false).catch(() => null);
     }
     if (!settings.simulatedOffline) {
       app.handleForegroundResume();
@@ -506,12 +510,26 @@ onMounted(async () => {
               // Never fall back to Google Drive accessToken as a MetroDeck daemon Bearer credential.
               const authBearer = tokens.idToken || '';
 
-              // If a specific host was targeted (e.g., scanned QR requiring login), connect directly
+              // If a specific host was targeted (e.g., scanned QR requiring login or signing in from
+              // /connect with a configured serverUrl), ALWAYS persist Google's refreshToken / cloudSession
+              // first so mobile stays signed in and can auto-refresh + enroll a rotating device session!
               if (tokens.targetServerUrl) {
                 if (!confirmDeepLinkServerChange(tokens.targetServerUrl, 'OAuth Sign-In')) {
                   triggerHaptic('deny');
                   app.clearOAuthFlow();
                   return;
+                }
+                if (tokens.provider === 'google' && tokens.accessToken) {
+                  const userInfo = await fetchGoogleUserInfo(tokens.accessToken).catch(() => null);
+                  app.setCloudSession({
+                    provider: 'google',
+                    accessToken: tokens.accessToken,
+                    refreshToken: tokens.refreshToken,
+                    idToken: tokens.idToken,
+                    expiresAt: Date.now() + (tokens.expiresIn ?? 3500) * 1000,
+                    email: userInfo?.email,
+                    displayName: userInfo?.name,
+                  });
                 }
                 app.advanceOAuthFlow(
                   'connecting',
@@ -530,6 +548,7 @@ onMounted(async () => {
                   authMode: 'oidc',
                   lastConnectedAt: new Date().toISOString(),
                 });
+                void app.maybeEnrollDeviceSession(tokens.targetServerUrl, authBearer).catch(() => null);
                 triggerHaptic('success');
                 app.addToast('success', `Signed in with ${tokens.provider}`, tokens.targetServerUrl);
                 await app.refreshAll();
@@ -809,6 +828,21 @@ onMounted(async () => {
               app.addToast('danger', 'Google Drive Bootstrap Failed', errMsg);
             }
           })();
+          return;
+        }
+
+        if (
+          hostUrl &&
+          stateCheck.targetServerUrl &&
+          !isExpectedOAuthCallbackOrigin(hostUrl, stateCheck.targetServerUrl)
+        ) {
+          triggerHaptic('deny');
+          app.addToast(
+            'danger',
+            'Sign-In Rejected',
+            'OAuth callback server origin did not match the initiated sign-in target.'
+          );
+          app.clearOAuthFlow();
           return;
         }
 
@@ -1465,7 +1499,9 @@ function cancelOAuthFlow() {
         <div :class="isFullBleedWork ? 'flush-inner' : 'ae-content-inner'">
           <RouterView v-slot="{ Component, route: viewRoute }">
             <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
-              <component :is="Component" :key="viewRoute.path" />
+              <KeepAlive :max="6">
+                <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
+              </KeepAlive>
             </Transition>
             <KeepAlive v-else :max="8">
               <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
@@ -1602,7 +1638,9 @@ function cancelOAuthFlow() {
         <div class="ae-content-inner">
           <RouterView v-slot="{ Component, route: viewRoute }">
             <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
-              <component :is="Component" :key="viewRoute.path" />
+              <KeepAlive :max="6">
+                <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
+              </KeepAlive>
             </Transition>
             <KeepAlive v-else :max="8">
               <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
@@ -1715,13 +1753,13 @@ function cancelOAuthFlow() {
   transform: scale(1.012);
 }
 
-/* Mobile directional page slide transitions (GPU-accelerated, snappy) */
+/* Mobile directional page slide transitions (GPU-accelerated, snappy with KeepAlive) */
 .ae-slide-left-enter-active,
 .ae-slide-right-enter-active,
 .ae-page-fade-enter-active {
   transition:
-    transform 190ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 150ms ease-out;
+    transform 130ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 110ms ease-out;
   will-change: transform, opacity;
 }
 
@@ -1729,32 +1767,32 @@ function cancelOAuthFlow() {
 .ae-slide-right-leave-active,
 .ae-page-fade-leave-active {
   transition:
-    transform 115ms cubic-bezier(0.4, 0, 1, 1),
-    opacity 100ms ease-in;
+    transform 75ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 65ms ease-in;
   will-change: transform, opacity;
 }
 
 .ae-slide-left-enter-from {
   opacity: 0;
-  transform: translate3d(28px, 0, 0);
+  transform: translate3d(18px, 0, 0);
 }
 .ae-slide-left-leave-to {
   opacity: 0;
-  transform: translate3d(-24px, 0, 0);
+  transform: translate3d(-14px, 0, 0);
 }
 
 .ae-slide-right-enter-from {
   opacity: 0;
-  transform: translate3d(-28px, 0, 0);
+  transform: translate3d(-18px, 0, 0);
 }
 .ae-slide-right-leave-to {
   opacity: 0;
-  transform: translate3d(24px, 0, 0);
+  transform: translate3d(14px, 0, 0);
 }
 
 .ae-page-fade-enter-from {
   opacity: 0;
-  transform: translate3d(0, 8px, 0);
+  transform: translate3d(0, 4px, 0);
 }
 .ae-page-fade-leave-to {
   opacity: 0;

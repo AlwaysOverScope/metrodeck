@@ -19,6 +19,14 @@ import {
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
+  resolveConnectedRemoteInfra,
+  resolveFallbackVmFolderId,
+} from '@/utils/sessionGrouping';
+import {
+  mergeTailTranscriptPage,
+  prependOlderTranscriptPage,
+} from '@/utils/transcriptPagination';
+import {
   eventToHotkeyString,
   formatHotkeyLabel,
   matchesHotkeyDown,
@@ -1245,9 +1253,13 @@ interface CachedTranscript {
   source: 'agy_jsonl' | 'claude_jsonl' | 'codex_jsonl' | 'events' | string | null;
   messages: TranscriptMessage[];
   fingerprint: string;
+  totalCount: number;
+  startIndex: number;
+  hasMore: boolean;
 }
 
 const transcriptCache = reactive<Record<string, CachedTranscript>>({});
+const loadingOlderByAgent = reactive<Record<string, boolean>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
 const transcriptFetchedIds = ref<Set<string>>(new Set());
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>({});
@@ -1353,6 +1365,9 @@ function hydratePrefetchedTranscript(agentId: string | undefined) {
     source: src,
     messages: msgs,
     fingerprint: fingerprintTranscript(src, msgs),
+    totalCount: pre.totalCount ?? msgs.length,
+    startIndex: pre.startIndex ?? 0,
+    hasMore: Boolean(pre.hasMore),
   };
   const prevBlock = extractLastBlockPreview(msgs);
   if (prevBlock) {
@@ -1671,27 +1686,13 @@ async function fetchLiveTranscript(
   }
   const signal = prefetchOnly ? undefined : activeTranscriptAbort?.signal;
   const startQueueSeq = app.getQueueMutationSeq(agentId);
+  const pageLimit = prefetchOnly ? 10 : isAndroidMobile.value ? 45 : 75;
   try {
-    const base = settings.serverUrl.replace(/\/+$/, '');
-    const headers: Record<string, string> = {};
-    if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-    const resp = await fetch(
-      `${base}/api/v1/agents/${encodeURIComponent(agentId)}/transcript`,
-      { headers, signal }
-    );
-    if (!resp.ok) {
-      if (!prefetchOnly) markTranscriptFetched(agentId);
-      return;
-    }
-    const data = (await resp.json()) as {
-      source?: 'agy_jsonl' | 'claude_jsonl' | 'codex_jsonl' | 'events' | string;
-      messages?: TranscriptMessage[];
-      queued_prompts?: QueuedPromptItem[];
-      status?: (typeof app.agents)[number]['status'];
-      active_goal?: AgentGoalState | null;
-      interactive_prompt?: InteractivePromptInfo | null;
-    };
-    const nextMsgs = data.messages ?? [];
+    const data = await app.getAgentTranscript(agentId, {
+      limit: pageLimit,
+      signal,
+    });
+    const tailMsgs = (data.messages ?? []) as TranscriptMessage[];
     if (data.active_goal !== undefined) {
       activeGoalByAgent[agentId] = data.active_goal ?? null;
     }
@@ -1717,7 +1718,7 @@ async function fetchLiveTranscript(
       const nowMs = Date.now();
       const serverNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
       const tailUserNorms = new Set(
-        nextMsgs
+        tailMsgs
           .slice(-6)
           .filter((m) => m.role === 'user')
           .map((m) => normalizePromptText(m.text))
@@ -1751,11 +1752,32 @@ async function fetchLiveTranscript(
       app.setAgentQueue(agentId, [...serverItems, ...retainedOptimistic]);
     }
     const nextSource = data.source ?? null;
-    const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     const prev = transcriptCache[agentId];
+    // For prefetchOnly (limit=10), never shrink a richer already-loaded session cache
+    const mergedWindow =
+      prefetchOnly && prev && prev.messages.length > tailMsgs.length
+        ? mergeTailTranscriptPage(prev, {
+            messages: tailMsgs,
+            totalCount: data.total_count,
+            startIndex: data.start_index,
+            hasMore: data.has_more,
+          })
+        : mergeTailTranscriptPage(prev, {
+            messages: tailMsgs,
+            totalCount: data.total_count,
+            startIndex: data.start_index,
+            hasMore: data.has_more,
+          });
+    const nextMsgs = mergedWindow.messages;
+    const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
-    const changed = shouldApply && (!prev || prev.fingerprint !== nextFp);
+    const changed =
+      shouldApply &&
+      (!prev ||
+        prev.fingerprint !== nextFp ||
+        prev.hasMore !== mergedWindow.hasMore ||
+        prev.totalCount !== mergedWindow.totalCount);
 
     if (changed) {
       delete locallySettledIdleFp[agentId];
@@ -1763,6 +1785,9 @@ async function fetchLiveTranscript(
         source: nextSource,
         messages: nextMsgs,
         fingerprint: nextFp,
+        totalCount: mergedWindow.totalCount,
+        startIndex: mergedWindow.startIndex,
+        hasMore: mergedWindow.hasMore,
       };
       transcriptStablePolls.set(agentId, 0);
       const prevBlock = extractLastBlockPreview(nextMsgs);
@@ -1770,13 +1795,19 @@ async function fetchLiveTranscript(
         sessionPreviews[agentId] = prevBlock;
       }
       const persistSrc =
-        nextSource === 'agy_jsonl' || nextSource === 'claude_jsonl' || nextSource === 'events'
+        nextSource === 'agy_jsonl' ||
+        nextSource === 'claude_jsonl' ||
+        nextSource === 'codex_jsonl' ||
+        nextSource === 'events'
           ? nextSource
           : 'events';
       void durableStorage.saveTranscriptSnapshot(agentId, {
         source: persistSrc,
         messages: nextMsgs,
         fingerprint: nextFp,
+        totalCount: mergedWindow.totalCount,
+        startIndex: mergedWindow.startIndex,
+        hasMore: mergedWindow.hasMore,
       });
     } else {
       transcriptStablePolls.set(agentId, (transcriptStablePolls.get(agentId) ?? 0) + 1);
@@ -1864,6 +1895,81 @@ async function fetchLiveTranscript(
   }
 }
 
+const activeTranscriptPagination = computed(() => {
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) {
+    return { hasMore: false, remainingCount: 0, loading: false };
+  }
+  const cached = transcriptCache[entityId];
+  if (!cached || !cached.hasMore || cached.startIndex <= 0) {
+    return { hasMore: false, remainingCount: 0, loading: Boolean(loadingOlderByAgent[entityId]) };
+  }
+  return {
+    hasMore: true,
+    remainingCount: cached.startIndex,
+    loading: Boolean(loadingOlderByAgent[entityId]),
+  };
+});
+
+async function loadOlderTranscriptMessages(agentId = activeSession.value?.entityId) {
+  if (!agentId || isClientOffline()) return;
+  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+  const cached = transcriptCache[agentId];
+  if (!cached || !cached.hasMore || cached.startIndex <= 0 || loadingOlderByAgent[agentId]) {
+    return;
+  }
+  loadingOlderByAgent[agentId] = true;
+  const el = activeSession.value?.entityId === agentId ? streamEl.value : null;
+  const prevScrollHeight = el?.scrollHeight ?? 0;
+  const prevScrollTop = el?.scrollTop ?? 0;
+  const pageSize = isAndroidMobile.value ? 45 : 75;
+  try {
+    const data = await app.getAgentTranscript(agentId, {
+      limit: pageSize,
+      beforeIndex: cached.startIndex,
+    });
+    const latestCached = transcriptCache[agentId];
+    if (!latestCached) return;
+    const prepended = prependOlderTranscriptPage(latestCached, {
+      messages: (data.messages ?? []) as TranscriptMessage[],
+      totalCount: data.total_count,
+      startIndex: data.start_index,
+      hasMore: data.has_more,
+    });
+    const nextFp = fingerprintTranscript(latestCached.source, prepended.messages);
+    transcriptCache[agentId] = {
+      source: latestCached.source,
+      messages: prepended.messages,
+      fingerprint: nextFp,
+      totalCount: prepended.totalCount,
+      startIndex: prepended.startIndex,
+      hasMore: prepended.hasMore,
+    };
+    void durableStorage.saveTranscriptSnapshot(agentId, {
+      source: latestCached.source,
+      messages: prepended.messages,
+      fingerprint: nextFp,
+      totalCount: prepended.totalCount,
+      startIndex: prepended.startIndex,
+      hasMore: prepended.hasMore,
+    });
+    // Preserve exact viewport scroll position when prepending older history above the user
+    if (el && activeSession.value?.entityId === agentId && workMode.value === 'chat') {
+      await nextTick();
+      const delta = el.scrollHeight - prevScrollHeight;
+      if (delta > 0) {
+        ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
+        el.scrollTop = prevScrollTop + delta;
+        lastStreamScrollTop = el.scrollTop;
+      }
+    }
+  } catch {
+    // Keep existing loaded messages intact on transient network failure
+  } finally {
+    loadingOlderByAgent[agentId] = false;
+  }
+}
+
 const sessionEvents = computed(() => {
   const s = activeSession.value;
   if (!s) return [];
@@ -1942,6 +2048,26 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
     }
   };
 
+  const activeQueueNorms = new Set<string>();
+  const curEntityId = activeSession.value?.entityId;
+  if (curEntityId) {
+    for (const q of app.agentQueues[curEntityId] ?? []) {
+      const n = normalizePromptText(q.prompt);
+      if (n) activeQueueNorms.add(n);
+    }
+  }
+  for (const e of app.outbox) {
+    if (e.status === 'failed') continue;
+    if (
+      curEntityId &&
+      e.command.action.type === 'prompt_agent' &&
+      e.command.action.agent_id === curEntityId
+    ) {
+      const n = normalizePromptText(e.command.action.request.prompt);
+      if (n) activeQueueNorms.add(n);
+    }
+  }
+
   for (let i = 0; i < displayMessages.value.length; i++) {
     const msg = displayMessages.value[i];
     if (msg.role !== 'assistant') {
@@ -1952,6 +2078,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           trimmedUser.startsWith('<system-reminder>') ||
           trimmedUser.startsWith('<local-command') ||
           trimmedUser.startsWith('<command-name>'))
+      ) {
+        continue;
+      }
+      // Keep queued prompts exclusively in the docked Queued Prompts tray (never duplicate in chat)
+      if (
+        msg.role === 'user' &&
+        (msg.queued || msg.id.startsWith('pending-ev-')) &&
+        activeQueueNorms.has(normalizePromptText(msg.text || ''))
       ) {
         continue;
       }
@@ -2278,6 +2412,16 @@ function onStreamScroll() {
   }
   if (key) {
     saveCurrentSessionScroll(key);
+  }
+  // Auto-load older paginated history smoothly as the user scrolls near the top
+  if (
+    top < 110 &&
+    !near &&
+    activeTranscriptPagination.value.hasMore &&
+    !activeTranscriptPagination.value.loading &&
+    !isSessionTranscriptLoading.value
+  ) {
+    void loadOlderTranscriptMessages();
   }
 }
 
@@ -3689,6 +3833,8 @@ watch(promptText, (val) => {
 
 // --- Unified Subway-Tunnel Offline Banner ---
 const reconnectingNow = ref(false);
+const reconnectFeedback = ref<{ tone: 'ok' | 'fail'; text: string } | null>(null);
+let reconnectFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 const showOfflineBanner = computed(
   () =>
     settings.simulatedOffline ||
@@ -3737,18 +3883,45 @@ const offlineQueuedCount = computed(() =>
 async function handleReconnectNow() {
   if (reconnectingNow.value) return;
   reconnectingNow.value = true;
+  reconnectFeedback.value = null;
+  if (reconnectFeedbackTimer) {
+    clearTimeout(reconnectFeedbackTimer);
+    reconnectFeedbackTimer = null;
+  }
+  const startedAt = Date.now();
+  let connected = false;
   try {
-    const maybeForce = (app as unknown as { forceReconnect?: () => Promise<void> | void })
+    const maybeForce = (app as unknown as { forceReconnect?: () => Promise<boolean> | boolean })
       .forceReconnect;
     if (typeof maybeForce === 'function') {
-      await maybeForce();
+      connected = Boolean(await maybeForce());
     } else {
       app.handleForegroundResume?.();
-      await app.refreshAll(true);
+      connected = await app.refreshAll(true);
     }
-    if (activeSession.value?.entityId && !isClientOffline()) {
-      void fetchLiveTranscript(activeSession.value.entityId, false);
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 380) {
+      await new Promise((r) => setTimeout(r, 380 - elapsed));
     }
+    connected = connected || app.syncState === 'live_sse';
+    if (connected) {
+      reconnectFeedback.value = { tone: 'ok', text: 'Reconnected' };
+      if (activeSession.value?.entityId && !isClientOffline()) {
+        void fetchLiveTranscript(activeSession.value.entityId, false);
+      }
+    } else {
+      const reason =
+        typeof navigator !== 'undefined' && navigator.onLine === false
+          ? 'Device is offline'
+          : app.syncAuthExpired
+            ? 'Sign-in required'
+            : 'Still unreachable';
+      reconnectFeedback.value = { tone: 'fail', text: reason };
+    }
+    reconnectFeedbackTimer = setTimeout(() => {
+      reconnectFeedback.value = null;
+      reconnectFeedbackTimer = null;
+    }, 3500);
   } finally {
     reconnectingNow.value = false;
   }
@@ -4654,8 +4827,15 @@ function onSessionSwipeEnd(e: TouchEvent) {
   }, 95);
 }
 
-// --- Queued Prompts (Server Queue + Offline Pending Bubbles) Inline Edit & Revoke ---
-const sendingQueueId = ref<string | null>(null);
+// --- Queued Prompts (Unified Server Queue + Offline Outbox Tray) Inline Edit, Send Now & Revoke ---
+interface UnifiedQueuedPrompt extends QueuedPromptItem {
+  origin?: 'server' | 'offline_outbox';
+  outboxCommandId?: string;
+  outboxStatus?: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+}
+
+const sendingQueueIds = ref<Set<string>>(new Set());
+const queueSendChainByAgent = new Map<string, Promise<void>>();
 const editingQueueId = ref<string | null>(null);
 const editingQueueDraft = ref('');
 const savingQueueEdit = ref(false);
@@ -4663,69 +4843,154 @@ const savingQueueEdit = ref(false);
 const editingPendingId = ref<string | null>(null);
 const editingPendingDraft = ref('');
 
-const activeQueuedPrompts = computed<QueuedPromptItem[]>(() => {
-  const entityId = activeSession.value?.entityId;
-  if (!entityId) return [];
-  return app.agentQueues[entityId] ?? [];
-});
-
-async function quickSendQueuedPrompt(item: QueuedPromptItem) {
-  const entityId = activeSession.value?.entityId;
-  if (!entityId || sendingQueueId.value) return;
-  sendingQueueId.value = item.id;
-  try {
-    const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
-    if (!localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
-    }
-    localPendingPrompts[entityId].push({
-      id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      text: item.prompt,
-      createdAt: new Date().toISOString(),
-      sentAt: Date.now(),
-      baseUserCount: existingUsers,
-    });
-    scrollChatToBottom(true);
-
-    if (item.id.startsWith('opt-q-')) {
-      app.setAgentQueue(
-        entityId,
-        (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
-      );
-      // Cancel any still-queued outbox copy of this optimistic prompt before sending immediately
-      const targetNorm = normalizePromptText(item.prompt);
-      const matchingQueuedOutbox = app.outbox.find(
-        (e) =>
-          e.status === 'queued' &&
-          e.command.action.type === 'prompt_agent' &&
-          e.command.action.agent_id === entityId &&
-          normalizePromptText(e.command.action.request.prompt) === targetNorm
-      );
-      if (matchingQueuedOutbox) {
-        await app.cancelQueuedCommand(matchingQueuedOutbox.command.command_id);
-      }
-      await app.promptAgent(entityId, {
-        prompt: item.prompt,
-        source: 'workspace',
-        metadata: { immediate: 'true' },
-      });
-    } else {
-      await app.sendQueuedPromptNow(entityId, item.id);
-    }
-    void fetchLiveTranscript(entityId, false);
-    setTimeout(() => {
-      if (activeSession.value?.entityId === entityId && workMode.value === 'chat') {
-        void fetchLiveTranscript(entityId, false);
-      }
-    }, 450);
-  } catch (err) {
-    app.addToast('danger', 'Quick send failed', err instanceof Error ? err.message : String(err));
-  } finally {
-    sendingQueueId.value = null;
-  }
+function setQueueItemSending(id: string, active: boolean) {
+  const next = new Set(sendingQueueIds.value);
+  if (active) next.add(id);
+  else next.delete(id);
+  sendingQueueIds.value = next;
 }
 
-function startEditQueuedPrompt(item: QueuedPromptItem) {
+const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
+  const s = activeSession.value;
+  if (!s) return [];
+  const entityId = s.entityId;
+  const serverItems: UnifiedQueuedPrompt[] = entityId
+    ? (app.agentQueues[entityId] ?? []).map((q) => ({ ...q, origin: 'server' as const }))
+    : [];
+
+  const isDisconnected =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
+
+  const seenNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
+  const recentDeliveredTexts = new Set(
+    displayMessages.value
+      .slice(-6)
+      .filter((m) => m.role === 'user')
+      .map((m) => normalizePromptText(m.text))
+  );
+
+  const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
+  for (const entry of app.outbox) {
+    if (!isDisconnected && entry.status !== 'ambiguous_retry' && entry.status !== 'failed') {
+      continue;
+    }
+    let promptText = '';
+    if (entry.command.action.type === 'prompt_agent' && entityId) {
+      if (entry.command.action.agent_id !== entityId) continue;
+      promptText = entry.command.action.request.prompt;
+    } else if (entry.command.action.type === 'clawtree_send' && s.clawtreeName) {
+      if (entry.command.action.to !== s.clawtreeName) continue;
+      promptText = entry.command.action.message;
+    } else {
+      continue;
+    }
+    const norm = normalizePromptText(promptText);
+    if (!norm || seenNorms.has(norm) || recentDeliveredTexts.has(norm)) continue;
+    seenNorms.add(norm);
+    offlineOutboxItems.push({
+      id: `outbox:${entry.command.command_id}`,
+      agent_id: entityId ?? s.key,
+      prompt: promptText,
+      source: 'offline_outbox',
+      created_at: entry.command.queued_at,
+      origin: 'offline_outbox',
+      outboxCommandId: entry.command.command_id,
+      outboxStatus: entry.status,
+    });
+  }
+
+  return [...serverItems, ...offlineOutboxItems];
+});
+
+async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) return;
+  if (item.origin === 'offline_outbox') {
+    if (item.outboxStatus === 'failed' && item.outboxCommandId) {
+      setQueueItemSending(item.id, true);
+      try {
+        await app.retryFailedWithNewId(item.outboxCommandId);
+      } finally {
+        setQueueItemSending(item.id, false);
+      }
+      return;
+    }
+    void handleReconnectNow();
+    return;
+  }
+  if (sendingQueueIds.value.has(item.id)) return;
+  // Immediately mark this item as sending so spamming Send Now across multiple items reacts
+  // visibly on EVERY clicked item while serializing delivery in click order per agent.
+  setQueueItemSending(item.id, true);
+
+  const prevChain = queueSendChainByAgent.get(entityId) ?? Promise.resolve();
+  const nextChain = prevChain
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+        if (!localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = [];
+        }
+        localPendingPrompts[entityId].push({
+          id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          text: item.prompt,
+          createdAt: new Date().toISOString(),
+          sentAt: Date.now(),
+          baseUserCount: existingUsers,
+        });
+        scrollChatToBottom(true);
+
+        if (item.id.startsWith('opt-q-')) {
+          app.setAgentQueue(
+            entityId,
+            (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
+          );
+          const targetNorm = normalizePromptText(item.prompt);
+          const matchingQueuedOutbox = app.outbox.find(
+            (e) =>
+              e.status === 'queued' &&
+              e.command.action.type === 'prompt_agent' &&
+              e.command.action.agent_id === entityId &&
+              normalizePromptText(e.command.action.request.prompt) === targetNorm
+          );
+          if (matchingQueuedOutbox) {
+            await app.cancelQueuedCommand(matchingQueuedOutbox.command.command_id);
+          }
+          await app.promptAgent(entityId, {
+            prompt: item.prompt,
+            source: 'workspace',
+            metadata: { immediate: 'true' },
+          });
+        } else {
+          await app.sendQueuedPromptNow(entityId, item.id);
+        }
+        void fetchLiveTranscript(entityId, false);
+        setTimeout(() => {
+          if (activeSession.value?.entityId === entityId && workMode.value === 'chat') {
+            void fetchLiveTranscript(entityId, false);
+          }
+        }, 450);
+      } catch (err) {
+        app.addToast(
+          'danger',
+          'Quick send failed',
+          err instanceof Error ? err.message : String(err)
+        );
+      } finally {
+        setQueueItemSending(item.id, false);
+      }
+    });
+
+  queueSendChainByAgent.set(entityId, nextChain);
+  await nextChain;
+}
+
+function startEditQueuedPrompt(item: UnifiedQueuedPrompt) {
+  if (sendingQueueIds.value.has(item.id)) return;
   editingQueueId.value = item.id;
   editingQueueDraft.value = item.prompt;
 }
@@ -4735,12 +5000,26 @@ function cancelEditQueuedPrompt() {
   editingQueueDraft.value = '';
 }
 
-async function saveEditQueuedPrompt(item: QueuedPromptItem) {
+async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
   const entityId = activeSession.value?.entityId;
   const nextPrompt = editingQueueDraft.value.trim();
-  if (!entityId || !nextPrompt || savingQueueEdit.value) return;
+  if (!nextPrompt || savingQueueEdit.value) return;
   savingQueueEdit.value = true;
   try {
+    if (item.origin === 'offline_outbox' && item.outboxCommandId) {
+      const entry = app.outbox.find((e) => e.command.command_id === item.outboxCommandId);
+      if (entry) {
+        if (entry.command.action.type === 'prompt_agent') {
+          entry.command.action.request.prompt = nextPrompt;
+        } else if (entry.command.action.type === 'clawtree_send') {
+          entry.command.action.message = nextPrompt;
+        }
+        await durableStorage.upsertOutboxEntry(entry);
+      }
+      cancelEditQueuedPrompt();
+      return;
+    }
+    if (!entityId) return;
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
         entityId,
@@ -4784,12 +5063,21 @@ async function saveEditQueuedPrompt(item: QueuedPromptItem) {
   }
 }
 
-async function removeQueuedPrompt(item: QueuedPromptItem) {
-  const entityId = activeSession.value?.entityId;
-  if (!entityId) return;
+async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
+  if (sendingQueueIds.value.has(item.id)) return;
   if (editingQueueId.value === item.id) {
     cancelEditQueuedPrompt();
   }
+  if (item.origin === 'offline_outbox' && item.outboxCommandId) {
+    if (item.outboxStatus === 'failed') {
+      await app.dismissFailedCommand(item.outboxCommandId);
+    } else {
+      await app.cancelQueuedCommand(item.outboxCommandId);
+    }
+    return;
+  }
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) return;
   try {
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
@@ -4907,8 +5195,18 @@ async function sendPrompt(immediate = false) {
     transcriptStablePolls.set(targetId, 0);
     const isWorking = isSessionActivelyWorking.value;
     const isGoalCmd = /^\s*\/goal(?:\s|$)/i.test(text);
+    const isClientDisconnected =
+      isClientOffline() ||
+      app.syncState === 'offline' ||
+      app.syncState === 'reconnecting' ||
+      app.syncState === 'ambiguous_retry';
+    const isOfflineInfraTarget = Boolean(activeSessionOfflineInfra.value);
 
-    if (isWorking && !immediate && !isGoalCmd) {
+    // Route ALL queued prompts (client offline, machine offline, or agent busy) strictly into the
+    // docked Queued Prompts tray — never posting them prematurely into the chat message stream.
+    if (isClientDisconnected) {
+      await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
+    } else if ((isWorking && !immediate && !isGoalCmd) || isOfflineInfraTarget) {
       // Optimistically add directly into the docked Queue Tray above the composer (0ms feedback)
       const currentQueue = app.agentQueues[targetId] ?? [];
       const normText = normalizePromptText(text);
@@ -4926,6 +5224,7 @@ async function sendPrompt(immediate = false) {
             agent_id: targetId,
             prompt: text,
             source: 'workspace',
+            waiting_for_infra: isOfflineInfraTarget ? activeSessionOfflineInfra.value?.id : undefined,
             created_at: new Date(nowMs).toISOString(),
           },
         ]);
@@ -6040,52 +6339,67 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     }
   }
 
-  // Detect when the UI is connected directly to a remote managed machine (e.g. homelab at
-  // http://homelab.local:8420). Sessions native to that daemon have infraId = null / hostId =
-  // 'local-default', so they belong under that remote machine's folder rather than "Local"!
-  const serverUrlNorm = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
-  const isRemoteServer = Boolean(serverUrlNorm) && !isLocalhostUrl(serverUrlNorm);
+  // Detect when the UI is connected to (or showing offline cached state from) a remote managed
+  // machine (e.g. homelab). Sessions native to that daemon have infraId = null / hostId =
+  // 'local-default', so they MUST stay under that VM/machine's folder both online AND offline!
+  const effectiveServerUrl = (
+    (!isLocalhostUrl(settings.serverUrl) && settings.serverUrl) ||
+    app.lastConnectedServerUrl ||
+    settings.serverUrl
+  )
+    .trim()
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const isRemoteServer = Boolean(effectiveServerUrl) && !isLocalhostUrl(effectiveServerUrl);
   let serverHostname = '';
   if (isRemoteServer) {
     try {
-      serverHostname = new URL(serverUrlNorm).hostname.toLowerCase();
+      serverHostname = new URL(effectiveServerUrl).hostname.toLowerCase();
     } catch {
       serverHostname = '';
     }
   }
-  const connectedRemoteInfra = isRemoteServer
-    ? app.managedInfras.find((m) => {
-        if (m.mode === 'local_hosted' || m.id === 'local-pc') return false;
-        const candidateUrls = [
-          m.endpoint,
-          ...(m.endpoints ?? []).map((e) => e.url),
-          app.infraLiveEndpoints[m.id]?.url ?? '',
-        ]
-          .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
-          .filter(Boolean);
-        if (candidateUrls.includes(serverUrlNorm)) return true;
-        if (serverHostname) {
-          return candidateUrls.some((u) => {
-            try {
-              return new URL(u).hostname.toLowerCase() === serverHostname;
-            } catch {
-              return false;
-            }
-          });
-        }
-        return false;
-      }) ?? null
-    : null;
+  const connectedRemoteInfra = resolveConnectedRemoteInfra({
+    serverUrl: settings.serverUrl,
+    lastConnectedServerUrl: app.lastConnectedServerUrl,
+    lastConnectedInfraId: app.lastConnectedInfraId,
+    localInfraNodeName: app.localInfra?.tailscale?.dns_name?.split('.')[0] ?? null,
+    managedInfras: app.managedInfras,
+    infraLiveEndpoints: app.infraLiveEndpoints,
+    isLocalhost: isLocalhostUrl,
+  });
+
+  const seededVmFolderIds = folders.filter((f) => f.kind === 'vm').map((f) => f.hostId);
+  const isOfflineNow =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
 
   const ensureNativeDaemonFolder = () => {
-    if (connectedRemoteInfra) {
-      return ensureFolder(
-        connectedRemoteInfra.id,
-        connectedRemoteInfra.name,
-        `infra:${connectedRemoteInfra.id}`,
-        'vm',
-        false
-      );
+    const fallbackVmId = resolveFallbackVmFolderId({
+      connectedRemoteInfraId: connectedRemoteInfra?.id ?? null,
+      seededVmFolderIds,
+      projectDefaultInfraId: proj?.default_infra_id ?? null,
+      isOfflineOrRemote: isOfflineNow || isRemoteServer,
+      isAndroidMobile: isAndroidMobile.value,
+    });
+    if (fallbackVmId) {
+      const existingSeeded = byHostId.get(fallbackVmId);
+      if (existingSeeded) return existingSeeded;
+      const inf =
+        (connectedRemoteInfra && connectedRemoteInfra.id === fallbackVmId
+          ? connectedRemoteInfra
+          : app.managedInfras.find((m) => m.id === fallbackVmId)) ?? null;
+      if (inf) {
+        return ensureFolder(
+          inf.id,
+          inf.name,
+          `infra:${inf.id}`,
+          'vm',
+          !app.isInfraReachableLocally(inf) && inf.health === 'offline'
+        );
+      }
     }
     if (isRemoteServer && serverHostname) {
       return ensureFolder('local-workspace', serverHostname, 'local', 'vm');
@@ -8521,6 +8835,27 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
 
           <div v-else class="stream-feed">
+            <div v-if="activeTranscriptPagination.hasMore" class="t3-load-older-bar">
+              <button
+                type="button"
+                class="t3-load-older-btn"
+                :disabled="activeTranscriptPagination.loading"
+                @click="loadOlderTranscriptMessages()"
+              >
+                <span
+                  v-if="activeTranscriptPagination.loading"
+                  class="t3-inline-spinner"
+                  aria-hidden="true"
+                />
+                <span>
+                  {{
+                    activeTranscriptPagination.loading
+                      ? 'Loading older messages…'
+                      : `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                  }}
+                </span>
+              </button>
+            </div>
             <div
               v-for="(item, itemIdx) in feedItems"
               :key="item.id"
@@ -8717,79 +9052,6 @@ async function quickApproveSessionReview(approvalId: string) {
               </template>
             </div>
 
-            <div
-              v-for="pq in pendingPrompts"
-              :key="pq.id"
-              class="t3-turn t3-turn--user"
-            >
-              <div class="t3-user-bubble t3-user-bubble--queued">
-                <form
-                  v-if="editingPendingId === pq.id"
-                  class="t3-queued-edit-form"
-                  @submit.prevent="saveEditPendingBubble(pq.id)"
-                >
-                  <textarea
-                    v-model="editingPendingDraft"
-                    rows="2"
-                    class="ae-textarea t3-queued-edit-input"
-                    @keydown.escape.prevent="cancelEditPendingBubble"
-                  />
-                  <div class="t3-queued-edit-actions">
-                    <button
-                      type="button"
-                      class="ae-btn ae-btn--ghost ae-btn--xs"
-                      @click="cancelEditPendingBubble"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      class="ae-btn ae-btn--primary ae-btn--xs"
-                      :disabled="!editingPendingDraft.trim()"
-                    >
-                      Save
-                    </button>
-                  </div>
-                </form>
-                <template v-else>
-                  <div
-                    v-if="parseUserMessageParts(pq.text).images.length > 0"
-                    class="t3-bubble-img-chips"
-                  >
-                    <span
-                      v-for="img in parseUserMessageParts(pq.text).images"
-                      :key="`${img.path}:${img.name}`"
-                      class="t3-img-chip mono"
-                      :title="img.path"
-                    >
-                      [image: {{ img.name }}]
-                    </span>
-                  </div>
-                  <div v-if="parseUserMessageParts(pq.text).text" class="msg-line__body">
-                    {{ parseUserMessageParts(pq.text).text }}
-                  </div>
-                </template>
-              </div>
-              <div class="t3-turn-meta t3-turn-meta--right t3-turn-meta--queued mono">
-                <span>queued</span>
-                <button
-                  v-if="editingPendingId !== pq.id"
-                  type="button"
-                  class="t3-queued-inline-btn"
-                  @click="startEditPendingBubble(pq.id, pq.text)"
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="t3-queued-inline-btn t3-queued-inline-btn--danger"
-                  @click="revokePendingBubble(pq.id)"
-                >
-                  Revoke
-                </button>
-              </div>
-            </div>
-
             <div v-if="isSessionActivelyWorking" class="t3-working-row">
               <span class="sdot sdot--blue sdot--working" />
               <span>{{ activeSession.runtime }} is working…</span>
@@ -8863,11 +9125,24 @@ async function quickApproveSessionReview(approvalId: string) {
               <button
                 type="button"
                 class="ae-btn ae-btn--sm t3-offline-reconnect-btn"
+                :class="{ 't3-offline-reconnect-btn--busy': reconnectingNow }"
                 :disabled="reconnectingNow || settings.simulatedOffline"
                 @click="handleReconnectNow"
               >
-                {{ reconnectingNow ? 'Reconnecting…' : 'Reconnect now' }}
+                <span v-if="reconnectingNow" class="t3-inline-spinner" aria-hidden="true" />
+                <span>{{ reconnectingNow ? 'Reconnecting…' : 'Reconnect now' }}</span>
               </button>
+              <span
+                v-if="reconnectFeedback && !reconnectingNow"
+                class="t3-reconnect-feedback mono"
+                :class="
+                  reconnectFeedback.tone === 'ok'
+                    ? 't3-reconnect-feedback--ok'
+                    : 't3-reconnect-feedback--fail'
+                "
+              >
+                {{ reconnectFeedback.text }}
+              </span>
             </div>
           </div>
 
@@ -9143,11 +9418,13 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
               <span class="t3-queue-tray__hint">
                 {{
-                  activeSessionOfflineInfra
-                    ? 'Waiting for Machine to reconnect — drains automatically'
-                    : activeSession.status === 'working'
-                      ? 'Runs automatically when turn finishes'
-                      : 'Paused — click Send now to run'
+                  showOfflineBanner
+                    ? 'Queued offline — sends automatically when reconnected'
+                    : activeSessionOfflineInfra
+                      ? 'Waiting for Machine to reconnect — drains automatically'
+                      : activeSession.status === 'working'
+                        ? 'Runs automatically when turn finishes'
+                        : 'Paused — click Send now to run'
                 }}
               </span>
             </div>
@@ -9157,7 +9434,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-for="(qItem, qIdx) in activeQueuedPrompts"
                 :key="qItem.id"
                 class="t3-queue-item"
-                :class="{ 't3-queue-item--editing': editingQueueId === qItem.id }"
+                :class="{
+                  't3-queue-item--editing': editingQueueId === qItem.id,
+                  't3-queue-item--sending': sendingQueueIds.has(qItem.id),
+                }"
               >
                 <span class="t3-queue-idx mono">{{ qIdx + 1 }}</span>
 
@@ -9191,7 +9471,27 @@ async function quickApproveSessionReview(approvalId: string) {
                 <template v-else>
                   <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
                   <span
-                    v-if="qItem.waiting_for_infra"
+                    v-if="qItem.origin === 'offline_outbox'"
+                    class="ae-pill"
+                    :class="
+                      qItem.outboxStatus === 'failed'
+                        ? 'ae-pill--rose'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'ae-pill--violet'
+                          : 'ae-pill--amber'
+                    "
+                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                  >
+                    {{
+                      qItem.outboxStatus === 'failed'
+                        ? 'send failed'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'verifying'
+                          : 'offline'
+                    }}
+                  </span>
+                  <span
+                    v-else-if="qItem.waiting_for_infra"
                     class="ae-pill ae-pill--amber"
                     style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                   >
@@ -9199,20 +9499,41 @@ async function quickApproveSessionReview(approvalId: string) {
                   </span>
                   <div class="t3-queue-actions">
                     <button
+                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed'"
                       type="button"
                       class="t3-queue-send-btn"
-                      :disabled="sendingQueueId === qItem.id"
-                      title="Interrupt current turn & send immediately"
+                      :class="{ 't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id) }"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      :title="
+                        qItem.outboxStatus === 'failed'
+                          ? 'Retry sending queued prompt'
+                          : 'Interrupt current turn & send immediately'
+                      "
                       @click="quickSendQueuedPrompt(qItem)"
                     >
-                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+                      <span
+                        v-if="sendingQueueIds.has(qItem.id)"
+                        class="t3-inline-spinner"
+                        aria-hidden="true"
+                      />
+                      <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
                         <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
                       </svg>
-                      <span>{{ sendingQueueId === qItem.id ? 'Sending…' : 'Send now' }}</span>
+                      <span>
+                        {{
+                          sendingQueueIds.has(qItem.id)
+                            ? 'Sending…'
+                            : qItem.outboxStatus === 'failed'
+                              ? 'Retry'
+                              : 'Send now'
+                        }}
+                      </span>
                     </button>
                     <button
+                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'queued'"
                       type="button"
                       class="t3-queue-icon-btn"
+                      :disabled="sendingQueueIds.has(qItem.id)"
                       title="Edit queued prompt inline"
                       aria-label="Edit queued prompt"
                       @click="startEditQueuedPrompt(qItem)"
@@ -9224,6 +9545,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     <button
                       type="button"
                       class="t3-queue-icon-btn t3-queue-icon-btn--danger"
+                      :disabled="sendingQueueIds.has(qItem.id)"
                       title="Revoke from queue"
                       aria-label="Revoke queued prompt"
                       @click="removeQueuedPrompt(qItem)"
@@ -12929,12 +13251,47 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 /* ---- T3 Code Editorial Chat Turns ---- */
+.t3-load-older-bar {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.t3-load-older-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.t3-load-older-btn:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+  border-color: var(--ae-border-default);
+  color: var(--ae-text-primary);
+}
+
+.t3-load-older-btn:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
 .t3-turn {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 .t3-turn--user {
@@ -13386,8 +13743,35 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-queue-send-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.7;
   cursor: default;
+}
+
+.t3-queue-send-btn--sending {
+  background: var(--ae-accent-primary-soft);
+  border-color: var(--ae-accent-primary);
+  color: var(--ae-accent-primary);
+}
+
+.t3-queue-item--sending {
+  opacity: 0.85;
+}
+
+.t3-inline-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.7px solid currentColor;
+  border-top-color: transparent;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: t3-spin 0.65s linear infinite;
+}
+
+@keyframes t3-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .t3-queue-icon-btn {
@@ -14831,6 +15215,27 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-offline-reconnect-btn {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.t3-offline-reconnect-btn--busy {
+  opacity: 0.85;
+}
+
+.t3-reconnect-feedback {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.t3-reconnect-feedback--ok {
+  color: var(--ae-emerald-fg);
+}
+
+.t3-reconnect-feedback--fail {
+  color: var(--ae-amber-fg);
 }
 
 .t3-station-offline-banner__actions {

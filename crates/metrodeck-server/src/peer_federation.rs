@@ -71,9 +71,38 @@ fn session_routes() -> &'static Mutex<HashMap<String, PeerDaemon>> {
     REMOTE_SESSION_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn is_valid_peer_returned_id(id: &str) -> bool {
+    crate::net_security::validate_url_path_segment("peer_id", id).is_ok()
+}
+
 pub fn record_remote_session_route(agent_id: &str, peer: &PeerDaemon) {
+    if !is_valid_peer_returned_id(agent_id) {
+        return;
+    }
     let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(agent_id) {
+        if existing.infra_id != peer.infra_id {
+            return;
+        }
+    }
     guard.insert(agent_id.to_string(), peer.clone());
+}
+
+fn record_remote_session_route_checked(state: &AppState, agent_id: &str, peer: &PeerDaemon) -> bool {
+    if !is_valid_peer_returned_id(agent_id) {
+        return false;
+    }
+    if state.store.get_agent_session(agent_id).is_ok() {
+        return false;
+    }
+    let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(agent_id) {
+        if existing.infra_id != peer.infra_id {
+            return false;
+        }
+    }
+    guard.insert(agent_id.to_string(), peer.clone());
+    true
 }
 
 pub fn forget_remote_session_route(agent_id: &str) {
@@ -91,8 +120,37 @@ fn approval_routes() -> &'static Mutex<HashMap<String, PeerDaemon>> {
 }
 
 pub fn record_remote_approval_route(approval_id: &str, peer: &PeerDaemon) {
+    if !is_valid_peer_returned_id(approval_id) {
+        return;
+    }
     let mut guard = approval_routes().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(approval_id) {
+        if existing.infra_id != peer.infra_id {
+            return;
+        }
+    }
     guard.insert(approval_id.to_string(), peer.clone());
+}
+
+fn record_remote_approval_route_checked(
+    state: &AppState,
+    approval_id: &str,
+    peer: &PeerDaemon,
+) -> bool {
+    if !is_valid_peer_returned_id(approval_id) {
+        return false;
+    }
+    if state.store.get_approval(approval_id).is_ok() {
+        return false;
+    }
+    let mut guard = approval_routes().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(approval_id) {
+        if existing.infra_id != peer.infra_id {
+            return false;
+        }
+    }
+    guard.insert(approval_id.to_string(), peer.clone());
+    true
 }
 
 pub fn cached_remote_approval_route(approval_id: &str) -> Option<PeerDaemon> {
@@ -191,10 +249,8 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
     if urls.is_empty() {
         return None;
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1500))
-        .build()
-        .ok()?;
+    let client =
+        crate::net_security::build_lan_http_client(Duration::from_millis(1500), false).ok()?;
     let my_id = daemon_instance_id().to_string();
     let hosts = collect_hosts(infra);
     let fallback_auth = infra
@@ -413,9 +469,8 @@ pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1600))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
     else {
         return Vec::new();
     };
@@ -436,9 +491,11 @@ pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
             let mut list = Vec::with_capacity(arr.len());
             for item in arr {
                 if let Ok(mut spec) = serde_json::from_value::<AgentSessionSpec>(item.clone()) {
+                    if !record_remote_session_route_checked(state, &spec.entity_id, &peer) {
+                        continue;
+                    }
                     spec.infra_id = Some(peer.infra_id.clone());
                     spec.host_id = peer.infra_id.clone();
-                    record_remote_session_route(&spec.entity_id, &peer);
                     list.push(spec);
                 }
             }
@@ -473,9 +530,8 @@ pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> 
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1600))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
     else {
         return Vec::new();
     };
@@ -502,7 +558,9 @@ pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> 
                 let mut list = Vec::with_capacity(arr.len());
                 for item in arr {
                     if let Ok(appr) = serde_json::from_value::<ApprovalItem>(item.clone()) {
-                        record_remote_approval_route(&appr.id, &peer);
+                        if !record_remote_approval_route_checked(state, &appr.id, &peer) {
+                            continue;
+                        }
                         list.push(appr);
                     }
                 }
@@ -559,9 +617,8 @@ pub async fn fetch_federated_clawtree_sessions(state: &AppState) -> Vec<Clawtree
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1600))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
     else {
         return Vec::new();
     };
@@ -583,7 +640,9 @@ pub async fn fetch_federated_clawtree_sessions(state: &AppState) -> Vec<Clawtree
             for item in arr {
                 if let Ok(sess) = serde_json::from_value::<ClawtreeSession>(item.clone()) {
                     if let Some(ref eid) = sess.entity_id {
-                        record_remote_session_route(eid, &peer);
+                        if !record_remote_session_route_checked(state, eid, &peer) {
+                            continue;
+                        }
                     }
                     list.push(sess);
                 }
@@ -644,10 +703,7 @@ pub async fn spawn_agent_on_peer(
     req.execution_target = metrodeck_protocol::SessionExecutionTarget::Native;
     req.execution_distro = None;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
     let url = format!("{}/api/v1/agents", peer.base_url);
     let payload = serde_json::to_value(&req).map_err(|e| e.to_string())?;
     let resp = send_peer_request(
@@ -678,9 +734,15 @@ pub async fn spawn_agent_on_peer(
         .ok_or_else(|| "peer daemon response missing 'agent'".to_string())?;
     let mut spec: AgentSessionSpec = serde_json::from_value(agent_val)
         .map_err(|e| format!("failed to parse peer agent: {e}"))?;
+    if !is_valid_peer_returned_id(&spec.entity_id) {
+        return Err(format!(
+            "peer daemon '{}' returned invalid agent entity_id",
+            peer.infra_name
+        ));
+    }
     spec.infra_id = Some(peer.infra_id.clone());
     spec.host_id = peer.infra_id.clone();
-    record_remote_session_route(&spec.entity_id, peer);
+    record_remote_session_route_checked(state, &spec.entity_id, peer);
 
     let ev = state
         .store
@@ -705,10 +767,7 @@ pub async fn proxy_peer_get(
     peer: &PeerDaemon,
     path_and_query: &str,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
     let url = format!("{}{}", peer.base_url, path_and_query);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::GET, &url, None)
         .await
@@ -732,10 +791,7 @@ pub async fn proxy_peer_post(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::POST, &url, payload)
         .await
@@ -759,10 +815,7 @@ pub async fn proxy_peer_patch(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::PATCH, &url, payload)
         .await
@@ -785,10 +838,7 @@ pub async fn proxy_peer_delete(
     peer: &PeerDaemon,
     path: &str,
 ) -> Result<Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::DELETE, &url, None)
         .await

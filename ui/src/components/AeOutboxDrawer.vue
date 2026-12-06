@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp } from '@/services/androidBridge';
@@ -8,6 +9,43 @@ import AeDrawer from './AeDrawer.vue';
 const app = useAppStore();
 const settings = useSettingsStore();
 const isAndroid = isAndroidNativeApp();
+const reconnecting = ref(false);
+const reconnectFeedback = ref<{ tone: 'ok' | 'fail'; text: string } | null>(null);
+let reconnectFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function handleDrawerReconnect() {
+  if (reconnecting.value || settings.simulatedOffline) return;
+  reconnecting.value = true;
+  reconnectFeedback.value = null;
+  if (reconnectFeedbackTimer) {
+    clearTimeout(reconnectFeedbackTimer);
+    reconnectFeedbackTimer = null;
+  }
+  const startedAt = Date.now();
+  try {
+    const ok = await app.forceReconnect();
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 380) {
+      await new Promise((r) => setTimeout(r, 380 - elapsed));
+    }
+    const connected = ok || app.syncState === 'live_sse';
+    reconnectFeedback.value = connected
+      ? { tone: 'ok', text: 'Connected' }
+      : {
+          tone: 'fail',
+          text:
+            typeof navigator !== 'undefined' && navigator.onLine === false
+              ? 'Device is offline'
+              : app.syncError || 'Still unreachable',
+        };
+    reconnectFeedbackTimer = setTimeout(() => {
+      reconnectFeedback.value = null;
+      reconnectFeedbackTimer = null;
+    }, 3500);
+  } finally {
+    reconnecting.value = false;
+  }
+}
 
 function formatTime(iso: string) {
   try {
@@ -67,20 +105,41 @@ function statusPillClass(status: string) {
       <div class="sync-controls">
         <button
           type="button"
-          class="ae-btn ae-btn--primary ae-btn--sm"
-          :disabled="app.syncState === 'syncing' || settings.simulatedOffline"
-          @click="app.forceReconnect()"
+          class="ae-btn ae-btn--primary ae-btn--sm sync-reconnect-btn"
+          :disabled="reconnecting || app.syncState === 'syncing' || settings.simulatedOffline"
+          @click="handleDrawerReconnect"
         >
-          {{
-            app.autoStartingLocalDaemon
-              ? 'Starting daemon…'
-              : app.syncState === 'syncing'
-                ? 'Syncing…'
-                : app.syncState === 'live_sse'
-                  ? 'Sync Now'
-                  : 'Reconnect'
-          }}
+          <span
+            v-if="reconnecting || app.syncState === 'syncing' || app.autoStartingLocalDaemon"
+            class="sync-btn-spinner"
+            aria-hidden="true"
+          />
+          <span>
+            {{
+              app.autoStartingLocalDaemon
+                ? 'Starting daemon…'
+                : reconnecting
+                  ? 'Reconnecting…'
+                  : app.syncState === 'syncing'
+                    ? 'Syncing…'
+                    : app.syncState === 'live_sse'
+                      ? 'Sync Now'
+                      : 'Reconnect'
+            }}
+          </span>
         </button>
+
+        <span
+          v-if="reconnectFeedback"
+          class="sync-reconnect-feedback"
+          :class="
+            reconnectFeedback.tone === 'ok'
+              ? 'sync-reconnect-feedback--ok'
+              : 'sync-reconnect-feedback--fail'
+          "
+        >
+          {{ reconnectFeedback.text }}
+        </span>
 
         <button
           v-if="settings.simulatedOffline"
@@ -90,7 +149,7 @@ function statusPillClass(status: string) {
         >
           Exit Offline Simulation
         </button>
-        <span v-else class="auto-offline-hint">Automatic offline queueing active</span>
+        <span v-else-if="!reconnectFeedback" class="auto-offline-hint">Automatic offline queueing active</span>
       </div>
     </template>
 
@@ -250,6 +309,41 @@ function statusPillClass(status: string) {
 .auto-offline-hint {
   font-size: 11.5px;
   color: var(--ae-text-muted);
+}
+
+.sync-reconnect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sync-btn-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.7px solid currentColor;
+  border-top-color: transparent;
+  display: inline-block;
+  animation: ae-drawer-spin 0.65s linear infinite;
+}
+
+@keyframes ae-drawer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sync-reconnect-feedback {
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.sync-reconnect-feedback--ok {
+  color: var(--ae-emerald-fg);
+}
+
+.sync-reconnect-feedback--fail {
+  color: var(--ae-amber-fg);
 }
 
 .toggle-pill {

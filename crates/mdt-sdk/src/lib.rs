@@ -13,8 +13,9 @@ pub mod server;
 pub mod wire;
 
 pub use client::{
-    DEFAULT_CORE_URL, ServiceHealthCheck, check_health, push_infra_telemetry, register_tool,
-    register_tools,
+    DEFAULT_CORE_URL, MAX_HTTP_RESPONSE_BYTES, SafeDnsResolver, ServiceHealthCheck,
+    build_safe_http_client, check_health, is_loopback_host, push_infra_telemetry,
+    read_response_text_capped, register_tool, register_tools, validate_outbound_url,
 };
 pub use infra::{ComputeTelemetry, HealthState, InfraKind, InfraTelemetryIngest, UpsTelemetry};
 pub use server::{

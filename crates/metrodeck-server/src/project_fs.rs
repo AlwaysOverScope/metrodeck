@@ -554,6 +554,7 @@ pub fn inspect_project_workspace(
     }
 
     let canonical_root = fs::canonicalize(&local_root).unwrap_or_else(|_| local_root.clone());
+    crate::routes::api::validate_workspace_seed(state, &canonical_root.to_string_lossy())?;
     let root_str = canonical_root.to_string_lossy().into_owned();
     let root_name = canonical_root
         .file_name()
@@ -562,6 +563,7 @@ pub fn inspect_project_workspace(
 
     let (current_subpath, target_dir) =
         resolve_sandboxed_subpath(&canonical_root, subpath.unwrap_or(""))?;
+    crate::routes::api::validate_workspace_seed(state, &target_dir.to_string_lossy())?;
     if !target_dir.is_dir() {
         return Err(format!("'{}' is not a directory", current_subpath));
     }
@@ -703,7 +705,9 @@ pub fn read_project_file_in_repo(
             .ok_or_else(|| "project has no accessible local folder".to_string())?;
         fs::canonicalize(&local_root).unwrap_or(local_root)
     };
+    crate::routes::api::validate_workspace_seed(state, &canonical_root.to_string_lossy())?;
     let (normalized, target) = resolve_sandboxed_subpath(&canonical_root, subpath)?;
+    crate::routes::api::validate_workspace_seed(state, &target.to_string_lossy())?;
     read_file_preview_inner(&target, normalized, MAX_FILE_PREVIEW_BYTES)
 }
 

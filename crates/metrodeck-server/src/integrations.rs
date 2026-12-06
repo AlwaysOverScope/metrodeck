@@ -135,6 +135,74 @@ impl IntegrationManager {
         &self.git_broker_token
     }
 
+    /// Mint an HMAC-SHA256 scoped Git credential broker token restricting an agent session
+    /// to ONLY the specific `integration_ids` linked to its project/session.
+    pub fn sign_scoped_git_broker_token(&self, allowed_integration_ids: &[String]) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ids": allowed_integration_ids,
+        }))
+        .unwrap_or_default();
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.git_broker_token.as_bytes());
+        let sig = ring::hmac::sign(&key, payload_b64.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+        format!("v1.{payload_b64}.{sig_b64}")
+    }
+
+    /// Verify a Git credential broker token and check whether it authorizes `integration_id`.
+    /// Returns `Ok(())` if authorized, `Err((StatusCode, String))` otherwise.
+    pub fn verify_git_broker_token(
+        &self,
+        provided: &str,
+        requested_integration_id: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let trimmed = provided.trim();
+        if trimmed.is_empty() {
+            return Err((StatusCode::UNAUTHORIZED, "missing broker token".into()));
+        }
+        if let Some(rest) = trimmed.strip_prefix("v1.") {
+            let Some((payload_b64, sig_b64)) = rest.split_once('.') else {
+                return Err((StatusCode::UNAUTHORIZED, "invalid scoped broker token".into()));
+            };
+            let sig_bytes = URL_SAFE_NO_PAD
+                .decode(sig_b64)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker signature".into()))?;
+            let key =
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.git_broker_token.as_bytes());
+            ring::hmac::verify(&key, payload_b64.as_bytes(), &sig_bytes)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker token".into()))?;
+            let payload_bytes = URL_SAFE_NO_PAD
+                .decode(payload_b64)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker payload".into()))?;
+            let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker claims".into()))?;
+            let allowed = claims
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .any(|id| id == requested_integration_id)
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "broker token is not scoped to integration '{requested_integration_id}'"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if constant_time_eq(trimmed.as_bytes(), self.git_broker_token.as_bytes()) {
+            return Ok(());
+        }
+        Err((StatusCode::UNAUTHORIZED, "invalid broker token".into()))
+    }
+
     pub fn cache_memory_secret(&self, id: &str, secret: String) {
         if let Ok(mut guard) = self.memory_secrets.lock() {
             guard.insert(id.to_string(), (Instant::now(), secret));
@@ -719,6 +787,12 @@ exit 0
                 .and_then(|e| e.cli_binary.clone())
                 .or_else(|| req.provider.default_cli_binary().map(String::from))
         });
+        let cli_binary = match cli_binary {
+            Some(ref raw_bin) if !raw_bin.trim().is_empty() => {
+                Some(validate_provider_cli_binary(&req.provider, raw_bin)?)
+            }
+            other => other,
+        };
 
         let mut metadata = req.metadata;
         if let Some(default_host) = req.provider.default_hostname() {
@@ -2356,7 +2430,10 @@ exit 0
         env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         env.insert("AE_DAEMON_URL".into(), self.daemon_url.clone());
-        env.insert("AE_GIT_BROKER_TOKEN".into(), self.git_broker_token.clone());
+        env.insert(
+            "AE_GIT_BROKER_TOKEN".into(),
+            self.sign_scoped_git_broker_token(&integration_ids),
+        );
         env.insert(
             "METRODECK_GIT_INTEGRATIONS".into(),
             integration_ids.join(","),
@@ -2535,11 +2612,12 @@ pub(crate) fn validate_provider_cli_binary(
     raw: &str,
 ) -> Result<String, String> {
     let trimmed = validate_cli_binary(raw)?;
-    let base = std::path::Path::new(trimmed)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(format!(
+            "disallowed cli_binary '{trimmed}': path separators are not permitted (use bare binary name from PATH)"
+        ));
+    }
+    let base = trimmed.to_ascii_lowercase();
     let base_stem = base
         .strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".cmd"))
@@ -2797,10 +2875,8 @@ pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
 }
 
 async fn probe_git_token(integration: &ProviderIntegration, secret: &str) -> GitTokenProbe {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(5), false)
     else {
         return GitTokenProbe::Unreachable;
     };
@@ -3131,10 +3207,10 @@ async fn probe_isolated_cli_auth(
 ) -> Result<CliAuthProbe, String> {
     match &integration.provider {
         AiProviderKind::Anthropic => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "claude".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("claude"),
+            )?;
             let out = Command::new(&bin)
                 .args(["auth", "status", "--json"])
                 .env_clear()
@@ -3175,10 +3251,10 @@ async fn probe_isolated_cli_auth(
             })
         }
         AiProviderKind::OpenAi => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "codex".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("codex"),
+            )?;
             let out = Command::new(&bin)
                 .args(["login", "status"])
                 .env_clear()
@@ -3206,10 +3282,10 @@ async fn probe_isolated_cli_auth(
             })
         }
         AiProviderKind::Github => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "gh".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("gh"),
+            )?;
             let host = integration_hostname(integration);
             let out = Command::new(&bin)
                 .args(["auth", "status", "--hostname", &host])
@@ -3281,10 +3357,10 @@ async fn probe_isolated_cli_auth(
             })
         }
         AiProviderKind::Gitlab => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "glab".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("glab"),
+            )?;
             let host = integration_hostname(integration);
             let out = Command::new(&bin)
                 .args(["auth", "status", "--hostname", &host])
@@ -3394,41 +3470,46 @@ async fn run_isolated_cli_logout(
     iso_env: &BTreeMap<String, String>,
 ) {
     let argv: Option<Vec<String>> = match &integration.provider {
-        AiProviderKind::Anthropic => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "claude".into()),
-            "auth".into(),
-            "logout".into(),
-        ]),
-        AiProviderKind::OpenAi => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "codex".into()),
-            "logout".into(),
-        ]),
-        AiProviderKind::Github => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "gh".into()),
-            "auth".into(),
-            "logout".into(),
-            "--hostname".into(),
-            integration_hostname(integration),
-        ]),
-        AiProviderKind::Gitlab => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "glab".into()),
-            "auth".into(),
-            "logout".into(),
-            "--hostname".into(),
-            integration_hostname(integration),
-        ]),
+        AiProviderKind::Anthropic => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("claude"),
+        )
+        .ok()
+        .map(|bin| vec![bin, "auth".into(), "logout".into()]),
+        AiProviderKind::OpenAi => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("codex"),
+        )
+        .ok()
+        .map(|bin| vec![bin, "logout".into()]),
+        AiProviderKind::Github => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("gh"),
+        )
+        .ok()
+        .map(|bin| {
+            vec![
+                bin,
+                "auth".into(),
+                "logout".into(),
+                "--hostname".into(),
+                integration_hostname(integration),
+            ]
+        }),
+        AiProviderKind::Gitlab => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("glab"),
+        )
+        .ok()
+        .map(|bin| {
+            vec![
+                bin,
+                "auth".into(),
+                "logout".into(),
+                "--hostname".into(),
+                integration_hostname(integration),
+            ]
+        }),
         _ => None,
     };
 
@@ -3719,14 +3800,9 @@ pub async fn api_internal_git_credential(
         .get("x-ae-broker-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if provided.is_empty()
-        || !constant_time_eq(
-            provided.as_bytes(),
-            state.integrations.git_broker_token().as_bytes(),
-        )
-    {
-        return Err((StatusCode::UNAUTHORIZED, "invalid broker token".into()));
-    }
+    state
+        .integrations
+        .verify_git_broker_token(provided, &req.integration_id)?;
 
     let integration = state
         .integrations

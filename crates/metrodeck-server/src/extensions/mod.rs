@@ -59,6 +59,51 @@ pub(super) fn api_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, 
 // ============================================================================
 
 pub(super) const MAX_STT_AUDIO_BYTES: usize = 15 * 1024 * 1024;
+pub const TRUST_PENDING_CONFIG_KEY: &str = "_metrodeck_trust_pending";
+pub const COMPAT_AUTO_DISABLED_PREFIX: &str = "incompatible: ";
+pub const TRUST_PENDING_REASON_PREFIX: &str = "trust_pending: ";
+
+/// Returns `true` if this extension is quarantined awaiting explicit local operator trust
+/// confirmation (and therefore MUST NEVER be auto-enabled by compatibility reconciliation).
+pub fn is_extension_trust_pending(ext: &ExtensionPackage) -> bool {
+    if ext
+        .config_values
+        .get(TRUST_PENDING_CONFIG_KEY)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    ext.auto_disabled_reason
+        .as_deref()
+        .is_some_and(|r| !r.starts_with(COMPAT_AUTO_DISABLED_PREFIX))
+}
+
+/// Returns `true` only when `auto_disabled_reason` was explicitly set by compatibility checks.
+pub fn is_compat_auto_disabled(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.starts_with(COMPAT_AUTO_DISABLED_PREFIX))
+}
+
+/// Quarantine an extension until the local operator explicitly confirms trust.
+pub fn mark_extension_trust_pending(ext: &mut ExtensionPackage, detail: &str) {
+    ext.enabled = false;
+    ext.permission_mode = metrodeck_protocol::ExtensionPermissionMode::AskApproval;
+    ext.config_values
+        .insert(TRUST_PENDING_CONFIG_KEY.into(), json!(true));
+    ext.auto_disabled_reason = Some(format!("{TRUST_PENDING_REASON_PREFIX}{detail}"));
+}
+
+/// Clear quarantine flag upon explicit local operator approval.
+pub fn clear_extension_trust_pending(ext: &mut ExtensionPackage) {
+    ext.config_values.remove(TRUST_PENDING_CONFIG_KEY);
+    if ext
+        .auto_disabled_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(TRUST_PENDING_REASON_PREFIX))
+    {
+        ext.auto_disabled_reason = None;
+    }
+}
 
 /// Strictly validate an extension ID so path traversal (`..`, `/`, `\`, NUL) is impossible.
 pub fn validate_extension_id(ext_id: &str) -> Result<(), String> {
@@ -104,52 +149,16 @@ pub(crate) fn validate_outbound_http_url(
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL must include a host".to_string())?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if bare == "metadata.google.internal" || bare == "metadata.goog" {
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if crate::net_security::is_blocked_metadata_hostname(&bare) {
         return Err(format!("blocked cloud metadata host '{bare}'"));
     }
-    let is_blocked_v4 = |v4: std::net::Ipv4Addr| -> bool {
-        let o = v4.octets();
-        let is_alibaba_meta = o == [100, 100, 100, 200];
-        v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_broadcast()
-            || v4.is_multicast()
-            || is_alibaba_meta
-    };
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => is_blocked_v4(v4),
-            std::net::IpAddr::V6(v6) => {
-                let segs = v6.segments();
-                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-                // Deprecated IPv6 site-local (`fec0::/10`)
-                let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-                // AWS EC2 IPv6 IMDS (`fd00:ec2::254`)
-                let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-                // NAT64 well-known (`64:ff9b::/96`) & local-use (`64:ff9b:1::/48`)
-                let is_nat64 = segs[0] == 0x0064
-                    && segs[1] == 0xff9b
-                    && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
-                        || segs[2] == 0x0001);
-                // 6to4 (`2002::/16`)
-                let is_6to4 = segs[0] == 0x2002;
-                // Deprecated IPv4-compatible IPv6 (`::/96`, excluding `::1` loopback)
-                let is_v4_compat =
-                    segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified();
-                let is_mapped_blocked = v6.to_ipv4_mapped().is_some_and(is_blocked_v4);
-                is_link_local
-                    || is_site_local
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || is_aws_imds_v6
-                    || is_nat64
-                    || is_6to4
-                    || is_v4_compat
-                    || is_mapped_blocked
-            }
-        };
-        if blocked {
+        if crate::net_security::is_metadata_or_special_ip(ip) {
             return Err(format!("blocked link-local/metadata/special IP host '{bare}'"));
         }
     }
@@ -181,31 +190,13 @@ pub(crate) fn validate_outbound_remote_http_url(
     let bare = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if bare == "localhost"
-        || bare.ends_with(".localhost")
-        || bare.ends_with(".local")
-        || bare.ends_with(".internal")
-    {
+    if crate::net_security::is_private_or_local_hostname(&bare) {
         return Err(format!("blocked private/loopback host '{bare}'"));
     }
-    let is_private_v4 = |v4: std::net::Ipv4Addr| -> bool {
-        let o = v4.octets();
-        let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
-        v4.is_private() || v4.is_loopback() || is_cgnat
-    };
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => is_private_v4(v4),
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                v6.is_loopback()
-                    || is_ula
-                    || v6.to_ipv4_mapped().is_some_and(is_private_v4)
-            }
-        };
-        if blocked {
+        if crate::net_security::is_private_or_loopback_ip(ip) {
             return Err(format!("blocked private/loopback IP host '{bare}'"));
         }
     }
@@ -261,28 +252,8 @@ pub fn save_extension_secrets(
     }
     let body = serde_json::to_string_pretty(&current)
         .map_err(|e| format!("serialize extension secrets failed: {e}"))?;
-    // Write secret file atomically with restrictive 0600 permissions on Unix (no umask TOCTOU window).
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("open extension vault secrets failed: {e}"))?;
-        f.write_all(body.as_bytes())
-            .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, body)
-            .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
-    }
+    crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
     Ok(())
 }
 

@@ -248,11 +248,10 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   background: var(--ae-bg-chrome);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border-top: 1px solid var(--ae-border-subtle);
   padding-bottom: var(--ae-safe-bottom, env(safe-area-inset-bottom, 0px));
   z-index: 50;
+  contain: layout style;
 }
 
 .mb-tab {
@@ -268,6 +267,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 3px;
   cursor: pointer;
+  touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
 

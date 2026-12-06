@@ -16,7 +16,8 @@ use std::io::{self, BufRead, Write};
 
 use axum::extract::{Query, State};
 use axum::Json;
-use serde::Deserialize;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::notes::{
@@ -776,7 +777,7 @@ fn format_outgoing_message(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct McpHttpQuery {
     #[serde(default)]
     pub project_id: Option<String>,
@@ -786,6 +787,112 @@ pub struct McpHttpQuery {
     pub agent_name: Option<String>,
     #[serde(default)]
     pub agent_role: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSessionClaims {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub agent_role: String,
+}
+
+/// Mint an HMAC-SHA256 signed MCP session token binding `(agent_id, project_id, agent_name, role)`
+/// with the daemon's random per-boot signing key so agents cannot forge query parameters.
+pub fn sign_mcp_session_token(
+    state: &AppState,
+    agent_id: Option<&str>,
+    project_id: Option<&str>,
+    agent_name: Option<&str>,
+    agent_role: &str,
+) -> String {
+    let claims = McpSessionClaims {
+        agent_id: agent_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        project_id: project_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        agent_name: agent_name.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        agent_role: {
+            let r = agent_role.trim();
+            if r.is_empty() { "worker".to_string() } else { r.to_string() }
+        },
+    };
+    let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
+    let payload_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, state.mcp_signing_key.as_slice());
+    let sig = ring::hmac::sign(&key, payload_b64.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+    format!("v1.{payload_b64}.{sig_b64}")
+}
+
+/// Verify an HMAC-SHA256 signed MCP session token and return its bound claims.
+pub fn verify_mcp_session_token(state: &AppState, token: &str) -> Result<McpSessionClaims, String> {
+    let trimmed = token.trim();
+    let rest = trimmed
+        .strip_prefix("v1.")
+        .ok_or_else(|| "invalid MCP session token format".to_string())?;
+    let (payload_b64, sig_b64) = rest
+        .split_once('.')
+        .ok_or_else(|| "invalid MCP session token structure".to_string())?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "invalid MCP session token signature encoding".to_string())?;
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, state.mcp_signing_key.as_slice());
+    ring::hmac::verify(&key, payload_b64.as_bytes(), &sig_bytes)
+        .map_err(|_| "invalid or tampered MCP session token".to_string())?;
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| "invalid MCP session token payload encoding".to_string())?;
+    serde_json::from_slice::<McpSessionClaims>(&payload_bytes)
+        .map_err(|_| "invalid MCP session token claims".to_string())
+}
+
+fn resolve_verified_mcp_context(
+    state: &AppState,
+    q: &McpHttpQuery,
+) -> Result<McpHttpQuery, String> {
+    if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let claims = verify_mcp_session_token(state, tok)?;
+        return Ok(McpHttpQuery {
+            project_id: claims.project_id,
+            agent_id: claims.agent_id,
+            agent_name: claims.agent_name,
+            agent_role: Some(claims.agent_role),
+            token: None,
+        });
+    }
+
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+        return Err(
+            "missing signed MCP session token (required when daemon auth is enabled)".into(),
+        );
+    }
+
+    // In local Disabled auth mode without a signed token, never trust unsigned privileged roles.
+    if let Some(role) = q.agent_role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = role.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "admin" | "global_orchestrator" | "global-orchestrator" | "root" | "superuser"
+        ) {
+            return Err(
+                "unsigned privileged agent_role is forbidden; a signed MCP session token is required"
+                    .into(),
+            );
+        }
+    }
+
+    Ok(McpHttpQuery {
+        project_id: q.project_id.clone(),
+        agent_id: q.agent_id.clone(),
+        agent_name: q.agent_name.clone(),
+        // Always downgrade unsigned callers to non-privileged `worker` role
+        agent_role: Some("worker".into()),
+        token: None,
+    })
 }
 
 /// Streamable HTTP MCP endpoint: `POST /mcp`
@@ -797,6 +904,24 @@ pub async fn api_mcp_http(
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let verified_ctx = match resolve_verified_mcp_context(&state, &q) {
+        Ok(ctx) => ctx,
+        Err(msg) => {
+            if method == "tools/call" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": mcp_tool_err(msg),
+                }));
+            }
+            return Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32001, "message": msg }
+            }));
+        }
+    };
 
     let resp = match method {
         "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": initialize_result() }),
@@ -812,7 +937,7 @@ pub async fn api_mcp_http(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let res = execute_mcp_tool_direct(&state, &q, tool_name, &args).await;
+            let res = execute_mcp_tool_direct(&state, &verified_ctx, tool_name, &args).await;
             json!({ "jsonrpc": "2.0", "id": id, "result": res })
         }
         other => json!({
@@ -1953,13 +2078,18 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
     let agent_id = std::env::var("AE_AGENT_ID").ok().filter(|s| !s.trim().is_empty());
     let agent_name = std::env::var("AE_AGENT_NAME").ok().filter(|s| !s.trim().is_empty());
     let agent_role = std::env::var("AE_AGENT_ROLE").ok().filter(|s| !s.trim().is_empty());
+    let mcp_token = std::env::var("AE_MCP_TOKEN").ok().filter(|s| !s.trim().is_empty());
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let mut endpoint = format!("{}/mcp", daemon_url.trim_end_matches('/'));
     let mut query_parts: Vec<String> = Vec::new();
+    if let Some(ref tok) = mcp_token {
+        query_parts.push(format!("token={}", url_encode(tok)));
+    }
     if let Some(ref pid) = project_id {
         query_parts.push(format!("project_id={}", url_encode(pid)));
     }
@@ -2244,12 +2374,7 @@ mod tests {
         );
         state.store.upsert_extension(ext.clone()).unwrap();
 
-        let empty_q = McpHttpQuery {
-            project_id: None,
-            agent_id: None,
-            agent_name: None,
-            agent_role: None,
-        };
+        let empty_q = McpHttpQuery::default();
 
         // 1. agent_rules_get returns global rules when enabled
         let r_get = api_mcp_http(
@@ -2270,12 +2395,7 @@ mod tests {
         // 2. agent_rules_list_resources, read_resource, and search_kb work
         let r_list = api_mcp_http(
             State(state.clone()),
-            Query(McpHttpQuery {
-                project_id: None,
-                agent_id: None,
-                agent_name: None,
-                agent_role: None,
-            }),
+            Query(McpHttpQuery::default()),
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -2292,12 +2412,7 @@ mod tests {
 
         let r_read = api_mcp_http(
             State(state.clone()),
-            Query(McpHttpQuery {
-                project_id: None,
-                agent_id: None,
-                agent_name: None,
-                agent_role: None,
-            }),
+            Query(McpHttpQuery::default()),
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -2314,12 +2429,7 @@ mod tests {
 
         let r_search = api_mcp_http(
             State(state.clone()),
-            Query(McpHttpQuery {
-                project_id: None,
-                agent_id: None,
-                agent_name: None,
-                agent_role: None,
-            }),
+            Query(McpHttpQuery::default()),
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -2340,12 +2450,7 @@ mod tests {
 
         let r_disabled = api_mcp_http(
             State(state.clone()),
-            Query(McpHttpQuery {
-                project_id: None,
-                agent_id: None,
-                agent_name: None,
-                agent_role: None,
-            }),
+            Query(McpHttpQuery::default()),
             Json(json!({
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -2386,6 +2491,7 @@ mod tests {
                 agent_id: Some("worker_1".into()),
                 agent_name: Some("worker-1".into()),
                 agent_role: Some("worker".into()),
+                token: None,
             }),
             Json(json!({
                 "jsonrpc": "2.0",
@@ -2413,6 +2519,7 @@ mod tests {
                 agent_id: Some("worker_1".into()),
                 agent_name: Some("worker-1".into()),
                 agent_role: Some("worker".into()),
+                token: None,
             }),
             Json(json!({
                 "jsonrpc": "2.0",
@@ -2448,6 +2555,7 @@ mod tests {
                 agent_id: None,
                 agent_name: None,
                 agent_role: None,
+                token: None,
             }),
             Json(json!({
                 "jsonrpc": "2.0",
@@ -2499,6 +2607,7 @@ mod tests {
                     agent_id: None,
                     agent_name: None,
                     agent_role: Some("worker".into()),
+                    token: None,
                 }),
                 Json(json!({
                     "jsonrpc": "2.0",
@@ -2528,6 +2637,7 @@ mod tests {
                 agent_id: None,
                 agent_name: None,
                 agent_role: Some("orchestrator".into()),
+                token: None,
             }),
             Json(json!({
                 "jsonrpc": "2.0",
@@ -2551,6 +2661,121 @@ mod tests {
                 .to_lowercase()
                 .contains("custom runtimes")
         );
+
+        // 6. SRV-R3-C2: Unsigned `agent_role=admin` MUST be rejected
+        let r_unsigned_admin = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_a".into()),
+                agent_id: Some("worker_1".into()),
+                agent_name: None,
+                agent_role: Some("admin".into()),
+                token: None,
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "notes_read",
+                    "arguments": { "project_id": "proj_b", "path": "secrets.md" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_unsigned_admin.0["result"]["isError"], true);
+        assert!(r_unsigned_admin.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("signed MCP session token"));
+
+        // 7. SRV-R3-C2: Signed worker token binds (agent_id, project_id, role) and overrides
+        //    forged query params (`agent_role=admin&project_id=proj_b`)
+        let worker_tok = sign_mcp_session_token(
+            &state,
+            Some("worker_1"),
+            Some("proj_a"),
+            Some("worker-1"),
+            "worker",
+        );
+        let r_forged_query = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_b".into()),
+                agent_id: Some("admin_0".into()),
+                agent_name: None,
+                agent_role: Some("admin".into()),
+                token: Some(worker_tok.clone()),
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "notes_read",
+                    "arguments": { "project_id": "proj_b", "path": "secrets.md" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(r_forged_query.0["result"]["isError"], true);
+        assert!(r_forged_query.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("cross-project access denied"));
+
+        // Tampered token MUST be rejected
+        let r_tampered = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                token: Some(format!("{worker_tok}tampered")),
+                ..McpHttpQuery::default()
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": { "name": "notes_list", "arguments": {} }
+            })),
+        )
+        .await;
+        assert_eq!(r_tampered.0["result"]["isError"], true);
+        assert!(r_tampered.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("invalid"));
+
+        // 8. SRV-R3-C2: In PairingToken mode, unsigned POST /mcp is rejected while signed succeeds
+        let mut auth_cfg = crate::AppConfig {
+            credentials_dir: tmp.join("auth-creds"),
+            workspaces_dir: tmp.join("auth-ws"),
+            db_path: tmp.join("auth-test.db"),
+            auth_mode: metrodeck_protocol::InfraAuthMode::PairingToken,
+            pairing_token: Some("pairing-secret".into()),
+            ..crate::AppConfig::default()
+        };
+        auth_cfg.enable_local_agent_exec = false;
+        let auth_state = AppState::new(auth_cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let r_unauth_mcp = api_mcp_http(
+            State(auth_state.clone()),
+            Query(McpHttpQuery {
+                project_id: Some("proj_a".into()),
+                ..McpHttpQuery::default()
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": { "name": "notes_list", "arguments": {} }
+            })),
+        )
+        .await;
+        assert_eq!(r_unauth_mcp.0["result"]["isError"], true);
+        assert!(r_unauth_mcp.0["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing signed MCP session token"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

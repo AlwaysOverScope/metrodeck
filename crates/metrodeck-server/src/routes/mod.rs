@@ -14,6 +14,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         // Health & Dashboard Overview
         .route("/health", get(api::health))
+        .route("/healthz", get(api::health))
         .route(
             "/api/v1/system/environments",
             get(crate::interop::api_system_environments),
@@ -121,6 +122,19 @@ pub fn router(state: AppState) -> Router {
         )
         // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge)
         .route("/mcp", post(crate::mcp::api_mcp_http))
+        // Rotating Device-Bound Mobile/Client Sessions (24h access + 30d single-use rotating refresh)
+        .route(
+            "/api/v1/auth/device-session",
+            post(crate::auth::api_create_device_session),
+        )
+        .route(
+            "/api/v1/auth/device-session/refresh",
+            post(crate::auth::api_refresh_device_session),
+        )
+        .route(
+            "/api/v1/auth/device-session/revoke",
+            post(crate::auth::api_revoke_device_session),
+        )
         .route(
             "/api/v1/projects/{id}/git/status",
             get(api::project_git_status),
