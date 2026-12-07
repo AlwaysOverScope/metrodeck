@@ -10,6 +10,8 @@ import type {
 } from '@/types/protocol';
 import { formatKind } from '@/types/protocol';
 import AeStatusBadge from './AeStatusBadge.vue';
+import AeReviewSummary from './AeReviewSummary.vue';
+import AeDiffViewer from './AeDiffViewer.vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { safeHttpUrl } from '@/utils/urlSafety';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
@@ -342,21 +344,34 @@ const selectedReviewAction = ref<CodeReviewAction>(
     (codeReviewPreview.value?.has_remote ? 'create_pr' : 'merge_local')
 );
 
-const codeDiffSnippet = computed(() => {
-  const raw = codeReviewPreview.value?.diff_patch ?? '';
-  if (!raw) return [];
-  return raw
-    .split('\n')
-    .slice(0, 48)
-    .map((line) => {
-      if (line.startsWith('@@')) return { kind: 'hunk', text: line };
-      if (line.startsWith('+') && !line.startsWith('+++')) return { kind: 'add', text: line };
-      if (line.startsWith('-') && !line.startsWith('---')) return { kind: 'del', text: line };
-      if (line.startsWith('diff --git') || line.startsWith('+++') || line.startsWith('---'))
-        return { kind: 'meta', text: line };
-      return { kind: 'ctx', text: line };
-    });
+const codeDiffRaw = computed(() => codeReviewPreview.value?.diff_patch ?? '');
+
+const deliveryStatusBadge = computed<{ label: string; cls: string } | null>(() => {
+  const exec = execResultObj.value;
+  if (!exec) return null;
+  const mode = typeof exec.delivery_mode === 'string' ? exec.delivery_mode : '';
+  const agent =
+    (typeof exec.notified_agent_name === 'string' && exec.notified_agent_name) ||
+    (typeof exec.notified_agent_id === 'string' && exec.notified_agent_id) ||
+    'agent';
+  if (mode === 'sent') {
+    return { label: `Sent to ${agent}`, cls: 'ae-pill--success' };
+  }
+  if (mode === 'queued') {
+    return { label: `Queued for ${agent}`, cls: 'ae-pill--violet' };
+  }
+  return null;
 });
+
+function openReviewFileInVsCode(filePath: string) {
+  const repoPath = codeReviewPreview.value?.repo_path;
+  void app.openInVsCode({
+    project_id: props.item.project_id ?? undefined,
+    path: repoPath ?? undefined,
+    file: filePath,
+    mode: 'desktop',
+  });
+}
 
 const execResultObj = computed<Record<string, unknown> | null>(() => {
   const r = props.item.execution_result;
@@ -648,7 +663,10 @@ function openApprovalContextMenu(ev: MouseEvent) {
     <div class="approval-summary-row">
       <div class="approval-summary-text">
         <h3 class="approval-title">{{ item.title }}</h3>
-        <p v-if="!isUserQuestion" class="approval-summary">{{ item.summary }}</p>
+        <div v-if="isCodeReview && item.summary" class="approval-review-summary">
+          <AeReviewSummary :text="item.summary" :collapsed-height="compact ? 96 : 132" />
+        </div>
+        <p v-else-if="!isUserQuestion && !isCodeReview" class="approval-summary">{{ item.summary }}</p>
       </div>
       <div v-if="isInvoice" class="invoice-hero-amt mono">{{ invoiceAmount }}</div>
       <div v-else-if="isCodeReview && codeReviewPreview" class="code-hero-stats mono">
@@ -660,6 +678,38 @@ function openApprovalContextMenu(ev: MouseEvent) {
           <span class="cr-del">-{{ codeReviewPreview.total_deletions }}</span>
           <span class="muted">({{ codeReviewPreview.files_changed?.length ?? 0 }}f)</span>
         </span>
+      </div>
+    </div>
+
+    <!-- Direct Action & Feedback Strip for Pending Code Reviews (always visible without expanding Details) -->
+    <div v-if="isCodeReview && isPending && codeReviewPreview && !compact" class="cr-inline-controls">
+      <div class="cr-inline-row">
+        <select
+          v-model="selectedReviewAction"
+          class="ae-input ae-input--sm cr-inline-select"
+          aria-label="Action on Approve"
+        >
+          <option value="create_pr" :disabled="!codeReviewPreview.has_remote">
+            Approve → Push &amp; Create PR
+          </option>
+          <option value="merge_and_push" :disabled="!codeReviewPreview.has_remote">
+            Approve → Merge into {{ codeReviewPreview.base_branch }} &amp; Push
+          </option>
+          <option value="push_branch" :disabled="!codeReviewPreview.has_remote">
+            Approve → Push Branch Only
+          </option>
+          <option value="merge_local">
+            Approve → Merge Locally into {{ codeReviewPreview.base_branch }}
+          </option>
+        </select>
+        <input
+          v-model="decisionNote"
+          type="text"
+          class="ae-input ae-input--sm cr-inline-note"
+          placeholder="Feedback or follow-up note (immediately sent or queued to agent)…"
+          @keydown.meta.enter.prevent="submitDecision(true)"
+          @keydown.ctrl.enter.prevent="submitDecision(true)"
+        />
       </div>
     </div>
 
@@ -1039,14 +1089,17 @@ function openApprovalContextMenu(ev: MouseEvent) {
               </div>
             </div>
 
-            <pre v-if="codeDiffSnippet.length && !compact" class="cr-diff mono"><div
-              v-for="(line, i) in codeDiffSnippet"
-              :key="i"
-              class="cr-dline"
-              :class="`cr-dline--${line.kind}`"
-            >{{ line.text }}</div></pre>
+            <AeDiffViewer
+              v-if="codeDiffRaw && !compact"
+              :diff="codeDiffRaw"
+              :compact="true"
+              :max-lines="60"
+              :truncated="Boolean(codeReviewPreview.diff_truncated)"
+              :show-vs-code-button="!isAndroid"
+              @open-vscode="openReviewFileInVsCode"
+            />
 
-            <div v-if="isPending" class="cr-action-row">
+            <div v-if="isPending && compact" class="cr-action-row">
               <label class="ae-label">Action on Approve</label>
               <select v-model="selectedReviewAction" class="ae-input ae-input--sm" style="max-width: 280px">
                 <option value="create_pr" :disabled="!codeReviewPreview.has_remote">
@@ -1080,13 +1133,13 @@ function openApprovalContextMenu(ev: MouseEvent) {
           >{{ JSON.stringify(previewObj, null, 2) }}</pre>
 
           <input
-            v-if="isPending && !isUserQuestion"
+            v-if="isPending && !isUserQuestion && !(isCodeReview && !compact)"
             v-model="decisionNote"
             type="text"
             class="ae-input"
             :placeholder="
               isCodeReview
-                ? 'Optional note or change-request feedback (sent straight back to session on Reject)…'
+                ? 'Feedback or follow-up note (immediately sent or queued to agent)…'
                 : 'Optional decision note…'
             "
           />
@@ -1097,9 +1150,14 @@ function openApprovalContextMenu(ev: MouseEvent) {
     <!-- Execution Result / Decision Audit -->
     <div v-if="!isPending" class="decided-footer">
       <div class="decided-row">
-        <div class="muted" style="font-size: 12px">
-          Decided by <strong>{{ item.decided_by ?? 'operator' }}</strong>
-          <span v-if="item.decision_note"> — "{{ item.decision_note }}"</span>
+        <div class="decided-meta">
+          <span class="muted" style="font-size: 12px">
+            Decided by <strong>{{ item.decided_by ?? 'operator' }}</strong>
+            <span v-if="item.decision_note"> — "{{ item.decision_note }}"</span>
+          </span>
+          <span v-if="deliveryStatusBadge" class="ae-pill mono" :class="deliveryStatusBadge.cls">
+            {{ deliveryStatusBadge.label }}
+          </span>
         </div>
         <div v-if="isCodeReview || isSuggestion" class="cr-head-btns">
           <a
@@ -1230,6 +1288,41 @@ function openApprovalContextMenu(ev: MouseEvent) {
   margin: 3px 0 0;
   color: var(--ae-text-secondary);
   font-size: 13px;
+}
+
+.approval-review-summary {
+  margin-top: 6px;
+}
+
+.cr-inline-controls {
+  padding: 8px 10px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.cr-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cr-inline-select {
+  flex: 0 1 250px;
+  min-width: 190px;
+}
+
+.cr-inline-note {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.decided-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .invoice-hero-amt {

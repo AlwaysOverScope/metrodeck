@@ -1437,44 +1437,164 @@ pub async fn execute_approved_code_review(
     }))
 }
 
-/// Forward operator review feedback straight back into the requester session's live terminal
-/// when a code review approval is denied / changes are requested.
+#[derive(Debug, Clone)]
+pub struct ReviewNotificationResult {
+    pub agent_id: String,
+    pub agent_name: Option<String>,
+    pub delivered: bool,
+    pub queued: bool,
+    pub mode: &'static str,
+}
+
+/// Forward operator code-review decision and feedback straight into the requester agent session
+/// via `engine::deliver_approval_message_to_agent_with_outcome` (ACP + tmux + remote peer aware):
+/// - If the agent is idle, starts working on it immediately (`delivery_mode = "sent"`).
+/// - If the agent is currently busy on a turn, adds it to the agent's prompt queue (`delivery_mode = "queued"`).
 pub async fn notify_session_review_feedback(
     state: &AppState,
     item: &ApprovalItem,
     approved: bool,
+    execution_ok: bool,
     note: Option<&str>,
-) {
-    let Some(agent_id) = item.requester_entity_id.as_deref() else {
-        return;
-    };
+) -> Option<ReviewNotificationResult> {
+    let agent_id = item
+        .requester_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.preview
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })?
+        .to_string();
+
+    let agent_name = state
+        .store
+        .get_agent_session(&agent_id)
+        .ok()
+        .map(|s| s.name)
+        .or_else(|| {
+            item.preview
+                .get("session_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+
     let branch = item
         .preview
         .get("branch")
         .and_then(|v| v.as_str())
         .unwrap_or("your branch");
+    let base_branch = item
+        .preview
+        .get("base_branch")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main");
+    let trimmed_note = note.map(str::trim).filter(|s| !s.is_empty());
 
-    let msg = if approved {
-        let pr_hint = item
-            .execution_result
-            .as_ref()
+    let (source, msg) = if approved && execution_ok {
+        let exec = item.execution_result.as_ref();
+        let pr_url = exec
             .and_then(|r| r.get("pr_url"))
             .and_then(|v| v.as_str())
-            .map(|u| format!(" PR: {u}"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pr_error = exec
+            .and_then(|r| r.get("pr_error"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let action_label = exec
+            .and_then(|r| r.get("action"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("approved");
+        let merged = exec
+            .and_then(|r| r.get("merged"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let pushed = exec
+            .and_then(|r| r.get("pushed"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut outcome_parts: Vec<String> = Vec::new();
+        if let Some(url) = pr_url {
+            outcome_parts.push(format!("PR created: {url}"));
+        } else if merged && pushed {
+            outcome_parts.push(format!("merged into '{base_branch}' and pushed"));
+        } else if merged {
+            outcome_parts.push(format!("merged locally into '{base_branch}'"));
+        } else if pushed {
+            outcome_parts.push(format!("pushed branch '{branch}'"));
+        } else {
+            outcome_parts.push(format!("action '{action_label}' completed"));
+        }
+        if let Some(pe) = pr_error {
+            outcome_parts.push(format!("PR API note: {pe}"));
+        }
+        let outcome = outcome_parts.join("; ");
+
+        let body = if let Some(n) = trimmed_note {
+            format!(
+                "[MetroDeck Code Review APPROVED] \"{}\" on branch '{}' ({outcome}).\n\nOperator note:\n{n}\n\nPlease act on the operator's note right away.",
+                item.title, branch
+            )
+        } else {
+            format!(
+                "[MetroDeck Code Review APPROVED] \"{}\" on branch '{}' ({outcome}). Review is complete — continue with any remaining tasks or summarize next steps.",
+                item.title, branch
+            )
+        };
+        ("code_review_approved", body)
+    } else if approved && !execution_ok {
+        let err_detail = item
+            .execution_result
+            .as_ref()
+            .and_then(|r| r.get("error"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Host git execution failed.");
+        let note_block = trimmed_note
+            .map(|n| format!("\n\nOperator note:\n{n}"))
             .unwrap_or_default();
-        format!(
-            "[MetroDeck Code Review APPROVED] Branch '{branch}' ({}) was approved and completed.{pr_hint}",
-            item.title
-        )
-    } else if let Some(feedback) = note.map(str::trim).filter(|s| !s.is_empty()) {
-        format!(
-            "[MetroDeck Code Review — Changes Requested on branch '{branch}']: {feedback}. Please update branch '{branch}' and call submit_code_review again when ready."
-        )
+        let body = format!(
+            "[MetroDeck Code Review — Approval Execution Failed] \"{}\" on branch '{}' -> '{}' was approved, but host execution failed:\n\n{err_detail}{note_block}\n\nPlease resolve this issue on branch '{}' and call submit_code_review again.",
+            item.title, branch, base_branch, branch
+        );
+        ("code_review_failed", body)
     } else {
-        return;
+        let body = if let Some(feedback) = trimmed_note {
+            format!(
+                "[MetroDeck Code Review — Changes Requested] \"{}\" on branch '{}' -> '{}' needs changes:\n\n{feedback}\n\nPlease address this feedback on branch '{}' and call submit_code_review when ready.",
+                item.title, branch, base_branch, branch
+            )
+        } else {
+            format!(
+                "[MetroDeck Code Review — Changes Requested] \"{}\" on branch '{}' -> '{}' was sent back for revisions without an inline note. Please inspect your changes, ask the user via ask_user if clarification is needed, and call submit_code_review when ready.",
+                item.title, branch, base_branch
+            )
+        };
+        ("code_review_changes_requested", body)
     };
 
-    let _ = crate::tmux::send_prompt_to_tmux(state, agent_id, &msg).await;
+    let outcome = crate::engine::deliver_approval_message_to_agent_with_outcome(
+        state, &agent_id, &msg, source,
+    )
+    .await;
+
+    Some(ReviewNotificationResult {
+        agent_id,
+        agent_name,
+        delivered: outcome.delivered,
+        queued: outcome.queued,
+        mode: outcome.mode(),
+    })
 }
 
 // -----------------------------------------------------------------------------
