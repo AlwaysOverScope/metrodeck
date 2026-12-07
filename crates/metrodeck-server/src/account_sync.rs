@@ -1332,6 +1332,9 @@ pub async fn api_sign_out(State(state): State<AppState>) -> ApiResult<Value> {
     profile.linked_accounts.clear();
     profile.primary_email = None;
     profile.storage_mode = SyncStorageMode::LocalOnly;
+    // Show the sign-in / local-mode picker again: without this a signed-out desktop kept
+    // `onboarding_completed = true` and never offered sign-in again.
+    profile.onboarding_completed = false;
     profile.sync_revision += 1;
     save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     crate::storage_sync::disable_google_drive_sync_on_sign_out(&state);
@@ -2090,6 +2093,25 @@ mod tests {
     use super::*;
     use metrodeck_store::Store;
     use crate::state::AppConfig;
+
+    #[tokio::test]
+    async fn sign_out_brings_back_the_sign_in_picker() {
+        let tmp = std::env::temp_dir().join(format!("ae-signout-test-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let mut profile = get_or_init_profile(&state);
+        profile.onboarding_completed = true;
+        save_profile(&state, &mut profile).unwrap();
+
+        let Json(resp) = api_sign_out(State(state.clone())).await.unwrap();
+        assert_eq!(resp["profile"]["onboarding_completed"], false);
+        assert!(!get_or_init_profile(&state).onboarding_completed, "persisted, so the picker shows after restart too");
+    }
 
     #[test]
     fn account_linking_vault_isolation_and_multi_device_sync() {
