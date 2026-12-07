@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { prefetchRoutePath } from '@/router';
 import { useAppStore } from '@/stores/app';
 import { triggerHaptic } from '@/services/androidBridge';
 
@@ -68,11 +69,27 @@ const isMoreActive = computed(
   () => !primaryTabs.value.some((t) => t.path === route.path)
 );
 
+// Lazy route chunks make `route.path` lag the tap, so track the target for instant highlighting.
+const pendingNavPath = ref<string | null>(null);
+
+function isTabActive(path: string): boolean {
+  return pendingNavPath.value ? pendingNavPath.value === path : route.path === path;
+}
+
 function go(path: string) {
   triggerHaptic('tick');
   moreOpen.value = false;
+  pendingNavPath.value = path;
+  prefetchRoutePath(path);
   void router.push(path);
 }
+
+watch(
+  () => route.path,
+  () => {
+    pendingNavPath.value = null;
+  }
+);
 
 function toggleMore() {
   triggerHaptic('tick');
@@ -139,7 +156,7 @@ onBeforeUnmount(() => {
             :key="item.path"
             type="button"
             class="more-tile"
-            :class="{ 'more-tile--active': route.path === item.path }"
+            :class="{ 'more-tile--active': isTabActive(item.path) }"
             @click="go(item.path)"
           >
             <span class="more-tile__label">{{ item.label }}</span>
@@ -188,7 +205,7 @@ onBeforeUnmount(() => {
       :key="tab.path"
       type="button"
       class="mb-tab"
-      :class="{ 'mb-tab--active': route.path === tab.path }"
+      :class="{ 'mb-tab--active': isTabActive(tab.path) }"
       @click="go(tab.path)"
     >
       <span class="mb-tab__icon" aria-hidden="true">
