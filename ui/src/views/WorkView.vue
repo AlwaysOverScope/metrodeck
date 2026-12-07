@@ -44,6 +44,13 @@ import {
 } from '@/utils/transcriptPagination';
 import { shouldShowOutboxEntryInQueueTray } from '@/utils/syncReconcile';
 import {
+  DEFAULT_SECURITY_PROFILE,
+  SECURITY_PROFILES,
+  securityProfile,
+  securityProfileFromSession,
+  type SecurityProfileId,
+} from '@/utils/securityProfiles';
+import {
   eventToHotkeyString,
   formatHotkeyLabel,
   matchesHotkeyDown,
@@ -105,6 +112,51 @@ interface UnifiedSession {
   projectId?: string | null;
   executionTarget?: SessionExecutionTarget;
   executionDistro?: string | null;
+  /** Optimistic row shown between "Start" and the daemon reporting the real session. */
+  pending?: boolean;
+}
+
+/**
+ * A session the user has asked for but the daemon has not confirmed yet. It is rendered in the
+ * rail immediately so creating a session feels instant, then swapped for the real one.
+ */
+interface PendingSpawn {
+  key: string;
+  label: string;
+  runtime: string;
+  projectId: string | null;
+  infraId: string | null;
+  hostId?: string;
+  sandboxId?: string;
+  createdAt: number;
+  /** Agent IDs that already existed, so an unnamed new arrival can still be matched. */
+  knownAgentIds: Set<string>;
+}
+
+const pendingSpawns = ref<PendingSpawn[]>([]);
+/** Give up on a placeholder after this long and tell the user rather than spinning forever. */
+const PENDING_SPAWN_TIMEOUT_MS = 90_000;
+const PENDING_SPAWN_REFRESH_DELAYS_MS = [120, 600, 1600, 4000];
+
+function registerPendingSpawn(
+  init: Omit<PendingSpawn, 'key' | 'createdAt' | 'knownAgentIds'>
+): PendingSpawn {
+  const entry: PendingSpawn = {
+    ...init,
+    key: `pending:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: Date.now(),
+    knownAgentIds: new Set(app.agents.map((a) => a.entity_id)),
+  };
+  pendingSpawns.value = [...pendingSpawns.value, entry];
+  return entry;
+}
+
+function dropPendingSpawn(key: string) {
+  if (!pendingSpawns.value.some((p) => p.key === key)) return;
+  pendingSpawns.value = pendingSpawns.value.filter((p) => p.key !== key);
+  if (selectedKey.value === key) {
+    selectedKey.value = null;
+  }
 }
 
 function mapEntityStatusToClawtree(s: string): ClawtreeStatus {
@@ -160,30 +212,11 @@ const renameTargetSession = ref<UnifiedSession | null>(null);
 const renameDraft = ref('');
 const renameInputEl = ref<HTMLInputElement | null>(null);
 const renamingSession = ref(false);
-const spawningOrchestrator = ref(false);
 const interrupting = ref(false);
-
-const projectOrchestrator = computed(() =>
-  app.getProjectOrchestrator(activeProject.value?.id ?? null)
-);
 
 const projectDefaultSessionId = computed(
   () => app.getDefaultSessionForProject(activeProject.value?.id ?? null)?.entity_id ?? null
 );
-
-async function handleSpawnOrchestrator() {
-  const pid = activeProject.value?.id;
-  if (!pid || spawningOrchestrator.value) return;
-  spawningOrchestrator.value = true;
-  try {
-    const { agent } = await app.spawnProjectOrchestrator(pid);
-    selectSession(`agent:${agent.entity_id}`);
-  } catch (err) {
-    app.addToast('danger', 'Failed to spawn Project Orchestrator', String(err));
-  } finally {
-    spawningOrchestrator.value = false;
-  }
-}
 
 function ctxSetAsDefaultSession() {
   const s = sessionCtxMenu.value?.session;
@@ -403,6 +436,69 @@ async function submitRenameSession() {
   }
 }
 
+// --- Converting a live session's security profile ---
+const showSecurityModal = ref(false);
+const securityTargetSession = ref<UnifiedSession | null>(null);
+const securityDraft = ref<SecurityProfileId>(DEFAULT_SECURITY_PROFILE);
+const convertingSecurity = ref(false);
+
+function sessionSecurityProfile(s: UnifiedSession) {
+  const spec = s.entityId ? app.agents.find((a) => a.entity_id === s.entityId) : null;
+  return securityProfileFromSession(spec ?? {});
+}
+
+function openSecurityModal(session?: UnifiedSession) {
+  const s = session ?? activeSession.value;
+  closeSessionContextMenu();
+  if (!s?.entityId) return;
+  securityTargetSession.value = s;
+  securityDraft.value = sessionSecurityProfile(s).id;
+  showSecurityModal.value = true;
+}
+
+/** Tells the user when a change will only bite after the session restarts. */
+const activeSecurityConversionNote = computed<string | null>(() => {
+  const s = securityTargetSession.value;
+  if (!s?.entityId) return null;
+  if (securityDraft.value === sessionSecurityProfile(s).id) return null;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  if (spec?.transport === 'acp') {
+    return 'Applies on this session’s next turn — the conversation is preserved.';
+  }
+  return 'This tmux session keeps its launch-time permissions until it is restarted.';
+});
+
+async function submitSecurityChange() {
+  const s = securityTargetSession.value;
+  if (!s?.entityId || convertingSecurity.value) return;
+  const next = securityProfile(securityDraft.value);
+  if (next.id === sessionSecurityProfile(s).id) {
+    showSecurityModal.value = false;
+    return;
+  }
+  convertingSecurity.value = true;
+  try {
+    const { appliesNow } = await app.setAgentPermissionMode(s.entityId, next.permissionMode);
+    showSecurityModal.value = false;
+    securityTargetSession.value = null;
+    if (!appliesNow) {
+      app.addToast(
+        'warning',
+        `${s.label} is now ${next.title}`,
+        'This tmux session keeps its current permissions until it is restarted.'
+      );
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Could not change security profile',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    convertingSecurity.value = false;
+  }
+}
+
 function selectSession(key: string) {
   const prevKey = selectedKey.value;
   const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
@@ -491,6 +587,22 @@ const sessions = computed<UnifiedSession[]>(() => {
       clawtreeName: c.name,
       folder: c.folder,
       projectId: c.project_id,
+    });
+  }
+
+  // Sessions the user just asked for — rendered as soon as "Start" is pressed.
+  for (const p of pendingSpawns.value) {
+    if (p.projectId !== pid) continue;
+    out.push({
+      key: p.key,
+      label: p.label,
+      runtime: p.runtime,
+      status: 'working',
+      hostId: p.hostId,
+      sandboxId: p.sandboxId,
+      infraId: p.infraId,
+      projectId: p.projectId,
+      pending: true,
     });
   }
 
@@ -1220,6 +1332,77 @@ watch(
   { immediate: true }
 );
 
+/**
+ * Swap each optimistic placeholder for the real session once the daemon reports it, carrying the
+ * user's selection across so the chat they are already looking at becomes the live one.
+ */
+function reconcilePendingSpawns() {
+  if (pendingSpawns.value.length === 0) return;
+  const now = Date.now();
+  const remaining: PendingSpawn[] = [];
+  // Two placeholders can share a name, so never let them resolve to the same session.
+  const claimed = new Set<string>();
+  let changed = false;
+
+  for (const p of pendingSpawns.value) {
+    const sameProject = app.agents.filter(
+      (a) => (a.project_id ?? null) === p.projectId && !claimed.has(a.entity_id)
+    );
+    const match =
+      sameProject.find((a) => (a.name ?? '').trim() === p.label) ??
+      sameProject.find((a) => !p.knownAgentIds.has(a.entity_id));
+    if (match) {
+      claimed.add(match.entity_id);
+      changed = true;
+      if (selectedKey.value === p.key) {
+        selectedKey.value = `agent:${match.entity_id}`;
+      }
+      continue;
+    }
+    if (now - p.createdAt > PENDING_SPAWN_TIMEOUT_MS) {
+      changed = true;
+      if (selectedKey.value === p.key) selectedKey.value = null;
+      app.addToast(
+        'warning',
+        'Session did not start',
+        `"${p.label}" never reported in — check the target machine.`
+      );
+      continue;
+    }
+    remaining.push(p);
+  }
+
+  if (changed) {
+    pendingSpawns.value = remaining;
+  }
+}
+
+watch(
+  () => app.agents.map((a) => `${a.entity_id}:${a.name ?? ''}`).join(','),
+  () => reconcilePendingSpawns()
+);
+
+// Placeholders that never resolve still need to expire, even if `app.agents` never changes.
+let pendingSpawnSweepTimer: ReturnType<typeof setInterval> | null = null;
+watch(
+  () => pendingSpawns.value.length > 0,
+  (hasPending) => {
+    if (hasPending && !pendingSpawnSweepTimer) {
+      pendingSpawnSweepTimer = setInterval(reconcilePendingSpawns, 2000);
+    } else if (!hasPending && pendingSpawnSweepTimer) {
+      clearInterval(pendingSpawnSweepTimer);
+      pendingSpawnSweepTimer = null;
+    }
+  }
+);
+
+onUnmounted(() => {
+  if (pendingSpawnSweepTimer) {
+    clearInterval(pendingSpawnSweepTimer);
+    pendingSpawnSweepTimer = null;
+  }
+});
+
 // Support deep-linking from Ops Dashboard & Project VMs Manager:
 //   /?project=<id>&agent=<entityId>&mode=chat|tmux
 //   /?project=<id>&newSessionHost=<hostOrInfraId>
@@ -1295,6 +1478,14 @@ watch(
 const activeSession = computed(
   () => sessions.value.find((s) => s.key === selectedKey.value) ?? null
 );
+
+const activeSessionHostLabel = computed(() => {
+  const s = activeSession.value;
+  if (!s) return 'this machine';
+  const id = s.infraId || s.hostId;
+  if (!id || LOCAL_SESSION_HOST_IDS.has(id) || id === 'local-pc') return 'this machine';
+  return app.managedInfras.find((m) => m.id === id)?.name || app.hosts.find((h) => h.id === id)?.name || id;
+});
 
 const activeSessionSpec = computed(() => {
   const aid = activeSession.value?.entityId;
@@ -1979,6 +2170,15 @@ async function fetchLiveTranscript(
           });
     const nextMsgs = mergedWindow.messages;
     const nextFp = fingerprintTranscript(nextSource, nextMsgs);
+    // A refresh can widen the loaded window upward (the rail only prefetches a 10-message tail,
+    // so the first full fetch after a session switch prepends ~65 turns). Measure first so the
+    // reader's anchor can be re-pinned below, exactly like "Load older messages" does.
+    const isActiveStream =
+      !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
+    const anchorEl = isActiveStream ? streamEl.value : null;
+    const grewUpward = Boolean(prev) && mergedWindow.startIndex < (prev?.startIndex ?? 0);
+    const anchorScrollHeightBefore = anchorEl?.scrollHeight ?? 0;
+    const anchorScrollTopBefore = anchorEl?.scrollTop ?? 0;
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
     const changed =
@@ -2060,13 +2260,22 @@ async function fetchLiveTranscript(
       }
     }
 
-    if (
-      !prefetchOnly &&
-      activeSession.value?.entityId === agentId &&
-      workMode.value === 'chat'
-    ) {
+    if (isActiveStream) {
       if (selectedKey.value && pendingScrollRestoreKey === selectedKey.value) {
         void applyPendingSessionScrollRestore();
+      } else if (!forceScroll && changed && grewUpward && anchorEl && !isUserNearBottom.value) {
+        // Reading mid-history: hold the same turn under the cursor instead of letting the
+        // newly prepended history shove the viewport (and the scrollbar) upward.
+        await nextTick();
+        if (isStreamDomLive(anchorEl) && activeSession.value?.entityId === agentId) {
+          const delta = anchorEl.scrollHeight - anchorScrollHeightBefore;
+          if (delta > 0) {
+            ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
+            anchorEl.scrollTop = anchorScrollTopBefore + delta;
+            lastStreamScrollTop = anchorEl.scrollTop;
+            streamPeakScrollTop = anchorEl.scrollTop;
+          }
+        }
       } else if (forceScroll || changed) {
         const effectiveForce =
           forceScroll &&
@@ -2520,8 +2729,63 @@ function applyProgrammaticScroll(
   }
 }
 
+/**
+ * Hold the view at the newest message while late layout lands.
+ *
+ * A session swap paints the feed, but markdown, syntax highlighting, images, and web fonts all
+ * resolve over the following frames and keep growing `scrollHeight`. A single post-paint frame
+ * therefore pins to a "bottom" that stops being the bottom a moment later, stranding the reader
+ * mid-history (and nudging the scrollbar). Re-pin each frame until the height stops moving.
+ */
+let bottomSettleRafId: number | null = null;
+
+function cancelBottomSettle() {
+  if (bottomSettleRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(bottomSettleRafId);
+  }
+  bottomSettleRafId = null;
+}
+
+function settleStreamToBottom(key: string | null, deadlineMs = 900) {
+  if (!key || typeof requestAnimationFrame !== 'function') return;
+  cancelBottomSettle();
+  const startedAt = nowMonotonicMs();
+  let lastHeight = -1;
+  let stableFrames = 0;
+
+  const step = () => {
+    bottomSettleRafId = null;
+    // Any of these means the user moved on (or took over) — stop fighting them.
+    if (selectedKey.value !== key) return;
+    if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+    if (activeVmTerminal.value || activeBrowserTab.value) return;
+    if (isStreamTouching || !isUserNearBottom.value) return;
+    if (pendingScrollRestoreKey) return;
+
+    const el = streamEl.value;
+    if (!isStreamDomLive(el)) return;
+
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxScroll - el.scrollTop > 1) {
+      applyProgrammaticScroll(el, maxScroll, true, key, true);
+    }
+
+    if (el.scrollHeight === lastHeight) {
+      stableFrames += 1;
+    } else {
+      stableFrames = 0;
+      lastHeight = el.scrollHeight;
+    }
+    if (stableFrames >= 3 || nowMonotonicMs() - startedAt > deadlineMs) return;
+    bottomSettleRafId = requestAnimationFrame(step);
+  };
+
+  bottomSettleRafId = requestAnimationFrame(step);
+}
+
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
+  cancelBottomSettle();
   ignoreProgrammaticScrollUntil = 0;
   programmaticScrollTargetTop = null;
   const hasVisibleContent =
@@ -2739,8 +3003,15 @@ async function applyPendingSessionScrollRestore() {
     scrollHeight: el.scrollHeight,
     clientHeight: el.clientHeight,
   });
-  // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes
-  applyProgrammaticScroll(el, target.scrollTop, target.atBottom, key, target.atBottom);
+  // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes.
+  // For the bottom case, overshoot and let the browser clamp — immune to measurement rounding.
+  applyProgrammaticScroll(
+    el,
+    target.atBottom ? el.scrollHeight : target.scrollTop,
+    target.atBottom,
+    key,
+    target.atBottom
+  );
   pendingScrollRestoreKey = null;
 
   if (typeof requestAnimationFrame === 'function') {
@@ -2756,7 +3027,17 @@ async function applyPendingSessionScrollRestore() {
         scrollHeight: liveEl.scrollHeight,
         clientHeight: liveEl.clientHeight,
       });
-      applyProgrammaticScroll(liveEl, refined.scrollTop, refined.atBottom, key, refined.atBottom);
+      applyProgrammaticScroll(
+        liveEl,
+        refined.atBottom ? liveEl.scrollHeight : refined.scrollTop,
+        refined.atBottom,
+        key,
+        refined.atBottom
+      );
+      // Markdown/images/highlighting keep growing the feed past this frame — hold the bottom.
+      if (refined.atBottom) {
+        settleStreamToBottom(key);
+      }
     });
   }
 }
@@ -2798,6 +3079,7 @@ function scrollChatToBottom(force = false) {
       return;
     }
     applyProgrammaticScroll(el, el.scrollHeight, true, selectedKey.value, true);
+    settleStreamToBottom(selectedKey.value);
   });
 }
 
@@ -3869,6 +4151,33 @@ watch(
   }
 );
 
+// Switching to a session must not wait out the (up to 25s) idle poll interval before its full
+// window loads — the rail prefetch only keeps a 10-message tail warm. Fetch right away, debounced
+// so arrowing through the list doesn't fire a request per row.
+let switchFetchTimer: ReturnType<typeof setTimeout> | null = null;
+watch(
+  () => activeSession.value?.entityId,
+  (entityId) => {
+    if (switchFetchTimer) {
+      clearTimeout(switchFetchTimer);
+      switchFetchTimer = null;
+    }
+    if (!entityId || workMode.value !== 'chat' || isClientOffline()) return;
+    switchFetchTimer = setTimeout(() => {
+      switchFetchTimer = null;
+      if (activeSession.value?.entityId !== entityId) return;
+      void fetchLiveTranscript(entityId, false);
+    }, 90);
+  }
+);
+
+onUnmounted(() => {
+  if (switchFetchTimer) {
+    clearTimeout(switchFetchTimer);
+    switchFetchTimer = null;
+  }
+});
+
 function handleWorkResumeSync() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (isClientOffline()) return;
@@ -3919,6 +4228,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', onWindowBeforeUnload);
   window.addEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.addEventListener('visibilitychange', onWorkVisibilityChange);
+  hydrateDraftPreviewsFromStorage();
   scheduleTranscriptPoll();
 });
 
@@ -3939,6 +4249,7 @@ onActivated(() => {
 onDeactivated(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
+  cancelBottomSettle();
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
@@ -3953,6 +4264,7 @@ onDeactivated(() => {
 onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
+  cancelBottomSettle();
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   stopRailResize();
@@ -3977,6 +4289,10 @@ onUnmounted(() => {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
+  if (draftPreviewTimer) {
+    clearTimeout(draftPreviewTimer);
+    draftPreviewTimer = null;
+  }
   clearHeaderLongPress();
   activeTranscriptAbort?.abort();
   activeTranscriptAbort = null;
@@ -3989,8 +4305,67 @@ let draftLoadSeq = 0;
 let suppressDraftWatch = false;
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
 
+const DRAFT_LS_PREFIX = 'ae_draft:';
+
 function lsDraftKey(sessionKey: string): string {
-  return `ae_draft:${sessionKey}`;
+  return `${DRAFT_LS_PREFIX}${sessionKey}`;
+}
+
+/**
+ * Reactive mirror of `draftCache`, used for the unsent-draft line in the session rail.
+ * `draftCache` itself stays a plain object so keystrokes don't re-render every row; this copy
+ * is updated on a short debounce, which reads as instant but costs one render per pause.
+ */
+const draftPreviewByKey = ref<Record<string, string>>({});
+let draftPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+
+function applyDraftPreview(sessionKey: string, text: string) {
+  const trimmed = text.trim();
+  const current = draftPreviewByKey.value[sessionKey] ?? '';
+  if (current === trimmed) return;
+  const next = { ...draftPreviewByKey.value };
+  if (trimmed) {
+    next[sessionKey] = trimmed;
+  } else {
+    delete next[sessionKey];
+  }
+  draftPreviewByKey.value = next;
+}
+
+function setDraftPreview(sessionKey: string, text: string, immediate = false) {
+  if (draftPreviewTimer) {
+    clearTimeout(draftPreviewTimer);
+    draftPreviewTimer = null;
+  }
+  if (immediate) {
+    applyDraftPreview(sessionKey, text);
+    return;
+  }
+  draftPreviewTimer = setTimeout(() => {
+    draftPreviewTimer = null;
+    applyDraftPreview(sessionKey, text);
+  }, 140);
+}
+
+/** Surface drafts saved by an earlier visit so their sessions show them before being opened. */
+function hydrateDraftPreviewsFromStorage() {
+  try {
+    const next: Record<string, string> = { ...draftPreviewByKey.value };
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const lsKey = localStorage.key(i);
+      if (!lsKey?.startsWith(DRAFT_LS_PREFIX)) continue;
+      const sessionKey = lsKey.slice(DRAFT_LS_PREFIX.length);
+      const text = (localStorage.getItem(lsKey) ?? '').trim();
+      if (sessionKey && text) next[sessionKey] = text;
+    }
+    draftPreviewByKey.value = next;
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function sessionDraftPreview(s: UnifiedSession): string {
+  return draftPreviewByKey.value[s.key] ?? '';
 }
 
 function readSyncDraft(sessionKey: string): string | undefined {
@@ -4001,6 +4376,7 @@ function readSyncDraft(sessionKey: string): string | undefined {
     const raw = localStorage.getItem(lsDraftKey(sessionKey));
     if (raw !== null) {
       draftCache[sessionKey] = raw;
+      setDraftPreview(sessionKey, raw, true);
       return raw;
     }
   } catch {
@@ -4016,6 +4392,7 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
     draftTimer = null;
   }
   draftCache[sessionKey] = text;
+  setDraftPreview(sessionKey, text, true);
   try {
     if (text) {
       localStorage.setItem(lsDraftKey(sessionKey), text);
@@ -4050,6 +4427,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
+  setDraftPreview(nextKey, syncDraft ?? '', true);
   void nextTick(() => autoResizeComposer());
 
   if (syncDraft === undefined) {
@@ -4057,6 +4435,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
     if (seq !== draftLoadSeq || selectedKey.value !== nextKey) return;
     if (loaded && promptText.value === '') {
       draftCache[nextKey] = loaded;
+      setDraftPreview(nextKey, loaded, true);
       try {
         localStorage.setItem(lsDraftKey(nextKey), loaded);
       } catch {
@@ -4077,6 +4456,7 @@ watch(promptText, (val) => {
   if (suppressDraftWatch || !selectedKey.value) return;
   const sessionKey = selectedKey.value;
   draftCache[sessionKey] = val;
+  setDraftPreview(sessionKey, val);
   try {
     if (val) {
       localStorage.setItem(lsDraftKey(sessionKey), val);
@@ -5799,6 +6179,17 @@ function loadPreferredSpawnRuntime(): 'agy' | 'claude' | 'codex' | 'custom' {
   return 'claude';
 }
 
+const SPAWN_SECURITY_PREF_KEY = 'ae_spawn_security_profile_v1';
+function loadPreferredSecurityProfile(): SecurityProfileId {
+  try {
+    const v = localStorage.getItem(SPAWN_SECURITY_PREF_KEY);
+    if (v === 'isolated' || v === 'guarded' || v === 'spicy') return v;
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SECURITY_PROFILE;
+}
+
 const showSpawnOptions = ref(false);
 const spawningRuntime = ref<string | null>(null);
 const selectedSpawnRuntime = ref<'agy' | 'claude' | 'codex' | 'custom'>(loadPreferredSpawnRuntime());
@@ -5812,8 +6203,7 @@ const spawnForm = reactive({
   sandbox_id: '',
   workspace_seed: '',
   initial_prompt: '',
-  yolo: false,
-  permission_mode: 'default' as 'default' | 'auto' | 'yolo',
+  security_profile: DEFAULT_SECURITY_PROFILE as SecurityProfileId,
   execution_target: 'native' as SessionExecutionTarget,
   execution_distro: '',
   claude_model: initialModelPrefs.claude_model,
@@ -5822,10 +6212,18 @@ const spawnForm = reactive({
   agy_effort: initialModelPrefs.agy_effort,
 });
 
-function setSpawnPermissionMode(mode: 'default' | 'auto' | 'yolo') {
-  spawnForm.permission_mode = mode;
-  spawnForm.yolo = mode === 'yolo';
-}
+const selectedSecurityProfile = computed(() => securityProfile(spawnForm.security_profile));
+
+watch(
+  () => spawnForm.security_profile,
+  (id) => {
+    try {
+      localStorage.setItem(SPAWN_SECURITY_PREF_KEY, id);
+    } catch {
+      // ignore
+    }
+  }
+);
 
 watch(selectedSpawnRuntime, (rt) => {
   try {
@@ -6944,42 +7342,11 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
   return out;
 });
 
-const spawnDirectTargets = computed(() =>
-  spawnTargetOptions.value.filter((t) => t.targetRole !== 'vm_orchestrator')
-);
-
-const spawnOrchestratorTargets = computed(() =>
-  spawnTargetOptions.value.filter((t) => t.targetRole === 'vm_orchestrator')
-);
-
 const selectedSpawnTarget = computed<SpawnTargetOption>(() => {
   return (
     spawnTargetOptions.value.find((t) => t.key === spawnForm.target_key) ??
     spawnTargetOptions.value[0]
   );
-});
-
-const selectedSpawnTargetRoleMeta = computed(() => {
-  const role = selectedSpawnTarget.value.targetRole;
-  if (role === 'vm_orchestrator') {
-    return {
-      badge: 'VM Orchestrator',
-      tone: 'amber' as const,
-      summary: 'Negotiates & boots an isolated VM / sandbox',
-    };
-  }
-  if (role === 'local') {
-    return {
-      badge: 'Direct Host',
-      tone: 'cyan' as const,
-      summary: 'Runs directly on this machine OS',
-    };
-  }
-  return {
-    badge: 'Direct Machine',
-    tone: 'cyan' as const,
-    summary: 'Static OS host · runs directly on shared filesystem',
-  };
 });
 
 const SHARED_HOST_SANDBOX_IDS = new Set([
@@ -7009,6 +7376,22 @@ interface SpawnVmOption {
 const selectedSpawnUsesSharedHostDefault = computed<boolean>(() => {
   const mode = (selectedSpawnTarget.value.allocationMode || '').toLowerCase();
   return !mode || mode === 'shared_host' || mode === 'host' || mode === 'direct';
+});
+
+// Isolated only delivers its sandbox promise when the session gets its own VM; warn instead of
+// silently pretending a shared-host target is locked down.
+const securityProfileSandboxCaveat = computed<string | null>(() => {
+  if (!selectedSecurityProfile.value.needsSandbox) return null;
+  const target = selectedSpawnTarget.value;
+  if (target.kind === 'local') {
+    return 'Runs directly on this machine — no VM isolation here.';
+  }
+  const landsOnSharedHost =
+    spawnForm.sandbox_id === 'host-default' ||
+    (spawnForm.sandbox_id === '' && selectedSpawnUsesSharedHostDefault.value);
+  return landsOnSharedHost
+    ? `Runs directly on ${target.label} — pick a VM above for real isolation.`
+    : null;
 });
 
 const spawnTargetAgents = computed(() => {
@@ -7125,7 +7508,6 @@ const spawnSubVmOptions = computed<SpawnVmOption[]>(() => {
   return Array.from(byId.values());
 });
 
-const showRunInAgentsDropdown = ref(false);
 const showRunInPicker = ref(false);
 const runInPickerRef = ref<HTMLElement | null>(null);
 
@@ -7153,7 +7535,6 @@ onUnmounted(() => {
 watch(
   () => [spawnForm.target_key, spawnForm.sandbox_id, showSpawnModal.value],
   () => {
-    showRunInAgentsDropdown.value = false;
     showRunInPicker.value = false;
   }
 );
@@ -7188,23 +7569,6 @@ const selectedRunInAgents = computed(() => {
     return spawnSharedHostAgents.value;
   }
   return spawnSubVmOptions.value.find((e) => e.id === sb)?.agents ?? [];
-});
-
-const selectedSpawnRunInHint = computed<string>(() => {
-  const target = selectedSpawnTarget.value;
-  if (target.kind !== 'infra') return '';
-  const sb = spawnForm.sandbox_id;
-  if (!sb) {
-    if (selectedSpawnUsesSharedHostDefault.value) {
-      return `Runs directly on ${target.label}`;
-    }
-    return `Creates a fresh isolated VM on ${target.label}`;
-  }
-  if (sb === 'host-default') {
-    return `Runs directly on ${target.label} (no VM)`;
-  }
-  const match = spawnSubVmOptions.value.find((e) => e.id === sb);
-  return `Runs inside VM “${match?.name || sb}”`;
 });
 
 async function loadSpawnInfraEnvs(infraId: string) {
@@ -7398,6 +7762,22 @@ const SPAWN_AGENT_OPTIONS: Array<{
   { id: 'custom', title: 'Custom Shell', accent: 'muted' },
 ];
 
+const selectedSpawnRuntimeTitle = computed(
+  () => SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime.value)?.title ?? 'Session'
+);
+
+// One-line digest of everything tucked behind "More options"
+const spawnOptionsSummary = computed(() => {
+  const parts: string[] = [];
+  if (spawnForm.name.trim()) parts.push(spawnForm.name.trim());
+  if (spawnSeedShortLabel.value) parts.push(spawnSeedShortLabel.value);
+  const effort = spawnForm.claude_effort || spawnForm.agy_effort;
+  if (effort) parts.push(effort);
+  if (spawnForm.initial_prompt.trim()) parts.push('prompt');
+  if (settings.useAcpMode) parts.push('acp');
+  return parts.join(' · ');
+});
+
 function integrationsForRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
   return app.connectedIntegrations.filter((i) => {
     const p = formatKind(i.provider);
@@ -7504,8 +7884,7 @@ function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
 
   spawnForm.initial_prompt = '';
   spawnForm.customRuntime = '';
-  spawnForm.yolo = false;
-  spawnForm.permission_mode = 'default';
+  spawnForm.security_profile = loadPreferredSecurityProfile();
   spawnForm.execution_target = 'native';
   spawnForm.execution_distro = usableWslDistros.value[0] ?? '';
   if (!hostEnv.value) {
@@ -7531,130 +7910,136 @@ function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
 
 async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
   if (spawningRuntime.value) return;
+
+  const target = selectedSpawnTarget.value;
+  if (selectedSpawnInfraOffline.value) {
+    app.addToast(
+      'warning',
+      `${selectedSpawnInfraOffline.value.label} is offline`,
+      'Retry the connection or pick another host before starting a session.'
+    );
+    return;
+  }
+  if (target.key === 'none' || (isAndroidMobile.value && target.kind === 'infra' && !target.id)) {
+    app.addToast(
+      'warning',
+      'No Machine configured',
+      'Add a homelab or remote Machine in Settings → Machines to run coding agents from Android.'
+    );
+    return;
+  }
+
   spawningRuntime.value = rt;
+
+  const runtime: AgentRuntime =
+    rt === 'custom' ? { custom: spawnForm.customRuntime.trim() || 'shell' } : rt;
+
+  const existingNames = existingProjectSessionNames();
+  const chosenName = spawnForm.name.trim()
+    ? deduplicateSessionName(spawnForm.name, existingNames)
+    : nextIncrementedSessionName(rt, existingNames, 'session');
+  // Only apply an explicit account override if it's compatible with the chosen agent runtime
+  const compatIds = new Set(integrationsForRuntime(rt).map((i) => i.id));
+  const chosenIntegration =
+    spawnForm.integration_id && compatIds.has(spawnForm.integration_id)
+      ? spawnForm.integration_id
+      : null;
+
+  const chosenInfraId = target.kind === 'infra' ? target.id : 'local-pc';
+  const chosenHostId =
+    target.kind === 'host' ? target.id : target.kind === 'infra' ? target.id : null;
+  const chosenSandboxId = target.kind === 'local' ? null : spawnForm.sandbox_id.trim() || null;
+
+  const bindingWorkspace =
+    target.kind === 'infra'
+      ? activeProject.value?.infra_bindings?.find((b) => b.infra_id === target.id)
+          ?.workspace_path ?? null
+      : null;
+
+  const rawSeed = spawnForm.workspace_seed.trim();
+  const resolvedSeed =
+    target.kind === 'local'
+      ? rawSeed || null
+      : (rawSeed && !isLocalPcPath(rawSeed) ? rawSeed : null) ||
+        bindingWorkspace ||
+        activeProjectRemoteRepoUrl.value ||
+        null;
+
+  const chosenModel =
+    rt === 'claude'
+      ? spawnForm.claude_model.trim() || null
+      : rt === 'agy'
+        ? resolveAgyModelArg(spawnForm.agy_model, spawnForm.agy_effort)
+        : null;
+  const chosenEffort =
+    rt === 'claude'
+      ? spawnForm.claude_effort.trim() || null
+      : rt === 'agy'
+        ? spawnForm.agy_effort.trim() || null
+        : null;
+
+  const permissionMode = selectedSecurityProfile.value.permissionMode;
+  const spawnPayload = {
+    name: chosenName,
+    runtime,
+    role: spawnForm.role.trim() || 'worker',
+    host_id: chosenHostId,
+    sandbox_id: chosenSandboxId,
+    project_id: activeProject.value?.id ?? null,
+    integration_id: chosenIntegration,
+    infra_id: chosenInfraId,
+    workspace_seed: resolvedSeed,
+    initial_prompt: spawnForm.initial_prompt.trim() || null,
+    yolo: permissionMode === 'yolo',
+    permission_mode: permissionMode,
+    execution_target: target.kind === 'local' ? spawnForm.execution_target : 'native',
+    execution_distro:
+      target.kind === 'local' && spawnForm.execution_target === 'wsl'
+        ? spawnForm.execution_distro.trim() || null
+        : null,
+    model: chosenModel,
+    effort: chosenEffort,
+    transport: (settings.useAcpMode ? 'acp' : 'tmux') as 'acp' | 'tmux',
+  };
+
+  // Register the session in the rail and focus it *before* the round-trip so the click feels
+  // instant; `reconcilePendingSpawns` swaps in the real session the moment the daemon reports it.
+  const placeholder = registerPendingSpawn({
+    label: chosenName,
+    runtime: rt === 'custom' ? spawnForm.customRuntime.trim() || 'shell' : rt,
+    projectId: activeProject.value?.id ?? null,
+    infraId: target.kind === 'infra' ? target.id : null,
+    hostId: chosenHostId ?? undefined,
+    sandboxId: chosenSandboxId ?? undefined,
+  });
+  selectSession(placeholder.key);
+
+  showSpawnModal.value = false;
+  spawnForm.name = '';
+  spawnForm.initial_prompt = '';
+
   try {
-    const runtime: AgentRuntime =
-      rt === 'custom'
-        ? { custom: spawnForm.customRuntime.trim() || 'shell' }
-        : rt;
-
-    const existingNames = existingProjectSessionNames();
-    const chosenName = spawnForm.name.trim()
-      ? deduplicateSessionName(spawnForm.name, existingNames)
-      : nextIncrementedSessionName(rt, existingNames, 'session');
-    // Only apply an explicit account override if it's compatible with the chosen agent runtime
-    const compatIds = new Set(integrationsForRuntime(rt).map((i) => i.id));
-    const chosenIntegration =
-      spawnForm.integration_id && compatIds.has(spawnForm.integration_id)
-        ? spawnForm.integration_id
-        : null;
-
-    if (spawnForm.role === 'orchestrator' && activeProject.value?.id) {
-      const { agent } = await app.spawnProjectOrchestrator(activeProject.value.id, {
-        runtime,
-        name: spawnForm.name.trim() || undefined,
-        integration_id: chosenIntegration,
-        force_new: true,
-      });
-      showSpawnModal.value = false;
-      spawnForm.name = '';
-      spawnForm.role = 'worker';
-      spawnForm.initial_prompt = '';
-      spawnForm.yolo = false;
-      spawnForm.permission_mode = 'default';
-      selectSession(`agent:${agent.entity_id}`);
-      return;
-    }
-
-    const prevIds = new Set(app.agents.map((a) => a.entity_id));
-    const target = selectedSpawnTarget.value;
-    if (target.key === 'none' || (isAndroidMobile.value && target.kind === 'infra' && !target.id)) {
-      app.addToast(
-        'warning',
-        'No Machine configured',
-        'Add a homelab or remote Machine in Settings → Machines to run coding agents from Android.'
-      );
-      return;
-    }
-
-    const chosenInfraId = target.kind === 'infra' ? target.id : 'local-pc';
-    const chosenHostId =
-      target.kind === 'host'
-        ? target.id
-        : target.kind === 'infra'
-          ? target.id
-          : null;
-    const chosenSandboxId =
-      target.kind === 'local' ? null : spawnForm.sandbox_id.trim() || null;
-
-    const bindingWorkspace =
-      target.kind === 'infra'
-        ? activeProject.value?.infra_bindings?.find((b) => b.infra_id === target.id)
-            ?.workspace_path ?? null
-        : null;
-
-    const rawSeed = spawnForm.workspace_seed.trim();
-    const resolvedSeed =
-      target.kind === 'local'
-        ? rawSeed || null
-        : (rawSeed && !isLocalPcPath(rawSeed) ? rawSeed : null) ||
-          bindingWorkspace ||
-          activeProjectRemoteRepoUrl.value ||
-          null;
-
-    const chosenModel =
-      rt === 'claude'
-        ? spawnForm.claude_model.trim() || null
-        : rt === 'agy'
-          ? resolveAgyModelArg(spawnForm.agy_model, spawnForm.agy_effort)
-          : null;
-    const chosenEffort =
-      rt === 'claude'
-        ? spawnForm.claude_effort.trim() || null
-        : rt === 'agy'
-          ? spawnForm.agy_effort.trim() || null
-          : null;
-
-    const spawnPayload = {
-      name: chosenName,
-      runtime,
-      role: spawnForm.role.trim() || 'worker',
-      host_id: chosenHostId,
-      sandbox_id: chosenSandboxId,
-      project_id: activeProject.value?.id ?? null,
-      integration_id: chosenIntegration,
-      infra_id: chosenInfraId,
-      workspace_seed: resolvedSeed,
-      initial_prompt: spawnForm.initial_prompt.trim() || null,
-      yolo: spawnForm.permission_mode === 'yolo',
-      permission_mode: spawnForm.permission_mode,
-      execution_target: target.kind === 'local' ? spawnForm.execution_target : 'native',
-      execution_distro:
-        target.kind === 'local' && spawnForm.execution_target === 'wsl'
-          ? spawnForm.execution_distro.trim() || null
-          : null,
-      model: chosenModel,
-      effort: chosenEffort,
-      transport: (settings.useAcpMode ? 'acp' : 'tmux') as 'acp' | 'tmux',
-    };
     await app.spawnAgent(spawnPayload as Parameters<typeof app.spawnAgent>[0]);
-
-    showSpawnModal.value = false;
-    spawnForm.name = '';
-    spawnForm.initial_prompt = '';
-    spawnForm.yolo = false;
-    spawnForm.permission_mode = 'default';
-
-    // Auto-select the newly spawned session once refreshed
-    setTimeout(async () => {
-      await app.refreshAll(true);
-      const newest = app.agents.find((a) => !prevIds.has(a.entity_id));
-      if (newest) {
-        selectedKey.value = `agent:${newest.entity_id}`;
-      }
-    }, 320);
+  } catch (err) {
+    dropPendingSpawn(placeholder.key);
+    app.addToast(
+      'danger',
+      'Could not start session',
+      err instanceof Error ? err.message : String(err)
+    );
+    return;
   } finally {
     spawningRuntime.value = null;
+  }
+
+  // Nudge the daemon a few times so the real session replaces the placeholder quickly even when
+  // SSE is slow or the agent is being provisioned on a remote machine.
+  for (const delay of PENDING_SPAWN_REFRESH_DELAYS_MS) {
+    setTimeout(() => {
+      if (pendingSpawns.value.some((p) => p.key === placeholder.key)) {
+        void app.refreshAll(true);
+      }
+    }, delay);
   }
 }
 
@@ -8180,20 +8565,31 @@ async function quickApproveSessionReview(approvalId: string) {
                       :class="isCompleted(s) ? 'state-text--completed' : `state-text--${s.status}`"
                     >
                       {{
-                        s.status === 'working'
-                          ? 'working'
-                          : s.status === 'needs_input'
-                            ? 'input'
-                            : s.status === 'waiting_on_subagents'
-                              ? 'waiting'
-                              : isCompleted(s)
-                                ? 'done'
-                                : s.runtime
+                        s.pending
+                          ? 'starting'
+                          : s.status === 'working'
+                            ? 'working'
+                            : s.status === 'needs_input'
+                              ? 'input'
+                              : s.status === 'waiting_on_subagents'
+                                ? 'waiting'
+                                : isCompleted(s)
+                                  ? 'done'
+                                  : s.runtime
                       }}
                     </span>
                   </div>
                   <div class="session-row__preview">
-                    <template v-if="sessionPreviewFor(s)">
+                    <span v-if="s.pending" class="session-row__preview-empty">
+                      Starting {{ s.runtime }}…
+                    </span>
+                    <template v-else-if="sessionDraftPreview(s)">
+                      <span class="preview-draft">Draft:</span>
+                      <span class="session-row__preview-text session-row__preview-text--draft">
+                        {{ sessionDraftPreview(s) }}
+                      </span>
+                    </template>
+                    <template v-else-if="sessionPreviewFor(s)">
                       <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
                       <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
                     </template>
@@ -8682,6 +9078,23 @@ async function quickApproveSessionReview(approvalId: string) {
                 </span>
                 <span class="stage-more-badge mono">
                   {{ activeSessionTransport === 'acp' ? 'ON' : 'OFF' }}
+                </span>
+              </button>
+
+              <button
+                v-if="activeSession?.entityId"
+                type="button"
+                class="stage-more-item"
+                role="menuitem"
+                title="Convert this session to a different security profile"
+                @click="openSecurityModal(); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M8 1.8 13.2 4v3.9c0 3-2.1 5.4-5.2 6.3C4.9 13.3 2.8 10.9 2.8 7.9V4L8 1.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">Security</span>
+                <span class="stage-more-badge mono">
+                  {{ activeSession ? sessionSecurityProfile(activeSession).title : '' }}
                 </span>
               </button>
 
@@ -9204,6 +9617,10 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               <div class="welcome-mark mono">{{ activeSession.runtime }}</div>
               <div class="welcome-name">{{ activeSession.label }}</div>
+              <div v-if="activeSession.pending" class="welcome-starting">
+                <span class="stream-loading__spinner" aria-hidden="true" />
+                <span>Starting on {{ activeSessionHostLabel }}…</span>
+              </div>
             </div>
 
           <div v-else class="stream-feed">
@@ -10411,6 +10828,17 @@ async function quickApproveSessionReview(approvalId: string) {
           <button type="button" class="ctx-item" @click="openRenameModal(sessionCtxMenu.session)">
             <span>Rename Session</span>
           </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            @click="openSecurityModal(sessionCtxMenu.session)"
+          >
+            <span>Change Security</span>
+            <span class="ctx-item__tag mono">
+              {{ sessionSecurityProfile(sessionCtxMenu.session).title }}
+            </span>
+          </button>
           <button type="button" class="ctx-item" @click="ctxOpenMode('chat')">
             <span>Open in Chat</span>
           </button>
@@ -10897,613 +11325,27 @@ async function quickApproveSessionReview(approvalId: string) {
       </div>
     </Teleport>
 
-    <!-- Spawn Session Modal (Reordered: Execution Mode Top -> Station + Options -> Runtime + Start Bottom) -->
+    <!-- New Session Modal — Agent → Host → Security, with everything else behind "More options" -->
     <Teleport to="body">
       <div v-if="showSpawnModal" class="ae-scrim" @click.self="showSpawnModal = false">
         <div class="ae-modal spawn-modal-quick" role="dialog" aria-modal="true" aria-label="New Session">
-          <div class="ae-section-header">
-            <div>
-              <h2 style="margin: 0; font-size: 16px; font-weight: 650">
-                New Session{{ activeProject ? ` · ${activeProject.name}` : '' }}
-              </h2>
-              <div class="muted" style="font-size: 12px; margin-top: 2px">
-                Configure mode, machine, and agent runtime
-              </div>
-            </div>
+          <div class="spawn-head">
+            <h2 class="spawn-head__title">New Session</h2>
             <button
               type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
+              class="spawn-head__close"
+              aria-label="Close"
               @click="showSpawnModal = false"
             >
-              Close
-            </button>
-          </div>
-
-          <!-- 1. Execution Mode / YOLO Segmented Selector on TOP -->
-          <div class="spawn-mode-box">
-            <div class="spawn-env-row">
-              <span class="spawn-env-label">Execution Mode</span>
-              <div class="spawn-mode-seg" role="radiogroup" aria-label="Execution Mode">
-                <button
-                  type="button"
-                  class="spawn-mode-btn"
-                  :class="{ 'spawn-mode-btn--active': spawnForm.permission_mode === 'default' }"
-                  @click="setSpawnPermissionMode('default')"
-                >
-                  Default
-                </button>
-                <button
-                  type="button"
-                  class="spawn-mode-btn"
-                  :class="{ 'spawn-mode-btn--active': spawnForm.permission_mode === 'auto' }"
-                  @click="setSpawnPermissionMode('auto')"
-                >
-                  Auto
-                </button>
-                <button
-                  type="button"
-                  class="spawn-mode-btn"
-                  :class="{
-                    'spawn-mode-btn--active spawn-mode-btn--yolo': spawnForm.permission_mode === 'yolo',
-                  }"
-                  @click="setSpawnPermissionMode('yolo')"
-                >
-                  YOLO
-                </button>
-              </div>
-            </div>
-            <div class="spawn-env-hint mono">
-              {{
-                spawnForm.permission_mode === 'yolo'
-                  ? 'Bypass all permission prompts automatically'
-                  : spawnForm.permission_mode === 'auto'
-                    ? 'Auto-approve safe actions; prompt only when needed'
-                    : 'Prompt before running privileged tools or edits'
-              }}
-            </div>
-
-            <div v-if="activeProject" class="spawn-env-row spawn-role-row">
-              <span class="spawn-env-label">Session Type</span>
-              <div class="spawn-mode-seg" role="radiogroup" aria-label="Session Type">
-                <button
-                  type="button"
-                  class="spawn-mode-btn"
-                  :class="{ 'spawn-mode-btn--active': spawnForm.role !== 'orchestrator' }"
-                  @click="spawnForm.role = 'worker'"
-                >
-                  Session
-                </button>
-                <span class="spawn-tip-wrap">
-                  <button
-                    type="button"
-                    class="spawn-mode-btn"
-                    :class="{ 'spawn-mode-btn--active': spawnForm.role === 'orchestrator' }"
-                    title="Coordinates prompts, delegates tasks, and manages worker sessions in this project"
-                    @click="spawnForm.role = 'orchestrator'"
-                  >
-                    Orchestrator
-                  </button>
-                  <span class="spawn-tip-bubble" role="tooltip">
-                    Coordinator session that routes prompts, spawns workers, and delegates tasks across this project.
-                  </span>
-                </span>
-              </div>
-            </div>
-            <div v-if="activeProject && spawnForm.role === 'orchestrator'" class="spawn-env-hint mono">
-              {{
-                projectOrchestrator
-                  ? `Project Orchestrator “${projectOrchestrator.name}” is already running — Start will create an additional orchestrator session.`
-                  : 'Opt-in coordinator session — routes prompts, spawns workers, and delegates tasks across this project.'
-              }}
-            </div>
-
-            <div class="spawn-env-row spawn-acp-row">
-              <div class="spawn-acp-label-wrap">
-                <span class="spawn-env-label">ACP Mode</span>
-                <span class="spawn-acp-tag mono">AGY · Claude · Codex</span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                class="ae-bool-switch"
-                :class="{ 'ae-bool-switch--on': settings.useAcpMode }"
-                :aria-checked="settings.useAcpMode"
-                aria-label="Enable ACP Mode for new sessions"
-                @click="settings.toggleUseAcpMode()"
-              >
-                <span class="ae-bool-switch__thumb" />
-              </button>
-            </div>
-            <div class="spawn-env-hint mono">
-              {{
-                settings.useAcpMode
-                  ? 'Direct structured streaming & native permissions for AGY, Claude, Codex & custom ACP (no tmux)'
-                  : 'Classic tmux PTY mode (toggle on to test ACP across AGY, Claude & Codex)'
-              }}
-            </div>
-          </div>
-
-          <!-- 2. Target Station / VM & Environment Selector -->
-          <div
-            v-if="spawnTargetOptions.length > 1 || crossBoundaryEnvAvailable"
-            class="spawn-env-box"
-          >
-            <div v-if="spawnTargetOptions.length > 1" class="spawn-env-row">
-              <span class="spawn-env-label">Target Machine</span>
-              <div style="display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0">
-                <select
-                  v-model="spawnForm.target_key"
-                  class="ae-select spawn-env-select"
-                  aria-label="Target Machine or Host"
-                  style="max-width: 290px; width: 100%"
-                >
-                  <template v-if="spawnOrchestratorTargets.length > 0">
-                    <optgroup v-if="spawnDirectTargets.length > 0" label="Direct Machines">
-                      <option v-for="t in spawnDirectTargets" :key="t.key" :value="t.key">
-                        {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
-                      </option>
-                    </optgroup>
-                    <optgroup label="VM Orchestrators">
-                      <option v-for="t in spawnOrchestratorTargets" :key="t.key" :value="t.key">
-                        {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
-                      </option>
-                    </optgroup>
-                  </template>
-                  <template v-else>
-                    <option v-for="t in spawnTargetOptions" :key="t.key" :value="t.key">
-                      {{ t.isDefault ? '★ ' : '' }}{{ t.label }} ({{ t.detail }})
-                    </option>
-                  </template>
-                </select>
-              </div>
-            </div>
-
-            <!-- Execution mode badge: Direct Host / Machine vs VM Orchestrator -->
-            <div
-              v-if="spawnTargetOptions.length > 1 && selectedSpawnTarget.key !== 'none' && !selectedSpawnInfraOffline"
-              class="spawn-target-role-row"
-            >
-              <span
-                class="spawn-target-role-pill"
-                :class="`spawn-target-role-pill--${selectedSpawnTargetRoleMeta.tone}`"
-              >
-                {{ selectedSpawnTargetRoleMeta.badge }}
-              </span>
-              <span class="spawn-env-hint">{{ selectedSpawnTargetRoleMeta.summary }}</span>
-            </div>
-
-            <!-- Offline warning for unreachable remote Station -->
-            <div
-              v-if="selectedSpawnInfraOffline"
-              class="spawn-offline-warn"
-            >
-              <span><strong>{{ selectedSpawnInfraOffline.label }}</strong> is offline</span>
-              <button
-                type="button"
-                class="ae-btn ae-btn--sm"
-                :disabled="probingOfflineInfra"
-                @click="retryOfflineInfraProbe(selectedSpawnInfraOffline.infra_id)"
-              >
-                {{ probingOfflineInfra ? 'Probing…' : 'Retry' }}
-              </button>
-            </div>
-
-            <!-- Remote Managed Station: custom VM selector with per-VM agent counts & expandable agent list -->
-            <template v-else-if="selectedSpawnTarget.kind === 'infra'">
-              <div class="spawn-env-row">
-                <span class="spawn-env-label">Run In</span>
-                <div style="display: flex; align-items: center; gap: 6px; flex: 1; justify-content: flex-end; min-width: 0">
-                  <div ref="runInPickerRef" class="spawn-vm-picker">
-                    <button
-                      type="button"
-                      class="spawn-vm-picker__trigger"
-                      :class="{ 'spawn-vm-picker__trigger--open': showRunInPicker }"
-                      aria-haspopup="listbox"
-                      :aria-expanded="showRunInPicker"
-                      @click="showRunInPicker = !showRunInPicker"
-                    >
-                      <span class="spawn-vm-picker__label">{{ selectedRunInLabel }}</span>
-                      <span v-if="selectedRunInAgents.length > 0" class="spawn-vm-picker__count mono">
-                        {{ selectedRunInAgents.length }}
-                      </span>
-                      <svg class="spawn-vm-picker__chev" viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
-                        <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-                      </svg>
-                    </button>
-
-                    <div v-if="showRunInPicker" class="spawn-vm-picker__menu" role="listbox" aria-label="Select VM">
-                      <button
-                        v-if="!selectedSpawnUsesSharedHostDefault"
-                        type="button"
-                        class="spawn-vm-picker__opt"
-                        :class="{ 'spawn-vm-picker__opt--active': spawnForm.sandbox_id === '' }"
-                        role="option"
-                        :aria-selected="spawnForm.sandbox_id === ''"
-                        @click="pickRunInOption('')"
-                      >
-                        <div class="spawn-vm-picker__opt-main">
-                          <span class="spawn-vm-picker__opt-name">New isolated VM</span>
-                          <span class="spawn-vm-picker__opt-sub">Negotiate &amp; boot a fresh isolated VM</span>
-                        </div>
-                        <span class="spawn-vm-picker__opt-badge mono">auto</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        class="spawn-vm-picker__opt"
-                        :class="{
-                          'spawn-vm-picker__opt--active': selectedSpawnUsesSharedHostDefault
-                            ? spawnForm.sandbox_id === ''
-                            : spawnForm.sandbox_id === 'host-default',
-                        }"
-                        role="option"
-                        :aria-selected="
-                          selectedSpawnUsesSharedHostDefault
-                            ? spawnForm.sandbox_id === ''
-                            : spawnForm.sandbox_id === 'host-default'
-                        "
-                        @click="pickRunInOption(selectedSpawnUsesSharedHostDefault ? '' : 'host-default')"
-                      >
-                        <div class="spawn-vm-picker__opt-main">
-                          <span class="spawn-vm-picker__opt-name">{{ selectedSpawnTarget.label }} (Host)</span>
-                          <span class="spawn-vm-picker__opt-sub">Shared host OS</span>
-                        </div>
-                        <span class="spawn-vm-picker__opt-badge mono">
-                          {{ spawnSharedHostAgents.length }} {{ spawnSharedHostAgents.length === 1 ? 'agent' : 'agents' }}
-                        </span>
-                      </button>
-
-                      <template v-if="spawnSubVmOptions.length > 0">
-                        <div class="spawn-vm-picker__group-lbl">VMs</div>
-                        <button
-                          v-for="env in spawnSubVmOptions"
-                          :key="env.id"
-                          type="button"
-                          class="spawn-vm-picker__opt"
-                          :class="{ 'spawn-vm-picker__opt--active': spawnForm.sandbox_id === env.id }"
-                          role="option"
-                          :aria-selected="spawnForm.sandbox_id === env.id"
-                          @click="pickRunInOption(env.id)"
-                        >
-                          <div class="spawn-vm-picker__opt-main">
-                            <span class="spawn-vm-picker__opt-name">{{ env.name }}</span>
-                            <span v-if="env.meta" class="spawn-vm-picker__opt-sub mono">{{ env.meta }}</span>
-                          </div>
-                          <span class="spawn-vm-picker__opt-badge mono">
-                            {{ env.agents.length }} {{ env.agents.length === 1 ? 'agent' : 'agents' }}
-                          </span>
-                        </button>
-                      </template>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--sm"
-                    style="padding: 3px 7px; min-width: 28px"
-                    title="Refresh VMs on this Machine"
-                    :disabled="loadingSpawnInfraEnvs"
-                    @click="loadSpawnInfraEnvs(selectedSpawnTarget.id)"
-                  >
-                    {{ loadingSpawnInfraEnvs ? '…' : '↻' }}
-                  </button>
-                </div>
-              </div>
-
-              <div v-if="selectedSpawnRunInHint" class="spawn-runin-meta">
-                <span class="spawn-env-hint mono">{{ selectedSpawnRunInHint }}</span>
-                <button
-                  v-if="selectedRunInAgents.length > 0"
-                  type="button"
-                  class="spawn-vm-agents-pill mono"
-                  :class="{ 'spawn-vm-agents-pill--open': showRunInAgentsDropdown }"
-                  @click="showRunInAgentsDropdown = !showRunInAgentsDropdown"
-                >
-                  <span>{{ selectedRunInAgents.length }} {{ selectedRunInAgents.length === 1 ? 'agent' : 'agents' }}</span>
-                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-                    <path
-                      :d="showRunInAgentsDropdown ? 'M3 7.5 6 4.5 9 7.5' : 'M3 4.5 6 7.5 9 4.5'"
-                      stroke="currentColor"
-                      stroke-width="1.4"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
-                </button>
-                <span v-else class="spawn-env-hint mono muted">0 agents</span>
-              </div>
-
-              <div v-if="showRunInAgentsDropdown && selectedRunInAgents.length > 0" class="spawn-vm-agents-list">
-                <div
-                  v-for="ag in selectedRunInAgents"
-                  :key="ag.id"
-                  class="spawn-vm-agent-item"
-                >
-                  <span
-                    class="sdot"
-                    :class="ag.status === 'working' ? 'sdot--blue sdot--working' : 'sdot--idle'"
-                  />
-                  <span class="spawn-vm-agent-item__name">{{ ag.name }}</span>
-                  <span class="spawn-vm-agent-item__rt mono muted">{{ ag.runtime }}</span>
-                </div>
-              </div>
-            </template>
-            <div
-              v-if="selectedSpawnTarget.kind === 'infra' && spawnInfraEnvsWarning"
-              class="spawn-env-hint mono"
-              style="color: var(--ae-amber, #f59e0b)"
-            >
-              {{ spawnInfraEnvsWarning }}
-            </div>
-
-            <!-- Registered Direct Host / VM Orchestrator: pick Auto new VM/sandbox or existing sandbox -->
-            <div
-              v-if="selectedSpawnTarget.kind === 'host'"
-              class="spawn-env-row"
-            >
-              <span class="spawn-env-label">
-                {{ selectedSpawnTarget.targetRole === 'vm_orchestrator' ? 'VM / Sandbox' : 'Sandbox' }}
-              </span>
-              <select
-                v-model="spawnForm.sandbox_id"
-                class="ae-select spawn-env-select"
-                aria-label="Sandbox on target Host"
-                style="max-width: 290px; width: 100%"
-              >
-                <option value="">
-                  {{
-                    selectedSpawnTarget.targetRole === 'vm_orchestrator'
-                      ? 'Negotiate new VM / Sandbox (Auto)'
-                      : 'New Sandbox (Auto)'
-                  }}
-                </option>
-                <option v-for="sb in spawnSubVmOptions" :key="sb.id" :value="sb.id">
-                  {{ sb.name }}{{ sb.agents.length > 0 ? ` · ${sb.agents.length} ${sb.agents.length === 1 ? 'agent' : 'agents'}` : '' }}
-                </option>
-              </select>
-            </div>
-
-            <!-- Local PC Cross-Boundary Execution Environment Selector (WSL ↔ Windows) -->
-            <template v-if="selectedSpawnTarget.kind === 'local' && crossBoundaryEnvAvailable">
-              <div class="spawn-env-row">
-                <span class="spawn-env-label">Environment</span>
-                <div class="spawn-env-seg" role="group" aria-label="Session execution environment">
-                  <template v-if="hostEnv?.daemon_os === 'wsl'">
-                    <button
-                      type="button"
-                      class="spawn-env-btn"
-                      :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'native' }"
-                      @click="spawnForm.execution_target = 'native'"
-                    >
-                      WSL{{ hostEnv.current_wsl_distro ? ` (${hostEnv.current_wsl_distro})` : '' }}
-                    </button>
-                    <button
-                      type="button"
-                      class="spawn-env-btn"
-                      :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'windows' }"
-                      @click="spawnForm.execution_target = 'windows'"
-                    >
-                      Windows Host
-                    </button>
-                  </template>
-                  <template v-else-if="hostEnv?.daemon_os === 'windows' && usableWslDistros.length > 0">
-                    <button
-                      type="button"
-                      class="spawn-env-btn"
-                      :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'native' }"
-                      @click="spawnForm.execution_target = 'native'"
-                    >
-                      Windows
-                    </button>
-                    <button
-                      type="button"
-                      class="spawn-env-btn"
-                      :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'wsl' }"
-                      @click="
-                        spawnForm.execution_target = 'wsl';
-                        if (!spawnForm.execution_distro && usableWslDistros.length > 0) {
-                          spawnForm.execution_distro = usableWslDistros[0];
-                        }
-                      "
-                    >
-                      WSL Linux
-                    </button>
-                  </template>
-                </div>
-              </div>
-
-              <div
-                v-if="
-                  hostEnv?.daemon_os === 'windows' &&
-                  spawnForm.execution_target === 'wsl' &&
-                  usableWslDistros.length > 1
-                "
-                class="spawn-env-distro"
-              >
-                <label class="spawn-env-hint">Distro:</label>
-                <select v-model="spawnForm.execution_distro" class="ae-select spawn-env-select">
-                  <option v-for="d in usableWslDistros" :key="d" :value="d">{{ d }}</option>
-                </select>
-              </div>
-
-              <div v-if="spawnForm.execution_target === 'windows' && hostEnv?.daemon_os === 'wsl'" class="spawn-env-hint mono">
-                <template v-if="windowsDetectedCliNames.length > 0">
-                  Windows ready: {{ windowsDetectedCliNames.join(', ') }}
-                </template>
-                <template v-else>
-                  Bridging to Windows Host via PowerShell
-                </template>
-              </div>
-              <div v-else-if="spawnForm.execution_target === 'wsl' && hostEnv?.daemon_os === 'windows'" class="spawn-env-hint mono">
-                WSL{{ spawnForm.execution_distro ? ` · ${spawnForm.execution_distro}` : '' }}
-              </div>
-            </template>
-          </div>
-
-          <!-- Collapsible Options & Advanced (Includes Model & Reasoning Effort) -->
-          <div class="spawn-opts-wrap">
-            <button
-              type="button"
-              class="spawn-opts-toggle"
-              :aria-expanded="showSpawnOptions"
-              @click="showSpawnOptions = !showSpawnOptions"
-            >
-              <svg
-                viewBox="0 0 12 12"
-                width="10"
-                height="10"
-                fill="none"
-                class="t3-chevron"
-                :class="{ 't3-chevron--open': showSpawnOptions }"
-                aria-hidden="true"
-              >
-                <path d="M4.2 2.5L7.8 6L4.2 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
               </svg>
-              <span>Options &amp; Advanced</span>
-              <span class="spawn-opts-summary mono">
-                {{ spawnForm.name || 'auto' }}{{ spawnSeedShortLabel ? ` · ${spawnSeedShortLabel}` : '' }}{{ spawnForm.claude_effort || spawnForm.agy_effort ? ` · ${spawnForm.claude_effort || spawnForm.agy_effort}` : '' }}{{ spawnForm.initial_prompt.trim() ? ' · prompt' : '' }}
-              </span>
             </button>
-
-            <div v-if="showSpawnOptions" class="spawn-opts-body">
-              <!-- Model Version & Reasoning Effort (Inside Collapsible Advanced) -->
-              <div class="spawn-model-box">
-                <div class="spawn-model-row">
-                  <span class="spawn-model-tag spawn-model-tag--amber">Claude</span>
-                  <select
-                    v-model="spawnForm.claude_model"
-                    class="ae-select spawn-model-select"
-                    aria-label="Claude model version"
-                  >
-                    <option v-for="m in CLAUDE_MODEL_OPTIONS" :key="m.value" :value="m.value">
-                      {{ m.value ? m.label : 'Model: Default' }}
-                    </option>
-                  </select>
-                  <select
-                    v-model="spawnForm.claude_effort"
-                    class="ae-select spawn-effort-select"
-                    aria-label="Claude reasoning effort"
-                  >
-                    <option v-for="e in CLAUDE_EFFORT_OPTIONS" :key="e.value" :value="e.value">
-                      {{ e.value ? `Effort: ${e.label}` : 'Effort: Default' }}
-                    </option>
-                  </select>
-                </div>
-                <div class="spawn-model-row">
-                  <span class="spawn-model-tag spawn-model-tag--indigo">AGY</span>
-                  <select
-                    v-model="spawnForm.agy_model"
-                    class="ae-select spawn-model-select"
-                    aria-label="AGY model version"
-                  >
-                    <option v-for="m in AGY_MODEL_OPTIONS" :key="m.value" :value="m.value">
-                      {{ m.value ? m.label : 'Model: Default' }}
-                    </option>
-                  </select>
-                  <select
-                    v-model="spawnForm.agy_effort"
-                    class="ae-select spawn-effort-select"
-                    aria-label="AGY reasoning effort"
-                  >
-                    <option v-for="e in AGY_EFFORT_OPTIONS" :key="e.value" :value="e.value">
-                      {{ e.value ? `Effort: ${e.label}` : 'Effort: Default' }}
-                    </option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="ae-grid-2">
-                <div class="ae-field">
-                  <label class="ae-label">Session Name (optional)</label>
-                  <input
-                    v-model="spawnForm.name"
-                    type="text"
-                    class="ae-input"
-                    placeholder="Auto-filled"
-                  />
-                </div>
-                <div class="ae-field">
-                  <label class="ae-label">Role (optional)</label>
-                  <input v-model="spawnForm.role" type="text" class="ae-input" placeholder="worker" />
-                </div>
-              </div>
-
-              <div v-if="allAiConnectedIntegrations.length > 0" class="ae-field">
-                <label class="ae-label">Account (optional)</label>
-                <select v-model="spawnForm.integration_id" class="ae-select">
-                  <option value="">Default account for chosen agent</option>
-                  <option v-for="intg in allAiConnectedIntegrations" :key="intg.id" :value="intg.id">
-                    [{{ formatKind(intg.provider) }}]
-                    {{
-                      intg.account_label ||
-                      (intg.credential_hint && !/^oauth(\s*\(.*\))?$/i.test(intg.credential_hint.trim())
-                        ? intg.credential_hint
-                        : intg.name)
-                    }}
-                  </option>
-                </select>
-              </div>
-
-              <div class="ae-field">
-                <label class="ae-label">
-                  {{
-                    selectedSpawnTarget.kind === 'local'
-                      ? 'Local Workspace Path / Repo (optional)'
-                      : `Remote Path or Git Repo on ${selectedSpawnTarget.label} (optional)`
-                  }}
-                </label>
-                <input
-                  v-model="spawnForm.workspace_seed"
-                  type="text"
-                  class="ae-input mono"
-                  :placeholder="
-                    selectedSpawnTarget.kind === 'local'
-                      ? 'Pre-filled from project'
-                      : 'https://github.com/org/repo.git or ~/projects/repo'
-                  "
-                  @input="spawnSeedManuallyEdited = true"
-                />
-                <div
-                  v-if="spawnSeedLooksLocalOnRemote"
-                  style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 4px; font-size: 11px; color: var(--ae-amber, #f59e0b)"
-                >
-                  <span>Desktop path won't exist on {{ selectedSpawnTarget.label }}</span>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--ghost ae-btn--xs"
-                    @click="
-                      spawnForm.workspace_seed = resolveDefaultWorkspaceSeedForTarget(selectedSpawnTarget);
-                      spawnSeedManuallyEdited = false;
-                    "
-                  >
-                    {{ activeProjectRemoteRepoUrl ? 'Use Git URL' : 'Clear' }}
-                  </button>
-                </div>
-              </div>
-
-              <div class="ae-field">
-                <label class="ae-label">Custom Command (optional, for Custom Shell)</label>
-                <input
-                  v-model="spawnForm.customRuntime"
-                  type="text"
-                  class="ae-input mono"
-                  placeholder="shell"
-                />
-              </div>
-
-              <div class="ae-field">
-                <label class="ae-label">First Prompt (optional)</label>
-                <textarea
-                  v-model="spawnForm.initial_prompt"
-                  class="ae-textarea"
-                  rows="2"
-                  placeholder="What should this agent work on?"
-                />
-              </div>
-            </div>
           </div>
 
-          <!-- 3. Agent Runtime Cards & Start Session Submit at the BOTTOM -->
-          <div class="spawn-bottom-area">
+          <!-- 1. Agent -->
+          <div class="spawn-step">
+            <span class="spawn-step__label">Agent</span>
             <div class="spawn-agent-grid">
               <button
                 v-for="opt in SPAWN_AGENT_OPTIONS"
@@ -11512,12 +11354,9 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="spawn-agent-card"
                 :class="[
                   `spawn-agent-card--${opt.accent}`,
-                  {
-                    'spawn-agent-card--selected': selectedSpawnRuntime === opt.id,
-                    'spawn-agent-card--busy': spawningRuntime === opt.id,
-                  },
+                  { 'spawn-agent-card--selected': selectedSpawnRuntime === opt.id },
                 ]"
-                :disabled="Boolean(spawningRuntime) || Boolean(selectedSpawnInfraOffline)"
+                :aria-pressed="selectedSpawnRuntime === opt.id"
                 @click="selectedSpawnRuntime = opt.id"
                 @dblclick="spawnWithRuntime(opt.id)"
               >
@@ -11561,38 +11400,414 @@ async function quickApproveSessionReview(approvalId: string) {
                     />
                   </svg>
                 </div>
+                <span class="spawn-agent-title">{{ opt.title }}</span>
+                <span
+                  v-if="spawnWindowsCliHint(opt.id)"
+                  class="spawn-win-chip mono"
+                  :class="{ 'spawn-win-chip--ready': spawnWindowsCliHint(opt.id)?.endsWith('.exe') }"
+                >
+                  {{ spawnWindowsCliHint(opt.id) }}
+                </span>
+              </button>
+            </div>
+          </div>
 
-                <div class="spawn-agent-info">
-                  <div class="spawn-agent-title">
-                    <span>{{ opt.title }}</span>
-                    <span v-if="spawningRuntime === opt.id" class="spawn-agent-creating mono">Starting…</span>
-                    <span
-                      v-else-if="spawnWindowsCliHint(opt.id)"
-                      class="spawn-win-chip mono"
-                      :class="{ 'spawn-win-chip--ready': spawnWindowsCliHint(opt.id)?.endsWith('.exe') }"
-                    >
-                      {{ spawnWindowsCliHint(opt.id) }}
-                    </span>
-                  </div>
-                </div>
+          <!-- 2. Host -->
+          <div class="spawn-step">
+            <span class="spawn-step__label">Host</span>
+
+            <select
+              v-if="spawnTargetOptions.length > 1"
+              v-model="spawnForm.target_key"
+              class="ae-select spawn-step__control"
+              aria-label="Host machine"
+            >
+              <option v-for="t in spawnTargetOptions" :key="t.key" :value="t.key">
+                {{ t.isDefault ? '★ ' : '' }}{{ t.label }} · {{ t.detail }}
+              </option>
+            </select>
+            <div v-else class="spawn-step__static">
+              {{ selectedSpawnTarget.label }}
+              <span class="mono muted">{{ selectedSpawnTarget.detail }}</span>
+            </div>
+
+            <!-- Offline warning for an unreachable remote machine -->
+            <div v-if="selectedSpawnInfraOffline" class="spawn-offline-warn">
+              <span><strong>{{ selectedSpawnInfraOffline.label }}</strong> is offline</span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                :disabled="probingOfflineInfra"
+                @click="retryOfflineInfraProbe(selectedSpawnInfraOffline.infra_id)"
+              >
+                {{ probingOfflineInfra ? 'Probing…' : 'Retry' }}
               </button>
             </div>
 
+            <!-- Where on that machine: shared host OS vs an isolated VM / sandbox -->
+            <template v-else-if="selectedSpawnTarget.kind === 'infra'">
+              <div class="spawn-step__row">
+                <div ref="runInPickerRef" class="spawn-vm-picker">
+                  <button
+                    type="button"
+                    class="spawn-vm-picker__trigger"
+                    :class="{ 'spawn-vm-picker__trigger--open': showRunInPicker }"
+                    aria-haspopup="listbox"
+                    :aria-expanded="showRunInPicker"
+                    @click="showRunInPicker = !showRunInPicker"
+                  >
+                    <span class="spawn-vm-picker__label">{{ selectedRunInLabel }}</span>
+                    <span v-if="selectedRunInAgents.length > 0" class="spawn-vm-picker__count mono">
+                      {{ selectedRunInAgents.length }}
+                    </span>
+                    <svg class="spawn-vm-picker__chev" viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                      <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+
+                  <div v-if="showRunInPicker" class="spawn-vm-picker__menu" role="listbox" aria-label="Select VM">
+                    <button
+                      v-if="!selectedSpawnUsesSharedHostDefault"
+                      type="button"
+                      class="spawn-vm-picker__opt"
+                      :class="{ 'spawn-vm-picker__opt--active': spawnForm.sandbox_id === '' }"
+                      role="option"
+                      :aria-selected="spawnForm.sandbox_id === ''"
+                      @click="pickRunInOption('')"
+                    >
+                      <div class="spawn-vm-picker__opt-main">
+                        <span class="spawn-vm-picker__opt-name">New isolated VM</span>
+                      </div>
+                      <span class="spawn-vm-picker__opt-badge mono">auto</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      class="spawn-vm-picker__opt"
+                      :class="{
+                        'spawn-vm-picker__opt--active': selectedSpawnUsesSharedHostDefault
+                          ? spawnForm.sandbox_id === ''
+                          : spawnForm.sandbox_id === 'host-default',
+                      }"
+                      role="option"
+                      :aria-selected="
+                        selectedSpawnUsesSharedHostDefault
+                          ? spawnForm.sandbox_id === ''
+                          : spawnForm.sandbox_id === 'host-default'
+                      "
+                      @click="pickRunInOption(selectedSpawnUsesSharedHostDefault ? '' : 'host-default')"
+                    >
+                      <div class="spawn-vm-picker__opt-main">
+                        <span class="spawn-vm-picker__opt-name">{{ selectedSpawnTarget.label }} (Host)</span>
+                      </div>
+                      <span class="spawn-vm-picker__opt-badge mono">
+                        {{ spawnSharedHostAgents.length }}
+                      </span>
+                    </button>
+
+                    <template v-if="spawnSubVmOptions.length > 0">
+                      <div class="spawn-vm-picker__group-lbl">VMs</div>
+                      <button
+                        v-for="env in spawnSubVmOptions"
+                        :key="env.id"
+                        type="button"
+                        class="spawn-vm-picker__opt"
+                        :class="{ 'spawn-vm-picker__opt--active': spawnForm.sandbox_id === env.id }"
+                        role="option"
+                        :aria-selected="spawnForm.sandbox_id === env.id"
+                        @click="pickRunInOption(env.id)"
+                      >
+                        <div class="spawn-vm-picker__opt-main">
+                          <span class="spawn-vm-picker__opt-name">{{ env.name }}</span>
+                          <span v-if="env.meta" class="spawn-vm-picker__opt-sub mono">{{ env.meta }}</span>
+                        </div>
+                        <span class="spawn-vm-picker__opt-badge mono">{{ env.agents.length }}</span>
+                      </button>
+                    </template>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm spawn-step__refresh"
+                  title="Refresh VMs on this host"
+                  aria-label="Refresh VMs on this host"
+                  :disabled="loadingSpawnInfraEnvs"
+                  @click="loadSpawnInfraEnvs(selectedSpawnTarget.id)"
+                >
+                  {{ loadingSpawnInfraEnvs ? '…' : '↻' }}
+                </button>
+              </div>
+              <div v-if="spawnInfraEnvsWarning" class="spawn-step__warn mono">
+                {{ spawnInfraEnvsWarning }}
+              </div>
+            </template>
+
+            <!-- Registered host: pick a fresh sandbox or an existing one -->
+            <select
+              v-else-if="selectedSpawnTarget.kind === 'host'"
+              v-model="spawnForm.sandbox_id"
+              class="ae-select spawn-step__control"
+              aria-label="Sandbox on target host"
+            >
+              <option value="">New sandbox (auto)</option>
+              <option v-for="sb in spawnSubVmOptions" :key="sb.id" :value="sb.id">
+                {{ sb.name }}
+              </option>
+            </select>
+
+            <!-- Local PC cross-boundary execution (WSL ↔ Windows) -->
+            <template v-else-if="selectedSpawnTarget.kind === 'local' && crossBoundaryEnvAvailable">
+              <div class="spawn-env-seg" role="group" aria-label="Session execution environment">
+                <template v-if="hostEnv?.daemon_os === 'wsl'">
+                  <button
+                    type="button"
+                    class="spawn-env-btn"
+                    :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'native' }"
+                    @click="spawnForm.execution_target = 'native'"
+                  >
+                    WSL{{ hostEnv.current_wsl_distro ? ` · ${hostEnv.current_wsl_distro}` : '' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="spawn-env-btn"
+                    :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'windows' }"
+                    @click="spawnForm.execution_target = 'windows'"
+                  >
+                    Windows
+                  </button>
+                </template>
+                <template v-else-if="hostEnv?.daemon_os === 'windows' && usableWslDistros.length > 0">
+                  <button
+                    type="button"
+                    class="spawn-env-btn"
+                    :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'native' }"
+                    @click="spawnForm.execution_target = 'native'"
+                  >
+                    Windows
+                  </button>
+                  <button
+                    type="button"
+                    class="spawn-env-btn"
+                    :class="{ 'spawn-env-btn--active': spawnForm.execution_target === 'wsl' }"
+                    @click="
+                      spawnForm.execution_target = 'wsl';
+                      if (!spawnForm.execution_distro && usableWslDistros.length > 0) {
+                        spawnForm.execution_distro = usableWslDistros[0];
+                      }
+                    "
+                  >
+                    WSL
+                  </button>
+                </template>
+              </div>
+              <select
+                v-if="
+                  hostEnv?.daemon_os === 'windows' &&
+                  spawnForm.execution_target === 'wsl' &&
+                  usableWslDistros.length > 1
+                "
+                v-model="spawnForm.execution_distro"
+                class="ae-select spawn-step__control"
+                aria-label="WSL distro"
+              >
+                <option v-for="d in usableWslDistros" :key="d" :value="d">{{ d }}</option>
+              </select>
+            </template>
+          </div>
+
+          <!-- 3. Security profile -->
+          <div class="spawn-step">
+            <span class="spawn-step__label">Security</span>
+            <div class="sec-grid" role="radiogroup" aria-label="Session security profile">
+              <button
+                v-for="prof in SECURITY_PROFILES"
+                :key="prof.id"
+                type="button"
+                role="radio"
+                class="sec-card"
+                :class="[`sec-card--${prof.accent}`, { 'sec-card--active': spawnForm.security_profile === prof.id }]"
+                :aria-checked="spawnForm.security_profile === prof.id"
+                @click="spawnForm.security_profile = prof.id"
+              >
+                <span class="sec-card__idx mono">{{ prof.index }}</span>
+                <span class="sec-card__title">{{ prof.title }}</span>
+                <span class="sec-card__tag mono">{{ prof.tag }}</span>
+              </button>
+            </div>
+            <p class="sec-blurb">{{ selectedSecurityProfile.blurb }}</p>
+            <p v-if="securityProfileSandboxCaveat" class="sec-caveat">
+              {{ securityProfileSandboxCaveat }}
+            </p>
+          </div>
+
+          <!-- Optional: everything else -->
+          <div class="spawn-opts-wrap">
             <button
               type="button"
-              class="ae-btn ae-btn--primary spawn-start-btn"
-              :disabled="Boolean(spawningRuntime) || Boolean(selectedSpawnInfraOffline)"
-              @click="spawnWithRuntime(selectedSpawnRuntime)"
+              class="spawn-opts-toggle"
+              :aria-expanded="showSpawnOptions"
+              @click="showSpawnOptions = !showSpawnOptions"
             >
-              {{
-                spawningRuntime
-                  ? 'Starting Session…'
-                  : spawnForm.role === 'orchestrator'
-                    ? `Start ${SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime)?.title ?? ''} Orchestrator`.trim()
-                    : `Start ${SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime)?.title ?? 'Session'}`
-              }}
+              <svg
+                viewBox="0 0 12 12"
+                width="10"
+                height="10"
+                fill="none"
+                class="t3-chevron"
+                :class="{ 't3-chevron--open': showSpawnOptions }"
+                aria-hidden="true"
+              >
+                <path d="M4.2 2.5L7.8 6L4.2 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>More options</span>
+              <span class="spawn-opts-summary mono">{{ spawnOptionsSummary }}</span>
             </button>
+
+            <div v-if="showSpawnOptions" class="spawn-opts-body">
+              <div class="ae-field">
+                <label class="ae-label">Name</label>
+                <input v-model="spawnForm.name" type="text" class="ae-input" placeholder="Auto" />
+              </div>
+
+              <div class="ae-field">
+                <label class="ae-label">First prompt</label>
+                <textarea
+                  v-model="spawnForm.initial_prompt"
+                  class="ae-textarea"
+                  rows="2"
+                  placeholder="What should this agent work on?"
+                />
+              </div>
+
+              <div class="spawn-model-box">
+                <div class="spawn-model-row">
+                  <span class="spawn-model-tag spawn-model-tag--amber">Claude</span>
+                  <select
+                    v-model="spawnForm.claude_model"
+                    class="ae-select spawn-model-select"
+                    aria-label="Claude model version"
+                  >
+                    <option v-for="m in CLAUDE_MODEL_OPTIONS" :key="m.value" :value="m.value">
+                      {{ m.value ? m.label : 'Default' }}
+                    </option>
+                  </select>
+                  <select
+                    v-model="spawnForm.claude_effort"
+                    class="ae-select spawn-effort-select"
+                    aria-label="Claude reasoning effort"
+                  >
+                    <option v-for="e in CLAUDE_EFFORT_OPTIONS" :key="e.value" :value="e.value">
+                      {{ e.value ? e.label : 'Effort' }}
+                    </option>
+                  </select>
+                </div>
+                <div class="spawn-model-row">
+                  <span class="spawn-model-tag spawn-model-tag--indigo">AGY</span>
+                  <select
+                    v-model="spawnForm.agy_model"
+                    class="ae-select spawn-model-select"
+                    aria-label="AGY model version"
+                  >
+                    <option v-for="m in AGY_MODEL_OPTIONS" :key="m.value" :value="m.value">
+                      {{ m.value ? m.label : 'Default' }}
+                    </option>
+                  </select>
+                  <select
+                    v-model="spawnForm.agy_effort"
+                    class="ae-select spawn-effort-select"
+                    aria-label="AGY reasoning effort"
+                  >
+                    <option v-for="e in AGY_EFFORT_OPTIONS" :key="e.value" :value="e.value">
+                      {{ e.value ? e.label : 'Effort' }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="allAiConnectedIntegrations.length > 0" class="ae-field">
+                <label class="ae-label">Account</label>
+                <select v-model="spawnForm.integration_id" class="ae-select">
+                  <option value="">Default</option>
+                  <option v-for="intg in allAiConnectedIntegrations" :key="intg.id" :value="intg.id">
+                    [{{ formatKind(intg.provider) }}]
+                    {{
+                      intg.account_label ||
+                      (intg.credential_hint && !/^oauth(\s*\(.*\))?$/i.test(intg.credential_hint.trim())
+                        ? intg.credential_hint
+                        : intg.name)
+                    }}
+                  </option>
+                </select>
+              </div>
+
+              <div class="ae-field">
+                <label class="ae-label">
+                  {{ selectedSpawnTarget.kind === 'local' ? 'Workspace path' : `Path or repo on ${selectedSpawnTarget.label}` }}
+                </label>
+                <input
+                  v-model="spawnForm.workspace_seed"
+                  type="text"
+                  class="ae-input mono"
+                  :placeholder="
+                    selectedSpawnTarget.kind === 'local'
+                      ? 'Pre-filled from project'
+                      : 'https://github.com/org/repo.git or ~/projects/repo'
+                  "
+                  @input="spawnSeedManuallyEdited = true"
+                />
+                <div v-if="spawnSeedLooksLocalOnRemote" class="spawn-seed-warn">
+                  <span>Desktop path won't exist on {{ selectedSpawnTarget.label }}</span>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--xs"
+                    @click="
+                      spawnForm.workspace_seed = resolveDefaultWorkspaceSeedForTarget(selectedSpawnTarget);
+                      spawnSeedManuallyEdited = false;
+                    "
+                  >
+                    {{ activeProjectRemoteRepoUrl ? 'Use Git URL' : 'Clear' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="selectedSpawnRuntime === 'custom'" class="ae-field">
+                <label class="ae-label">Custom command</label>
+                <input
+                  v-model="spawnForm.customRuntime"
+                  type="text"
+                  class="ae-input mono"
+                  placeholder="shell"
+                />
+              </div>
+
+              <div class="spawn-adv-row">
+                <div class="spawn-adv-row__text">
+                  <span class="ae-label">ACP Mode</span>
+                  <span class="spawn-adv-row__hint mono">AGY · Claude · Codex — no tmux</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  class="ae-bool-switch"
+                  :class="{ 'ae-bool-switch--on': settings.useAcpMode }"
+                  :aria-checked="settings.useAcpMode"
+                  aria-label="Enable ACP Mode for new sessions"
+                  @click="settings.toggleUseAcpMode()"
+                >
+                  <span class="ae-bool-switch__thumb" />
+                </button>
+              </div>
+            </div>
           </div>
+
+          <button
+            type="button"
+            class="ae-btn ae-btn--primary spawn-start-btn"
+            :disabled="Boolean(spawningRuntime) || Boolean(selectedSpawnInfraOffline)"
+            @click="spawnWithRuntime(selectedSpawnRuntime)"
+          >
+            {{ spawningRuntime ? 'Starting…' : `Start ${selectedSpawnRuntimeTitle}` }}
+          </button>
         </div>
       </div>
     </Teleport>
@@ -11634,6 +11849,67 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
         </form>
+      </div>
+    </Teleport>
+
+    <!-- Convert a live session to a different security profile -->
+    <Teleport to="body">
+      <div v-if="showSecurityModal" class="ae-scrim" @click.self="showSecurityModal = false">
+        <div class="ae-modal sec-modal" role="dialog" aria-modal="true" aria-label="Session security">
+          <div class="spawn-head">
+            <h2 class="spawn-head__title">
+              Security · {{ securityTargetSession?.label }}
+            </h2>
+            <button
+              type="button"
+              class="spawn-head__close"
+              aria-label="Close"
+              @click="showSecurityModal = false"
+            >
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="sec-list" role="radiogroup" aria-label="Session security profile">
+            <button
+              v-for="prof in SECURITY_PROFILES"
+              :key="prof.id"
+              type="button"
+              role="radio"
+              class="sec-row"
+              :class="[`sec-row--${prof.accent}`, { 'sec-row--active': securityDraft === prof.id }]"
+              :aria-checked="securityDraft === prof.id"
+              @click="securityDraft = prof.id"
+            >
+              <span class="sec-row__idx mono">{{ prof.index }}</span>
+              <span class="sec-row__body">
+                <span class="sec-row__head">
+                  <span class="sec-row__title">{{ prof.title }}</span>
+                  <span class="sec-row__tag mono">{{ prof.tag }}</span>
+                </span>
+                <span class="sec-row__blurb">{{ prof.blurb }}</span>
+              </span>
+            </button>
+          </div>
+
+          <p v-if="activeSecurityConversionNote" class="sec-caveat">
+            {{ activeSecurityConversionNote }}
+          </p>
+
+          <div class="sec-modal__actions">
+            <button type="button" class="ae-btn" @click="showSecurityModal = false">Cancel</button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary"
+              :disabled="convertingSecurity"
+              @click="submitSecurityChange"
+            >
+              {{ convertingSecurity ? 'Applying…' : 'Apply' }}
+            </button>
+          </div>
+        </div>
       </div>
     </Teleport>
 
@@ -12805,6 +13081,18 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
+/* Unsent draft takes over the subtitle line so you can see what you were mid-way through. */
+.preview-draft {
+  color: var(--ae-amber-fg);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.session-row__preview-text--draft {
+  color: var(--ae-text-secondary);
+  font-style: italic;
+}
+
 .resource-row {
   width: 100%;
   text-align: left;
@@ -13518,6 +13806,15 @@ async function quickApproveSessionReview(approvalId: string) {
 .welcome-name {
   font-size: 18px;
   font-weight: 600;
+}
+
+.welcome-starting {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--ae-text-muted);
 }
 
 .stream-loading {
@@ -16028,6 +16325,12 @@ async function quickApproveSessionReview(approvalId: string) {
   transition: background var(--ae-duration-fast) var(--ae-ease-standard);
 }
 
+.ctx-item__tag {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
 .ctx-item:hover:not(:disabled) {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
@@ -16452,15 +16755,313 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-bg-hover);
 }
 
-/* ---- 1-Click New Session Modal ---- */
+/* ---- New Session Modal ---- */
 .spawn-modal-quick {
-  max-width: 470px;
-  width: min(470px, 94vw);
+  max-width: 440px;
+  width: min(440px, 94vw);
   max-height: 90vh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  gap: 14px;
+}
+
+.spawn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.spawn-head__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.spawn-head__close {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ae-text-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.spawn-head__close:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+/* Each numbered step: a quiet label with its control stacked beneath it. */
+.spawn-step {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.spawn-step__label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+}
+
+.spawn-step__control {
+  width: 100%;
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.spawn-step__static {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--ae-text-primary);
+}
+
+.spawn-step__static .mono {
+  font-size: 11px;
+}
+
+.spawn-step__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spawn-step__refresh {
+  padding: 3px 7px;
+  min-width: 28px;
+  flex-shrink: 0;
+}
+
+.spawn-step__warn {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--ae-amber-fg);
+}
+
+.spawn-seed-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--ae-amber-fg);
+}
+
+.spawn-adv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.spawn-adv-row__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.spawn-adv-row__hint {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+}
+
+/* ---- Security profiles (Isolated / Guarded / Spicy) ---- */
+.sec-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.sec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.sec-card:hover {
+  border-color: var(--ae-border-strong, var(--ae-border-default));
+  background: var(--ae-bg-hover);
+}
+
+.sec-card__idx {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+}
+
+.sec-card__title {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.sec-card__tag {
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sec-card--active {
+  background: var(--ae-bg-elevated);
+}
+
+.sec-card--active.sec-card--cyan {
+  border-color: color-mix(in srgb, var(--ae-cyan, #22d3ee) 55%, transparent);
+  box-shadow: inset 2px 0 0 var(--ae-cyan, #22d3ee);
+}
+
+.sec-card--active.sec-card--violet {
+  border-color: color-mix(in srgb, var(--ae-accent-primary) 60%, transparent);
+  box-shadow: inset 2px 0 0 var(--ae-accent-primary);
+}
+
+.sec-card--active.sec-card--amber {
+  border-color: var(--ae-amber-border);
+  box-shadow: inset 2px 0 0 var(--ae-amber-fg);
+}
+
+.sec-card--active .sec-card__idx,
+.sec-card--active .sec-card__tag {
+  color: var(--ae-text-secondary);
+}
+
+.sec-blurb {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ae-text-muted);
+}
+
+.sec-caveat {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ae-amber-fg);
+}
+
+.sec-modal {
+  max-width: 440px;
+  width: min(440px, 94vw);
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+}
+
+.sec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sec-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.sec-row:hover {
+  background: var(--ae-bg-hover);
+}
+
+.sec-row__idx {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
+.sec-row__body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sec-row__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sec-row__title {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.sec-row__tag {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  color: var(--ae-text-muted);
+}
+
+.sec-row__blurb {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ae-text-muted);
+}
+
+.sec-row--active {
+  background: var(--ae-bg-elevated);
+}
+
+.sec-row--active.sec-row--cyan {
+  border-color: color-mix(in srgb, var(--ae-cyan, #22d3ee) 55%, transparent);
+  box-shadow: inset 2px 0 0 var(--ae-cyan, #22d3ee);
+}
+
+.sec-row--active.sec-row--violet {
+  border-color: color-mix(in srgb, var(--ae-accent-primary) 60%, transparent);
+  box-shadow: inset 2px 0 0 var(--ae-accent-primary);
+}
+
+.sec-row--active.sec-row--amber {
+  border-color: var(--ae-amber-border);
+  box-shadow: inset 2px 0 0 var(--ae-amber-fg);
+}
+
+.sec-modal__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .stage-acp-pill {
@@ -16483,28 +17084,6 @@ async function quickApproveSessionReview(approvalId: string) {
   height: 6px;
   border-radius: 999px;
   background: var(--ae-emerald-fg);
-}
-
-.spawn-acp-row {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--ae-border-subtle);
-}
-
-.spawn-acp-label-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.spawn-acp-tag {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-elevated);
-  color: var(--ae-text-muted);
 }
 
 .ae-bool-switch {
@@ -16541,51 +17120,6 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-text-inverse);
 }
 
-.spawn-mode-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-}
-
-.spawn-mode-seg {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
-  gap: 2px;
-}
-
-.spawn-mode-btn {
-  border: none;
-  background: transparent;
-  color: var(--ae-text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 4px 11px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.spawn-mode-btn:hover {
-  color: var(--ae-text-primary);
-}
-
-.spawn-mode-btn--active {
-  background: var(--ae-accent-primary);
-  color: #ffffff;
-}
-
-.spawn-mode-btn--yolo {
-  background: var(--ae-amber-fg);
-  color: #101218;
-}
-
 .spawn-offline-warn {
   display: flex;
   align-items: center;
@@ -16596,14 +17130,6 @@ async function quickApproveSessionReview(approvalId: string) {
   border: 1px solid var(--ae-amber-border);
   background: var(--ae-amber-bg);
   font-size: 11.5px;
-}
-
-.spawn-bottom-area {
-  border-top: 1px solid var(--ae-border-subtle);
-  padding-top: 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
 
 .spawn-agent-card--selected {
@@ -16736,99 +17262,6 @@ async function quickApproveSessionReview(approvalId: string) {
   overflow-y: auto;
   padding: 14px 16px;
   background: var(--ae-bg-canvas);
-}
-
-.spawn-env-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-}
-
-.spawn-env-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.spawn-target-role-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-
-.spawn-target-role-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-
-.spawn-target-role-pill--cyan {
-  color: var(--ae-cyan, #22d3ee);
-  background: color-mix(in srgb, var(--ae-cyan, #22d3ee) 10%, transparent);
-  border-color: color-mix(in srgb, var(--ae-cyan, #22d3ee) 26%, transparent);
-}
-
-.spawn-target-role-pill--amber {
-  color: var(--ae-amber, #f59e0b);
-  background: color-mix(in srgb, var(--ae-amber, #f59e0b) 12%, transparent);
-  border-color: color-mix(in srgb, var(--ae-amber, #f59e0b) 28%, transparent);
-}
-
-.spawn-role-row {
-  margin-top: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--ae-border-subtle);
-}
-
-.spawn-tip-wrap {
-  position: relative;
-  display: inline-flex;
-}
-
-.spawn-tip-bubble {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  right: 0;
-  width: 240px;
-  padding: 7px 10px;
-  border-radius: var(--ae-radius-sm);
-  border: 1px solid var(--ae-border-default);
-  background: var(--ae-bg-elevated);
-  color: var(--ae-text-secondary);
-  font-size: 11px;
-  line-height: 1.4;
-  text-align: left;
-  box-shadow: var(--ae-shadow-popover);
-  pointer-events: none;
-  opacity: 0;
-  transform: translateY(3px);
-  transition: opacity 130ms ease, transform 130ms ease;
-  z-index: 40;
-}
-
-.spawn-tip-wrap:hover .spawn-tip-bubble,
-.spawn-tip-wrap:focus-within .spawn-tip-bubble {
-  opacity: 1;
-  transform: translateY(0);
-}
-
-.spawn-runin-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .spawn-vm-picker {
@@ -16972,70 +17405,6 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
-.spawn-vm-agents-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 99px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-surface);
-  color: var(--ae-text-secondary);
-  font-size: 10.5px;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background var(--ae-duration-instant) var(--ae-ease-standard), border-color var(--ae-duration-instant) var(--ae-ease-standard), color var(--ae-duration-instant) var(--ae-ease-standard);
-}
-
-.spawn-vm-agents-pill:hover,
-.spawn-vm-agents-pill--open {
-  border-color: var(--ae-accent-border);
-  background: var(--ae-accent-bg);
-  color: var(--ae-text-primary);
-}
-
-.spawn-vm-agents-list {
-  margin-top: 2px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-canvas);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  max-height: 132px;
-  overflow-y: auto;
-}
-
-.spawn-vm-agent-item {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 11.5px;
-  color: var(--ae-text-secondary);
-}
-
-.spawn-vm-agent-item__name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ae-text-primary);
-}
-
-.spawn-vm-agent-item__rt {
-  font-size: 10px;
-  flex-shrink: 0;
-}
-
-.spawn-env-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ae-text-secondary);
-}
-
 .spawn-env-seg {
   display: inline-flex;
   padding: 2px;
@@ -17064,24 +17433,6 @@ async function quickApproveSessionReview(approvalId: string) {
 .spawn-env-btn--active {
   background: var(--ae-accent-primary);
   color: #ffffff;
-}
-
-.spawn-env-distro {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.spawn-env-select {
-  height: 28px;
-  padding: 2px 8px;
-  font-size: 12px;
-}
-
-.spawn-env-hint {
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
-  line-height: 1.35;
 }
 
 .spawn-win-chip {
@@ -17129,15 +17480,15 @@ async function quickApproveSessionReview(approvalId: string) {
 .spawn-agent-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 9px;
+  gap: 7px;
 }
 
 .spawn-agent-card {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 12px 13px;
-  border-radius: 10px;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 9px;
   border: 1px solid var(--ae-border-default);
   background: var(--ae-bg-sunken);
   color: var(--ae-text-primary);
@@ -17166,15 +17517,10 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: default;
 }
 
-.spawn-agent-card--busy {
-  border-color: var(--ae-accent-primary);
-  background: var(--ae-accent-primary-soft);
-}
-
 .spawn-agent-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 9px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -17206,27 +17552,15 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-secondary);
 }
 
-.spawn-agent-info {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
 .spawn-agent-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 13.5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ae-text-primary);
-}
-
-.spawn-agent-creating {
-  font-size: 10.5px;
-  color: var(--ae-accent-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .spawn-opts-wrap {
@@ -17235,52 +17569,6 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.spawn-yolo-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  cursor: pointer;
-  user-select: none;
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-
-.spawn-yolo-row:hover {
-  border-color: var(--ae-border-default);
-}
-
-.spawn-yolo-row--active {
-  border-color: var(--ae-amber-border);
-  background: color-mix(in srgb, var(--ae-amber-bg) 55%, var(--ae-bg-sunken));
-}
-
-.spawn-yolo-check {
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  accent-color: var(--ae-amber-fg);
-  cursor: pointer;
-}
-
-.spawn-yolo-label {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--ae-text-primary);
-}
-
-.spawn-yolo-row--active .spawn-yolo-label {
-  color: var(--ae-amber-fg);
-}
-
-.spawn-yolo-hint {
-  margin-left: auto;
-  font-size: 10.5px;
-  color: var(--ae-text-muted);
 }
 
 .spawn-opts-toggle {
