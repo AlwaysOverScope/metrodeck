@@ -348,6 +348,7 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
     assert_eq!(sessions[0]["status"], "working");
 
     // Spawning a second agent with the EXACT same display name must yield a distinct unique ID
+    // and monotonically increment the display name instead of clashing.
     let (st6, dup_resp) = json_req(
         &app,
         "POST",
@@ -380,7 +381,7 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
     let second_id = dup_resp["agent"]["entity_id"].as_str().unwrap();
     assert!(second_id.starts_with("contract-a-agy-"), "got {second_id}");
     assert_ne!(second_id, agent_id, "duplicate display names must never share an ID");
-    assert_eq!(dup_resp["agent"]["name"], "contract-a-agy");
+    assert_eq!(dup_resp["agent"]["name"], "contract-a-agy-2");
 }
 
 #[tokio::test]

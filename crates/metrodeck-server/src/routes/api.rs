@@ -1268,7 +1268,11 @@ pub async fn fork_agent(
     } else {
         source.runtime.default_command().to_string()
     };
-    let display_name = format!("{base_name} (fork)");
+    let display_name = crate::engine::unique_session_name_for_project(
+        &state,
+        source.project_id.as_deref(),
+        &format!("{base_name} (fork)"),
+    );
     let new_entity_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork"), "agent");
     let new_sandbox_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork-sbx"), "sbx");
 
