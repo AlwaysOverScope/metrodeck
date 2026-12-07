@@ -337,6 +337,9 @@ pub struct AgentSessionSpec {
     /// ID of the isolated AI Provider Integration whose credentials power this agent session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration_id: Option<String>,
+    /// Explicit external MCP Server integration IDs attached to this session (in addition to `all_agents` MCPs).
+    #[serde(default)]
+    pub mcp_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clawtree_session: Option<String>,
     /// Cross-boundary execution target (`native`, `windows`, or `wsl`).
@@ -386,6 +389,9 @@ pub struct SpawnAgentRequest {
     /// If omitted, `metrodeck` automatically selects the default connected integration for `runtime`.
     #[serde(default)]
     pub integration_id: Option<String>,
+    /// Optional explicit external MCP Server integration IDs to attach to this session.
+    #[serde(default)]
+    pub mcp_ids: Vec<String>,
     #[serde(default)]
     pub workspace_seed: Option<String>,
     #[serde(default)]

@@ -138,6 +138,7 @@ export interface AgentSessionSpec {
   conversation_id?: string | null;
   project_id?: string | null;
   integration_id?: string | null;
+  mcp_ids?: string[];
   clawtree_session?: string | null;
   infra_id?: string | null;
   environment_id?: string | null;
@@ -160,6 +161,7 @@ export interface SpawnAgentRequest {
   sandbox_id?: string | null;
   project_id?: string | null;
   integration_id?: string | null;
+  mcp_ids?: string[];
   infra_id?: string | null;
   workspace_seed?: string | null;
   initial_prompt?: string | null;
@@ -1181,6 +1183,63 @@ export interface SetProviderCredentialsRequest {
   hostname?: string | null;
   git_user_name?: string | null;
   git_user_email?: string | null;
+}
+
+export type McpTransportKind = 'stdio' | 'http';
+
+export type McpAccessPolicy = 'all_agents' | 'selective_agents' | 'no_agents';
+
+export interface McpServerIntegration {
+  id: string;
+  name: string;
+  server_key: string;
+  description: string;
+  transport: McpTransportKind;
+  command?: string | null;
+  args: string[];
+  url?: string | null;
+  env: Record<string, string>;
+  headers: Record<string, string>;
+  secret_env_refs: Record<string, string>;
+  secret_header_refs: Record<string, string>;
+  configured_secret_env_keys: string[];
+  configured_secret_header_keys: string[];
+  access_policy: McpAccessPolicy;
+  allowed_agent_ids: string[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertMcpIntegrationRequest {
+  id?: string | null;
+  name: string;
+  server_key?: string | null;
+  description?: string;
+  transport: McpTransportKind;
+  command?: string | null;
+  args?: string[];
+  url?: string | null;
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  secret_env?: Record<string, string>;
+  secret_headers?: Record<string, string>;
+  secret_env_refs?: Record<string, string>;
+  secret_header_refs?: Record<string, string>;
+  remove_secret_env_keys?: string[];
+  remove_secret_header_keys?: string[];
+  access_policy?: McpAccessPolicy;
+  allowed_agent_ids?: string[];
+  enabled?: boolean;
+}
+
+export interface UpdateMcpIntegrationRequest {
+  name?: string;
+  server_key?: string;
+  description?: string;
+  access_policy?: McpAccessPolicy;
+  allowed_agent_ids?: string[];
+  enabled?: boolean;
 }
 
 // ----------------------------------------------------------------------------

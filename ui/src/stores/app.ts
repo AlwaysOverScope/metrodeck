@@ -61,6 +61,7 @@ import type {
   LocalInfraStatusResponse,
   ManagedInfraMode,
   ManagedInfraSpec,
+  McpServerIntegration,
   MigrateStorageRequest,
   MigrateVaultSecretsResponse,
   NotificationRecord,
@@ -78,6 +79,8 @@ import type {
   SessionAllocationMode,
   SetProviderCredentialsRequest,
   SpawnAgentRequest,
+  UpdateMcpIntegrationRequest,
+  UpsertMcpIntegrationRequest,
   StartOAuthLinkRequest,
   StartProviderLoginRequest,
   StorageStatusResponse,
@@ -110,6 +113,7 @@ import type {
   SetupTailscaleRequest,
   SetupTailscaleResponse,
 } from '@/types/protocol';
+import { formatKind } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
 import { DurableSyncEngine } from '@/services/syncEngine';
@@ -396,6 +400,7 @@ export const useAppStore = defineStore('app', () => {
     );
   }
   const integrations = ref<ProviderIntegration[]>([]);
+  const mcpIntegrations = ref<McpServerIntegration[]>([]);
   const activeLogins = ref<Record<string, ProviderLoginSession>>({});
   const usageSummary = ref<UsageSummaryResponse | null>(null);
   const managedInfras = ref<ManagedInfraSpec[]>([]);
@@ -1698,6 +1703,7 @@ export const useAppStore = defineStore('app', () => {
         ctList,
         notifList,
         intRes,
+        mcpRes,
         usageRes,
         managedInfraList,
         localInfraRes,
@@ -1722,6 +1728,7 @@ export const useAppStore = defineStore('app', () => {
           active_logins: [] as ProviderLoginSession[],
           isolated_from_host_user: true,
         })),
+        api.listMcpIntegrations().catch(() => ({ mcps: [] as McpServerIntegration[] })),
         api.getUsageSummary().catch(() => null),
         api.listManagedInfras().catch(() => [] as ManagedInfraSpec[]),
         api.getLocalInfra().catch(() => null),
@@ -1778,6 +1785,7 @@ export const useAppStore = defineStore('app', () => {
       clawtreeSessions.value = mergedCt;
       notifications.value = notifList;
       integrations.value = intRes.integrations ?? [];
+      mcpIntegrations.value = mcpRes.mcps ?? [];
       const loginMap: Record<string, ProviderLoginSession> = {};
       for (const l of intRes.active_logins ?? []) {
         loginMap[l.integration_id] = l;
@@ -2661,6 +2669,46 @@ export const useAppStore = defineStore('app', () => {
         const res = await api.decideApprovalDirect(approvalId, payload);
         if (res.approval) {
           upsertApprovalLocal(res.approval);
+          if (formatKind(res.approval.kind) === 'code_review') {
+            const exec =
+              res.approval.execution_result &&
+              typeof res.approval.execution_result === 'object' &&
+              !Array.isArray(res.approval.execution_result)
+                ? (res.approval.execution_result as Record<string, unknown>)
+                : null;
+            const deliveryMode = typeof exec?.delivery_mode === 'string' ? exec.delivery_mode : null;
+            const agentLabel =
+              (typeof exec?.notified_agent_name === 'string' && exec.notified_agent_name) ||
+              (typeof exec?.notified_agent_id === 'string' && exec.notified_agent_id) ||
+              'agent';
+            const execErr = typeof exec?.error === 'string' ? exec.error : null;
+
+            if (execErr) {
+              const suffix =
+                deliveryMode === 'queued'
+                  ? ` Queued for ${agentLabel} to resolve.`
+                  : deliveryMode === 'sent'
+                    ? ` Sent to ${agentLabel} to resolve.`
+                    : '';
+              addToast('warning', 'Code review execution failed', `${execErr}${suffix}`);
+            } else if (!decision.approve) {
+              const detail =
+                deliveryMode === 'queued'
+                  ? `${agentLabel} is busy — feedback added to its queue.`
+                  : deliveryMode === 'sent'
+                    ? `Sent directly to ${agentLabel} to start working.`
+                    : 'Review marked as changes requested.';
+              addToast('info', 'Changes requested', detail);
+            } else {
+              const detail =
+                deliveryMode === 'queued'
+                  ? `Approved — queued follow-up for ${agentLabel}.`
+                  : deliveryMode === 'sent'
+                    ? `Approved — ${agentLabel} notified.`
+                    : 'Code review approved and executed.';
+              addToast('success', 'Code review approved', detail);
+            }
+          }
         }
         return res;
       } catch (err) {
@@ -3017,6 +3065,41 @@ export const useAppStore = defineStore('app', () => {
     delete activeLogins.value[id];
     await refreshIntegrations();
     addToast('info', 'Integration removed', 'Isolated credential profile wiped.');
+  }
+
+  async function refreshMcpIntegrations() {
+    const res = await api.listMcpIntegrations();
+    mcpIntegrations.value = res.mcps ?? [];
+    return mcpIntegrations.value;
+  }
+
+  async function upsertMcpIntegration(req: UpsertMcpIntegrationRequest) {
+    const res = await api.upsertMcpIntegration(req);
+    await Promise.all([refreshMcpIntegrations(), refreshAll(true)]);
+    addToast('success', 'MCP server saved', `${res.mcp.name} (${res.mcp.server_key}) configured.`);
+    return res.mcp;
+  }
+
+  async function patchMcpIntegration(id: string, req: UpdateMcpIntegrationRequest) {
+    const res = await api.patchMcpIntegration(id, req);
+    await Promise.all([refreshMcpIntegrations(), refreshAll(true)]);
+    return res.mcp;
+  }
+
+  async function deleteMcpIntegration(id: string) {
+    await api.deleteMcpIntegration(id);
+    await Promise.all([refreshMcpIntegrations(), refreshAll(true)]);
+    addToast('info', 'MCP server removed', 'Removed MCP integration and host vault secrets.');
+  }
+
+  async function setAgentMcps(agentId: string, mcpIds: string[]) {
+    const res = await api.setAgentMcps(agentId, mcpIds);
+    const ag = agents.value.find((a) => a.entity_id === agentId);
+    if (ag) {
+      ag.mcp_ids = res.agent.mcp_ids ?? mcpIds;
+    }
+    await refreshMcpIntegrations();
+    return res.agent;
   }
 
   async function startIntegrationLogin(id: string, req: StartProviderLoginRequest = {}) {
@@ -5650,6 +5733,7 @@ export const useAppStore = defineStore('app', () => {
     eventLog,
     agentQueues,
     integrations,
+    mcpIntegrations,
     activeLogins,
     usageSummary,
     managedInfras,
@@ -5780,6 +5864,11 @@ export const useAppStore = defineStore('app', () => {
     refreshIntegrations,
     upsertIntegration,
     deleteIntegration,
+    refreshMcpIntegrations,
+    upsertMcpIntegration,
+    patchMcpIntegration,
+    deleteMcpIntegration,
+    setAgentMcps,
     startIntegrationLogin,
     pollIntegrationLogin,
     sendIntegrationLoginInput,

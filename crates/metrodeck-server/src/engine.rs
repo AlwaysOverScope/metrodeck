@@ -928,6 +928,7 @@ pub async fn spawn_agent(
         conversation_id: initial_conversation_id,
         project_id: req.project_id.clone(),
         integration_id: resolved_integration_id,
+        mcp_ids: req.mcp_ids.clone(),
         clawtree_session: Some(entity_id.clone()),
         execution_target: req.execution_target,
         execution_distro: req.execution_distro.clone(),
@@ -948,6 +949,9 @@ pub async fn spawn_agent(
         .store
         .upsert_agent_session(spec.clone())
         .map_err(|e| e.to_string())?;
+    if !req.mcp_ids.is_empty() {
+        let _ = crate::mcp_integrations::set_agent_mcps(state, &entity_id, req.mcp_ids.clone());
+    }
 
     let ev = state
         .store
@@ -4518,7 +4522,7 @@ pub async fn decide_approval(
             }
             _ => {}
         }
-        let seq = state
+        let mut seq = state
             .store
             .update_approval(&item)
             .map_err(|e| e.to_string())?;
@@ -4532,13 +4536,20 @@ pub async fn decide_approval(
             .await;
         }
         if item.kind == ApprovalKind::CodeReview {
-            crate::code_review::notify_session_review_feedback(
+            if let Some(delivery) = crate::code_review::notify_session_review_feedback(
                 state,
                 &item,
                 false,
+                false,
                 req.note.as_deref(),
             )
-            .await;
+            .await
+            {
+                merge_review_delivery_metadata(&mut item, &delivery);
+                if let Ok(updated_seq) = state.store.update_approval(&item) {
+                    seq = updated_seq;
+                }
+            }
         }
         return Ok((item, seq));
     }
@@ -4769,7 +4780,28 @@ pub async fn decide_approval(
                     .to_string();
 
                 let is_tool = resource_kind.trim().eq_ignore_ascii_case("tool");
+                let is_mcp = resource_kind.trim().eq_ignore_ascii_case("mcp");
                 let mut added_tool_rule: Option<ToolAllowRule> = None;
+                let mut granted_mcp: Option<metrodeck_protocol::McpServerIntegration> = None;
+                if is_mcp {
+                    if let Some(ref req_agent_id) = item.requester_entity_id {
+                        match crate::mcp_integrations::grant_agent_mcp_access(
+                            state,
+                            req_agent_id,
+                            &target,
+                        ) {
+                            Ok(m) => granted_mcp = Some(m),
+                            Err(e) => {
+                                tracing::warn!(
+                                    agent_id = %req_agent_id,
+                                    target = %target,
+                                    error = %e,
+                                    "failed to auto-grant MCP integration on approval"
+                                );
+                            }
+                        }
+                    }
+                }
                 if is_tool {
                     let mut rules = state.store.list_tool_allow_rules().unwrap_or_default();
                     let exists = rules.iter().any(|r| {
@@ -4839,6 +4871,7 @@ pub async fn decide_approval(
                     "runtime": eff_runtime,
                     "tool_allow_rule": added_tool_rule,
                     "tool_profiles_synced": is_tool,
+                    "granted_mcp": granted_mcp,
                     "permission_rule": perm_rule,
                     "requester_notified": notified,
                 }));
@@ -5037,7 +5070,7 @@ pub async fn decide_approval(
         }
     }
 
-    let seq = state
+    let mut seq = state
         .store
         .update_approval(&item)
         .map_err(|e| e.to_string())?;
@@ -5050,16 +5083,46 @@ pub async fn decide_approval(
         )
         .await;
     }
-    if item.kind == ApprovalKind::CodeReview && item.status == ApprovalStatus::Fulfilled {
-        crate::code_review::notify_session_review_feedback(
+    if item.kind == ApprovalKind::CodeReview {
+        let execution_ok = item.status == ApprovalStatus::Fulfilled;
+        if let Some(delivery) = crate::code_review::notify_session_review_feedback(
             state,
             &item,
             true,
+            execution_ok,
             req.note.as_deref(),
         )
-        .await;
+        .await
+        {
+            merge_review_delivery_metadata(&mut item, &delivery);
+            if let Ok(updated_seq) = state.store.update_approval(&item) {
+                seq = updated_seq;
+            }
+        }
     }
     Ok((item, seq))
+}
+
+fn merge_review_delivery_metadata(
+    item: &mut ApprovalItem,
+    delivery: &crate::code_review::ReviewNotificationResult,
+) {
+    let mut obj = match item.execution_result.take() {
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            let mut map = serde_json::Map::new();
+            map.insert("result".into(), other);
+            map
+        }
+        None => serde_json::Map::new(),
+    };
+    obj.insert("requester_notified".into(), json!(delivery.delivered));
+    obj.insert("delivery_mode".into(), json!(delivery.mode));
+    obj.insert("notified_agent_id".into(), json!(delivery.agent_id));
+    if let Some(ref name) = delivery.agent_name {
+        obj.insert("notified_agent_name".into(), json!(name));
+    }
+    item.execution_result = Some(Value::Object(obj));
 }
 
 fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> bool {
@@ -5095,18 +5158,36 @@ fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> b
     false
 }
 
-async fn deliver_approval_message_to_agent(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalDeliveryOutcome {
+    pub delivered: bool,
+    pub queued: bool,
+}
+
+impl ApprovalDeliveryOutcome {
+    pub fn mode(&self) -> &'static str {
+        if !self.delivered {
+            "none"
+        } else if self.queued {
+            "queued"
+        } else {
+            "sent"
+        }
+    }
+}
+
+pub async fn deliver_approval_message_to_agent_with_outcome(
     state: &AppState,
     agent_id: &str,
     message: &str,
     source: &str,
-) -> bool {
+) -> ApprovalDeliveryOutcome {
     // If the agent is marked Working/Provisioning in SQLite but has NO active turn watcher loop
     // running (e.g. stale status after daemon restart or manual tmux turn), clear the stale busy
-    // flag before calling `prompt_agent` so the answer is dispatched directly instead of being
+    // flag before calling `prompt_agent` so the message is dispatched directly instead of being
     // stranded in an orphaned prompt queue.
     heal_stale_busy_status_before_delivery(state, agent_id);
-    if prompt_agent(
+    if let Ok((val, _seq)) = prompt_agent(
         state,
         agent_id,
         PromptAgentRequest {
@@ -5116,13 +5197,31 @@ async fn deliver_approval_message_to_agent(
         },
     )
     .await
-    .is_ok()
     {
-        return true;
+        let queued = val.get("queued").and_then(|v| v.as_bool()).unwrap_or(false);
+        return ApprovalDeliveryOutcome {
+            delivered: true,
+            queued,
+        };
     }
-    crate::tmux::send_prompt_to_tmux(state, agent_id, message)
+    let delivered = crate::tmux::send_prompt_to_tmux(state, agent_id, message)
         .await
-        .is_ok()
+        .is_ok();
+    ApprovalDeliveryOutcome {
+        delivered,
+        queued: false,
+    }
+}
+
+async fn deliver_approval_message_to_agent(
+    state: &AppState,
+    agent_id: &str,
+    message: &str,
+    source: &str,
+) -> bool {
+    deliver_approval_message_to_agent_with_outcome(state, agent_id, message, source)
+        .await
+        .delivered
 }
 
 fn parse_github_owner_repo(url: &str) -> Option<(String, String, String)> {
@@ -6132,6 +6231,7 @@ All steps complete.
             clawtree_session: None,
             lockai_session_id: None,
             integration_id: None,
+            mcp_ids: Vec::new(),
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
             yolo: false,
@@ -6267,6 +6367,7 @@ All steps complete.
                 conversation_id: None,
                 project_id: None,
                 integration_id: None,
+                mcp_ids: Vec::new(),
                 clawtree_session: Some(agent_id.clone()),
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
@@ -6400,6 +6501,7 @@ All steps complete.
                 clawtree_session: None,
                 lockai_session_id: None,
                 integration_id: None,
+                mcp_ids: Vec::new(),
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 yolo: false,
@@ -6595,6 +6697,7 @@ All steps complete.
                     yolo: false,
                     permission_mode: None,
                     active_goal: None,
+                    mcp_ids: Vec::new(),
                     status: EntityStatus::Active,
                     updated_at: Utc::now(),
                 })
@@ -6694,6 +6797,7 @@ for line in sys.stdin:
             yolo: true,
             permission_mode: None,
             active_goal: None,
+            mcp_ids: Vec::new(),
             status: EntityStatus::Working,
             updated_at: now,
         };
@@ -6758,5 +6862,216 @@ for line in sys.stdin:
 
         state.acp.close_session(&agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn code_review_decision_dispatches_immediately_or_queues_when_busy() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.enable_local_agent_exec = true;
+        let state = AppState::new(cfg, store);
+
+        let now = Utc::now();
+        let idle_agent = format!("cr-idle-{}", Uuid::now_v7().simple());
+        let busy_agent = format!("cr-busy-{}", Uuid::now_v7().simple());
+
+        for (eid, name, status) in [
+            (&idle_agent, "Idle Reviewer", EntityStatus::Idle),
+            (&busy_agent, "Busy Reviewer", EntityStatus::Working),
+        ] {
+            state
+                .store
+                .upsert_agent_session(AgentSessionSpec {
+                    entity_id: eid.clone(),
+                    name: name.into(),
+                    runtime: AgentRuntime::Claude,
+                    transport: metrodeck_protocol::AgentTransport::Acp,
+                    role: "worker".into(),
+                    host_id: "local".into(),
+                    infra_id: None,
+                    environment_id: None,
+                    sandbox_id: "local".into(),
+                    lockai_session_id: None,
+                    conversation_id: None,
+                    project_id: None,
+                    integration_id: None,
+                    clawtree_session: None,
+                    execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    yolo: true,
+                    permission_mode: None,
+                    active_goal: None,
+                    mcp_ids: Vec::new(),
+                    status,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // 1. Busy agent (Working + active watcher) -> Request Changes MUST queue prompt!
+        let _busy_guard = ActiveWatcherGuard::enter(&busy_agent);
+        let busy_review_id = format!("apr_{}", Uuid::now_v7().simple());
+        state
+            .store
+            .create_approval(ApprovalItem {
+                id: busy_review_id.clone(),
+                kind: ApprovalKind::CodeReview,
+                title: "Refactor diff parser".into(),
+                summary: "Updates unified diff parser".into(),
+                status: ApprovalStatus::Pending,
+                requester_entity_id: Some(busy_agent.clone()),
+                project_id: None,
+                target: Some("git.review:ae/refactor-diff".into()),
+                preview: json!({
+                    "branch": "ae/refactor-diff",
+                    "base_branch": "main",
+                    "session_name": "Busy Reviewer",
+                }),
+                on_approve_action: None,
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                expires_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let (busy_decided, _) = decide_approval(
+            &state,
+            &busy_review_id,
+            DecideApprovalRequest {
+                approve: false,
+                note: Some("Please add line numbers and split view".into()),
+                decided_by: Some("operator".into()),
+                override_args: None,
+            },
+        )
+        .await
+        .expect("busy review request-changes succeeds");
+
+        assert_eq!(busy_decided.status, ApprovalStatus::Denied);
+        let busy_exec = busy_decided
+            .execution_result
+            .expect("execution_result populated with delivery metadata");
+        assert_eq!(busy_exec["requester_notified"], json!(true));
+        assert_eq!(busy_exec["delivery_mode"], json!("queued"));
+        assert_eq!(busy_exec["notified_agent_id"], json!(busy_agent));
+
+        let queued = list_queued_prompts(&busy_agent);
+        assert_eq!(queued.len(), 1, "feedback should be queued for busy agent");
+        assert!(
+            queued[0].prompt.contains("Please add line numbers and split view"),
+            "queued prompt missing operator feedback: {}",
+            queued[0].prompt
+        );
+        assert_eq!(queued[0].source, "code_review_changes_requested");
+        // Clean up static queue state
+        let _ = remove_queued_prompt(&state, &busy_agent, &queued[0].id);
+        drop(_busy_guard);
+
+        // 2. Idle agent -> Approve with execution error MUST immediately dispatch prompt with error!
+        let mut cfg_noexec = crate::state::AppConfig::default();
+        cfg_noexec.enable_local_agent_exec = false;
+        let state_idle = AppState::new(cfg_noexec, metrodeck_store::Store::open_in_memory().unwrap());
+        state_idle
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: idle_agent.clone(),
+                name: "Idle Reviewer".into(),
+                runtime: AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Acp,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                clawtree_session: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: true,
+                permission_mode: None,
+                active_goal: None,
+                mcp_ids: Vec::new(),
+                status: EntityStatus::Idle,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let err_review_id = format!("apr_{}", Uuid::now_v7().simple());
+        state_idle
+            .store
+            .create_approval(ApprovalItem {
+                id: err_review_id.clone(),
+                kind: ApprovalKind::CodeReview,
+                title: "Fix merge conflict".into(),
+                summary: "Attempts merge".into(),
+                status: ApprovalStatus::Pending,
+                requester_entity_id: Some(idle_agent.clone()),
+                project_id: Some("proj_missing".into()),
+                target: Some("git.review:ae/conflict".into()),
+                preview: json!({
+                    "branch": "ae/conflict",
+                    "base_branch": "main",
+                    "session_name": "Idle Reviewer",
+                }),
+                on_approve_action: Some(ApprovalContinuation::CompleteCodeReview {
+                    project_id: "proj_missing".into(),
+                    repo_path: "/nonexistent/repo".into(),
+                    branch: "ae/conflict".into(),
+                    base_branch: "main".into(),
+                    action: "merge_local".into(),
+                    title: "Fix merge conflict".into(),
+                    summary: "Attempts merge".into(),
+                }),
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                expires_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let (err_decided, _) = decide_approval(
+            &state_idle,
+            &err_review_id,
+            DecideApprovalRequest {
+                approve: true,
+                note: Some("Rebase onto main after fixing".into()),
+                decided_by: Some("operator".into()),
+                override_args: None,
+            },
+        )
+        .await
+        .expect("approve with exec failure returns item");
+
+        assert_eq!(err_decided.status, ApprovalStatus::Approved);
+        let err_exec = err_decided
+            .execution_result
+            .expect("execution_result populated");
+        assert_eq!(err_exec["ok"], json!(false));
+        assert_eq!(err_exec["requester_notified"], json!(true));
+        assert_eq!(err_exec["delivery_mode"], json!("sent"));
+
+        let (evts, _, _) = state_idle.store.list_events_after(0, 50).unwrap();
+        let prompted = evts
+            .iter()
+            .find(|e| e.event_type == "agent.prompted" && e.entity_id.as_deref() == Some(idle_agent.as_str()))
+            .expect("idle agent should receive immediate prompt event on review failure");
+        let sent_prompt = prompted.payload["prompt"].as_str().unwrap_or("");
+        assert!(
+            sent_prompt.contains("Approval Execution Failed")
+                && sent_prompt.contains("Rebase onto main after fixing"),
+            "unexpected prompt sent to agent: {sent_prompt}"
+        );
     }
 }
