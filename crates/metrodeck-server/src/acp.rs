@@ -91,6 +91,12 @@ pub struct AcpLiveState {
     pub tool_call_indices: HashMap<String, usize>,
     pub pending_permission: Option<PendingAcpPermission>,
     pub status: Option<EntityStatus>,
+    /// Which streamed content block the accumulated `text` / `thinking` currently belongs to.
+    /// A turn is streamed as several blocks across several assistant messages, and they must be
+    /// separated when concatenated or prose runs together ("...end of one.Start of the next").
+    stream_message_seq: u64,
+    active_text_block: Option<(u64, i64)>,
+    active_thinking_block: Option<(u64, i64)>,
 }
 
 pub struct AcpLiveSnapshot {
@@ -113,10 +119,21 @@ pub struct AcpSessionHandle {
     /// Used by event-driven turn protocols (`ClaudeStreamJson` and `CodexAppServer`) to signal
     /// when the current turn finishes (`result` / `turn/completed`).
     turn_waiter: Mutex<Option<oneshot::Sender<Result<(String, String), String>>>>,
+    /// In-flight `session/prompt` RPC id (`StandardAcp`), so a cancel that the agent ignores can
+    /// still force the turn to unwind instead of hanging for the full turn timeout.
+    active_turn_rpc: Mutex<Option<u64>>,
+    /// Deadlines for turn-completion frames (`result` / `turn/completed`) still expected for
+    /// turns already resolved locally by a cancel; they must never resolve a *newer* turn.
+    /// Expiring entries matters: a cancelled turn that never emits its trailing frame would
+    /// otherwise leave a credit behind that swallows a real completion and hangs that turn.
+    stale_turn_results: Mutex<Vec<Instant>>,
     live: Mutex<AcpLiveState>,
     stderr_tail: Mutex<String>,
     closed: AtomicBool,
 }
+
+/// How long a cancelled turn may still claim its trailing completion frame.
+const STALE_TURN_CREDIT_TTL: Duration = Duration::from_secs(15);
 
 impl AcpSessionHandle {
     async fn write_json_line(&self, value: &Value) -> Result<(), String> {
@@ -143,11 +160,35 @@ impl AcpSessionHandle {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.call_rpc_inner(method, params, timeout, false).await
+    }
+
+    /// Like [`Self::call_rpc`], but records the in-flight RPC id as the session's active turn so
+    /// [`AcpManager::cancel_turn`] can force it to unwind if the agent ignores `session/cancel`.
+    async fn call_rpc_as_turn(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.call_rpc_inner(method, params, timeout, true).await
+    }
+
+    async fn call_rpc_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        track_as_turn: bool,
+    ) -> Result<Value, String> {
         let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self.pending_rpcs.lock().await;
             map.insert(id, tx);
+        }
+        if track_as_turn {
+            *self.active_turn_rpc.lock().await = Some(id);
         }
         let req = json!({
             "jsonrpc": "2.0",
@@ -157,16 +198,67 @@ impl AcpSessionHandle {
         });
         if let Err(e) = self.write_json_line(&req).await {
             self.pending_rpcs.lock().await.remove(&id);
+            self.clear_active_turn_rpc(track_as_turn, id).await;
             return Err(e);
         }
-        match tokio::time::timeout(timeout, rx).await {
+        let out = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
             Err(_) => {
                 self.pending_rpcs.lock().await.remove(&id);
                 Err(format!("ACP `{method}` timed out after {}s", timeout.as_secs()))
             }
+        };
+        self.clear_active_turn_rpc(track_as_turn, id).await;
+        out
+    }
+
+    async fn clear_active_turn_rpc(&self, tracked: bool, id: u64) {
+        if !tracked {
+            return;
         }
+        let mut cur = self.active_turn_rpc.lock().await;
+        if *cur == Some(id) {
+            *cur = None;
+        }
+    }
+
+    async fn active_turn_rpc_id(&self) -> Option<u64> {
+        *self.active_turn_rpc.lock().await
+    }
+
+    /// Fail a still-outstanding tracked turn RPC (used when the agent ignores `session/cancel`).
+    ///
+    /// `expected` pins this to the exact turn the caller meant to cancel: by the time the grace
+    /// window elapses the agent may have unwound cleanly and a *new* turn may be in flight, and
+    /// failing that one would kill healthy work.
+    async fn force_fail_turn_rpc(&self, expected: u64, reason: &str) -> bool {
+        {
+            let mut cur = self.active_turn_rpc.lock().await;
+            if *cur != Some(expected) {
+                return false;
+            }
+            *cur = None;
+        }
+        let tx = self.pending_rpcs.lock().await.remove(&expected);
+        match tx {
+            Some(tx) => {
+                let _ = tx.send(Err(reason.to_string()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Reply to an agent-initiated JSON-RPC request this client does not implement. Without
+    /// this the agent blocks forever waiting on a response that never comes.
+    async fn send_error_response(&self, rpc_id: Value, code: i64, message: &str) {
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": { "code": code, "message": message },
+        });
+        let _ = self.write_json_line(&resp).await;
     }
 
     async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
@@ -229,6 +321,16 @@ impl AcpManager {
             return false;
         };
         handle.live.lock().await.pending_permission.is_some()
+    }
+
+    /// Align the live ACP status with an authoritative decision made by the turn runner, so the
+    /// in-memory stream and SQLite can never report different states for the same agent.
+    pub async fn set_live_status(&self, agent_id: &str, status: EntityStatus) {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let Some(handle) = handle else {
+            return;
+        };
+        handle.live.lock().await.status = Some(status);
     }
 
     pub async fn live_snapshot(&self, agent_id: &str) -> Option<AcpLiveSnapshot> {
@@ -327,6 +429,8 @@ impl AcpManager {
             next_rpc_id: AtomicU64::new(1),
             pending_rpcs: Mutex::new(HashMap::new()),
             turn_waiter: Mutex::new(None),
+            active_turn_rpc: Mutex::new(None),
+            stale_turn_results: Mutex::new(Vec::new()),
             live: Mutex::new(AcpLiveState {
                 acp_session_id: initial_cid.clone(),
                 status: Some(spec.status),
@@ -361,9 +465,13 @@ impl AcpManager {
                     init_standard_acp_session(state, &spec, &handle, &effective_cwd, initial_cid)
                         .await
                 {
+                    let detail = {
+                        let tail = handle.stderr_tail.lock().await.trim().to_string();
+                        if tail.is_empty() { String::new() } else { format!(": {tail}") }
+                    };
                     handle.closed.store(true, Ordering::Relaxed);
                     let _ = handle.child.lock().await.kill().await;
-                    return Err(e);
+                    return Err(format!("{e}{detail}"));
                 }
             }
             AcpProtocolKind::ClaudeStreamJson => {
@@ -376,9 +484,13 @@ impl AcpManager {
                     init_codex_app_server_session(state, &spec, &handle, &effective_cwd, initial_cid)
                         .await
                 {
+                    let detail = {
+                        let tail = handle.stderr_tail.lock().await.trim().to_string();
+                        if tail.is_empty() { String::new() } else { format!(": {tail}") }
+                    };
                     handle.closed.store(true, Ordering::Relaxed);
                     let _ = handle.child.lock().await.kill().await;
-                    return Err(e);
+                    return Err(format!("{e}{detail}"));
                 }
             }
         }
@@ -401,6 +513,15 @@ impl AcpManager {
     ) -> Result<(String, String), String> {
         let handle = self.ensure_session(state, agent_id).await?;
         let parsed = parse_prompt_with_images(prompt_text);
+
+        // A new prompt may arrive while the agent is still blocked on a permission request (a
+        // pending prompt leaves the session `NeedsInput`, which does not gate new prompts).
+        // Deny it first — dropping it would deadlock the child on a response that never comes.
+        let superseded_permission = { handle.live.lock().await.pending_permission.take() };
+        if let Some(pending) = superseded_permission {
+            deny_pending_permission(&handle, pending, "Superseded by a new operator prompt").await;
+            emit_permission_cleared(state, agent_id, "superseded_by_prompt").await;
+        }
 
         // Append user message and prepare an active assistant accumulator slot.
         let assistant_idx = {
@@ -454,7 +575,7 @@ impl AcpManager {
                 let sid = handle.session_id.read().await.clone();
                 let blocks = parsed.to_standard_acp_blocks();
                 handle
-                    .call_rpc(
+                    .call_rpc_as_turn(
                         "session/prompt",
                         json!({
                             "sessionId": sid,
@@ -726,7 +847,10 @@ impl AcpManager {
 
     /// Gracefully interrupt an in-flight turn (`session/cancel`, Claude `control_request`
     /// interrupt, or Codex `turn/interrupt`).
-    pub async fn cancel_turn(&self, agent_id: &str) -> Result<bool, String> {
+    ///
+    /// Takes `state` so that dropping an in-flight permission request also clears the operator's
+    /// permission card — otherwise the UI keeps showing a prompt that can no longer be answered.
+    pub async fn cancel_turn(&self, state: &AppState, agent_id: &str) -> Result<bool, String> {
         let handle = { self.sessions.read().await.get(agent_id).cloned() };
         let Some(handle) = handle else {
             return Ok(false);
@@ -741,37 +865,8 @@ impl AcpManager {
             (live.pending_permission.take(), live.active_turn_id.clone())
         };
         if let Some(p) = pending {
-            match p.payload {
-                PendingPermissionPayload::StandardAcp { rpc_id, .. } => {
-                    let _ = handle
-                        .send_response(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
-                        .await;
-                }
-                PendingPermissionPayload::ClaudeControl { request_id, .. } => {
-                    let _ = handle
-                        .write_json_line(&json!({
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "success",
-                                "request_id": request_id,
-                                "response": { "behavior": "deny", "message": "Interrupted by operator" },
-                            }
-                        }))
-                        .await;
-                }
-                PendingPermissionPayload::CodexApproval {
-                    rpc_id,
-                    method,
-                    requested_permissions,
-                } => {
-                    let res = build_codex_approval_result(
-                        &method,
-                        ApprovalIntent::Deny,
-                        requested_permissions.as_ref(),
-                    );
-                    let _ = handle.send_response(rpc_id, res).await;
-                }
-            }
+            deny_pending_permission(&handle, p, "Interrupted by operator").await;
+            emit_permission_cleared(state, agent_id, "interrupted").await;
         }
 
         let sid = handle.session_id.read().await.clone();
@@ -781,6 +876,27 @@ impl AcpManager {
                     handle
                         .send_notification("session/cancel", json!({ "sessionId": sid }))
                         .await?;
+                }
+                // `session/cancel` is a notification: an agent that ignores it would otherwise
+                // hold the turn open for the full 1800s prompt timeout. Give it a grace window,
+                // then force the outstanding `session/prompt` to unwind.
+                if let Some(cancelled_rpc_id) = handle.active_turn_rpc_id().await {
+                    let watchdog = Arc::clone(&handle);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        if watchdog
+                            .force_fail_turn_rpc(
+                                cancelled_rpc_id,
+                                "ACP turn cancelled by operator",
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                agent_id = %watchdog.agent_id,
+                                "ACP agent ignored session/cancel; forced the turn to unwind"
+                            );
+                        }
+                    });
                 }
             }
             AcpProtocolKind::ClaudeStreamJson => {
@@ -793,6 +909,13 @@ impl AcpManager {
                     }))
                     .await;
                 if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                    // The child still emits a trailing `result` for the turn we just resolved
+                    // locally; mark it so it can never complete a *newer* turn instead.
+                    handle
+                        .stale_turn_results
+                        .lock()
+                        .await
+                        .push(Instant::now() + STALE_TURN_CREDIT_TTL);
                     let _ = tx.send(Ok((String::new(), "cancelled".into())));
                 }
             }
@@ -809,6 +932,11 @@ impl AcpManager {
                     }
                 }
                 if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                    handle
+                        .stale_turn_results
+                        .lock()
+                        .await
+                        .push(Instant::now() + STALE_TURN_CREDIT_TTL);
                     let _ = tx.send(Ok((String::new(), "cancelled".into())));
                 }
             }
@@ -843,6 +971,65 @@ impl AcpManager {
     }
 }
 
+/// Tell clients an ACP permission card is gone so it can never linger as an unanswerable prompt.
+async fn emit_permission_cleared(state: &AppState, agent_id: &str, reason: &str) {
+    let project_id = state
+        .store
+        .get_agent_session(agent_id)
+        .ok()
+        .and_then(|s| s.project_id);
+    let _ = state.store.append_event(
+        "agent.interactive_prompt_cleared",
+        Some(agent_id.to_string()),
+        project_id,
+        json!({
+            "agent_id": agent_id,
+            "transport": "acp",
+            "reason": reason,
+        }),
+    );
+}
+
+/// Answer an in-flight permission request with a denial so the child unwinds, instead of
+/// dropping it and leaving the agent blocked on a response that will never arrive.
+async fn deny_pending_permission(
+    handle: &Arc<AcpSessionHandle>,
+    pending: PendingAcpPermission,
+    reason: &str,
+) {
+    match pending.payload {
+        PendingPermissionPayload::StandardAcp { rpc_id, .. } => {
+            let _ = handle
+                .send_response(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                .await;
+        }
+        PendingPermissionPayload::ClaudeControl { request_id, .. } => {
+            let _ = handle
+                .write_json_line(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": request_id,
+                        "response": { "behavior": "deny", "message": reason },
+                    }
+                }))
+                .await;
+        }
+        PendingPermissionPayload::CodexApproval {
+            rpc_id,
+            method,
+            requested_permissions,
+        } => {
+            let res = build_codex_approval_result(
+                &method,
+                ApprovalIntent::Deny,
+                requested_permissions.as_ref(),
+            );
+            let _ = handle.send_response(rpc_id, res).await;
+        }
+    }
+}
+
 async fn init_standard_acp_session(
     state: &AppState,
     spec: &AgentSessionSpec,
@@ -850,7 +1037,7 @@ async fn init_standard_acp_session(
     effective_cwd: &str,
     existing_cid: Option<String>,
 ) -> Result<(), String> {
-    handle
+    let init = handle
         .call_rpc(
             "initialize",
             json!({
@@ -868,6 +1055,15 @@ async fn init_standard_acp_session(
 
     let mcp_servers = crate::tmux::build_acp_mcp_servers_param(state, spec);
 
+    // Only skip `session/load` when the agent explicitly declares it cannot serve one; agents
+    // that omit the capability keep the previous try-then-fall-back behaviour.
+    let load_session_unsupported = init
+        .get("agentCapabilities")
+        .and_then(|c| c.get("loadSession"))
+        .and_then(|v| v.as_bool())
+        == Some(false);
+
+    let existing_cid = existing_cid.filter(|_| !load_session_unsupported);
     let acp_session_id = if let Some(cid) = existing_cid {
         match handle
             .call_rpc(
@@ -1072,7 +1268,29 @@ async fn acp_stdout_reader_loop(
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
 
-    while let Ok(Some(raw_line)) = lines.next_line().await {
+    // A malformed byte in one frame must never be mistaken for end-of-stream and silently kill a
+    // live session, so read errors are skipped until they prove to be persistent.
+    let mut consecutive_read_errors = 0u32;
+    loop {
+        let raw_line = match lines.next_line().await {
+            Ok(Some(line)) => {
+                consecutive_read_errors = 0;
+                line
+            }
+            Ok(None) => break,
+            Err(e) => {
+                consecutive_read_errors += 1;
+                if consecutive_read_errors >= 8 {
+                    tracing::warn!(
+                        agent_id = %handle.agent_id,
+                        error = %e,
+                        "ACP stdout read failed repeatedly; closing session"
+                    );
+                    break;
+                }
+                continue;
+            }
+        };
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1101,10 +1319,22 @@ async fn acp_stdout_reader_loop(
     // Give stderr drain task a brief moment to capture any final CLI error line before failing waiters.
     tokio::time::sleep(Duration::from_millis(40)).await;
     let stderr_snippet = handle.stderr_tail.lock().await.trim().to_string();
+    // Reap the child so the failure also names *how* it died (bad flag, auth error, panic)
+    // instead of collapsing every case into a bare "stream closed".
+    let exit_detail = {
+        let mut child = handle.child.lock().await;
+        match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => match status.code() {
+                Some(code) => format!(" (exit code {code})"),
+                None => " (killed by signal)".to_string(),
+            },
+            _ => String::new(),
+        }
+    };
     let close_reason = if stderr_snippet.is_empty() {
-        "ACP stdio stream closed".to_string()
+        format!("ACP stdio stream closed{exit_detail}")
     } else {
-        format!("ACP stdio stream closed: {stderr_snippet}")
+        format!("ACP stdio stream closed{exit_detail}: {stderr_snippet}")
     };
     handle.fail_all_pending(&close_reason).await;
     let mut sessions = state.acp.sessions.write().await;
@@ -1215,7 +1445,39 @@ async fn handle_standard_acp_frame(
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         return apply_standard_acp_update(handle, &params).await;
     }
+
+    // Any other agent-initiated request (`fs/read_text_file`, `terminal/create`, ...) must still
+    // get a reply — MetroDeck advertises no such client capabilities, and an unanswered request
+    // blocks the agent until the turn times out.
+    if let (true, Some(unsupported)) = (has_id, method) {
+        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        tracing::debug!(
+            agent_id = %handle.agent_id,
+            method = unsupported,
+            "declining unsupported ACP client method"
+        );
+        handle
+            .send_error_response(
+                rpc_id,
+                -32601,
+                &format!("MetroDeck does not implement client method `{unsupported}`"),
+            )
+            .await;
+    }
     false
+}
+
+/// Consume one outstanding "stale" turn-completion credit, if any. Returns `true` when the
+/// caller should drop the frame because it belongs to a turn that a cancel already resolved.
+async fn discard_stale_turn_completion(handle: &Arc<AcpSessionHandle>) -> bool {
+    let mut credits = handle.stale_turn_results.lock().await;
+    let now = Instant::now();
+    credits.retain(|deadline| *deadline > now);
+    if credits.is_empty() {
+        return false;
+    }
+    credits.remove(0);
+    true
 }
 
 async fn handle_claude_stream_frame(
@@ -1242,13 +1504,28 @@ async fn handle_claude_stream_frame(
             let Some(ev) = msg.get("event") else {
                 return false;
             };
-            if ev.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
+            let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            // One turn spans several assistant messages (text, tool call, text again). Count
+            // them so blocks from different messages are not concatenated without a break.
+            if ev_type == "message_start" {
+                let mut live = handle.live.lock().await;
+                live.stream_message_seq += 1;
+                return false;
+            }
+            if ev_type == "content_block_delta" {
+                let block = {
+                    let live = handle.live.lock().await;
+                    (
+                        live.stream_message_seq,
+                        ev.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
+                    )
+                };
                 if let Some(delta) = ev.get("delta") {
                     match delta.get("type").and_then(|v| v.as_str()) {
                         Some("text_delta") => {
                             if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
                                 if !text.is_empty() {
-                                    append_assistant_text(handle, text).await;
+                                    append_assistant_text_in_block(handle, text, Some(block)).await;
                                     return true;
                                 }
                             }
@@ -1256,7 +1533,8 @@ async fn handle_claude_stream_frame(
                         Some("thinking_delta") => {
                             if let Some(th) = delta.get("thinking").and_then(|v| v.as_str()) {
                                 if !th.is_empty() {
-                                    append_assistant_thinking(handle, th).await;
+                                    append_assistant_thinking_in_block(handle, th, Some(block))
+                                        .await;
                                     return true;
                                 }
                             }
@@ -1298,22 +1576,38 @@ async fn handle_claude_stream_frame(
                         changed = true;
                     }
                     Some("text") => {
+                        // Without `--include-partial-messages` this is the only copy of the
+                        // text; with it, the deltas already carry it. Append whichever blocks
+                        // are genuinely new, separated, rather than keeping only the first.
                         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                            let mut live = handle.live.lock().await;
-                            let idx = ensure_assistant_idx_locked(&mut live);
-                            if live.messages[idx].text.is_empty() && !text.is_empty() {
-                                live.messages[idx].text.push_str(text);
-                                changed = true;
+                            if !text.is_empty() {
+                                let mut live = handle.live.lock().await;
+                                let idx = ensure_assistant_idx_locked(&mut live);
+                                let already = live.messages[idx].text.contains(text);
+                                if !already {
+                                    if !ends_with_break(&live.messages[idx].text) {
+                                        live.messages[idx].text.push_str(BLOCK_SEPARATOR);
+                                    }
+                                    live.messages[idx].text.push_str(text);
+                                    changed = true;
+                                }
                             }
                         }
                     }
                     Some("thinking") => {
                         if let Some(th) = block.get("thinking").and_then(|v| v.as_str()) {
-                            let mut live = handle.live.lock().await;
-                            let idx = ensure_assistant_idx_locked(&mut live);
-                            if live.messages[idx].thinking.is_none() && !th.is_empty() {
-                                live.messages[idx].thinking = Some(th.to_string());
-                                changed = true;
+                            if !th.is_empty() {
+                                let mut live = handle.live.lock().await;
+                                let idx = ensure_assistant_idx_locked(&mut live);
+                                let entry =
+                                    live.messages[idx].thinking.get_or_insert_with(String::new);
+                                if !entry.contains(th) {
+                                    if !ends_with_break(entry) {
+                                        entry.push_str(BLOCK_SEPARATOR);
+                                    }
+                                    entry.push_str(th);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -1329,9 +1623,34 @@ async fn handle_claude_stream_frame(
                 .unwrap_or("")
                 .to_string();
             let req = msg.get("request").cloned().unwrap_or(Value::Null);
-            if req.get("subtype").and_then(|v| v.as_str()) == Some("can_use_tool")
-                && !request_id.is_empty()
-            {
+            let subtype = req
+                .get("subtype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if subtype != "can_use_tool" && !request_id.is_empty() {
+                // Claude blocks on every `control_request` until it is answered, so decline the
+                // subtypes this client does not implement instead of dropping them.
+                tracing::debug!(
+                    agent_id = %handle.agent_id,
+                    subtype = %subtype,
+                    "declining unsupported Claude control_request"
+                );
+                let _ = handle
+                    .write_json_line(&json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "error",
+                            "request_id": request_id,
+                            "error": format!(
+                                "MetroDeck does not implement control_request subtype `{subtype}`"
+                            ),
+                        }
+                    }))
+                    .await;
+                return false;
+            }
+            if subtype == "can_use_tool" && !request_id.is_empty() {
                 let tool_name = req
                     .get("tool_name")
                     .and_then(|v| v.as_str())
@@ -1383,6 +1702,11 @@ async fn handle_claude_stream_frame(
             false
         }
         "result" => {
+            // Trailing `result` for a turn already resolved locally by a cancel: it must not
+            // complete whatever turn is running now.
+            if discard_stale_turn_completion(handle).await {
+                return false;
+            }
             let subtype = msg
                 .get("subtype")
                 .and_then(|v| v.as_str())
@@ -1519,7 +1843,13 @@ async fn handle_codex_app_server_frame(
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
                 if !delta.is_empty() {
-                    append_assistant_text(handle, delta).await;
+                    // Codex streams one item per assistant message; key on the item so two
+                    // messages in the same turn keep a paragraph break between them.
+                    let block = {
+                        let live = handle.live.lock().await;
+                        (live.stream_message_seq, 0)
+                    };
+                    append_assistant_text_in_block(handle, delta, Some(block)).await;
                     return true;
                 }
             }
@@ -1544,6 +1874,9 @@ async fn handle_codex_app_server_frame(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if item_type == "agentMessage" && method == "item/started" {
+                handle.live.lock().await.stream_message_seq += 1;
+            }
             match item_type {
                 "commandExecution" => {
                     let cmd = item
@@ -1604,11 +1937,16 @@ async fn handle_codex_app_server_frame(
                 }
                 "agentMessage" if method == "item/completed" => {
                     if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                        let mut live = handle.live.lock().await;
-                        let idx = ensure_assistant_idx_locked(&mut live);
-                        if live.messages[idx].text.is_empty() && !text.is_empty() {
-                            live.messages[idx].text.push_str(text);
-                            return true;
+                        if !text.is_empty() {
+                            let mut live = handle.live.lock().await;
+                            let idx = ensure_assistant_idx_locked(&mut live);
+                            if !live.messages[idx].text.contains(text) {
+                                if !ends_with_break(&live.messages[idx].text) {
+                                    live.messages[idx].text.push_str(BLOCK_SEPARATOR);
+                                }
+                                live.messages[idx].text.push_str(text);
+                                return true;
+                            }
                         }
                     }
                     false
@@ -1617,6 +1955,9 @@ async fn handle_codex_app_server_frame(
             }
         }
         "turn/completed" => {
+            if discard_stale_turn_completion(handle).await {
+                return false;
+            }
             let status = params
                 .get("turn")
                 .and_then(|t| t.get("status"))
@@ -1643,7 +1984,25 @@ async fn handle_codex_app_server_frame(
             }
             false
         }
-        _ => false,
+        _ => {
+            // Same contract as standard ACP: never leave an agent-initiated request unanswered.
+            if has_id {
+                let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                tracing::debug!(
+                    agent_id = %handle.agent_id,
+                    method = method,
+                    "declining unsupported Codex app-server client method"
+                );
+                handle
+                    .send_error_response(
+                        rpc_id,
+                        -32601,
+                        &format!("MetroDeck does not implement client method `{method}`"),
+                    )
+                    .await;
+            }
+            false
+        }
     }
 }
 
@@ -1800,15 +2159,59 @@ fn ensure_assistant_idx_locked(state: &mut AcpLiveState) -> usize {
     idx
 }
 
+/// Paragraph break inserted between two separately streamed content blocks.
+const BLOCK_SEPARATOR: &str = "\n\n";
+
+/// True when `buf` already ends in whitespace, so no separator is needed.
+fn ends_with_break(buf: &str) -> bool {
+    buf.is_empty() || buf.ends_with(char::is_whitespace)
+}
+
 async fn append_assistant_text(handle: &Arc<AcpSessionHandle>, text: &str) {
+    append_assistant_text_in_block(handle, text, None).await;
+}
+
+/// Append streamed assistant text. `block` identifies the content block it belongs to; when it
+/// differs from the block being accumulated, a paragraph break is inserted first so prose from
+/// two blocks (e.g. either side of a tool call) never runs together.
+async fn append_assistant_text_in_block(
+    handle: &Arc<AcpSessionHandle>,
+    text: &str,
+    block: Option<(u64, i64)>,
+) {
     let mut live = handle.live.lock().await;
     let idx = ensure_assistant_idx_locked(&mut live);
+    if let Some(key) = block {
+        let changed = live.active_text_block != Some(key);
+        live.active_text_block = Some(key);
+        if changed && !ends_with_break(&live.messages[idx].text) {
+            live.messages[idx].text.push_str(BLOCK_SEPARATOR);
+        }
+    }
     live.messages[idx].text.push_str(text);
 }
 
 async fn append_assistant_thinking(handle: &Arc<AcpSessionHandle>, text: &str) {
+    append_assistant_thinking_in_block(handle, text, None).await;
+}
+
+async fn append_assistant_thinking_in_block(
+    handle: &Arc<AcpSessionHandle>,
+    text: &str,
+    block: Option<(u64, i64)>,
+) {
     let mut live = handle.live.lock().await;
     let idx = ensure_assistant_idx_locked(&mut live);
+    if let Some(key) = block {
+        let changed = live.active_thinking_block != Some(key);
+        live.active_thinking_block = Some(key);
+        if changed {
+            let existing = live.messages[idx].thinking.get_or_insert_with(String::new);
+            if !ends_with_break(existing) {
+                existing.push_str(BLOCK_SEPARATOR);
+            }
+        }
+    }
     let entry = live.messages[idx].thinking.get_or_insert_with(String::new);
     entry.push_str(text);
 }
@@ -2650,6 +3053,501 @@ for line in sys.stdin:
                 .conversation_id
                 .as_deref(),
             Some("conv-acp-test-001")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Mock ACP agent that initializes, opens a session, then deliberately never answers
+    /// `session/prompt` or `session/cancel` — the "agent ignores cancel" case.
+    async fn start_hanging_acp_session(
+        tmp_dir: &Path,
+        agent_id: &'static str,
+    ) -> (AppState, Arc<AcpSessionHandle>) {
+        let mock_bin = write_exec_script(
+            tmp_dir,
+            "mock-agy-hang",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-hang-1"}})
+    # session/prompt and session/cancel are intentionally never answered.
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+        let handle = state
+            .acp
+            .ensure_session(&state, agent_id)
+            .await
+            .expect("session");
+        (state, handle)
+    }
+
+    #[tokio::test]
+    async fn cancel_watchdog_only_unwinds_the_turn_it_was_asked_to_cancel() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-watchdog-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let agent_id = "agt_acp_watchdog";
+        let (state, handle) = start_hanging_acp_session(&tmp_dir, agent_id).await;
+
+        let state_prompt = state.clone();
+        let turn = tokio::spawn(async move {
+            state_prompt
+                .acp
+                .run_prompt(&state_prompt, agent_id, "hang please")
+                .await
+        });
+
+        let mut rpc_id = None;
+        for _ in 0..60 {
+            if let Some(id) = handle.active_turn_rpc_id().await {
+                rpc_id = Some(id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rpc_id = rpc_id.expect("the in-flight session/prompt must be tracked");
+
+        // A watchdog from an *earlier* cancel must never unwind the turn running now: by the
+        // time its grace window elapses the agent may have recovered and moved on.
+        assert!(
+            !handle
+                .force_fail_turn_rpc(rpc_id + 1000, "stale cancel")
+                .await,
+            "a watchdog for a different turn must be a no-op"
+        );
+        assert_eq!(
+            handle.active_turn_rpc_id().await,
+            Some(rpc_id),
+            "the live turn must be left untouched"
+        );
+        assert!(!turn.is_finished(), "the live turn must still be running");
+
+        // The watchdog for *this* turn does unwind it.
+        assert!(
+            handle
+                .force_fail_turn_rpc(rpc_id, "ACP turn cancelled by operator")
+                .await
+        );
+        let err = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("cancelled turn must unwind promptly")
+            .unwrap()
+            .expect_err("turn must fail");
+        assert!(err.contains("cancelled by operator"), "error was: {err}");
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn stale_turn_credits_are_consumed_once_and_expire() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-credit-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let agent_id = "agt_acp_credit";
+        let (state, handle) = start_hanging_acp_session(&tmp_dir, agent_id).await;
+
+        // No cancel has happened: a completion frame must be honoured.
+        assert!(!discard_stale_turn_completion(&handle).await);
+
+        // A credit from a cancelled turn swallows exactly one completion frame.
+        handle
+            .stale_turn_results
+            .lock()
+            .await
+            .push(Instant::now() + STALE_TURN_CREDIT_TTL);
+        assert!(discard_stale_turn_completion(&handle).await);
+        assert!(
+            !discard_stale_turn_completion(&handle).await,
+            "one cancel must not swallow two completions"
+        );
+
+        // A cancelled turn whose trailing frame never arrives must not leave a credit behind
+        // that silently swallows a later turn's completion and hangs it.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        handle.stale_turn_results.lock().await.push(expired);
+        assert!(
+            !discard_stale_turn_completion(&handle).await,
+            "an expired credit must not swallow a real completion"
+        );
+        assert!(
+            handle.stale_turn_results.lock().await.is_empty(),
+            "expired credits must be reaped"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn standard_acp_session_new_hands_over_the_metrodeck_mcp_server() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-mcp-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // The mock reports back what it was handed on `session/new`, so an empty list fails here.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy-mcp",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+servers = []
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-mcp-1"}})
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        names = ",".join(s.get("name", "") for s in servers)
+        argv = ",".join(a for s in servers for a in s.get("args", []))
+        env_keys = ",".join(e.get("name", "") for s in servers for e in s.get("env", []))
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"{names}|{argv}|{env_keys}"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_mcp";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let (reply, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "what tools do you have?"),
+        )
+        .await
+        .expect("turn completed")
+        .expect("prompt ok");
+
+        let (names, rest) = reply.split_once('|').expect("mock reported server names");
+        assert_eq!(names, "metrodeck", "ACP agents must be handed the MCP bridge");
+        assert!(rest.contains("--mcp"), "server must launch the MCP bridge: {rest}");
+        assert!(
+            rest.contains("AE_MCP_TOKEN") && rest.contains("AE_AGENT_ID"),
+            "server needs its session identity env: {rest}"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn claude_stream_separates_text_blocks_across_tool_calls_and_messages() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-blocks-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // One turn, two assistant messages either side of a tool call. Streamed naively the
+        // prose runs together as "...first sentence.Second sentence...".
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-blocks",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        send({"type": "system", "subtype": "init", "session_id": "claude-blocks-1"})
+        send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}})
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Checking the supervisor."}}})
+        send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m2"}}})
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Confirmed the chain."}}})
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Third block."}}})
+        send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_blocks";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let (reply, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "go"),
+        )
+        .await
+        .expect("turn completed")
+        .expect("prompt ok");
+
+        assert_eq!(
+            reply, "Checking the supervisor.\n\nConfirmed the chain.\n\nThird block.",
+            "separately streamed blocks must not run together"
+        );
+        assert!(
+            !reply.contains(".Confirmed"),
+            "sentences must not be glued to the previous period: {reply}"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn standard_acp_declines_unsupported_client_requests_instead_of_hanging() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-unsupported-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // The mock blocks on a reply to `fs/read_text_file`: if MetroDeck drops the request
+        // (as it used to), this turn never completes and the test times out.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-acp-fs",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "conv-unsupported-1"}})
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        send({"jsonrpc": "2.0", "id": 4242, "method": "fs/read_text_file", "params": {"path": "/etc/hostname"}})
+        reply = json.loads(sys.stdin.readline())
+        code = reply.get("error", {}).get("code")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"declined with {code}"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_unsupported";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let (reply, stop_reason) = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "read a file"),
+        )
+        .await
+        .expect("unanswered client request must not hang the turn")
+        .expect("prompt completed");
+
+        assert_eq!(stop_reason, "end_turn");
+        assert_eq!(reply, "declined with -32601");
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn claude_stream_json_declines_unsupported_control_requests() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-claude-control-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-control",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        send({"type": "system", "subtype": "init", "session_id": "claude-control-1"})
+        send({"type": "control_request", "request_id": "req_init", "request": {"subtype": "initialize", "hooks": {}}})
+        reply = json.loads(sys.stdin.readline())
+        subtype = reply.get("response", {}).get("subtype", "")
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"control={subtype}"}}})
+        send({"type": "result", "subtype": "success", "is_error": False, "result": f"control={subtype}"})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_claude_control";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let (reply, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "hello"),
+        )
+        .await
+        .expect("unanswered control_request must not hang the turn")
+        .expect("prompt completed");
+
+        assert_eq!(reply, "control=error");
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acp_turn_failure_reports_exit_code_and_stderr_tail() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-stderr-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-dies",
+            r#"#!/usr/bin/env python3
+import sys
+
+sys.stdin.readline()
+sys.stderr.write("FATAL: invalid API key\n")
+sys.stderr.flush()
+sys.exit(3)
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_stderr";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "hello"),
+        )
+        .await
+        .expect("a dead child must fail the turn promptly")
+        .expect_err("turn must fail");
+
+        assert!(
+            err.contains("exit code 3"),
+            "error should name the exit status: {err}"
+        );
+        assert!(
+            err.contains("invalid API key"),
+            "error should surface the stderr tail: {err}"
         );
 
         state.acp.close_session(agent_id).await;
