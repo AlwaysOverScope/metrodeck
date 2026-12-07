@@ -1499,6 +1499,67 @@ pub fn spawn_tmux_recovery_supervisor(state: AppState) {
     });
 }
 
+/// Kill a tmux pane left behind for an ACP-transport session.
+///
+/// An ACP agent's child is owned by `AcpManager`, so a tmux pane for one is a second CLI on the
+/// same `conversation_id`: it appends to the very session JSONL the ACP side reads back, and it
+/// is invisible in the UI because chat is driven over ACP. Reaping is deliberately conservative,
+/// because killing a pane discards whatever is on it:
+///
+/// - an **attached** pane is left alone (someone is looking at it) and only warned about;
+/// - an unattached pane is reaped only when `AcpManager` really does own a live session for the
+///   same agent, which makes it a provable duplicate rather than the only thing still running.
+async fn reap_stray_tmux_pane_for_acp_session(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    live_map: &HashMap<String, LivePaneSnapshot>,
+) {
+    let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    let Some(pane) = live_map.get(&sess_name) else {
+        return;
+    };
+
+    if pane.attached > 0 {
+        tracing::warn!(
+            agent_id = %spec.entity_id,
+            tmux_session = %sess_name,
+            "ACP session has an attached tmux pane running a second CLI on the same conversation; \
+             leaving it alone because it is attached"
+        );
+        return;
+    }
+
+    if state.acp.live_snapshot(&spec.entity_id).await.is_none() {
+        tracing::warn!(
+            agent_id = %spec.entity_id,
+            tmux_session = %sess_name,
+            "ACP session has a stray tmux pane but no live ACP child; leaving it rather than \
+             killing the only process that may still be running"
+        );
+        return;
+    }
+
+    tracing::warn!(
+        agent_id = %spec.entity_id,
+        tmux_session = %sess_name,
+        "reaping stray tmux pane duplicating a live ACP session on the same conversation id"
+    );
+    let _ = crate::tmux::tmux_command()
+        .args(["kill-session", "-t", &format!("={sess_name}")])
+        .output()
+        .await;
+    let _ = state.store.append_event(
+        "agent.stray_tmux_pane_reaped",
+        Some(spec.entity_id.clone()),
+        spec.project_id.clone(),
+        json!({
+            "agent_id": spec.entity_id,
+            "tmux_session": sess_name,
+            "transport": "acp",
+        }),
+    );
+}
+
 pub async fn run_supervisor_pass(state: &AppState) {
     let live_map = list_live_tmux_sessions().await;
     let Ok(sessions) = state.store.list_agent_sessions() else {
@@ -1513,8 +1574,11 @@ pub async fn run_supervisor_pass(state: &AppState) {
 
     for mut spec in sessions {
         // ACP-transport sessions run over direct structured stdio (never tmux); never spawn or
-        // report competing tmux sessions for them.
+        // report competing tmux sessions for them. One may still exist — a daemon predating this
+        // guard could resurrect one, and a tmux -> ACP switch can fail to kill its pane — so
+        // check for that rather than skipping blindly and leaving it to run forever.
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            reap_stray_tmux_pane_for_acp_session(state, &spec, &live_map).await;
             continue;
         }
         let sess_name = crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
@@ -2199,6 +2263,68 @@ mod tests {
             last_recovered_at: None,
             last_crash_reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn stray_tmux_pane_for_an_acp_session_is_only_reaped_when_provably_duplicate() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-recovery-reap-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let store = metrodeck_store::Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+
+        let mut spec = dummy_spec("acp-stray", AgentRuntime::Claude, EntityStatus::Working);
+        spec.transport = metrodeck_protocol::AgentTransport::Acp;
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        let sess_name =
+            crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+
+        let pane = |attached: u32| LivePaneSnapshot {
+            attached,
+            activity_secs: 10,
+            pane_dead: false,
+            pane_pid: 4242,
+            current_command: "claude".into(),
+            is_unauth_shell: false,
+        };
+        let reaped = |state: &AppState| {
+            state
+                .store
+                .list_events_after(0, 200)
+                .map(|(events, _, _)| {
+                    events
+                        .iter()
+                        .any(|e| e.event_type == "agent.stray_tmux_pane_reaped")
+                })
+                .unwrap_or(false)
+        };
+
+        // No pane at all: nothing to do.
+        reap_stray_tmux_pane_for_acp_session(&state, &spec, &HashMap::new()).await;
+        assert!(!reaped(&state), "must not reap when there is no pane");
+
+        // Attached pane: someone is looking at it, so never kill it out from under them.
+        let mut map = HashMap::new();
+        map.insert(sess_name.clone(), pane(1));
+        reap_stray_tmux_pane_for_acp_session(&state, &spec, &map).await;
+        assert!(!reaped(&state), "must never reap an attached pane");
+
+        // Unattached, but no live ACP child owns the agent: this pane may be the only thing
+        // still running, so warn rather than kill.
+        let mut map = HashMap::new();
+        map.insert(sess_name.clone(), pane(0));
+        reap_stray_tmux_pane_for_acp_session(&state, &spec, &map).await;
+        assert!(
+            !reaped(&state),
+            "must not reap when AcpManager owns no live session for the agent"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
