@@ -113,6 +113,7 @@ import type {
   SetupTailscaleRequest,
   SetupTailscaleResponse,
 } from '@/types/protocol';
+import { formatKind } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
 import { DurableSyncEngine } from '@/services/syncEngine';
@@ -2668,6 +2669,46 @@ export const useAppStore = defineStore('app', () => {
         const res = await api.decideApprovalDirect(approvalId, payload);
         if (res.approval) {
           upsertApprovalLocal(res.approval);
+          if (formatKind(res.approval.kind) === 'code_review') {
+            const exec =
+              res.approval.execution_result &&
+              typeof res.approval.execution_result === 'object' &&
+              !Array.isArray(res.approval.execution_result)
+                ? (res.approval.execution_result as Record<string, unknown>)
+                : null;
+            const deliveryMode = typeof exec?.delivery_mode === 'string' ? exec.delivery_mode : null;
+            const agentLabel =
+              (typeof exec?.notified_agent_name === 'string' && exec.notified_agent_name) ||
+              (typeof exec?.notified_agent_id === 'string' && exec.notified_agent_id) ||
+              'agent';
+            const execErr = typeof exec?.error === 'string' ? exec.error : null;
+
+            if (execErr) {
+              const suffix =
+                deliveryMode === 'queued'
+                  ? ` Queued for ${agentLabel} to resolve.`
+                  : deliveryMode === 'sent'
+                    ? ` Sent to ${agentLabel} to resolve.`
+                    : '';
+              addToast('warning', 'Code review execution failed', `${execErr}${suffix}`);
+            } else if (!decision.approve) {
+              const detail =
+                deliveryMode === 'queued'
+                  ? `${agentLabel} is busy — feedback added to its queue.`
+                  : deliveryMode === 'sent'
+                    ? `Sent directly to ${agentLabel} to start working.`
+                    : 'Review marked as changes requested.';
+              addToast('info', 'Changes requested', detail);
+            } else {
+              const detail =
+                deliveryMode === 'queued'
+                  ? `Approved — queued follow-up for ${agentLabel}.`
+                  : deliveryMode === 'sent'
+                    ? `Approved — ${agentLabel} notified.`
+                    : 'Code review approved and executed.';
+              addToast('success', 'Code review approved', detail);
+            }
+          }
         }
         return res;
       } catch (err) {
