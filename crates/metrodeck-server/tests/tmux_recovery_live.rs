@@ -82,6 +82,7 @@ fn make_spec(id: &str, runtime: AgentRuntime) -> AgentSessionSpec {
         conversation_id: Some(format!("conv-{id}")),
         project_id: None,
         integration_id: None,
+        mcp_ids: Vec::new(),
         clawtree_session: None,
         execution_target: SessionExecutionTarget::Native,
         execution_distro: None,

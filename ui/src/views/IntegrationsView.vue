@@ -7,6 +7,8 @@ import {
   formatKind,
   type AgentRuntime,
   type AiProviderKind,
+  type McpAccessPolicy,
+  type McpServerIntegration,
   type ProviderIntegration,
   type ProviderLoginSession,
 } from '@/types/protocol';
@@ -29,6 +31,7 @@ import { safeHttpUrl } from '@/utils/urlSafety';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import { accountsLinkedElsewhere, linkedElsewhereHeadline } from '@/utils/linkedAccounts';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
+import AeMcpEditorModal from '@/components/AeMcpEditorModal.vue';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -170,7 +173,77 @@ const loginModalId = ref<string | null>(null);
 const apiKeyTargetGroup = ref<IntegrationGroup | null>(null);
 const apiKeyEditingAccountId = ref<string | null>(null);
 const showCustomModal = ref(false);
+const showMcpModal = ref(false);
+const editingMcp = ref<McpServerIntegration | null>(null);
+const mcpBusyId = ref<string | null>(null);
 const showLogs = ref(false);
+
+function openAddMcp() {
+  editingMcp.value = null;
+  showMcpModal.value = true;
+}
+
+function openEditMcp(mcp: McpServerIntegration) {
+  editingMcp.value = mcp;
+  showMcpModal.value = true;
+}
+
+async function setMcpAccessPolicy(mcp: McpServerIntegration, policy: McpAccessPolicy) {
+  if (mcp.access_policy === policy) return;
+  mcpBusyId.value = mcp.id;
+  try {
+    await app.patchMcpIntegration(mcp.id, { access_policy: policy });
+  } finally {
+    mcpBusyId.value = null;
+  }
+}
+
+async function toggleMcpEnabled(mcp: McpServerIntegration) {
+  mcpBusyId.value = mcp.id;
+  try {
+    await app.patchMcpIntegration(mcp.id, { enabled: !mcp.enabled });
+  } finally {
+    mcpBusyId.value = null;
+  }
+}
+
+async function toggleMcpAllowedAgent(mcp: McpServerIntegration, agentId: string) {
+  mcpBusyId.value = mcp.id;
+  try {
+    const cur = new Set(mcp.allowed_agent_ids || []);
+    if (cur.has(agentId)) cur.delete(agentId);
+    else cur.add(agentId);
+    await app.patchMcpIntegration(mcp.id, {
+      access_policy: 'selective_agents',
+      allowed_agent_ids: Array.from(cur),
+    });
+  } finally {
+    mcpBusyId.value = null;
+  }
+}
+
+async function handleDeleteMcp(mcp: McpServerIntegration) {
+  if (!window.confirm(`Remove MCP server "${mcp.name}"? Its host vault secrets will also be deleted.`)) {
+    return;
+  }
+  mcpBusyId.value = mcp.id;
+  try {
+    await app.deleteMcpIntegration(mcp.id);
+  } finally {
+    mcpBusyId.value = null;
+  }
+}
+
+function mcpEndpointPreview(mcp: McpServerIntegration): string {
+  if (mcp.transport === 'http') {
+    return mcp.url || '';
+  }
+  return [mcp.command || '', ...(mcp.args || [])].filter(Boolean).join(' ');
+}
+
+function mcpSecretCount(mcp: McpServerIntegration): number {
+  return (mcp.configured_secret_env_keys?.length ?? 0) + (mcp.configured_secret_header_keys?.length ?? 0);
+}
 
 const loginMode = ref<string>('claudeai');
 const loginHostname = ref<string>('');
@@ -1810,9 +1883,14 @@ const defaultVaultIsConnected = computed(() => {
   <div class="integrations-view">
     <header class="ae-page-header">
       <h1 class="ae-page-title">Integrations</h1>
-      <button type="button" class="ae-btn ae-btn--sm" @click="showCustomModal = true">
-        + Custom
-      </button>
+      <div style="display: flex; align-items: center; gap: 8px">
+        <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="openAddMcp">
+          + Add MCP
+        </button>
+        <button type="button" class="ae-btn ae-btn--sm" @click="showCustomModal = true">
+          + Custom
+        </button>
+      </div>
     </header>
 
     <div v-if="expiredAccounts.length > 0" class="ae-card expired-banner">
@@ -2201,6 +2279,156 @@ const defaultVaultIsConnected = computed(() => {
             </div>
           </div>
         </TransitionGroup>
+      </section>
+    </div>
+
+    <div class="section-label mcp-section-head" style="margin-top: 6px">
+      <span>MCP Servers</span>
+      <button type="button" class="ae-btn ae-btn--ghost ae-btn--xs" @click="openAddMcp">
+        + Add MCP Server
+      </button>
+    </div>
+    <div v-if="app.mcpIntegrations.length === 0" class="ae-card mcp-empty-card">
+      <div class="mcp-empty-copy">
+        <div class="mcp-empty-title">No external MCP servers configured yet</div>
+        <div class="muted" style="font-size: 12px">
+          Add stdio or Streamable HTTP MCP servers (Playwright, Context7, Linear, Postgres, etc.) and choose whether all agents, selected sessions, or no agents have access. Agents can also request access via Inbox.
+        </div>
+      </div>
+      <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="openAddMcp">
+        + Add MCP Server
+      </button>
+    </div>
+    <div v-else class="groups-stack">
+      <section
+        v-for="mcp in app.mcpIntegrations"
+        :key="mcp.id"
+        class="ae-card mcp-card"
+        :class="{ 'mcp-card--disabled': !mcp.enabled }"
+      >
+        <div class="group-head">
+          <div class="group-identity">
+            <div class="mcp-icon-badge" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
+                <path
+                  d="M7 4v4m6-4v4M5 8h10v2a5 5 0 0 1-10 0V8Zm5 7v2"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </div>
+            <div class="group-title-wrap">
+              <div class="group-title-row">
+                <h2 class="group-title">{{ mcp.name }}</h2>
+                <span class="cli-chip mono">{{ mcp.server_key }}</span>
+                <span class="mcp-transport-pill mono">{{ mcp.transport }}</span>
+                <span v-if="mcpSecretCount(mcp) > 0" class="mcp-secret-pill mono">
+                  {{ mcpSecretCount(mcp) }} secret{{ mcpSecretCount(mcp) === 1 ? '' : 's' }} vaulted
+                </span>
+              </div>
+              <div class="group-sub">
+                <span
+                  class="ae-beacon"
+                  :class="{ 'ae-beacon--live': mcp.enabled && mcp.access_policy !== 'no_agents' }"
+                  :style="{
+                    background: !mcp.enabled
+                      ? 'var(--ae-text-muted)'
+                      : mcp.access_policy === 'all_agents'
+                        ? 'var(--ae-green, #22c55e)'
+                        : mcp.access_policy === 'selective_agents'
+                          ? 'var(--ae-accent, #6366f1)'
+                          : 'var(--ae-amber, #f59e0b)',
+                    width: '6px',
+                    height: '6px',
+                  }"
+                />
+                <span class="mono" style="font-size: 11.5px">{{ mcpEndpointPreview(mcp) }}</span>
+              </div>
+              <div v-if="mcp.description" class="muted" style="font-size: 12px; margin-top: 2px">
+                {{ mcp.description }}
+              </div>
+            </div>
+          </div>
+
+          <div class="group-actions mcp-card-actions">
+            <div class="mcp-policy-seg" role="radiogroup" :aria-label="`Access policy for ${mcp.name}`">
+              <button
+                type="button"
+                class="mcp-policy-btn"
+                :class="{ 'mcp-policy-btn--active': mcp.access_policy === 'all_agents' }"
+                :disabled="mcpBusyId === mcp.id"
+                @click="setMcpAccessPolicy(mcp, 'all_agents')"
+              >
+                All Agents
+              </button>
+              <button
+                type="button"
+                class="mcp-policy-btn"
+                :class="{ 'mcp-policy-btn--active': mcp.access_policy === 'selective_agents' }"
+                :disabled="mcpBusyId === mcp.id"
+                @click="setMcpAccessPolicy(mcp, 'selective_agents')"
+              >
+                Selected
+              </button>
+              <button
+                type="button"
+                class="mcp-policy-btn"
+                :class="{ 'mcp-policy-btn--active mcp-policy-btn--none': mcp.access_policy === 'no_agents' }"
+                :disabled="mcpBusyId === mcp.id"
+                @click="setMcpAccessPolicy(mcp, 'no_agents')"
+              >
+                None
+              </button>
+            </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              :disabled="mcpBusyId === mcp.id"
+              @click="toggleMcpEnabled(mcp)"
+            >
+              {{ mcp.enabled ? 'Disable' : 'Enable' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--sm"
+              :disabled="mcpBusyId === mcp.id"
+              @click="openEditMcp(mcp)"
+            >
+              Edit
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              :disabled="mcpBusyId === mcp.id"
+              @click="handleDeleteMcp(mcp)"
+            >
+              Remove
+            </button>
+          </div>
+        </div>
+
+        <!-- Selective Agent Session Picker -->
+        <div v-if="mcp.access_policy === 'selective_agents'" class="mcp-selective-bar">
+          <span class="mcp-selective-label">Allowed sessions:</span>
+          <span v-if="app.agents.length === 0" class="muted" style="font-size: 11.5px">
+            No active sessions — attach from the Sessions tab or approve agent requests in Inbox.
+          </span>
+          <div v-else class="mcp-selective-chips">
+            <button
+              v-for="ag in app.agents"
+              :key="ag.entity_id"
+              type="button"
+              class="mcp-session-chip"
+              :class="{ 'mcp-session-chip--on': (mcp.allowed_agent_ids || []).includes(ag.entity_id) }"
+              :disabled="mcpBusyId === mcp.id"
+              @click="toggleMcpAllowedAgent(mcp, ag.entity_id)"
+            >
+              <span>{{ ag.name || ag.entity_id }}</span>
+            </button>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -4389,6 +4617,12 @@ const defaultVaultIsConnected = computed(() => {
         </div>
       </Transition>
     </Teleport>
+
+    <AeMcpEditorModal
+      :open="showMcpModal"
+      :editing="editingMcp"
+      @close="showMcpModal = false"
+    />
   </div>
 </template>
 
@@ -4400,6 +4634,137 @@ const defaultVaultIsConnected = computed(() => {
   max-width: 1120px;
   width: 100%;
   margin: 0 auto;
+}
+
+.mcp-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcp-empty-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+}
+
+.mcp-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 660px;
+}
+
+.mcp-empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.mcp-card--disabled {
+  opacity: 0.65;
+}
+
+.mcp-icon-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.14));
+  color: var(--ae-accent, #818cf8);
+  border: 1px solid var(--ae-border-subtle);
+  flex-shrink: 0;
+}
+
+.mcp-transport-pill,
+.mcp-secret-pill {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+}
+
+.mcp-secret-pill {
+  border-color: rgba(34, 197, 94, 0.3);
+  color: var(--ae-green, #22c55e);
+}
+
+.mcp-card-actions {
+  flex-wrap: wrap;
+}
+
+.mcp-policy-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--ae-bg-elevated, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.mcp-policy-btn {
+  border: none;
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.mcp-policy-btn--active {
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.2));
+  color: var(--ae-text-primary);
+}
+
+.mcp-policy-btn--none {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--ae-amber, #f59e0b);
+}
+
+.mcp-selective-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.mcp-selective-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ae-text-muted);
+}
+
+.mcp-selective-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-session-chip {
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.mcp-session-chip--on {
+  border-color: var(--ae-accent, #6366f1);
+  background: var(--ae-accent-soft, rgba(99, 102, 241, 0.16));
+  color: var(--ae-text-primary);
 }
 
 .expired-banner {

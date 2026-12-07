@@ -2486,6 +2486,7 @@ mod tests {
             conversation_id: None,
             project_id: None,
             integration_id: None,
+            mcp_ids: Vec::new(),
             clawtree_session: Some(agent_id.into()),
             execution_target: SessionExecutionTarget::Native,
             execution_distro: None,
