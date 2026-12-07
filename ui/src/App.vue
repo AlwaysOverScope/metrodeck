@@ -312,6 +312,14 @@ const showBootScreen = computed(
   () => !showCoreSetup.value && !app.initialSyncDone && route.path !== '/connect'
 );
 
+// Signed in, but the primary account's sync token is gone (expired or cleared): nothing can
+// sync, so offer sign-in again instead of silently showing an unsynced workspace.
+const primarySessionExpired = computed(() => {
+  const accounts = app.accountProfile?.linked_accounts ?? [];
+  const primary = accounts.find((a) => a.is_primary) ?? accounts[0];
+  return Boolean(primary && primary.provider !== 'local' && !primary.has_vault_token);
+});
+
 const showFirstRunModal = computed(
   () =>
     !showCoreSetup.value &&
@@ -319,7 +327,7 @@ const showFirstRunModal = computed(
     !isMobileShell.value &&
     !firstRunDismissed.value &&
     Boolean(app.accountProfile) &&
-    app.accountProfile?.onboarding_completed === false
+    (app.accountProfile?.onboarding_completed === false || primarySessionExpired.value)
 );
 
 // Keep the first-run modal mounted through its post-sign-in "Connect Secrets" step
