@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeSpecDiff,
+  doesCommentMatchBlock,
+  extractChecklistGroups,
+  isCommentAttachedToDoc,
+} from '../src/utils/specflow.ts';
+import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
+
+function makeComment(
+  quoteExact: string | null,
+  lineHint: number | null = null
+): SpecFlowCommentCard {
+  return {
+    id: 'c-1',
+    agent_id: 'ag-1',
+    agent_name: 'rust-core',
+    anchor: { quote_exact: quoteExact, line_hint: lineHint },
+    anchor_label: quoteExact || 'General',
+    needs_user: true,
+    resolved: false,
+    agent_state: 'waiting',
+    messages: [{ role: 'agent', text: 'Should we keep this?' }],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+}
+
+test('computeSpecDiff detects checked, reopened, added, and removed lines without false deletions', () => {
+  const prev = [
+    '# Auth Spec',
+    '- [ ] Refresh token rotation',
+    '- [x] Keep legacy cookie',
+    '- Old requirement to drop',
+  ].join('\n');
+
+  const cur = [
+    '# Auth Spec',
+    '- [x] Refresh token rotation',
+    '- [ ] Keep legacy cookie',
+    '- [x] Added already-done claim',
+    '- New streaming requirement',
+  ].join('\n');
+
+  const diff = computeSpecDiff(prev, cur);
+  assert.ok(diff.some((d) => d.kind === 'checked' && d.text === 'Refresh token rotation'));
+  assert.ok(diff.some((d) => d.kind === 'unchecked' && d.text === 'Keep legacy cookie'));
+  assert.ok(diff.some((d) => d.kind === 'checked_new' && d.text === 'Added already-done claim'));
+  assert.ok(diff.some((d) => d.kind === 'added' && d.text === '- New streaming requirement'));
+  assert.ok(diff.some((d) => d.kind === 'removed' && d.text === '- Old requirement to drop'));
+  // Flipped checkboxes must NOT appear as removed lines
+  assert.ok(!diff.some((d) => d.kind === 'removed' && d.text.includes('Refresh token rotation')));
+  assert.ok(!diff.some((d) => d.kind === 'removed' && d.text.includes('Keep legacy cookie')));
+});
+
+test('extractChecklistGroups groups markdown tasks by nearest heading with exact line indices', () => {
+  const md = [
+    '# Overview',
+    'Intro text',
+    '- [ ] Top item',
+    '## Backend',
+    '- [x] Add state endpoint',
+    '- [ ] Add MCP tools',
+    '### Notes without tasks',
+    'Just prose',
+  ].join('\n');
+
+  const groups = extractChecklistGroups(md);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].heading, 'Overview');
+  assert.equal(groups[0].items.length, 1);
+  assert.equal(groups[0].items[0].lineIndex, 2);
+  assert.equal(groups[0].items[0].checked, false);
+
+  assert.equal(groups[1].heading, 'Backend');
+  assert.equal(groups[1].items.length, 2);
+  assert.equal(groups[1].items[0].lineIndex, 4);
+  assert.equal(groups[1].items[0].checked, true);
+  assert.equal(groups[1].items[1].lineIndex, 5);
+  assert.equal(groups[1].items[1].checked, false);
+});
+
+test('comment anchor matching supports exact quotes, fuzzy edits near line_hint, and detached fallback', () => {
+  const doc = [
+    '# Sync Spec',
+    'Use rotating device tokens with automatic fallback.',
+    'Do not block Android Doze.',
+  ].join('\n');
+
+  const exact = makeComment('rotating device tokens', 1);
+  assert.equal(doesCommentMatchBlock(exact, doc.split('\n')[1], 1), true);
+  assert.equal(isCommentAttachedToDoc(exact, doc), true);
+
+  // Slightly edited text still matches near line_hint via fuzzy word overlap
+  const fuzzy = makeComment('rotating device tokens plus automatic refresh', 1);
+  assert.equal(doesCommentMatchBlock(fuzzy, doc.split('\n')[1], 1), true);
+  assert.equal(isCommentAttachedToDoc(fuzzy, doc), true);
+
+  // Completely removed quote is detected as detached
+  const detached = makeComment('deprecated xml polling transport', 1);
+  assert.equal(isCommentAttachedToDoc(detached, doc), false);
+
+  // General comments (no quote) are always attached
+  const general = makeComment(null, null);
+  assert.equal(isCommentAttachedToDoc(general, doc), true);
+});

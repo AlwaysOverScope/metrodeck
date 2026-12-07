@@ -1,0 +1,1064 @@
+import { defineStore } from 'pinia';
+import { computed, ref, watch } from 'vue';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import type {
+  AgentRuntime,
+  AgentSessionSpec,
+  AgentTranscriptResponse,
+  NoteTreeEntry,
+} from '@/types/protocol';
+import type {
+  QuickAskItem,
+  SpecChecklistGroup,
+  SpecDiffEntry,
+  SpecFlowCommentCard,
+  SpecFlowDomainMemory,
+  SpecFlowRoutingPolicy,
+  SpecFlowSpecMeta,
+  SpecFlowState,
+  SpecFlowStatus,
+  SpecRouteReceipt,
+} from '@/types/specflow';
+import { toggleMarkdownCheckbox } from '@/utils/markdown';
+import {
+  STATUS_META,
+  computeSpecDiff,
+  defaultSpecFlowState,
+  defaultSpecMeta,
+  doesCommentMatchBlock,
+  extractChecklistGroups,
+  isCommentAttachedToDoc,
+} from '@/utils/specflow';
+
+export {
+  STATUS_META,
+  computeSpecDiff,
+  defaultSpecFlowState,
+  defaultSpecMeta,
+  doesCommentMatchBlock,
+  extractChecklistGroups,
+  isCommentAttachedToDoc,
+};
+
+const LOCAL_CACHE_PREFIX = 'metrodeck.specflow.v1.';
+
+export const useSpecFlowStore = defineStore('specflow', () => {
+  const app = useAppStore();
+  const settings = useSettingsStore();
+
+  const state = ref<SpecFlowState>(defaultSpecFlowState());
+  const notesTree = ref<NoteTreeEntry[]>([]);
+  const activeSpecPath = ref<string | null>(null);
+  const activeContent = ref<string>('');
+  const activeContentLoadedPath = ref<string | null>(null);
+  const contentDirty = ref(false);
+  const loadingTree = ref(false);
+  const loadingFile = ref(false);
+  const savingFile = ref(false);
+  const exploringPath = ref<string | null>(null);
+  const lastRouteBySpec = ref<Record<string, SpecRouteReceipt>>({});
+  const transcriptsByAgent = ref<Record<string, AgentTranscriptResponse>>({});
+  const quickAskHistory = ref<QuickAskItem[]>([]);
+  const collapsedFolders = ref<Record<string, boolean>>({});
+  const lastError = ref<string | null>(null);
+
+  let saveContentTimer: ReturnType<typeof setTimeout> | null = null;
+  let saveStateTimer: ReturnType<typeof setTimeout> | null = null;
+  let diskPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const projectId = computed(() => app.activeProject?.id ?? null);
+
+  const projectAgents = computed<AgentSessionSpec[]>(() => {
+    const pid = projectId.value;
+    if (!pid) return app.agents;
+    const scoped = app.agents.filter((a) => !a.project_id || a.project_id === pid);
+    return scoped.length > 0 ? scoped : app.agents;
+  });
+
+  function isBoardPath(path: string | null | undefined): boolean {
+    return Boolean(path && path.toLowerCase().endsWith('.board.json'));
+  }
+
+  function displayNameForPath(path: string): string {
+    const base = path.split('/').pop() || path;
+    return base.replace(/\.board\.json$/i, '').replace(/\.md$/i, '');
+  }
+
+  function ensureSpecMeta(specPath: string): SpecFlowSpecMeta {
+    if (!state.value.specs[specPath]) {
+      state.value.specs[specPath] = defaultSpecMeta();
+    }
+    return state.value.specs[specPath];
+  }
+
+  function getSpecMeta(specPath: string): SpecFlowSpecMeta {
+    return state.value.specs[specPath] ?? defaultSpecMeta();
+  }
+
+  function getAgentMeta(agentId: string) {
+    return (
+      state.value.agent_meta[agentId] ?? {
+        domain: 'General',
+        specialty: '',
+        auto_route: true,
+      }
+    );
+  }
+
+  function getMachineLabelForAgent(ag: AgentSessionSpec): { label: string; short: string; cls: string } {
+    const infra = ag.infra_id
+      ? app.managedInfras.find((i) => i.id === ag.infra_id)
+      : null;
+    const label = infra?.name || ag.infra_id || ag.host_id || 'local';
+    const short = label.trim().charAt(0).toUpperCase() || 'L';
+    const low = label.toLowerCase();
+    const cls = low.includes('gpu')
+      ? 'gpu'
+      : low.includes('local') || low.includes('wsl') || !ag.infra_id
+        ? 'local'
+        : 'homelab';
+    return { label, short, cls };
+  }
+
+  function agentDisplayName(ag: AgentSessionSpec): string {
+    return ag.name || ag.clawtree_session || ag.entity_id.slice(0, 8);
+  }
+
+  function hasPendingApprovalForAgent(agentId: string): boolean {
+    const t = transcriptsByAgent.value[agentId];
+    if (t?.interactive_prompt) return true;
+    return app.pendingApprovals.some(
+      (a) => a.requester_entity_id === agentId
+    );
+  }
+
+  function getAgentStatus(ag: AgentSessionSpec): SpecFlowStatus {
+    if (hasPendingApprovalForAgent(ag.entity_id)) return 'needs_input';
+    const raw = (ag.status || '').toLowerCase();
+    if (raw === 'waiting_approval' || raw === 'needs_input') return 'needs_input';
+    if (raw === 'working' || raw === 'running' || raw === 'starting') return 'chewing';
+    // Check if linked to an active spec with open comments needing user
+    for (const [path, meta] of Object.entries(state.value.specs)) {
+      if (meta.archived) continue;
+      if (meta.comments.some((c) => !c.resolved && c.needs_user && c.agent_id === ag.entity_id)) {
+        return 'needs_input';
+      }
+      if (
+        meta.linked_agent_ids.includes(ag.entity_id) &&
+        meta.status === 'ready_review' &&
+        activeSpecPathsSet.value.has(path)
+      ) {
+        return 'ready_review';
+      }
+    }
+    return 'completed';
+  }
+
+  const activeSpecPathsSet = computed(() => {
+    const s = new Set<string>();
+    for (const entry of notesTree.value) {
+      if (entry.kind === 'file') {
+        const meta = state.value.specs[entry.rel_path];
+        if (!meta?.archived) s.add(entry.rel_path);
+      }
+    }
+    return s;
+  });
+
+  function getLinkedAgentsForSpec(specPath: string): AgentSessionSpec[] {
+    const meta = state.value.specs[specPath];
+    if (!meta || !meta.linked_agent_ids.length) return [];
+    const idSet = new Set(meta.linked_agent_ids);
+    return projectAgents.value.filter((a) => idSet.has(a.entity_id));
+  }
+
+  function getSpecStatus(specPath: string): SpecFlowStatus {
+    const meta = state.value.specs[specPath];
+    const linked = getLinkedAgentsForSpec(specPath);
+    if (linked.some((a) => hasPendingApprovalForAgent(a.entity_id))) return 'needs_input';
+    if (meta?.comments.some((c) => !c.resolved && c.needs_user)) return 'needs_input';
+    if (
+      exploringPath.value === specPath ||
+      linked.some((a) => ['working', 'running', 'starting'].includes((a.status || '').toLowerCase()))
+    ) {
+      return 'chewing';
+    }
+    if (meta?.status === 'completed') return 'completed';
+    if (meta?.status === 'ready_review') return 'ready_review';
+    return 'draft';
+  }
+
+  function getFolderStatus(folderRelPath: string): SpecFlowStatus {
+    let best: SpecFlowStatus = 'completed';
+    const prefix = folderRelPath ? `${folderRelPath}/` : '';
+    for (const entry of notesTree.value) {
+      if (entry.kind !== 'file') continue;
+      if (prefix && !entry.rel_path.startsWith(prefix)) continue;
+      const meta = state.value.specs[entry.rel_path];
+      if (meta?.archived) continue;
+      const st = getSpecStatus(entry.rel_path);
+      if (STATUS_META[st].priority > STATUS_META[best].priority) {
+        best = st;
+      }
+    }
+    return best;
+  }
+
+  const workingTeamEntries = computed(() => {
+    const result: Array<{
+      agent: AgentSessionSpec;
+      status: SpecFlowStatus;
+      specPaths: string[];
+    }> = [];
+    for (const ag of projectAgents.value) {
+      const st = getAgentStatus(ag);
+      const specPaths: string[] = [];
+      for (const [path, meta] of Object.entries(state.value.specs)) {
+        if (meta.archived || !activeSpecPathsSet.value.has(path)) continue;
+        if (
+          meta.linked_agent_ids.includes(ag.entity_id) ||
+          meta.comments.some((c) => !c.resolved && c.agent_id === ag.entity_id)
+        ) {
+          specPaths.push(path);
+        }
+      }
+      if (st === 'needs_input' || st === 'chewing' || (st === 'ready_review' && specPaths.length > 0)) {
+        result.push({ agent: ag, status: st, specPaths });
+      }
+    }
+    return result;
+  });
+
+  const archivedContracts = computed(() => {
+    return Object.entries(state.value.specs)
+      .filter(([, meta]) => meta.archived)
+      .map(([path, meta]) => ({ path, title: displayNameForPath(path), meta }));
+  });
+
+  const activeDiffEntries = computed<SpecDiffEntry[]>(() => {
+    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return [];
+    const meta = getSpecMeta(activeSpecPath.value);
+    return computeSpecDiff(meta.last_explored_content || '', activeContent.value);
+  });
+
+  const activeChecklistGroups = computed<SpecChecklistGroup[]>(() => {
+    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return [];
+    return extractChecklistGroups(activeContent.value);
+  });
+
+  function localCacheKey(pid: string | null) {
+    return `${LOCAL_CACHE_PREFIX}${pid || 'global'}`;
+  }
+
+  function scheduleSaveState() {
+    const pid = projectId.value;
+    try {
+      localStorage.setItem(localCacheKey(pid), JSON.stringify(state.value));
+    } catch {
+      // ignore storage quota
+    }
+    if (saveStateTimer) clearTimeout(saveStateTimer);
+    saveStateTimer = setTimeout(async () => {
+      try {
+        const res = await app.putSpecFlowState(state.value, pid);
+        state.value.revision = res.revision;
+      } catch {
+        // offline/older daemon: localStorage fallback already persisted
+      }
+    }, 350);
+  }
+
+  async function loadProject(pid?: string | null) {
+    const targetPid = pid !== undefined ? pid : projectId.value;
+    loadingTree.value = true;
+    lastError.value = null;
+    try {
+      const [treeRes, sfRes] = await Promise.allSettled([
+        app.notesList(targetPid),
+        app.getSpecFlowState(targetPid),
+      ]);
+
+      if (treeRes.status === 'fulfilled') {
+        notesTree.value = treeRes.value.entries ?? [];
+      }
+
+      if (sfRes.status === 'fulfilled' && sfRes.value?.state) {
+        state.value = sfRes.value.state;
+      } else {
+        try {
+          const cached = localStorage.getItem(localCacheKey(targetPid));
+          state.value = cached ? (JSON.parse(cached) as SpecFlowState) : defaultSpecFlowState();
+        } catch {
+          state.value = defaultSpecFlowState();
+        }
+      }
+
+      // Select first non-archived file if none selected or selection missing
+      const availableFiles = notesTree.value.filter(
+        (e) => e.kind === 'file' && !state.value.specs[e.rel_path]?.archived
+      );
+      if (
+        !activeSpecPath.value ||
+        !availableFiles.some((f) => f.rel_path === activeSpecPath.value)
+      ) {
+        const first =
+          availableFiles.find((f) => f.rel_path.toLowerCase() === 'scratchpad.md') ??
+          availableFiles[0] ??
+          null;
+        if (first) {
+          await openSpec(first.rel_path);
+        } else {
+          activeSpecPath.value = null;
+          activeContent.value = '';
+          activeContentLoadedPath.value = null;
+        }
+      } else if (activeSpecPath.value) {
+        await openSpec(activeSpecPath.value, true);
+      }
+    } catch (e) {
+      lastError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      loadingTree.value = false;
+    }
+  }
+
+  async function openSpec(relPath: string, silent = false) {
+    if (contentDirty.value && activeSpecPath.value && activeSpecPath.value !== relPath) {
+      await flushActiveContent();
+    }
+    activeSpecPath.value = relPath;
+    if (!silent) loadingFile.value = true;
+    try {
+      const res = await app.notesReadFile(relPath, projectId.value);
+      // Optimistic concurrency guard: only overwrite if user isn't mid-edit on the same file
+      if (activeSpecPath.value === relPath && (!silent || !contentDirty.value)) {
+        activeContent.value = res.content ?? '';
+        activeContentLoadedPath.value = relPath;
+        contentDirty.value = false;
+      }
+      // Refresh transcripts for linked agents
+      const linked = getLinkedAgentsForSpec(relPath);
+      for (const ag of linked) {
+        void refreshAgentTranscript(ag.entity_id);
+      }
+    } catch (e) {
+      lastError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      loadingFile.value = false;
+    }
+  }
+
+  function updateActiveContent(next: string) {
+    activeContent.value = next;
+    contentDirty.value = true;
+    const path = activeSpecPath.value;
+    if (!path) return;
+    if (saveContentTimer) clearTimeout(saveContentTimer);
+    saveContentTimer = setTimeout(() => {
+      void flushActiveContent();
+    }, 550);
+  }
+
+  async function flushActiveContent() {
+    if (saveContentTimer) {
+      clearTimeout(saveContentTimer);
+      saveContentTimer = null;
+    }
+    const path = activeSpecPath.value;
+    if (!path || !contentDirty.value) return;
+    savingFile.value = true;
+    try {
+      await app.notesWriteFile(path, activeContent.value, projectId.value);
+      contentDirty.value = false;
+    } catch (e) {
+      lastError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      savingFile.value = false;
+    }
+  }
+
+  async function createSpecFile(
+    rawName: string,
+    opts?: { folder?: string | null; isBoard?: boolean; initialContent?: string }
+  ): Promise<string | null> {
+    const cleaned = rawName
+      .trim()
+      .replace(/\.board\.json$/i, '')
+      .replace(/\.md$/i, '')
+      .replace(/[\\:*?"<>|]/g, '-')
+      .trim();
+    const base = cleaned || (opts?.isBoard ? `Canvas-${Date.now()}` : `Spec-${Date.now()}`);
+    const ext = opts?.isBoard ? '.board.json' : '.md';
+    const folderPrefix = opts?.folder ? `${opts.folder.replace(/^\/+|\/+$/g, '')}/` : '';
+    const relPath = `${folderPrefix}${base}${ext}`;
+    const content =
+      opts?.initialContent ??
+      (opts?.isBoard
+        ? JSON.stringify({ version: 1, viewport: { x: 24, y: 24, zoom: 1 }, nodes: [], connectors: [], strokes: [] }, null, 2)
+        : `# ${base}\n\n`);
+
+    await app.notesWriteFile(relPath, content, projectId.value);
+    ensureSpecMeta(relPath);
+    if (opts?.folder) collapsedFolders.value[opts.folder] = false;
+    scheduleSaveState();
+    const tree = await app.notesList(projectId.value);
+    notesTree.value = tree.entries ?? [];
+    await openSpec(relPath);
+    return relPath;
+  }
+
+  async function createFolder(name: string, parentFolder?: string | null) {
+    const clean = name.trim().replace(/[\\:*?"<>|]/g, '-');
+    if (!clean) return;
+    const rel = parentFolder ? `${parentFolder.replace(/^\/+|\/+$/g, '')}/${clean}` : clean;
+    await app.notesCreateFolder(rel, projectId.value);
+    if (parentFolder) collapsedFolders.value[parentFolder] = false;
+    const tree = await app.notesList(projectId.value);
+    notesTree.value = tree.entries ?? [];
+  }
+
+  async function moveSpecToFolder(fromPath: string, toFolder: string) {
+    const res = await app.notesMoveEntry(fromPath, toFolder, projectId.value);
+    const nextPath = res?.rel_path || (toFolder ? `${toFolder}/${fromPath.split('/').pop()}` : fromPath.split('/').pop() || fromPath);
+    if (state.value.specs[fromPath] && nextPath !== fromPath) {
+      state.value.specs[nextPath] = state.value.specs[fromPath];
+      delete state.value.specs[fromPath];
+      scheduleSaveState();
+    }
+    const tree = await app.notesList(projectId.value);
+    notesTree.value = tree.entries ?? [];
+    if (activeSpecPath.value === fromPath) {
+      activeSpecPath.value = nextPath;
+      activeContentLoadedPath.value = nextPath;
+    }
+    app.addToast('success', 'Moved spec', `${displayNameForPath(fromPath)} → ${toFolder || 'Root'}`);
+  }
+
+  async function deleteSpecEntry(relPath: string) {
+    await app.notesDeleteEntry(relPath, projectId.value);
+    delete state.value.specs[relPath];
+    scheduleSaveState();
+    const tree = await app.notesList(projectId.value);
+    notesTree.value = tree.entries ?? [];
+    if (activeSpecPath.value === relPath) {
+      const next = notesTree.value.find(
+        (e) => e.kind === 'file' && !state.value.specs[e.rel_path]?.archived
+      );
+      if (next) await openSpec(next.rel_path);
+      else {
+        activeSpecPath.value = null;
+        activeContent.value = '';
+      }
+    }
+  }
+
+  function toggleCheckboxLine(lineIndex: number) {
+    if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return;
+    const next = toggleMarkdownCheckbox(activeContent.value, lineIndex);
+    updateActiveContent(next);
+  }
+
+  function setSpecStatus(specPath: string, status: SpecFlowStatus) {
+    const meta = ensureSpecMeta(specPath);
+    meta.status = status;
+    scheduleSaveState();
+  }
+
+  function cycleSpecStatus(specPath: string) {
+    const cur = getSpecStatus(specPath);
+    const order: SpecFlowStatus[] = ['draft', 'ready_review', 'completed'];
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    setSpecStatus(specPath, next);
+    app.addToast('info', 'Spec status', STATUS_META[next].label);
+  }
+
+  function archiveAsContract(specPath: string, opts?: { ownedGlobs?: string; verifyCmd?: string }) {
+    const meta = ensureSpecMeta(specPath);
+    meta.archived = true;
+    meta.status = 'completed';
+    meta.shipped_at = new Date().toLocaleDateString();
+    if (opts?.ownedGlobs) meta.owned_globs = opts.ownedGlobs;
+    if (opts?.verifyCmd) meta.verify_cmd = opts.verifyCmd;
+    else if (!meta.verify_cmd && meta.deterministic_tests.length) {
+      meta.verify_cmd = meta.deterministic_tests.map((t) => t.cmd).slice(0, 2).join(' && ');
+    }
+    meta.last_verify = meta.last_verify || 'Shipped';
+    scheduleSaveState();
+
+    if (activeSpecPath.value === specPath) {
+      const next = notesTree.value.find(
+        (e) => e.kind === 'file' && e.rel_path !== specPath && !state.value.specs[e.rel_path]?.archived
+      );
+      if (next) void openSpec(next.rel_path);
+      else {
+        activeSpecPath.value = null;
+        activeContent.value = '';
+      }
+    }
+    app.addToast('success', 'Shipped Contract', `"${displayNameForPath(specPath)}" archived for future verification.`);
+  }
+
+  async function reopenContract(specPath: string) {
+    const meta = ensureSpecMeta(specPath);
+    meta.archived = false;
+    meta.status = 'draft';
+    scheduleSaveState();
+    await openSpec(specPath);
+    app.addToast('info', 'Contract reopened', `"${displayNameForPath(specPath)}" moved back to active specs.`);
+  }
+
+  function buildMemoryContextBlock(): string {
+    const parts: string[] = [];
+    for (const m of state.value.domain_memory) {
+      if (!m.items.length) continue;
+      parts.push(`[${m.domain} (${m.files})]\n${m.items.slice(0, 8).map((i) => `- ${i}`).join('\n')}`);
+    }
+    const contracts = archivedContracts.value.slice(0, 5);
+    if (contracts.length) {
+      parts.push(
+        `[Shipped Contracts to preserve]\n${contracts
+          .map((c) => `- ${c.title}${c.meta.verify_cmd ? ` (verify: ${c.meta.verify_cmd})` : ''}`)
+          .join('\n')}`
+      );
+    }
+    return parts.join('\n\n');
+  }
+
+  /**
+   * Telemetry-backed Smart Auto-Router:
+   * - Respects explicit `@agent-name` prefix override
+   * - Excludes offline machines, disabled agents, and agents blocked on another spec's approval
+   * - Avoids interrupting busy agents working on a different spec
+   * - Handles cold start (0 existing agents) by spawning a real agent via `app.spawnAgentDirect`
+   */
+  async function selectOrSpawnAgent(
+    intentText: string,
+    specPath: string | null,
+    intent: 'explore' | 'build' | 'comment' = 'build'
+  ): Promise<{ agent: AgentSessionSpec; reason: string; spawned: boolean }> {
+    const prefs = state.value.routing_prefs;
+    const trimmed = intentText.trim();
+
+    // 1. Explicit `@agent` override
+    const atMatch = trimmed.match(/^@([a-zA-Z0-9._-]+)\b/);
+    if (atMatch) {
+      const needle = atMatch[1].toLowerCase();
+      const direct = projectAgents.value.find((a) => agentDisplayName(a).toLowerCase() === needle);
+      if (direct) {
+        return { agent: direct, reason: `Explicit @${agentDisplayName(direct)} override`, spawned: false };
+      }
+    }
+
+    // 2. Pinned policy
+    if (prefs.policy === 'pinned' && prefs.pinned_agent_id) {
+      const pinned = projectAgents.value.find((a) => a.entity_id === prefs.pinned_agent_id);
+      if (pinned) {
+        return { agent: pinned, reason: `Pinned in Routing preferences → ${agentDisplayName(pinned)}`, spawned: false };
+      }
+    }
+
+    // 3. Filter eligible healthy warm agents
+    const offlineInfras = new Set(
+      app.managedInfras
+        .filter((i) => (i.health || '').toLowerCase() === 'offline')
+        .map((i) => i.id)
+    );
+    const eligible = projectAgents.value.filter((a) => {
+      if (a.infra_id && offlineInfras.has(a.infra_id)) return false;
+      const meta = getAgentMeta(a.entity_id);
+      if (!meta.auto_route) return false;
+      const st = (a.status || '').toLowerCase();
+      if (st === 'stopped' || st === 'terminated' || st === 'error') return false;
+      // Never inject unrelated prompt into an agent blocked on pending approval for another spec
+      const linkedToThis = specPath
+        ? state.value.specs[specPath]?.linked_agent_ids.includes(a.entity_id)
+        : false;
+      if (hasPendingApprovalForAgent(a.entity_id) && !linkedToThis) return false;
+      return true;
+    });
+
+    if (prefs.policy !== 'spawn_fresh' && eligible.length > 0) {
+      const low = trimmed.toLowerCase();
+      let best: AgentSessionSpec | null = null;
+      let bestScore = -1;
+      let bestHits: string[] = [];
+
+      for (const ag of eligible) {
+        const meta = getAgentMeta(ag.entity_id);
+        const linkedToThis = specPath
+          ? Boolean(state.value.specs[specPath]?.linked_agent_ids.includes(ag.entity_id))
+          : false;
+        const isIdle = !['working', 'running', 'starting'].includes((ag.status || '').toLowerCase());
+
+        // Avoid interrupting an agent busy on a *different* spec unless reuse_only
+        if (!isIdle && !linkedToThis && prefs.policy !== 'reuse_only') continue;
+
+        const tokens = `${meta.specialty},${meta.domain},${agentDisplayName(ag)},${ag.role || ''}`
+          .toLowerCase()
+          .split(/[\s,/._-]+/)
+          .filter((t) => t.length >= 3);
+        const unique = [...new Set(tokens)];
+        const hits = unique.filter((tok) => low.includes(tok));
+
+        let score = hits.length * 10 + (linkedToThis ? 18 : 0) + (isIdle ? 4 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          best = ag;
+          bestHits = hits.slice(0, 3);
+        }
+      }
+
+      if (best) {
+        const meta = getAgentMeta(best.entity_id);
+        const bestName = agentDisplayName(best);
+        const reason = bestHits.length
+          ? `Matched warm team context (${bestHits.join(', ')}) on ${bestName}`
+          : specPath && state.value.specs[specPath]?.linked_agent_ids.includes(best.entity_id)
+            ? `Continuing warm session ${bestName} linked to this spec`
+            : `Best idle team agent (${meta.domain || best.runtime})`;
+        return { agent: best, reason, spawned: false };
+      }
+    }
+
+    // 4. Cold start OR spawn_fresh OR all warm agents busy on other specs → spawn real agent!
+    const slug = (specPath ? displayNameForPath(specPath) : 'spec-worker')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 18);
+    const runtime: AgentRuntime = /claude/i.test(prefs.build_model)
+      ? 'claude'
+      : /codex|gpt/i.test(prefs.build_model)
+        ? 'codex'
+        : 'agy';
+    const infraId = app.activeProject?.default_infra_id || null;
+    const spawnedAgent = await app.spawnAgentDirect({
+      name: `${slug || 'spec'}-${intent}`,
+      runtime,
+      role: intent === 'explore' ? 'Spec Explorer' : 'Spec Worker',
+      project_id: projectId.value,
+      infra_id: infraId,
+      transport: settings.useAcpMode ? 'acp' : 'tmux',
+    });
+    state.value.agent_meta[spawnedAgent.entity_id] = {
+      domain: 'General',
+      specialty: slug.replace(/-/g, ', '),
+      auto_route: true,
+    };
+    scheduleSaveState();
+    return {
+      agent: spawnedAgent,
+      reason:
+        eligible.length === 0
+          ? `Cold start — spawned "${agentDisplayName(spawnedAgent)}" (${runtime} · ${settings.useAcpMode ? 'ACP' : 'Tmux'})`
+          : `Spawned fresh worker "${agentDisplayName(spawnedAgent)}"`,
+      spawned: true,
+    };
+  }
+
+  async function dispatchPromptForSpec(
+    specPath: string,
+    promptBody: string,
+    opts?: { intent?: 'explore' | 'build' | 'comment'; overrideAgentId?: string | null; label?: string }
+  ): Promise<SpecRouteReceipt | null> {
+    await flushActiveContent();
+    const meta = ensureSpecMeta(specPath);
+    let chosen: { agent: AgentSessionSpec; reason: string; spawned: boolean };
+
+    if (opts?.overrideAgentId) {
+      const ag = projectAgents.value.find((a) => a.entity_id === opts.overrideAgentId);
+      if (!ag) return null;
+      chosen = { agent: ag, reason: `Rerouted manually to ${agentDisplayName(ag)}`, spawned: false };
+    } else {
+      chosen = await selectOrSpawnAgent(
+        `${displayNameForPath(specPath)}\n${promptBody}`,
+        specPath,
+        opts?.intent ?? 'build'
+      );
+    }
+
+    const ag = chosen.agent;
+    if (!meta.linked_agent_ids.includes(ag.entity_id)) {
+      meta.linked_agent_ids.unshift(ag.entity_id);
+    }
+    meta.status = 'chewing';
+    const memContext = buildMemoryContextBlock();
+    const fullPrompt = [
+      `[SpecFlow · ${specPath}]`,
+      memContext ? `Project Memory & Contracts:\n${memContext}` : '',
+      promptBody,
+      'Available SpecFlow MCP tools: `notes_read`, `notes_write`, `notes_check`, `specflow_comment_open`, `specflow_comment_reply`, `specflow_comment_close`, `specflow_memory_save`.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    await app.promptAgent(ag.entity_id, {
+      prompt: fullPrompt,
+      source: 'specflow',
+      metadata: { spec_path: specPath, intent: opts?.intent ?? 'build' },
+    });
+
+    const machine = getMachineLabelForAgent(ag);
+    const agName = agentDisplayName(ag);
+    const receipt: SpecRouteReceipt = {
+      agentId: ag.entity_id,
+      agentName: agName,
+      runtime: typeof ag.runtime === 'string' ? ag.runtime : ag.runtime.custom,
+      model: ag.model || state.value.routing_prefs.build_model,
+      machineLabel: machine.label,
+      reason: chosen.reason,
+      spawned: chosen.spawned,
+      promptPreview: opts?.label || promptBody.slice(0, 90),
+      at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+    lastRouteBySpec.value[specPath] = receipt;
+    scheduleSaveState();
+    app.addToast('success', `Routed → ${agName}`, `${machine.label} · ${chosen.reason}`);
+    void refreshAgentTranscript(ag.entity_id);
+    return receipt;
+  }
+
+  /**
+   * Automatic Explore:
+   * Computes exact diff since `last_explored_content` (including checkbox flips & deletions),
+   * dispatches ONE focused verification prompt to the best warm team agent (or spawns one on cold start),
+   * and updates `last_explored_content` + `last_explored_at` while keeping the user right on their document!
+   */
+  async function runExplore(specPath: string) {
+    if (exploringPath.value === specPath) return;
+    await flushActiveContent();
+    const meta = ensureSpecMeta(specPath);
+    const content = activeSpecPath.value === specPath ? activeContent.value : (await app.notesReadFile(specPath, projectId.value)).content;
+    const diff = computeSpecDiff(meta.last_explored_content || '', content);
+    const checkedClaims = diff.filter((d) => d.kind === 'checked' || d.kind === 'checked_new');
+    const isFull = !meta.last_explored_at;
+
+    const diffSummary = diff.length
+      ? diff
+          .slice(0, 20)
+          .map((d) => {
+            if (d.kind === 'checked' || d.kind === 'checked_new') return `[CLAIMED DONE] ${d.text}`;
+            if (d.kind === 'unchecked') return `[REOPENED] ${d.text}`;
+            if (d.kind === 'removed') return `[REMOVED] ${d.text}`;
+            return `[ADDED/EDITED] ${d.text}`;
+          })
+          .join('\n')
+      : '(No text delta since last check — re-verify existing claims & tests)';
+
+    const prompt = [
+      `Run an automatic SpecFlow Explore sweep on "${specPath}" (${isFull ? 'initial sweep' : `${diff.length} changed line(s) since ${meta.last_explored_at}`}).`,
+      `Diff since last Explore check:\n${diffSummary}`,
+      `Instructions:`,
+      `1. Inspect the codebase for every changed item (especially ${checkedClaims.length} claimed-done [x] item(s)).`,
+      `2. Verify claims by running existing deterministic tests or creating deterministic tests (do NOT leave failing claims checked — if a test fails, uncheck it and open a comment card with the failure details).`,
+      `3. Update "${specPath}" directly via \`notes_write\` with concise verified findings/checklist updates, and save durable gotchas via \`specflow_memory_save\`.`,
+      `4. If anything is genuinely ambiguous or needs a user decision, open an anchored comment card via \`specflow_comment_open\` (you own the card and decide when to close it via \`specflow_comment_close\`).`,
+    ].join('\n\n');
+
+    exploringPath.value = specPath;
+    try {
+      const receipt = await dispatchPromptForSpec(specPath, prompt, {
+        intent: 'explore',
+        label: `Explore (${diff.length || 'full'} changes)`,
+      });
+      meta.last_explored_content = content;
+      meta.last_explored_at = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      meta.last_explore_summary = receipt
+        ? `Dispatched to ${receipt.agentName} (${diff.length || 'full'} changes)`
+        : 'Explore dispatched';
+      meta.auto_updates.unshift({
+        id: `au-${Date.now()}`,
+        kind: 'doc',
+        summary: `Explore checkpoint (${diff.length || 'full'} changes)`,
+        detail: `Routed to ${receipt?.agentName || 'team'} · pre-Explore snapshot saved for undo`,
+        prev_content: content,
+        at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      });
+      scheduleSaveState();
+    } finally {
+      setTimeout(() => {
+        if (exploringPath.value === specPath) exploringPath.value = null;
+      }, 1800);
+    }
+  }
+
+  async function openCommentCard(
+    specPath: string,
+    opts: { text: string; quoteExact?: string | null; lineHint?: number | null }
+  ): Promise<SpecFlowCommentCard | null> {
+    const chosen = await selectOrSpawnAgent(
+      `${displayNameForPath(specPath)}\n${opts.quoteExact || ''}\n${opts.text}`,
+      specPath,
+      'comment'
+    );
+    const ag = chosen.agent;
+    const machine = getMachineLabelForAgent(ag);
+    const res = await app.mutateSpecFlowComment({
+      spec_path: specPath,
+      action: 'open',
+      agent_id: ag.entity_id,
+      agent_name: agentDisplayName(ag),
+      model: ag.model || null,
+      machine: machine.label,
+      role: 'user',
+      text: opts.text,
+      quote_exact: opts.quoteExact || null,
+      line_hint: opts.lineHint ?? null,
+      needs_user: false,
+    });
+    const meta = ensureSpecMeta(specPath);
+    meta.comments.unshift(res.comment);
+    if (!meta.linked_agent_ids.includes(ag.entity_id)) {
+      meta.linked_agent_ids.unshift(ag.entity_id);
+    }
+    // Deliver directly to the owning agent so it decides how to respond / act / close
+    await app.promptAgent(ag.entity_id, {
+      prompt: `[SpecFlow Comment Card ${res.comment.id} on "${specPath}"]\nAnchored to: "${res.comment.anchor_label}"\nUser says: ${opts.text}\n\nThis comment card is open and owned by you. Reply using \`specflow_comment_reply\`, edit the doc with \`notes_write\` if needed, and call \`specflow_comment_close\` once you feel it is complete.`,
+      source: 'specflow_comment',
+      metadata: { spec_path: specPath, comment_id: res.comment.id },
+    });
+    scheduleSaveState();
+    return res.comment;
+  }
+
+  async function replyToCommentCard(specPath: string, commentId: string, text: string) {
+    const clean = text.trim();
+    if (!clean) return;
+    const res = await app.mutateSpecFlowComment({
+      spec_path: specPath,
+      action: 'reply',
+      comment_id: commentId,
+      role: 'user',
+      agent_name: settings.operatorName || 'You',
+      text: clean,
+      needs_user: false,
+    });
+    const meta = ensureSpecMeta(specPath);
+    const idx = meta.comments.findIndex((c) => c.id === commentId);
+    if (idx >= 0) meta.comments[idx] = res.comment;
+
+    // Route reply directly to owning agent (or pick one if detached)
+    const owningAgent = res.comment.agent_id
+      ? projectAgents.value.find((a) => a.entity_id === res.comment.agent_id)
+      : null;
+    if (owningAgent) {
+      await app.promptAgent(owningAgent.entity_id, {
+        prompt: `[SpecFlow Comment Reply · Card ${commentId} on "${specPath}"]\nAnchored to: "${res.comment.anchor_label}"\nUser replied: ${clean}\n\nDecide next steps: reply with \`specflow_comment_reply\`, update "${specPath}" via \`notes_write\` if needed, and call \`specflow_comment_close\` when complete.`,
+        source: 'specflow_comment',
+        metadata: { spec_path: specPath, comment_id: commentId },
+      });
+    }
+  }
+
+  async function closeCommentCardManually(specPath: string, commentId: string) {
+    const res = await app.mutateSpecFlowComment({
+      spec_path: specPath,
+      action: 'close',
+      comment_id: commentId,
+      role: 'user',
+      agent_name: settings.operatorName || 'You',
+    });
+    const meta = ensureSpecMeta(specPath);
+    const idx = meta.comments.findIndex((c) => c.id === commentId);
+    if (idx >= 0) meta.comments[idx] = res.comment;
+    app.addToast('info', 'Comment closed', 'Marked resolved.');
+  }
+
+  async function saveMemoryItem(domain: string, item: string, files?: string) {
+    const res = await app.saveSpecFlowMemory({
+      domain,
+      item,
+      files: files || null,
+      spec_path: activeSpecPath.value,
+    });
+    const idx = state.value.domain_memory.findIndex(
+      (m) => m.domain.toLowerCase() === res.memory.domain.toLowerCase()
+    );
+    if (idx >= 0) state.value.domain_memory[idx] = res.memory;
+    else state.value.domain_memory.push(res.memory);
+    app.addToast('success', 'Memory saved', `Added to ${res.memory.domain}.`);
+  }
+
+  function removeMemoryItem(memId: string, itemIdx: number) {
+    const mem = state.value.domain_memory.find((m) => m.id === memId);
+    if (!mem) return;
+    mem.items.splice(itemIdx, 1);
+    scheduleSaveState();
+  }
+
+  async function undoAutoUpdate(specPath: string, updateId: string) {
+    const meta = ensureSpecMeta(specPath);
+    const idx = meta.auto_updates.findIndex((u) => u.id === updateId);
+    if (idx < 0) return;
+    const [u] = meta.auto_updates.splice(idx, 1);
+    if (u.kind === 'memory' && u.domain) {
+      const mem = state.value.domain_memory.find((m) => m.domain === u.domain);
+      if (mem) {
+        const mi = mem.items.indexOf(u.detail);
+        if (mi >= 0) mem.items.splice(mi, 1);
+      }
+      app.addToast('info', 'Reverted memory', `Removed from ${u.domain}.`);
+    } else if (u.prev_content !== undefined && u.prev_content !== null && activeSpecPath.value === specPath) {
+      updateActiveContent(u.prev_content);
+      await flushActiveContent();
+      app.addToast('info', 'Restored snapshot', 'Reverted note to pre-Explore snapshot.');
+    }
+    scheduleSaveState();
+  }
+
+  async function refreshAgentTranscript(agentId: string) {
+    try {
+      const res = await app.getAgentTranscript(agentId, { limit: 60 });
+      transcriptsByAgent.value[agentId] = res;
+    } catch {
+      // ignore transient poll failures
+    }
+  }
+
+  async function runQuickAsk(question: string) {
+    const q = question.trim();
+    if (!q) return;
+    const domains = state.value.domain_memory.filter((m) => m.items.length > 0).map((m) => m.domain);
+    const entry: QuickAskItem = {
+      id: `qa-${Date.now()}`,
+      q,
+      domains: domains.length ? domains : ['Project Context'],
+      a: 'Routing to warm team agent…',
+      at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+    quickAskHistory.value.unshift(entry);
+    try {
+      const chosen = await selectOrSpawnAgent(q, null, 'explore');
+      const chosenName = agentDisplayName(chosen.agent);
+      entry.agentId = chosen.agent.entity_id;
+      entry.agentName = chosenName;
+      const mem = buildMemoryContextBlock();
+      await app.promptAgent(chosen.agent.entity_id, {
+        prompt: `[Quick Ask — temporary question, do not edit files unless asked]\n${mem ? `Memory:\n${mem}\n\n` : ''}Question: ${q}`,
+        source: 'specflow_quick_ask',
+      });
+      entry.a = `Sent to ${chosenName} (${getMachineLabelForAgent(chosen.agent).label}). Check its response in Agents mode or promote this to a Spec Note anytime.`;
+    } catch (e) {
+      entry.a = `Could not reach an agent (${e instanceof Error ? e.message : String(e)}). Save as Note to track offline.`;
+    }
+  }
+
+  function startBackgroundSync() {
+    if (diskPollTimer) return;
+    diskPollTimer = setInterval(async () => {
+      if (!activeSpecPath.value) return;
+      try {
+        const sfRes = await app.getSpecFlowState(projectId.value);
+        if (sfRes.revision > state.value.revision) {
+          state.value = sfRes.state;
+        }
+        if (!contentDirty.value && activeSpecPath.value) {
+          const file = await app.notesReadFile(activeSpecPath.value, projectId.value);
+          if (file.content !== activeContent.value && !contentDirty.value) {
+            activeContent.value = file.content;
+          }
+        }
+      } catch {
+        // silent background poll
+      }
+    }, 5000);
+  }
+
+  function stopBackgroundSync() {
+    if (diskPollTimer) {
+      clearInterval(diskPollTimer);
+      diskPollTimer = null;
+    }
+  }
+
+  // Watch SSE transcript version bumps to refresh transcripts live
+  watch(
+    () => app.transcriptVersions,
+    (versions) => {
+      const spec = activeSpecPath.value;
+      if (!spec) return;
+      const linked = getLinkedAgentsForSpec(spec);
+      for (const ag of linked) {
+        if (versions[ag.entity_id]) {
+          void refreshAgentTranscript(ag.entity_id);
+        }
+      }
+    },
+    { deep: true }
+  );
+
+  // Reload SpecFlow when active project switches
+  watch(
+    () => app.activeProject?.id ?? null,
+    (nextPid, prevPid) => {
+      if (nextPid !== prevPid) {
+        activeSpecPath.value = null;
+        void loadProject(nextPid);
+      }
+    }
+  );
+
+  return {
+    state,
+    notesTree,
+    activeSpecPath,
+    activeContent,
+    activeContentLoadedPath,
+    contentDirty,
+    loadingTree,
+    loadingFile,
+    savingFile,
+    exploringPath,
+    lastRouteBySpec,
+    transcriptsByAgent,
+    quickAskHistory,
+    collapsedFolders,
+    lastError,
+    projectId,
+    projectAgents,
+    workingTeamEntries,
+    archivedContracts,
+    activeDiffEntries,
+    activeChecklistGroups,
+    isBoardPath,
+    displayNameForPath,
+    agentDisplayName,
+    ensureSpecMeta,
+    getSpecMeta,
+    getAgentMeta,
+    getMachineLabelForAgent,
+    hasPendingApprovalForAgent,
+    getAgentStatus,
+    getLinkedAgentsForSpec,
+    getSpecStatus,
+    getFolderStatus,
+    scheduleSaveState,
+    loadProject,
+    openSpec,
+    updateActiveContent,
+    flushActiveContent,
+    createSpecFile,
+    createFolder,
+    moveSpecToFolder,
+    deleteSpecEntry,
+    toggleCheckboxLine,
+    setSpecStatus,
+    cycleSpecStatus,
+    archiveAsContract,
+    reopenContract,
+    selectOrSpawnAgent,
+    dispatchPromptForSpec,
+    runExplore,
+    openCommentCard,
+    replyToCommentCard,
+    closeCommentCardManually,
+    saveMemoryItem,
+    removeMemoryItem,
+    undoAutoUpdate,
+    refreshAgentTranscript,
+    runQuickAsk,
+    startBackgroundSync,
+    stopBackgroundSync,
+  };
+});

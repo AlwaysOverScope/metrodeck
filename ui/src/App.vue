@@ -1090,10 +1090,11 @@ watch(
 
 const lastWorkPath = ref('/');
 const lastConfigPath = ref('/overview');
-const lastMainArea = ref<'work' | 'dashboard'>('work');
+const lastMainArea = ref<'work' | 'specflow' | 'dashboard'>('work');
 
 const activeArea = computed<FocusArea>(() => {
   if (route.meta.area === 'dashboard') return 'dashboard';
+  if (route.meta.area === 'specflow') return 'specflow';
   if (route.meta.area === 'config') return 'config';
   return 'work';
 });
@@ -1110,6 +1111,8 @@ function switchArea(target: FocusArea) {
   if (activeArea.value === 'work') {
     lastWorkPath.value = route.path;
     lastMainArea.value = 'work';
+  } else if (activeArea.value === 'specflow') {
+    lastMainArea.value = 'specflow';
   } else if (activeArea.value === 'dashboard') {
     lastMainArea.value = 'dashboard';
   } else if (activeArea.value === 'config') {
@@ -1119,6 +1122,9 @@ function switchArea(target: FocusArea) {
   if (target === 'dashboard') {
     lastMainArea.value = 'dashboard';
     void router.push('/dashboard');
+  } else if (target === 'specflow') {
+    lastMainArea.value = 'specflow';
+    void router.push('/specflow');
   } else if (target === 'work') {
     lastMainArea.value = 'work';
     void router.push(lastWorkPath.value || '/');
@@ -1130,8 +1136,12 @@ function switchArea(target: FocusArea) {
 function toggleBrandMode() {
   if (activeArea.value === 'config') {
     switchArea(lastMainArea.value);
+  } else if (activeArea.value === 'work') {
+    switchArea('specflow');
+  } else if (activeArea.value === 'specflow') {
+    switchArea('dashboard');
   } else {
-    switchArea(activeArea.value === 'dashboard' ? 'work' : 'dashboard');
+    switchArea('work');
   }
 }
 
@@ -1518,6 +1528,17 @@ function cancelOAuthFlow() {
           </div>
         </main>
 
+        <!-- SPECFLOW MODE: Standalone Spec-Driven Development & Agent Team Shell -->
+        <main v-else-if="activeArea === 'specflow'" class="ae-content ae-content--flush specflow-shell">
+          <div class="flush-inner">
+            <RouterView v-slot="{ Component, route: viewRoute }">
+              <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+                <component :is="Component" :key="viewRoute.path" />
+              </Transition>
+            </RouterView>
+          </div>
+        </main>
+
         <!-- WORK MODE: Persistent Project Tab List across project screens + slim 52px icon rail -->
         <div v-else-if="activeArea === 'work'" class="work-area-wrap">
       <AeProjectTabsBar v-if="!isMobileShell && settings.projectSwitcherMode !== 'dropdown'" />
@@ -1753,6 +1774,7 @@ function cancelOAuthFlow() {
         !mobileKeyboardOpen &&
         route.path !== '/connect' &&
         route.path !== '/dashboard' &&
+        route.path !== '/specflow' &&
         route.path !== '/' &&
         route.path !== '/work' &&
         route.path !== '/terminals'
@@ -2013,8 +2035,9 @@ function cancelOAuthFlow() {
   flex-shrink: 0;
 }
 
-/* ---- DASHBOARD SHELL ---- */
-.dashboard-shell {
+/* ---- DASHBOARD & SPECFLOW SHELLS ---- */
+.dashboard-shell,
+.specflow-shell {
   flex: 1;
   min-height: 0;
 }

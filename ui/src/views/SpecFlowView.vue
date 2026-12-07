@@ -1,0 +1,2526 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import { STATUS_META, useSpecFlowStore } from '@/stores/specflow';
+import SfSidebar from '@/components/specflow/SfSidebar.vue';
+import SfSpecEditor from '@/components/specflow/SfSpecEditor.vue';
+import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
+import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
+import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AeApprovalCard from '@/components/AeApprovalCard.vue';
+import AeMarkdown from '@/components/AeMarkdown.vue';
+import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
+import type { AgentRuntime, DecideApprovalRequest } from '@/types/protocol';
+import type { SpecFlowRoutingPolicy, SpecFlowStatus } from '@/types/specflow';
+
+const router = useRouter();
+const app = useAppStore();
+const settings = useSettingsStore();
+const sf = useSpecFlowStore();
+
+const sidebarMode = ref<'specs' | 'agents'>('specs');
+const mobileSidebarOpen = ref(false);
+const activeSubView = ref<'doc' | 'activity'>('doc');
+const rawSourceMode = ref(false);
+const activeCommentId = ref<string | null>(null);
+const fullscreenCommentId = ref<string | null>(null);
+const fullscreenReplyText = ref('');
+const fullscreenMenuOpen = ref(false);
+const overflowOpen = ref(false);
+
+// Agents mode state
+const selectedAgentId = ref<string | null>(null);
+const agentCockpitTab = ref<'transcript' | 'terminal'>('transcript');
+const agentComposer = ref('');
+const agentSending = ref(false);
+
+// Slide-over drawer
+const activeDrawer = ref<'inbox' | 'contracts' | 'memory' | 'routing' | null>(null);
+const newMemDomain = ref('Core & Backend');
+const newMemItem = ref('');
+
+// Modals (no window.prompt)
+const quickAskOpen = ref(false);
+const quickAskQuery = ref('');
+
+const createModal = ref<{
+  kind: 'note' | 'board' | 'folder' | 'comment';
+  folder: string | null;
+  value: string;
+} | null>(null);
+
+const moveModalOpen = ref(false);
+const moveTargetFolder = ref('');
+
+const shipModal = ref<{
+  ownedGlobs: string;
+  verifyCmd: string;
+} | null>(null);
+
+const newAgentModal = ref<{
+  name: string;
+  runtime: AgentRuntime;
+  role: string;
+  infraId: string;
+  transport: 'acp' | 'tmux';
+  domain: string;
+  specialty: string;
+} | null>(null);
+
+const activeSpecPath = computed(() => sf.activeSpecPath);
+const activeIsBoard = computed(() => sf.isBoardPath(activeSpecPath.value));
+const activeMeta = computed(() =>
+  activeSpecPath.value ? sf.getSpecMeta(activeSpecPath.value) : null
+);
+const activeStatus = computed<SpecFlowStatus>(() =>
+  activeSpecPath.value ? sf.getSpecStatus(activeSpecPath.value) : 'draft'
+);
+const activeBreadcrumb = computed(() => {
+  const p = activeSpecPath.value;
+  if (!p) return { folder: '', title: 'No Spec Selected' };
+  const idx = p.lastIndexOf('/');
+  const folder = idx >= 0 ? p.slice(0, idx) : '';
+  return { folder, title: sf.displayNameForPath(p) };
+});
+
+const linkedAgents = computed(() =>
+  activeSpecPath.value ? sf.getLinkedAgentsForSpec(activeSpecPath.value) : []
+);
+
+const linkedInteractivePrompts = computed(() =>
+  linkedAgents.value
+    .map((ag) => ({
+      agent: ag,
+      prompt: sf.transcriptsByAgent[ag.entity_id]?.interactive_prompt ?? null,
+    }))
+    .filter((item): item is { agent: typeof linkedAgents.value[number]; prompt: NonNullable<typeof item.prompt> } =>
+      Boolean(item.prompt)
+    )
+);
+
+const linkedPendingApprovals = computed(() => {
+  if (!activeSpecPath.value) return [];
+  const ids = new Set(linkedAgents.value.map((a) => a.entity_id));
+  return app.pendingApprovals.filter(
+    (ap) =>
+      (ap.requester_entity_id && ids.has(ap.requester_entity_id)) ||
+      (ap.target && ap.target.includes(activeSpecPath.value!))
+  );
+});
+
+const fullscreenComment = computed(() => {
+  if (!fullscreenCommentId.value || !activeMeta.value) return null;
+  return activeMeta.value.comments.find((c) => c.id === fullscreenCommentId.value) ?? null;
+});
+
+const selectedAgent = computed(() => {
+  if (selectedAgentId.value) {
+    const found = sf.projectAgents.find((a) => a.entity_id === selectedAgentId.value);
+    if (found) return found;
+  }
+  return sf.projectAgents[0] ?? null;
+});
+
+const selectedAgentTranscript = computed(() =>
+  selectedAgent.value ? sf.transcriptsByAgent[selectedAgent.value.entity_id] ?? null : null
+);
+
+const selectedAgentApprovals = computed(() => {
+  if (!selectedAgent.value) return [];
+  return app.pendingApprovals.filter(
+    (a) => a.requester_entity_id === selectedAgent.value!.entity_id
+  );
+});
+
+const selectedAgentMeta = computed(() => {
+  if (!selectedAgent.value) return null;
+  const id = selectedAgent.value.entity_id;
+  if (!sf.state.agent_meta[id]) {
+    sf.state.agent_meta[id] = { domain: 'General', specialty: '', auto_route: true };
+  }
+  return sf.state.agent_meta[id];
+});
+
+const folderOptions = computed(() => {
+  const dirs = sf.notesTree
+    .filter((e) => e.kind === 'folder')
+    .map((e) => e.rel_path)
+    .sort();
+  return ['', ...dirs];
+});
+
+const allTeamInteractivePrompts = computed(() =>
+  sf.projectAgents
+    .map((ag) => ({
+      agent: ag,
+      prompt: sf.transcriptsByAgent[ag.entity_id]?.interactive_prompt ?? null,
+    }))
+    .filter((x): x is { agent: typeof sf.projectAgents[number]; prompt: NonNullable<typeof x.prompt> } =>
+      Boolean(x.prompt)
+    )
+);
+
+watch(selectedAgent, (ag) => {
+  if (ag) {
+    selectedAgentId.value = ag.entity_id;
+    void sf.refreshAgentTranscript(ag.entity_id);
+  }
+});
+
+watch(activeSpecPath, () => {
+  fullscreenCommentId.value = null;
+  activeCommentId.value = null;
+  overflowOpen.value = false;
+});
+
+function handleKeydown(ev: KeyboardEvent) {
+  const isMod = ev.metaKey || ev.ctrlKey;
+  if (isMod && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault();
+    quickAskOpen.value = !quickAskOpen.value;
+    return;
+  }
+  if (ev.key === 'Escape') {
+    if (quickAskOpen.value) quickAskOpen.value = false;
+    else if (createModal.value) createModal.value = null;
+    else if (moveModalOpen.value) moveModalOpen.value = false;
+    else if (shipModal.value) shipModal.value = null;
+    else if (newAgentModal.value) newAgentModal.value = null;
+    else if (overflowOpen.value) overflowOpen.value = false;
+    else if (fullscreenCommentId.value) fullscreenCommentId.value = null;
+    else if (activeDrawer.value) activeDrawer.value = null;
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', handleKeydown);
+  await sf.loadProject();
+  sf.startBackgroundSync();
+  if (!selectedAgentId.value && sf.projectAgents[0]) {
+    selectedAgentId.value = sf.projectAgents[0].entity_id;
+  }
+});
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown);
+  sf.stopBackgroundSync();
+  void sf.flushActiveContent();
+});
+
+function handleSelectSpec(relPath: string) {
+  sidebarMode.value = 'specs';
+  fullscreenCommentId.value = null;
+  mobileSidebarOpen.value = false;
+  void sf.openSpec(relPath);
+}
+
+function handleSelectSpecActivity(relPath: string) {
+  sidebarMode.value = 'specs';
+  activeSubView.value = 'activity';
+  fullscreenCommentId.value = null;
+  mobileSidebarOpen.value = false;
+  void sf.openSpec(relPath);
+}
+
+function handleSelectAgent(agentId: string) {
+  selectedAgentId.value = agentId;
+  sidebarMode.value = 'agents';
+  mobileSidebarOpen.value = false;
+  void sf.refreshAgentTranscript(agentId);
+}
+
+function toggleDrawer(drawer: 'inbox' | 'contracts' | 'memory' | 'routing') {
+  activeDrawer.value = activeDrawer.value === drawer ? null : drawer;
+}
+
+async function handleExplore() {
+  if (!activeSpecPath.value) return;
+  await sf.runExplore(activeSpecPath.value);
+}
+
+async function handleCreateSubmit() {
+  const m = createModal.value;
+  if (!m) return;
+  const val = m.value.trim();
+  if (!val) return;
+  createModal.value = null;
+
+  if (m.kind === 'note') {
+    await sf.createSpecFile(val, { folder: m.folder, isBoard: false });
+    sidebarMode.value = 'specs';
+    activeSubView.value = 'doc';
+  } else if (m.kind === 'board') {
+    await sf.createSpecFile(val, { folder: m.folder, isBoard: true });
+    sidebarMode.value = 'specs';
+    activeSubView.value = 'doc';
+  } else if (m.kind === 'folder') {
+    await sf.createFolder(val, m.folder);
+  } else if (m.kind === 'comment' && activeSpecPath.value) {
+    const created = await sf.openCommentCard(activeSpecPath.value, { text: val });
+    if (created) activeCommentId.value = created.id;
+  }
+}
+
+async function handleCreateComment(payload: {
+  text: string;
+  quoteExact?: string | null;
+  lineHint?: number | null;
+}) {
+  if (!activeSpecPath.value) return;
+  const created = await sf.openCommentCard(activeSpecPath.value, payload);
+  if (created) activeCommentId.value = created.id;
+}
+
+async function handleReplyComment(payload: { commentId: string; text: string }) {
+  if (!activeSpecPath.value) return;
+  await sf.replyToCommentCard(activeSpecPath.value, payload.commentId, payload.text);
+}
+
+async function handleFullscreenReply() {
+  if (!activeSpecPath.value || !fullscreenCommentId.value) return;
+  const txt = fullscreenReplyText.value.trim();
+  if (!txt) return;
+  fullscreenReplyText.value = '';
+  await sf.replyToCommentCard(activeSpecPath.value, fullscreenCommentId.value, txt);
+}
+
+async function handleCloseCommentManual(commentId: string) {
+  if (!activeSpecPath.value) return;
+  fullscreenMenuOpen.value = false;
+  await sf.closeCommentCardManually(activeSpecPath.value, commentId);
+  if (fullscreenCommentId.value === commentId) {
+    fullscreenCommentId.value = null;
+  }
+}
+
+async function handleBottomNotePrompt(text: string) {
+  if (!activeSpecPath.value) return;
+  await sf.dispatchPromptForSpec(activeSpecPath.value, text, { intent: 'build' });
+}
+
+async function handleCanvasDispatch(payload: {
+  excerpt: string;
+  preferredRuntime?: 'claude' | 'agy' | 'codex';
+}) {
+  if (!activeSpecPath.value) return;
+  await sf.dispatchPromptForSpec(
+    activeSpecPath.value,
+    `Spatial Canvas selection from "${activeSpecPath.value}":\n${payload.excerpt}`,
+    { intent: 'build', label: 'Canvas selection' }
+  );
+}
+
+function handleOpenWikilink(targetName: string) {
+  const needle = targetName.trim().toLowerCase();
+  const match = sf.notesTree.find(
+    (e) =>
+      e.kind === 'file' &&
+      (sf.displayNameForPath(e.rel_path).toLowerCase() === needle ||
+        e.name.toLowerCase() === needle)
+  );
+  if (match) {
+    handleSelectSpec(match.rel_path);
+  } else {
+    void sf.createSpecFile(targetName.trim(), { isBoard: false });
+  }
+}
+
+async function handleMoveConfirm() {
+  if (!activeSpecPath.value) return;
+  moveModalOpen.value = false;
+  await sf.moveSpecToFolder(activeSpecPath.value, moveTargetFolder.value);
+}
+
+function openShipModal() {
+  overflowOpen.value = false;
+  if (!activeSpecPath.value || !activeMeta.value) return;
+  shipModal.value = {
+    ownedGlobs: activeMeta.value.owned_globs || '',
+    verifyCmd:
+      activeMeta.value.verify_cmd ||
+      activeMeta.value.deterministic_tests.map((t) => t.cmd).slice(0, 2).join(' && '),
+  };
+}
+
+function confirmShipContract() {
+  if (!activeSpecPath.value || !shipModal.value) return;
+  sf.archiveAsContract(activeSpecPath.value, {
+    ownedGlobs: shipModal.value.ownedGlobs.trim() || undefined,
+    verifyCmd: shipModal.value.verifyCmd.trim() || undefined,
+  });
+  shipModal.value = null;
+}
+
+async function handleDeleteActiveSpec() {
+  overflowOpen.value = false;
+  if (!activeSpecPath.value) return;
+  await sf.deleteSpecEntry(activeSpecPath.value);
+}
+
+function openNewAgentModal() {
+  newAgentModal.value = {
+    name: '',
+    runtime: 'agy',
+    role: 'Spec Engineer',
+    infraId: app.activeProject?.default_infra_id || '',
+    transport: settings.useAcpMode ? 'acp' : 'tmux',
+    domain: 'Core & Backend',
+    specialty: '',
+  };
+}
+
+async function confirmNewAgent() {
+  const m = newAgentModal.value;
+  if (!m || !m.name.trim()) return;
+  const spawned = await app.spawnAgentDirect({
+    name: m.name.trim(),
+    runtime: m.runtime,
+    role: m.role.trim() || 'Spec Engineer',
+    project_id: sf.projectId,
+    infra_id: m.infraId || null,
+    transport: m.transport,
+  });
+  sf.state.agent_meta[spawned.entity_id] = {
+    domain: m.domain.trim() || 'General',
+    specialty: m.specialty.trim(),
+    auto_route: true,
+  };
+  sf.scheduleSaveState();
+  newAgentModal.value = null;
+  handleSelectAgent(spawned.entity_id);
+}
+
+async function sendDirectAgentMessage() {
+  const ag = selectedAgent.value;
+  const txt = agentComposer.value.trim();
+  if (!ag || !txt || agentSending.value) return;
+  agentSending.value = true;
+  try {
+    await app.promptAgent(ag.entity_id, {
+      prompt: txt,
+      source: 'specflow_agent_cockpit',
+    });
+    agentComposer.value = '';
+    void sf.refreshAgentTranscript(ag.entity_id);
+  } finally {
+    agentSending.value = false;
+  }
+}
+
+function openAgentInWork(agentId: string) {
+  void router.push({ path: '/', query: { session: agentId } });
+}
+
+async function handleApprovalDecide(payload: {
+  approvalId: string;
+  decision: DecideApprovalRequest;
+}) {
+  await app.decideApproval(payload.approvalId, payload.decision);
+}
+
+async function handleInteractiveChoice(
+  agentId: string,
+  decision: 'allow_once' | 'allow_always' | 'deny',
+  optionIndex?: number
+) {
+  await app.respondAgentApproval(agentId, {
+    decision,
+    always_allow: decision === 'allow_always',
+    option_index: optionIndex ?? null,
+  });
+  await sf.refreshAgentTranscript(agentId);
+}
+
+async function submitQuickAsk() {
+  const q = quickAskQuery.value.trim();
+  if (!q) return;
+  quickAskQuery.value = '';
+  await sf.runQuickAsk(q);
+}
+
+async function promoteQuickAskToNote(q: string, a: string) {
+  quickAskOpen.value = false;
+  const title = q.slice(0, 44).replace(/[^a-zA-Z0-9 _-]+/g, '').trim() || 'Quick-Ask-Note';
+  await sf.createSpecFile(title, {
+    isBoard: false,
+    initialContent: `# ${title}\n\n> Quick Ask: ${q}\n\n${a}\n\n- [ ] Follow up with team\n`,
+  });
+  sidebarMode.value = 'specs';
+  activeSubView.value = 'doc';
+}
+
+async function addMemoryEntry() {
+  const item = newMemItem.value.trim();
+  if (!item) return;
+  newMemItem.value = '';
+  await sf.saveMemoryItem(newMemDomain.value, item);
+}
+
+async function verifyArchivedContract(path: string, verifyCmd?: string | null) {
+  await sf.dispatchPromptForSpec(
+    path,
+    `Verify shipped contract "${path}" has no regressions.${verifyCmd ? `\nRun verification command: \`${verifyCmd}\`` : ''}`,
+    { intent: 'explore', label: `Verify contract: ${sf.displayNameForPath(path)}` }
+  );
+}
+
+function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
+  sf.state.routing_prefs.policy = policy;
+  sf.scheduleSaveState();
+}
+</script>
+
+<template>
+  <div class="sf-shell">
+    <!-- Mobile sidebar backdrop -->
+    <div
+      v-if="mobileSidebarOpen"
+      class="sf-backdrop"
+      @click="mobileSidebarOpen = false"
+    />
+
+    <!-- Left Rail -->
+    <div class="sf-sidebar-slot" :class="{ 'is-mobile-open': mobileSidebarOpen }">
+      <SfSidebar
+        v-model:mode="sidebarMode"
+        :selected-agent-id="selectedAgent?.entity_id ?? null"
+        :active-drawer="activeDrawer"
+        @select-spec="handleSelectSpec"
+        @select-spec-activity="handleSelectSpecActivity"
+        @select-agent="handleSelectAgent"
+        @open-quick-ask="quickAskOpen = true"
+        @open-new-note="(folder) => (createModal = { kind: 'note', folder, value: '' })"
+        @open-new-board="(folder) => (createModal = { kind: 'board', folder, value: '' })"
+        @open-new-folder="(folder) => (createModal = { kind: 'folder', folder, value: '' })"
+        @open-new-agent="openNewAgentModal"
+        @toggle-drawer="toggleDrawer"
+      />
+    </div>
+
+    <!-- Main Stage -->
+    <section class="sf-stage">
+      <!-- ================================================================
+           MODE A: SPECS WORKSPACE
+           ================================================================ -->
+      <template v-if="sidebarMode === 'specs'">
+        <!-- FULL-SCREEN COMMENT CHAT VIEW -->
+        <div v-if="fullscreenComment" class="sf-fs-chat">
+          <header class="sf-topbar">
+            <div class="sf-topbar__left">
+              <button
+                type="button"
+                class="sf-btn-quiet"
+                @click="fullscreenCommentId = null"
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M10 3.5L5.5 8L10 12.5"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                Back to Note
+              </button>
+              <span class="sf-sep">/</span>
+              <span class="sf-fs-who">{{ fullscreenComment.agent_name }}</span>
+              <span class="sf-fs-anchor">on "{{ fullscreenComment.anchor_label }}"</span>
+            </div>
+
+            <div class="sf-topbar__right">
+              <span class="sf-state-chip">
+                {{
+                  fullscreenComment.resolved
+                    ? 'Resolved by agent'
+                    : fullscreenComment.needs_user
+                      ? 'Waiting for you'
+                      : 'Agent deciding…'
+                }}
+              </span>
+              <div class="sf-menu-wrap">
+                <button
+                  type="button"
+                  class="sf-icon-square"
+                  aria-label="Comment options"
+                  @click="fullscreenMenuOpen = !fullscreenMenuOpen"
+                >
+                  ···
+                </button>
+                <div v-if="fullscreenMenuOpen" class="sf-pop-menu">
+                  <button
+                    v-if="fullscreenComment.agent_id"
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      fullscreenMenuOpen = false;
+                      handleSelectAgent(fullscreenComment.agent_id!);
+                    "
+                  >
+                    Open {{ fullscreenComment.agent_name }} in Agents
+                  </button>
+                  <button
+                    v-if="!fullscreenComment.resolved"
+                    type="button"
+                    class="sf-pop-item sf-pop-item--muted"
+                    @click="handleCloseCommentManual(fullscreenComment.id)"
+                  >
+                    Close card manually
+                  </button>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <div class="sf-fs-scroll">
+            <div class="sf-fs-inner">
+              <blockquote
+                v-if="fullscreenComment.anchor.quote_exact"
+                class="sf-fs-quote"
+              >
+                {{ fullscreenComment.anchor.quote_exact }}
+              </blockquote>
+
+              <div
+                v-for="(msg, i) in fullscreenComment.messages"
+                :key="i"
+                class="sf-fs-msg"
+                :class="`sf-fs-msg--${msg.role}`"
+              >
+                <div class="sf-fs-msg__who">
+                  {{ msg.role === 'user' ? msg.author || 'You' : fullscreenComment.agent_name }}
+                </div>
+                <div class="sf-fs-msg__body">
+                  <AeMarkdown :text="msg.text" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <form
+            v-if="!fullscreenComment.resolved"
+            class="sf-fs-composer"
+            @submit.prevent="handleFullscreenReply"
+          >
+            <div class="sf-fs-composer__inner">
+              <input
+                v-model="fullscreenReplyText"
+                type="text"
+                class="sf-input"
+                :placeholder="`Reply to ${fullscreenComment.agent_name}… (agent owns & closes this card when done)`"
+              />
+              <button
+                type="submit"
+                class="sf-btn-primary"
+                :disabled="!fullscreenReplyText.trim()"
+              >
+                Reply
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- STANDARD SPEC / CANVAS / ACTIVITY STAGE -->
+        <template v-else>
+          <!-- Opinionated Minimal Top Bar -->
+          <header class="sf-topbar">
+            <div class="sf-topbar__left">
+              <button
+                type="button"
+                class="sf-mobile-nav-btn"
+                aria-label="Toggle SpecFlow sidebar"
+                @click="mobileSidebarOpen = !mobileSidebarOpen"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M2.5 4.2H13.5M2.5 8H13.5M2.5 11.8H13.5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+
+              <button
+                v-if="activeSpecPath"
+                type="button"
+                class="sf-status-btn"
+                :title="`Status: ${STATUS_META[activeStatus].label} (click to cycle)`"
+                @click="sf.cycleSpecStatus(activeSpecPath)"
+              >
+                <SfStatusIcon :status="activeStatus" :size="15" />
+              </button>
+
+              <div class="sf-crumb">
+                <span v-if="activeBreadcrumb.folder" class="sf-crumb__folder">
+                  {{ activeBreadcrumb.folder }} /
+                </span>
+                <span class="sf-crumb__title">{{ activeBreadcrumb.title }}</span>
+              </div>
+
+              <span v-if="sf.savingFile" class="sf-saving-tag">Saving…</span>
+            </div>
+
+            <!-- Center: Clean 2-Way Toggle (Note|Activity or Canvas|Activity) -->
+            <div v-if="activeSpecPath" class="sf-topbar__center">
+              <div class="sf-view-toggle" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  class="sf-view-toggle__btn"
+                  :class="{ 'is-active': activeSubView === 'doc' }"
+                  :aria-selected="activeSubView === 'doc'"
+                  @click="activeSubView = 'doc'"
+                >
+                  {{ activeIsBoard ? 'Canvas' : 'Note' }}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="sf-view-toggle__btn"
+                  :class="{ 'is-active': activeSubView === 'activity' }"
+                  :aria-selected="activeSubView === 'activity'"
+                  @click="activeSubView = 'activity'"
+                >
+                  Activity
+                  <span
+                    v-if="linkedInteractivePrompts.length + linkedPendingApprovals.length > 0"
+                    class="sf-view-dot sf-view-dot--alert"
+                  />
+                </button>
+              </div>
+            </div>
+
+            <!-- Right: Explore + Overflow Menu -->
+            <div v-if="activeSpecPath" class="sf-topbar__right">
+              <button
+                type="button"
+                class="sf-explore-btn"
+                :disabled="sf.exploringPath === activeSpecPath"
+                title="Automatically verify changes since last check via deterministic tests & update doc"
+                @click="handleExplore"
+              >
+                <svg
+                  class="sf-explore-ico"
+                  :class="{ 'is-spin': sf.exploringPath === activeSpecPath }"
+                  width="13"
+                  height="13"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                >
+                  <circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4" />
+                  <path
+                    d="M10.4 5.6L9 9L5.6 10.4L7 7L10.4 5.6Z"
+                    fill="currentColor"
+                  />
+                </svg>
+                <span>{{ sf.exploringPath === activeSpecPath ? 'Exploring…' : 'Explore' }}</span>
+                <span
+                  v-if="!activeIsBoard && sf.activeDiffEntries.length > 0"
+                  class="sf-diff-pill"
+                >
+                  {{ sf.activeDiffEntries.length }}
+                </span>
+              </button>
+
+              <div class="sf-menu-wrap">
+                <button
+                  type="button"
+                  class="sf-icon-square"
+                  aria-label="Spec actions"
+                  @click="overflowOpen = !overflowOpen"
+                >
+                  ···
+                </button>
+                <div v-if="overflowOpen" class="sf-pop-menu">
+                  <button
+                    v-if="!activeIsBoard"
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      overflowOpen = false;
+                      createModal = { kind: 'comment', folder: null, value: '' };
+                    "
+                  >
+                    + Add General Comment
+                  </button>
+                  <button
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      overflowOpen = false;
+                      sf.dispatchPromptForSpec(
+                        activeSpecPath,
+                        `Review and advance the spec in &quot;${activeSpecPath}&quot;.`,
+                        { intent: 'build' }
+                      );
+                    "
+                  >
+                    Send to Team
+                  </button>
+                  <button
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      overflowOpen = false;
+                      activeDrawer = 'routing';
+                    "
+                  >
+                    Auto-Routing Preferences
+                  </button>
+                  <button
+                    v-if="!activeIsBoard"
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      rawSourceMode = !rawSourceMode;
+                      overflowOpen = false;
+                    "
+                  >
+                    {{ rawSourceMode ? 'Switch to Live Editor' : 'View Raw Markdown' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      overflowOpen = false;
+                      moveTargetFolder = activeBreadcrumb.folder;
+                      moveModalOpen = true;
+                    "
+                  >
+                    Move to Folder…
+                  </button>
+                  <div class="sf-pop-divider" />
+                  <div class="sf-pop-label">Set Status</div>
+                  <button
+                    v-for="st in (['draft', 'ready_review', 'completed'] as SpecFlowStatus[])"
+                    :key="st"
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      sf.setSpecStatus(activeSpecPath, st);
+                      overflowOpen = false;
+                    "
+                  >
+                    <SfStatusIcon :status="st" :size="12" />
+                    <span>{{ STATUS_META[st].label }}</span>
+                  </button>
+                  <div class="sf-pop-divider" />
+                  <button
+                    type="button"
+                    class="sf-pop-item"
+                    @click="openShipModal"
+                  >
+                    Ship &amp; Archive as Contract
+                  </button>
+                  <button
+                    type="button"
+                    class="sf-pop-item sf-pop-item--danger"
+                    @click="handleDeleteActiveSpec"
+                  >
+                    Delete Spec
+                  </button>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <!-- STICKY TOP NEEDS-INPUT PERMISSION STRIP ON DOC VIEW -->
+          <div
+            v-if="
+              activeSpecPath &&
+              activeSubView === 'doc' &&
+              (linkedInteractivePrompts.length > 0 || linkedPendingApprovals.length > 0)
+            "
+            class="sf-note-perm-strip"
+          >
+            <SfStatusIcon status="needs_input" :size="14" />
+            <div class="sf-note-perm-strip__text">
+              <template v-if="linkedInteractivePrompts.length > 0">
+                <strong>{{ sf.agentDisplayName(linkedInteractivePrompts[0].agent) }}</strong>
+                needs permission:
+                <span>{{ linkedInteractivePrompts[0].prompt.prompt_text.slice(0, 120) }}</span>
+              </template>
+              <template v-else>
+                <strong>{{ linkedPendingApprovals[0].title }}</strong>
+                — {{ linkedPendingApprovals[0].summary }}
+              </template>
+            </div>
+            <div class="sf-note-perm-strip__acts">
+              <template v-if="linkedInteractivePrompts.length > 0">
+                <button
+                  type="button"
+                  class="sf-strip-btn sf-strip-btn--bright"
+                  @click="
+                    handleInteractiveChoice(
+                      linkedInteractivePrompts[0].agent.entity_id,
+                      'allow_once',
+                      0
+                    )
+                  "
+                >
+                  Allow Once
+                </button>
+                <button
+                  type="button"
+                  class="sf-strip-btn"
+                  @click="
+                    handleInteractiveChoice(
+                      linkedInteractivePrompts[0].agent.entity_id,
+                      'deny',
+                      2
+                    )
+                  "
+                >
+                  Deny
+                </button>
+              </template>
+              <button
+                type="button"
+                class="sf-strip-btn"
+                @click="activeSubView = 'activity'"
+              >
+                Review All
+              </button>
+            </div>
+          </div>
+
+          <!-- MAIN DOCUMENT / CANVAS / ACTIVITY CONTENT -->
+          <div class="sf-stage-body">
+            <div v-if="!activeSpecPath" class="sf-empty-stage">
+              <h2>SpecFlow</h2>
+              <p>
+                Write living specs and spatial boards. Click <strong>Explore</strong> to verify your diff with deterministic tests across your connected team.
+              </p>
+              <div class="sf-empty-stage__acts">
+                <button
+                  type="button"
+                  class="sf-btn-primary"
+                  @click="createModal = { kind: 'note', folder: null, value: '' }"
+                >
+                  + New Spec Note
+                </button>
+                <button
+                  type="button"
+                  class="sf-btn-ghost"
+                  @click="createModal = { kind: 'board', folder: null, value: '' }"
+                >
+                  + New Canvas Board
+                </button>
+              </div>
+            </div>
+
+            <SfActivityFeed
+              v-else-if="activeSubView === 'activity'"
+              :spec-path="activeSpecPath"
+              @open-agent="handleSelectAgent"
+              @open-comment-fullscreen="(id) => (fullscreenCommentId = id)"
+            />
+
+            <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
+              <AeCanvasBoard
+                :model-value="sf.activeContent"
+                @update:model-value="sf.updateActiveContent"
+                @dispatch-selection="handleCanvasDispatch"
+              />
+            </div>
+
+            <SfSpecEditor
+              v-else
+              :title="activeBreadcrumb.title"
+              :model-value="sf.activeContent"
+              :raw-source-mode="rawSourceMode"
+              :comments="activeMeta?.comments ?? []"
+              :active-comment-id="activeCommentId"
+              @update:model-value="sf.updateActiveContent"
+              @select-comment="(id) => (activeCommentId = id)"
+              @open-comment-fullscreen="(id) => (fullscreenCommentId = id)"
+              @create-comment="handleCreateComment"
+              @reply-comment="handleReplyComment"
+              @close-comment-manual="handleCloseCommentManual"
+              @send-bottom-prompt="handleBottomNotePrompt"
+              @open-wikilink="handleOpenWikilink"
+            />
+          </div>
+        </template>
+      </template>
+
+      <!-- ================================================================
+           MODE B: DIRECT AGENTS COCKPIT
+           ================================================================ -->
+      <div v-else class="sf-agent-cockpit">
+        <header class="sf-topbar">
+          <div class="sf-topbar__left">
+            <button
+              type="button"
+              class="sf-mobile-nav-btn"
+              aria-label="Toggle SpecFlow sidebar"
+              @click="mobileSidebarOpen = !mobileSidebarOpen"
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M2.5 4.2H13.5M2.5 8H13.5M2.5 11.8H13.5"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+            <template v-if="selectedAgent">
+              <SfStatusIcon :status="sf.getAgentStatus(selectedAgent)" :size="15" />
+              <span class="sf-crumb__title">{{ sf.agentDisplayName(selectedAgent) }}</span>
+              <span class="sf-muted-pill">
+                {{ selectedAgent.model || selectedAgent.runtime }}
+              </span>
+              <span class="sf-muted-pill">
+                {{ sf.getMachineLabelForAgent(selectedAgent).label }}
+              </span>
+            </template>
+            <span v-else class="sf-crumb__title">No Agent Selected</span>
+          </div>
+
+          <div v-if="selectedAgent" class="sf-topbar__center">
+            <div class="sf-view-toggle">
+              <button
+                type="button"
+                class="sf-view-toggle__btn"
+                :class="{ 'is-active': agentCockpitTab === 'transcript' }"
+                @click="agentCockpitTab = 'transcript'"
+              >
+                Transcript
+              </button>
+              <button
+                type="button"
+                class="sf-view-toggle__btn"
+                :class="{ 'is-active': agentCockpitTab === 'terminal' }"
+                @click="agentCockpitTab = 'terminal'"
+              >
+                Terminal
+              </button>
+            </div>
+          </div>
+
+          <div v-if="selectedAgent" class="sf-topbar__right">
+            <button
+              type="button"
+              class="sf-btn-quiet"
+              @click="openAgentInWork(selectedAgent.entity_id)"
+            >
+              Open in Work ↗
+            </button>
+          </div>
+        </header>
+
+        <div v-if="!selectedAgent" class="sf-empty-stage">
+          <h2>Team Agents</h2>
+          <p>
+            Spawn persistent agents across your connected MetroDeck machines so SpecFlow can auto-route Explore checks and build work.
+          </p>
+          <button type="button" class="sf-btn-primary" @click="openNewAgentModal">
+            + New Agent
+          </button>
+        </div>
+
+        <template v-else>
+          <!-- Editable Smart Router Tags Bar -->
+          <div v-if="selectedAgentMeta" class="sf-agent-meta-bar">
+            <label class="sf-meta-field">
+              <span>Domain</span>
+              <input
+                v-model="selectedAgentMeta.domain"
+                type="text"
+                class="sf-meta-input"
+                placeholder="e.g. Core & Backend"
+                @change="sf.scheduleSaveState()"
+              />
+            </label>
+            <label class="sf-meta-field sf-meta-field--grow">
+              <span>Specialty Keywords (for Auto-Router)</span>
+              <input
+                v-model="selectedAgentMeta.specialty"
+                type="text"
+                class="sf-meta-input"
+                placeholder="rust, sqlite, auth, tauri, vue"
+                @change="sf.scheduleSaveState()"
+              />
+            </label>
+            <label class="sf-meta-check">
+              <input
+                v-model="selectedAgentMeta.auto_route"
+                type="checkbox"
+                @change="sf.scheduleSaveState()"
+              />
+              <span>Auto-route</span>
+            </label>
+          </div>
+
+          <!-- Agent Cockpit Body -->
+          <div v-if="agentCockpitTab === 'terminal'" class="sf-term-wrap">
+            <AeTmuxTerminal
+              :agent-id="selectedAgent.entity_id"
+              :session-label="sf.agentDisplayName(selectedAgent)"
+            />
+          </div>
+
+          <div v-else class="sf-agent-stream-wrap">
+            <div class="sf-agent-stream-scroll">
+              <div class="sf-agent-stream-inner">
+                <!-- Pinned Permissions -->
+                <div
+                  v-if="selectedAgentTranscript?.interactive_prompt"
+                  class="sf-perm-box"
+                >
+                  <div class="sf-perm-box__title">Permission Required</div>
+                  <p class="sf-perm-box__text">
+                    {{ selectedAgentTranscript.interactive_prompt.prompt_text }}
+                  </p>
+                  <div class="sf-perm-box__acts">
+                    <button
+                      type="button"
+                      class="sf-strip-btn sf-strip-btn--bright"
+                      @click="handleInteractiveChoice(selectedAgent.entity_id, 'allow_once', 0)"
+                    >
+                      Allow Once
+                    </button>
+                    <button
+                      type="button"
+                      class="sf-strip-btn"
+                      @click="handleInteractiveChoice(selectedAgent.entity_id, 'allow_always', 1)"
+                    >
+                      Always Allow
+                    </button>
+                    <button
+                      type="button"
+                      class="sf-strip-btn"
+                      @click="handleInteractiveChoice(selectedAgent.entity_id, 'deny', 2)"
+                    >
+                      Deny
+                    </button>
+                  </div>
+                </div>
+
+                <AeApprovalCard
+                  v-for="ap in selectedAgentApprovals"
+                  :key="ap.id"
+                  :item="ap"
+                  compact
+                  @decide="handleApprovalDecide"
+                />
+
+                <div
+                  v-if="!selectedAgentTranscript?.messages?.length"
+                  class="sf-empty-transcript"
+                >
+                  No messages yet for {{ sf.agentDisplayName(selectedAgent) }}. Send a direct message below.
+                </div>
+
+                <article
+                  v-for="m in selectedAgentTranscript?.messages ?? []"
+                  :key="m.id"
+                  class="sf-tr-msg"
+                  :class="`sf-tr-msg--${m.role}`"
+                >
+                  <div class="sf-tr-msg__who">
+                    {{ m.role === 'user' ? 'You' : sf.agentDisplayName(selectedAgent) }}
+                  </div>
+                  <div class="sf-tr-msg__body">
+                    <AeMarkdown :text="m.text" />
+                  </div>
+                </article>
+              </div>
+            </div>
+
+            <form class="sf-fs-composer" @submit.prevent="sendDirectAgentMessage">
+              <div class="sf-fs-composer__inner">
+                <input
+                  v-model="agentComposer"
+                  type="text"
+                  class="sf-input"
+                  :placeholder="`Message ${sf.agentDisplayName(selectedAgent)} directly…`"
+                  :disabled="agentSending"
+                />
+                <button
+                  type="submit"
+                  class="sf-btn-primary"
+                  :disabled="!agentComposer.trim() || agentSending"
+                >
+                  Send
+                </button>
+              </div>
+            </form>
+          </div>
+        </template>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         RIGHT SLIDE-OVER DRAWERS (INBOX / CONTRACTS / MEMORY / ROUTING)
+         ================================================================ -->
+    <aside v-if="activeDrawer" class="sf-drawer">
+      <header class="sf-drawer__head">
+        <span class="sf-drawer__title">
+          {{
+            activeDrawer === 'inbox'
+              ? 'Approvals Inbox'
+              : activeDrawer === 'contracts'
+                ? 'Shipped Contracts'
+                : activeDrawer === 'memory'
+                  ? 'Central ACP Memory'
+                  : 'Smart Auto-Router & Machines'
+          }}
+        </span>
+        <button
+          type="button"
+          class="sf-icon-square"
+          aria-label="Close drawer"
+          @click="activeDrawer = null"
+        >
+          ×
+        </button>
+      </header>
+
+      <div class="sf-drawer__body">
+        <!-- INBOX DRAWER -->
+        <template v-if="activeDrawer === 'inbox'">
+          <div
+            v-if="allTeamInteractivePrompts.length === 0 && app.pendingApprovals.length === 0"
+            class="sf-drawer-empty"
+          >
+            All clear — no pending tool permissions or approvals.
+          </div>
+
+          <div
+            v-for="item in allTeamInteractivePrompts"
+            :key="`dr-ip-${item.agent.entity_id}`"
+            class="sf-perm-box"
+          >
+            <div class="sf-perm-box__title">{{ sf.agentDisplayName(item.agent) }}</div>
+            <p class="sf-perm-box__text">{{ item.prompt.prompt_text }}</p>
+            <div class="sf-perm-box__acts">
+              <button
+                type="button"
+                class="sf-strip-btn sf-strip-btn--bright"
+                @click="handleInteractiveChoice(item.agent.entity_id, 'allow_once', 0)"
+              >
+                Allow Once
+              </button>
+              <button
+                type="button"
+                class="sf-strip-btn"
+                @click="handleInteractiveChoice(item.agent.entity_id, 'deny', 2)"
+              >
+                Deny
+              </button>
+            </div>
+          </div>
+
+          <AeApprovalCard
+            v-for="ap in app.pendingApprovals"
+            :key="ap.id"
+            :item="ap"
+            compact
+            @decide="handleApprovalDecide"
+          />
+        </template>
+
+        <!-- CONTRACTS DRAWER -->
+        <template v-else-if="activeDrawer === 'contracts'">
+          <div v-if="sf.archivedContracts.length === 0" class="sf-drawer-empty">
+            No archived contracts yet. Open any spec's <strong>···</strong> menu and choose <strong>Ship &amp; Archive as Contract</strong>.
+          </div>
+
+          <div
+            v-for="c in sf.archivedContracts"
+            :key="c.path"
+            class="sf-drawer-card"
+          >
+            <div class="sf-drawer-card__top">
+              <strong>{{ c.title }}</strong>
+              <span class="sf-muted-pill">{{ c.meta.shipped_at || 'Shipped' }}</span>
+            </div>
+            <div v-if="c.meta.owned_globs" class="sf-mono-sm">{{ c.meta.owned_globs }}</div>
+            <div v-if="c.meta.verify_cmd" class="sf-mono-sm">
+              Verify: {{ c.meta.verify_cmd }}
+            </div>
+            <div class="sf-drawer-card__acts">
+              <button
+                type="button"
+                class="sf-btn-quiet"
+                @click="verifyArchivedContract(c.path, c.meta.verify_cmd)"
+              >
+                Run Verify
+              </button>
+              <button
+                type="button"
+                class="sf-btn-quiet"
+                @click="sf.reopenContract(c.path)"
+              >
+                Reopen
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- CENTRAL ACP MEMORY DRAWER -->
+        <template v-else-if="activeDrawer === 'memory'">
+          <form class="sf-mem-form" @submit.prevent="addMemoryEntry">
+            <select v-model="newMemDomain" class="sf-select">
+              <option
+                v-for="m in sf.state.domain_memory"
+                :key="m.id"
+                :value="m.domain"
+              >
+                {{ m.domain }}
+              </option>
+            </select>
+            <input
+              v-model="newMemItem"
+              type="text"
+              class="sf-input"
+              placeholder="Add durable project invariant or gotcha…"
+            />
+            <button
+              type="submit"
+              class="sf-btn-primary"
+              :disabled="!newMemItem.trim()"
+            >
+              Save
+            </button>
+          </form>
+
+          <div
+            v-for="m in sf.state.domain_memory"
+            :key="m.id"
+            class="sf-drawer-card"
+          >
+            <div class="sf-drawer-card__top">
+              <strong>{{ m.domain }}</strong>
+              <span class="sf-muted-pill">{{ m.items.length }}</span>
+            </div>
+            <div class="sf-mono-sm">{{ m.files }}</div>
+            <ul v-if="m.items.length" class="sf-mem-list">
+              <li v-for="(item, idx) in m.items" :key="idx">
+                <span>{{ item }}</span>
+                <button
+                  type="button"
+                  class="sf-x-mini"
+                  title="Remove memory item"
+                  @click="sf.removeMemoryItem(m.id, idx)"
+                >
+                  ×
+                </button>
+              </li>
+            </ul>
+            <div v-else class="sf-drawer-empty sf-drawer-empty--sm">
+              Empty — agents automatically save gotchas here via <code>specflow_memory_save</code>.
+            </div>
+          </div>
+        </template>
+
+        <!-- ROUTING & MACHINES DRAWER -->
+        <template v-else-if="activeDrawer === 'routing'">
+          <div class="sf-drawer-card">
+            <div class="sf-drawer-card__top">
+              <strong>Routing Policy</strong>
+            </div>
+            <select
+              class="sf-select"
+              :value="sf.state.routing_prefs.policy"
+              @change="
+                updateRoutingPolicy(
+                  ($event.target as HTMLSelectElement).value as SpecFlowRoutingPolicy
+                )
+              "
+            >
+              <option value="auto_warm">Auto-match warm team (spawn if cold/busy)</option>
+              <option value="reuse_only">Reuse warm team only</option>
+              <option value="spawn_fresh">Always spawn fresh worker</option>
+              <option value="pinned">Pin to specific agent</option>
+            </select>
+
+            <label v-if="sf.state.routing_prefs.policy === 'pinned'" class="sf-field">
+              <span>Pinned Agent</span>
+              <select
+                v-model="sf.state.routing_prefs.pinned_agent_id"
+                class="sf-select"
+                @change="sf.scheduleSaveState()"
+              >
+                <option :value="null">Choose agent…</option>
+                <option
+                  v-for="ag in sf.projectAgents"
+                  :key="ag.entity_id"
+                  :value="ag.entity_id"
+                >
+                  {{ sf.agentDisplayName(ag) }}
+                </option>
+              </select>
+            </label>
+
+            <label class="sf-field">
+              <span>Explore Model Preference</span>
+              <input
+                v-model="sf.state.routing_prefs.explore_model"
+                type="text"
+                class="sf-input"
+                @change="sf.scheduleSaveState()"
+              />
+            </label>
+            <label class="sf-field">
+              <span>Build Model Preference</span>
+              <input
+                v-model="sf.state.routing_prefs.build_model"
+                type="text"
+                class="sf-input"
+                @change="sf.scheduleSaveState()"
+              />
+            </label>
+          </div>
+
+          <div class="sf-drawer-card">
+            <div class="sf-drawer-card__top">
+              <strong>Connected Machines</strong>
+              <span class="sf-muted-pill">{{ app.managedInfras.length }}</span>
+            </div>
+            <div v-if="app.managedInfras.length === 0" class="sf-drawer-empty sf-drawer-empty--sm">
+              Running on local MetroDeck daemon.
+            </div>
+            <div
+              v-for="inf in app.managedInfras"
+              :key="inf.id"
+              class="sf-mach-row"
+            >
+              <span
+                class="sf-mach-dot"
+                :class="
+                  (inf.health || '').toLowerCase() === 'offline' ? 'is-off' : 'is-on'
+                "
+              />
+              <span>{{ inf.name }}</span>
+              <span class="sf-muted-pill">{{ inf.health || 'online' }}</span>
+            </div>
+          </div>
+        </template>
+      </div>
+    </aside>
+
+    <!-- ================================================================
+         MODALS (QUICK ASK / CREATE / MOVE / SHIP / NEW AGENT)
+         ================================================================ -->
+    <!-- Quick Ask (Ctrl+K) -->
+    <div v-if="quickAskOpen" class="sf-modal-overlay" @click.self="quickAskOpen = false">
+      <div class="sf-modal sf-modal--lg">
+        <div class="sf-modal__head">
+          <strong>Quick Ask</strong>
+          <span class="sf-muted-pill">Uses Central ACP Memory · temporary unless saved</span>
+          <button type="button" class="sf-icon-square" @click="quickAskOpen = false">×</button>
+        </div>
+        <form class="sf-qa-form" @submit.prevent="submitQuickAsk">
+          <input
+            v-model="quickAskQuery"
+            type="text"
+            class="sf-input"
+            autofocus
+            placeholder="Ask anything about this codebase or active specs…"
+          />
+          <button
+            type="submit"
+            class="sf-btn-primary"
+            :disabled="!quickAskQuery.trim()"
+          >
+            Ask
+          </button>
+        </form>
+        <div class="sf-qa-list">
+          <div v-if="sf.quickAskHistory.length === 0" class="sf-drawer-empty">
+            No quick questions yet. Press <strong>Enter</strong> to route to the best warm agent.
+          </div>
+          <div v-for="item in sf.quickAskHistory" :key="item.id" class="sf-drawer-card">
+            <div class="sf-drawer-card__top">
+              <strong>{{ item.q }}</strong>
+              <span class="sf-muted-pill">{{ item.at }}</span>
+            </div>
+            <p class="sf-qa-ans">{{ item.a }}</p>
+            <div class="sf-drawer-card__acts">
+              <button
+                v-if="item.agentId"
+                type="button"
+                class="sf-btn-quiet"
+                @click="
+                  quickAskOpen = false;
+                  handleSelectAgent(item.agentId!);
+                "
+              >
+                Open {{ item.agentName }}
+              </button>
+              <button
+                type="button"
+                class="sf-btn-quiet"
+                @click="promoteQuickAskToNote(item.q, item.a)"
+              >
+                Save as Spec Note
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Create Note / Board / Folder / General Comment Modal -->
+    <div v-if="createModal" class="sf-modal-overlay" @click.self="createModal = null">
+      <form class="sf-modal" @submit.prevent="handleCreateSubmit">
+        <div class="sf-modal__head">
+          <strong>
+            {{
+              createModal.kind === 'note'
+                ? 'New Spec Note'
+                : createModal.kind === 'board'
+                  ? 'New Spatial Canvas Board'
+                  : createModal.kind === 'folder'
+                    ? 'New Folder'
+                    : 'New General Comment'
+            }}
+          </strong>
+          <button type="button" class="sf-icon-square" @click="createModal = null">×</button>
+        </div>
+        <input
+          v-model="createModal.value"
+          type="text"
+          class="sf-input"
+          autofocus
+          :placeholder="
+            createModal.kind === 'comment'
+              ? 'Ask the team a question about this spec…'
+              : createModal.kind === 'folder'
+                ? 'Folder name (e.g. Mobile)'
+                : 'Title (e.g. Auth-Session-Refresh)'
+          "
+        />
+        <div class="sf-modal__foot">
+          <button type="button" class="sf-btn-ghost" @click="createModal = null">Cancel</button>
+          <button type="submit" class="sf-btn-primary" :disabled="!createModal.value.trim()">
+            Create
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Move to Folder Modal -->
+    <div v-if="moveModalOpen" class="sf-modal-overlay" @click.self="moveModalOpen = false">
+      <form class="sf-modal" @submit.prevent="handleMoveConfirm">
+        <div class="sf-modal__head">
+          <strong>Move Spec to Folder</strong>
+          <button type="button" class="sf-icon-square" @click="moveModalOpen = false">×</button>
+        </div>
+        <select v-model="moveTargetFolder" class="sf-select">
+          <option v-for="f in folderOptions" :key="f" :value="f">
+            {{ f || '(Root)' }}
+          </option>
+        </select>
+        <div class="sf-modal__foot">
+          <button type="button" class="sf-btn-ghost" @click="moveModalOpen = false">Cancel</button>
+          <button type="submit" class="sf-btn-primary">Move</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Ship & Archive as Contract Modal -->
+    <div v-if="shipModal" class="sf-modal-overlay" @click.self="shipModal = null">
+      <form class="sf-modal" @submit.prevent="confirmShipContract">
+        <div class="sf-modal__head">
+          <strong>Ship &amp; Archive as Contract</strong>
+          <button type="button" class="sf-icon-square" @click="shipModal = null">×</button>
+        </div>
+        <label class="sf-field">
+          <span>Owned Files / Globs (optional)</span>
+          <input
+            v-model="shipModal.ownedGlobs"
+            type="text"
+            class="sf-input"
+            placeholder="crates/metrodeck-server/src/auth/**"
+          />
+        </label>
+        <label class="sf-field">
+          <span>Deterministic Verify Command</span>
+          <input
+            v-model="shipModal.verifyCmd"
+            type="text"
+            class="sf-input"
+            placeholder="cargo test -p metrodeck-server auth"
+          />
+        </label>
+        <div class="sf-modal__foot">
+          <button type="button" class="sf-btn-ghost" @click="shipModal = null">Cancel</button>
+          <button type="submit" class="sf-btn-primary">Archive Contract</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- New Agent Modal -->
+    <div v-if="newAgentModal" class="sf-modal-overlay" @click.self="newAgentModal = null">
+      <form class="sf-modal" @submit.prevent="confirmNewAgent">
+        <div class="sf-modal__head">
+          <strong>Spawn Team Agent</strong>
+          <button type="button" class="sf-icon-square" @click="newAgentModal = null">×</button>
+        </div>
+        <label class="sf-field">
+          <span>Agent Name</span>
+          <input
+            v-model="newAgentModal.name"
+            type="text"
+            class="sf-input"
+            autofocus
+            placeholder="e.g. rust-core"
+          />
+        </label>
+        <div class="sf-field-grid">
+          <label class="sf-field">
+            <span>Runtime</span>
+            <select v-model="newAgentModal.runtime" class="sf-select">
+              <option value="agy">Antigravity (agy)</option>
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+            </select>
+          </label>
+          <label class="sf-field">
+            <span>Transport</span>
+            <select v-model="newAgentModal.transport" class="sf-select">
+              <option value="acp">ACP</option>
+              <option value="tmux">Tmux</option>
+            </select>
+          </label>
+        </div>
+        <label class="sf-field">
+          <span>Target Machine</span>
+          <select v-model="newAgentModal.infraId" class="sf-select">
+            <option value="">Default / Local Daemon</option>
+            <option v-for="inf in app.managedInfras" :key="inf.id" :value="inf.id">
+              {{ inf.name }} ({{ inf.health || 'online' }})
+            </option>
+          </select>
+        </label>
+        <div class="sf-field-grid">
+          <label class="sf-field">
+            <span>Domain</span>
+            <input v-model="newAgentModal.domain" type="text" class="sf-input" />
+          </label>
+          <label class="sf-field">
+            <span>Router Keywords</span>
+            <input
+              v-model="newAgentModal.specialty"
+              type="text"
+              class="sf-input"
+              placeholder="rust, db, mcp"
+            />
+          </label>
+        </div>
+        <div class="sf-modal__foot">
+          <button type="button" class="sf-btn-ghost" @click="newAgentModal = null">Cancel</button>
+          <button type="submit" class="sf-btn-primary" :disabled="!newAgentModal.name.trim()">
+            Spawn Agent
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.sf-shell {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--ae-bg-base, #0b0d12);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-sidebar-slot {
+  height: 100%;
+  flex-shrink: 0;
+  display: flex;
+}
+
+.sf-backdrop {
+  display: none;
+}
+
+.sf-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Opinionated Minimal Top Bar */
+.sf-topbar {
+  height: 48px;
+  flex-shrink: 0;
+  padding: 0 16px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  background: var(--ae-bg-elevated, #10121a);
+}
+
+.sf-topbar__left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sf-topbar__center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sf-topbar__right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.sf-mobile-nav-btn {
+  display: none;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ae-text-secondary, #b5bccb);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sf-status-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sf-status-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.sf-crumb {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sf-crumb__folder {
+  font-size: 12.5px;
+  color: var(--ae-text-muted, #8a92a6);
+  white-space: nowrap;
+}
+
+.sf-crumb__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary, #f3f4fa);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-saving-tag {
+  font-size: 11px;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-view-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--ae-bg-base, #0b0d12);
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.sf-view-toggle__btn {
+  height: 26px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ae-text-muted, #8a92a6);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sf-view-toggle__btn.is-active {
+  background: var(--ae-bg-surface, #1a1e2c);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-view-dot--alert {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ae-amber-fg, #f59e0b);
+}
+
+.sf-explore-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 48%, transparent);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 16%, transparent);
+  color: var(--ae-text-primary, #f3f4fa);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.sf-explore-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 26%, transparent);
+}
+
+.sf-explore-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.sf-explore-ico.is-spin {
+  animation: sf-spin 1.1s linear infinite;
+}
+
+@keyframes sf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sf-diff-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ae-accent-primary, #8b7dff);
+  color: #0b0d12;
+}
+
+.sf-menu-wrap {
+  position: relative;
+}
+
+.sf-icon-square {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--ae-text-secondary, #b5bccb);
+  font-size: 15px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sf-icon-square:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-pop-menu {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  min-width: 215px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--ae-bg-surface, #161925);
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.14));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sf-pop-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ae-text-primary, #f3f4fa);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sf-pop-item:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.sf-pop-item--muted {
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-pop-item--danger {
+  color: var(--ae-danger-fg, #f87171);
+}
+
+.sf-pop-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.sf-pop-label {
+  padding: 4px 10px 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+/* Sticky Needs Input permission strip directly on Note */
+.sf-note-perm-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 18px;
+  background: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 16%, var(--ae-bg-elevated, #12151e));
+  border-bottom: 1px solid color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 55%, transparent);
+  font-size: 12.5px;
+}
+
+.sf-note-perm-strip__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-note-perm-strip__acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sf-strip-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.22));
+  background: transparent;
+  color: var(--ae-text-primary, #f3f4fa);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sf-strip-btn--bright {
+  background: var(--ae-amber-fg, #f59e0b);
+  border-color: var(--ae-amber-fg, #f59e0b);
+  color: #0b0d12;
+}
+
+.sf-stage-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.sf-canvas-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.sf-empty-stage {
+  margin: auto;
+  max-width: 440px;
+  padding: 32px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.sf-empty-stage h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.sf-empty-stage p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-empty-stage__acts {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+/* Full-screen Comment Chat */
+.sf-fs-chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.sf-sep {
+  opacity: 0.35;
+}
+
+.sf-fs-who {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.sf-fs-anchor {
+  font-size: 12.5px;
+  color: var(--ae-text-muted, #8a92a6);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-state-chip {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ae-text-secondary, #b5bccb);
+}
+
+.sf-fs-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 24px 28px;
+}
+
+.sf-fs-inner {
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sf-fs-quote {
+  margin: 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--ae-accent-primary, #8b7dff);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 8px 8px 0;
+  font-size: 13px;
+  color: var(--ae-text-secondary, #b5bccb);
+}
+
+.sf-fs-msg,
+.sf-tr-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.06));
+}
+
+.sf-fs-msg__who,
+.sf-tr-msg__who {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-fs-msg--user .sf-fs-msg__who,
+.sf-tr-msg--user .sf-tr-msg__who {
+  color: var(--ae-accent-primary, #a59bff);
+}
+
+.sf-fs-msg__body,
+.sf-tr-msg__body {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.sf-fs-composer {
+  flex-shrink: 0;
+  padding: 12px 24px 16px;
+  border-top: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  background: var(--ae-bg-elevated, #10121a);
+}
+
+.sf-fs-composer__inner {
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  gap: 8px;
+}
+
+/* Agents Cockpit */
+.sf-agent-cockpit {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.sf-agent-meta-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.07));
+  background: var(--ae-bg-base, #0b0d12);
+  flex-wrap: wrap;
+}
+
+.sf-meta-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-meta-field--grow {
+  flex: 1 1 240px;
+}
+
+.sf-meta-input {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  background: var(--ae-bg-elevated, #10121a);
+  color: var(--ae-text-primary, #f3f4fa);
+  font-size: 12px;
+  flex: 1 1 auto;
+  min-width: 120px;
+}
+
+.sf-meta-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ae-text-secondary, #b5bccb);
+  cursor: pointer;
+}
+
+.sf-term-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.sf-agent-stream-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sf-agent-stream-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 20px 28px;
+}
+
+.sf-agent-stream-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sf-empty-transcript {
+  font-size: 13px;
+  color: var(--ae-text-muted, #8a92a6);
+  padding: 20px 0;
+}
+
+.sf-perm-box {
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 12%, var(--ae-bg-elevated, #12151e));
+  border: 1px solid color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 50%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sf-perm-box__title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ae-amber-fg, #fbbf24);
+}
+
+.sf-perm-box__text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.sf-perm-box__acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Right Slide-Over Drawer */
+.sf-drawer {
+  width: 360px;
+  max-width: 92vw;
+  flex-shrink: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--ae-bg-elevated, #10121a);
+  border-left: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.1));
+  z-index: 20;
+}
+
+.sf-drawer__head {
+  height: 48px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.sf-drawer__title {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.sf-drawer__body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sf-drawer-empty {
+  font-size: 12.5px;
+  color: var(--ae-text-muted, #8a92a6);
+  line-height: 1.5;
+}
+
+.sf-drawer-empty--sm {
+  font-size: 11.5px;
+}
+
+.sf-drawer-card {
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--ae-bg-base, #0b0d12);
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sf-drawer-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.sf-drawer-card__acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sf-mono-sm {
+  font-family: var(--ae-font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-mem-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sf-mem-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.sf-mem-list li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sf-x-mini {
+  border: none;
+  background: transparent;
+  color: var(--ae-text-muted, #8a92a6);
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.sf-x-mini:hover {
+  color: var(--ae-danger-fg, #f87171);
+}
+
+.sf-mach-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.sf-mach-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.sf-mach-dot.is-on {
+  background: var(--ae-emerald-fg, #34d399);
+}
+
+.sf-mach-dot.is-off {
+  background: var(--ae-danger-fg, #f87171);
+}
+
+/* Modals */
+.sf-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 60;
+}
+
+.sf-modal {
+  width: 420px;
+  max-width: 100%;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--ae-bg-elevated, #12151e);
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.14));
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sf-modal--lg {
+  width: 580px;
+  max-height: 82vh;
+}
+
+.sf-modal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.sf-modal__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.sf-qa-form {
+  display: flex;
+  gap: 8px;
+}
+
+.sf-qa-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 46vh;
+}
+
+.sf-qa-ans {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ae-text-secondary, #b5bccb);
+}
+
+.sf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ae-text-secondary, #b5bccb);
+}
+
+.sf-field-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.sf-input,
+.sf-select {
+  height: 35px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.14));
+  background: var(--ae-bg-base, #0b0d12);
+  color: var(--ae-text-primary, #f3f4fa);
+  font-size: 13px;
+  outline: none;
+  flex: 1 1 auto;
+}
+
+.sf-input:focus,
+.sf-select:focus {
+  border-color: var(--ae-accent-primary, #8b7dff);
+}
+
+.sf-muted-pill {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-btn-primary {
+  height: 35px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: none;
+  background: var(--ae-accent-primary, #8b7dff);
+  color: #0b0d12;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sf-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sf-btn-ghost {
+  height: 35px;
+  padding: 0 13px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: var(--ae-text-primary, #f3f4fa);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sf-btn-quiet {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--ae-text-secondary, #b5bccb);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.sf-btn-quiet:hover {
+  color: var(--ae-text-primary, #f3f4fa);
+  border-color: var(--ae-border-default, rgba(255, 255, 255, 0.2));
+}
+
+@media (max-width: 900px) {
+  .sf-mobile-nav-btn {
+    display: inline-flex;
+  }
+
+  .sf-sidebar-slot {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 50;
+    transform: translateX(-105%);
+    transition: transform 0.18s ease;
+  }
+
+  .sf-sidebar-slot.is-mobile-open {
+    transform: translateX(0);
+  }
+
+  .sf-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 45;
+  }
+
+  .sf-topbar {
+    grid-template-columns: auto 1fr auto;
+  }
+}
+</style>
