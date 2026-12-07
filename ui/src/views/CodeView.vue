@@ -6,6 +6,8 @@ import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { safeHttpUrl, safeVsCodeIframeUrl } from '@/utils/urlSafety';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
+import AeReviewSummary from '@/components/AeReviewSummary.vue';
+import AeDiffViewer from '@/components/AeDiffViewer.vue';
 import type {
   ApprovalItem,
   CodeFileDiffResponse,
@@ -197,41 +199,24 @@ const displayedDiff = computed(() => {
   return activePreview.value?.diff_patch ?? '';
 });
 
-interface DiffLine {
-  kind: 'meta' | 'hunk' | 'add' | 'del' | 'ctx';
-  text: string;
-}
-
-function parseUnifiedDiff(raw: string): DiffLine[] {
-  if (!raw) return [];
-  return raw.split('\n').map((line) => {
-    if (
-      line.startsWith('diff --git') ||
-      line.startsWith('index ') ||
-      line.startsWith('--- ') ||
-      line.startsWith('+++ ') ||
-      line.startsWith('new file') ||
-      line.startsWith('deleted file')
-    ) {
-      return { kind: 'meta', text: line };
-    }
-    if (line.startsWith('@@')) return { kind: 'hunk', text: line };
-    if (line.startsWith('+')) return { kind: 'add', text: line };
-    if (line.startsWith('-')) return { kind: 'del', text: line };
-    return { kind: 'ctx', text: line };
-  });
-}
-
-const parsedDiffLines = computed<DiffLine[]>(() => parseUnifiedDiff(displayedDiff.value));
-const parsedCodeFileDiffLines = computed<DiffLine[]>(() =>
-  parseUnifiedDiff(fileDiffPreview.value?.diff ?? '')
-);
-
 const execResult = computed<Record<string, unknown> | null>(() => {
   const res = selectedReview.value?.execution_result;
   if (res && typeof res === 'object' && !Array.isArray(res)) {
     return res as Record<string, unknown>;
   }
+  return null;
+});
+
+const deliveryBadge = computed<{ label: string; cls: string } | null>(() => {
+  const exec = execResult.value;
+  if (!exec) return null;
+  const mode = typeof exec.delivery_mode === 'string' ? exec.delivery_mode : '';
+  const agent =
+    (typeof exec.notified_agent_name === 'string' && exec.notified_agent_name) ||
+    (typeof exec.notified_agent_id === 'string' && exec.notified_agent_id) ||
+    'agent';
+  if (mode === 'sent') return { label: `Sent to ${agent}`, cls: 'ae-pill--success' };
+  if (mode === 'queued') return { label: `Queued for ${agent}`, cls: 'ae-pill--violet' };
   return null;
 });
 
@@ -385,14 +370,6 @@ async function selectFileDiff(path: string | null) {
 async function decideSelected(approve: boolean) {
   const item = selectedReview.value;
   if (!item || deciding.value) return;
-  if (!approve && !reviewNote.value.trim()) {
-    app.addToast(
-      'warning',
-      'Add review feedback',
-      'Enter what changes you want so MetroDeck can forward your feedback to the session.'
-    );
-    return;
-  }
   deciding.value = true;
   try {
     await app.decideApproval(item.id, {
@@ -400,6 +377,7 @@ async function decideSelected(approve: boolean) {
       note: reviewNote.value.trim() || undefined,
       override_args: approve ? { action: reviewAction.value } : undefined,
     });
+    reviewNote.value = '';
     await app.refreshAll(true);
   } finally {
     deciding.value = false;
@@ -1263,9 +1241,9 @@ function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
                 </span>
               </div>
               <h2 class="detail-title">{{ selectedReview.title }}</h2>
-              <p v-if="selectedReview.summary" class="detail-summary">
-                {{ selectedReview.summary }}
-              </p>
+              <div v-if="selectedReview.summary" class="detail-summary-wrap">
+                <AeReviewSummary :text="selectedReview.summary" :collapsed-height="112" />
+              </div>
             </div>
 
             <div class="detail-actions">
@@ -1315,6 +1293,9 @@ function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
               </span>
               <span v-else-if="execResult?.pr_error" class="outcome-note mono">
                 ({{ execResult.pr_error }})
+              </span>
+              <span v-if="deliveryBadge" class="ae-pill mono outcome-delivery-pill" :class="deliveryBadge.cls">
+                {{ deliveryBadge.label }}
               </span>
             </div>
             <div class="outcome-links">
@@ -1410,15 +1391,15 @@ function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
               </div>
 
               <div v-if="loadingFileDiff" class="diff-loading">Loading file diff…</div>
-              <div v-else-if="!parsedDiffLines.length" class="diff-loading">
-                No diff lines available for this selection.
+              <div v-else class="diff-viewer-scroll">
+                <AeDiffViewer
+                  :diff="displayedDiff"
+                  :default-file-name="selectedDiffFile"
+                  :truncated="!selectedDiffFile && Boolean(activePreview.diff_truncated)"
+                  :show-vs-code-button="!isAndroid"
+                  @open-vscode="(p) => openDesktopVsCode({ path: activePreview?.repo_path, file: p })"
+                />
               </div>
-              <pre v-else class="diff-code mono"><div
-                v-for="(line, idx) in parsedDiffLines"
-                :key="idx"
-                class="diff-line"
-                :class="`diff-line--${line.kind}`"
-              >{{ line.text }}</div></pre>
             </div>
           </div>
 
@@ -1443,8 +1424,9 @@ function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
               v-model="reviewNote"
               type="text"
               class="ae-input ae-input--sm note-input"
-              placeholder="Optional note or change-request feedback (sent straight back to session on Request Changes)…"
+              placeholder="Note or change-request feedback (sent immediately to agent, or queued if busy)…"
               @keydown.enter.ctrl="decideSelected(true)"
+              @keydown.enter.meta="decideSelected(true)"
             />
 
             <button
@@ -1994,20 +1976,15 @@ function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
           <!-- DIFF VIEW FOR TOUCHED FILES -->
           <div
             v-else-if="activeFileViewMode === 'diff'"
-            class="code-canvas"
+            class="code-canvas code-canvas--diff"
           >
-            <div v-if="fileDiffPreview?.truncated" class="code-trunc-banner mono">
-              Diff truncated for preview (256 KB limit)
-            </div>
-            <div v-if="parsedCodeFileDiffLines.length > 0" class="diff-view mono">
-              <div
-                v-for="(line, idx) in parsedCodeFileDiffLines"
-                :key="idx"
-                class="diff-line"
-                :class="`diff-line--${line.kind}`"
-              >
-                {{ line.text }}
-              </div>
+            <div v-if="fileDiffPreview?.diff" class="code-diff-pad">
+              <AeDiffViewer
+                :diff="fileDiffPreview.diff"
+                :default-file-name="activeFilePath"
+                :truncated="Boolean(fileDiffPreview.truncated)"
+                :hide-single-file-header="true"
+              />
             </div>
             <div v-else class="empty-detail">
               <p class="empty-title">No text diff available</p>
@@ -2385,16 +2362,40 @@ function openReviewFileContextMenu(ev: MouseEvent, filePath: string) {
   color: var(--ae-text-muted);
 }
 
+.detail-title-col {
+  min-width: 0;
+  flex: 1;
+}
+
 .detail-title {
   margin: 0;
   font-size: 16px;
   font-weight: 650;
 }
 
-.detail-summary {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--ae-text-muted);
+.detail-summary-wrap {
+  margin-top: 6px;
+  min-width: 0;
+}
+
+.outcome-delivery-pill {
+  margin-left: 8px;
+}
+
+.diff-viewer-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--ae-bg-canvas, var(--ae-bg-sunken));
+}
+
+.code-canvas--diff {
+  overflow: auto;
+}
+
+.code-diff-pad {
+  padding: 10px 12px;
 }
 
 .detail-actions {
