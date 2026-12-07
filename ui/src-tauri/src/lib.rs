@@ -5,6 +5,8 @@ mod native_ssh;
 mod pqc_tls;
 #[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
+mod window_state;
 
 use serde::Serialize;
 #[cfg(not(mobile))]
@@ -148,7 +150,10 @@ pub fn run() {
         .setup(|_app| {
             daemon_supervisor::spawn_startup_auto_ensure();
             #[cfg(desktop)]
-            tray::init(_app.handle())?;
+            {
+                window_state::init(_app.handle());
+                tray::init(_app.handle())?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -189,6 +194,8 @@ pub fn run() {
             // Quitting MetroDeck (window close, Cmd+Q, tray Quit) stops the Core daemon the
             // app started, unless the user turned on Host mode.
             if let tauri::RunEvent::Exit = event {
+                #[cfg(desktop)]
+                window_state::flush_on_exit(_app);
                 daemon_supervisor::shutdown_on_app_exit();
             }
         });
@@ -236,5 +243,17 @@ mod tests {
         assert!(normalize_loopback_host(Some("169.254.169.254".into())).is_err());
         assert!(normalize_loopback_host(Some("example.com".into())).is_err());
         assert!(normalize_loopback_host(Some("0.0.0.0".into())).is_err());
+    }
+
+    #[test]
+    fn tauri_conf_starts_main_window_hidden_for_flicker_free_restore() {
+        let raw = include_str!("../tauri.conf.json");
+        let cfg: serde_json::Value =
+            serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
+        assert_eq!(
+            cfg["app"]["windows"][0]["visible"],
+            serde_json::Value::Bool(false),
+            "main window should start hidden so window_state::init can restore bounds before showing"
+        );
     }
 }

@@ -782,7 +782,7 @@ impl VmTerminalManager {
         let killer = child.clone_killer();
 
         let id = format!("term_{}", &Uuid::now_v7().simple().to_string()[..12]);
-        let label = req
+        let raw_label = req
             .label
             .as_deref()
             .map(str::trim)
@@ -795,11 +795,25 @@ impl VmTerminalManager {
                     host_name.clone()
                 }
             });
+        let project_id_opt = project.map(|p| p.id);
+        let existing_labels: Vec<String> = {
+            let guard = self.sessions.lock().unwrap();
+            guard
+                .values()
+                .map(|s| s.snapshot_meta())
+                .filter(|m| match project_id_opt.as_deref() {
+                    Some(pid) => m.project_id.as_deref() == Some(pid),
+                    None => m.project_id.is_none(),
+                })
+                .map(|m| m.label)
+                .collect()
+        };
+        let label = crate::engine::deduplicate_session_name(&raw_label, &existing_labels);
 
         let session_meta = VmTerminalSession {
             id: id.clone(),
             label,
-            project_id: project.map(|p| p.id),
+            project_id: project_id_opt,
             host_id: host_spec
                 .as_ref()
                 .map(|h| h.id.clone())
