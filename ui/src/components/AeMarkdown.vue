@@ -104,17 +104,33 @@ function applyEmphasis(s: string): string {
   return out;
 }
 
+function restorePlaceholdersOutsideTags(
+  html: string,
+  pattern: RegExp,
+  lookup: (idx: number) => string
+): string {
+  return html
+    .split(/(<[^>]*>)/g)
+    .map((part, i) =>
+      i % 2 === 1 ? part : part.replace(pattern, (_m, idx: string) => lookup(Number(idx)))
+    )
+    .join('');
+}
+
 function renderInline(line: string): string {
+  // Strip NUL bytes before placeholder substitution so user input can never forge sentinels.
+  const sanitized = line.replace(/\u0000/g, '');
   const codeSpans: string[] = [];
   // Extract inline code spans BEFORE formatting regexes so `*`, `~`, URLs, or `[...]` inside code stay intact.
-  let out = escapeHtml(line).replace(/`([^`]+)`/g, (_m, code: string) => {
+  let out = escapeHtml(sanitized).replace(/`([^`]+)`/g, (_m, code: string) => {
     const idx = codeSpans.push(`<code class="md-inline-code">${code}</code>`) - 1;
     return `\u0000CODE${idx}\u0000`;
   });
 
   // Markdown file:// links [label](file:///path/to/file#L10-L20) -> clean compact file chip
+  // Exclude NUL sentinels from paths so inline-code placeholders can never enter attributes.
   out = out.replace(
-    /\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/g,
+    /\[([^\]]+)\]\((file:\/\/\/[^)\s\u0000]+)\)/g,
     (_m, rawLabel: string, rawHref: string) => {
       const pathPart = rawHref.replace(/^file:\/\//i, '');
       const hashIdx = pathPart.indexOf('#');
@@ -137,9 +153,9 @@ function renderInline(line: string): string {
     }
   );
 
-  // Markdown links [label](https://...)
+  // Markdown links [label](https://...) — exclude NUL sentinels from href URLs.
   out = out.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+    /\[([^\]]+)\]\((https?:\/\/[^)\s\u0000]+)\)/g,
     (_m, label: string, href: string) =>
       `<a class="md-link" href="${href}" target="_blank" rel="noopener noreferrer">${applyEmphasis(label)}</a>`
   );
@@ -154,8 +170,8 @@ function renderInline(line: string): string {
     }
   );
 
-  // Autolink bare http(s):// URLs while trimming trailing punctuation & escaped angle/quote entities
-  out = out.replace(/https?:\/\/[^\s<>"'`)\]]+/g, (rawMatch) => {
+  // Autolink bare http(s):// URLs while trimming trailing punctuation & excluding NUL sentinels
+  out = out.replace(/https?:\/\/[^\s<>"'`)\]\u0000]+/g, (rawMatch) => {
     let url = rawMatch;
     let trailing = '';
     while (url.length > 0) {
@@ -188,9 +204,17 @@ function renderInline(line: string): string {
 
   out = applyEmphasis(out);
 
-  // Restore protected links, then protected inline code spans
-  out = out.replace(/\u0000LINK(\d+)\u0000/g, (_m, i: string) => protectedLinks[Number(i)] ?? '');
-  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i: string) => codeSpans[Number(i)] ?? '');
+  // Restore protected links, then restore inline code spans strictly outside HTML tags.
+  out = restorePlaceholdersOutsideTags(
+    out,
+    /\u0000LINK(\d+)\u0000/g,
+    (i) => protectedLinks[i] ?? ''
+  );
+  out = restorePlaceholdersOutsideTags(
+    out,
+    /\u0000CODE(\d+)\u0000/g,
+    (i) => codeSpans[i] ?? ''
+  );
   return out;
 }
 

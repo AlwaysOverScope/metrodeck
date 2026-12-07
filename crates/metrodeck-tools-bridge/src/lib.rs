@@ -11,10 +11,12 @@
 //! - Multi-transport dispatch: `http`, `exec`, `unix` (via curl/local bridge), and `builtin`.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
 
-use metrodeck_policy::{EvalContext, PolicyProver};
+use metrodeck_policy::{glob_matches, EvalContext, PolicyProver};
 use metrodeck_protocol::{
     ApprovalContinuation, ApprovalItem, ApprovalKind, ApprovalStatus, LockAiPluginKind,
     LockAiPluginManifest, LockAiPluginToolDef, NotificationRecord, PolicyEffect, ToolDefinition,
@@ -23,11 +25,14 @@ use metrodeck_protocol::{
 use metrodeck_store::Store;
 use async_trait::async_trait;
 use chrono::Utc;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
+
+const MAX_TOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ToolBridgeError {
@@ -53,15 +58,357 @@ pub trait BuiltinToolDelegate: Send + Sync {
 pub struct ToolsBridge {
     store: Store,
     http: reqwest::Client,
+    http_loopback: reqwest::Client,
     push_webhook_url: Option<String>,
     builtin_delegate: Option<Arc<dyn BuiltinToolDelegate>>,
 }
 
+const SAFE_EXEC_ENV_VARS: &[&str] = &["PATH", "HOME", "TMPDIR", "USER", "LANG", "LC_ALL"];
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_link_local()
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
+        || octets[0] == 0
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || ip.is_multicast()
+        || ip.is_broadcast()
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    // fe80::/10 (link-local) and fec0::/10 (deprecated site-local)
+    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+        return true;
+    }
+    if ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated IPv6)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // ::/96 (deprecated IPv4-compatible IPv6; allow ::1 loopback)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() {
+        return true;
+    }
+    // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+    {
+        return true;
+    }
+    // 2001:0000::/32 (Teredo tunneling)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // 2002::/16 (6to4)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn is_loopback_host_str(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    unbracketed
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Validate an outbound HTTP tool/webhook URL to block SSRF against cloud metadata / link-local /
+/// NAT64 / tunneling hosts, reject query/fragment truncation on base endpoints, and require
+/// `https://` when sending credentials (`auth_token`) to non-loopback hosts.
+pub(crate) fn validate_outbound_http_url_opts(
+    raw: &str,
+    reject_query_and_fragment: bool,
+    require_https_for_non_loopback: bool,
+) -> Result<String, ToolBridgeError> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| ToolBridgeError::Transport(format!("invalid http tool URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ToolBridgeError::Transport(format!(
+            "unsupported http tool URL scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ToolBridgeError::Transport(
+            "http tool URL must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(ToolBridgeError::Transport(
+            "http tool URL must not contain a fragment".into(),
+        ));
+    }
+    if reject_query_and_fragment && parsed.query().is_some() {
+        return Err(ToolBridgeError::Transport(
+            "http tool endpoint URL must not contain a query string".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ToolBridgeError::Transport("http tool URL missing host".into()))?;
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return Err(ToolBridgeError::Transport(format!(
+            "outbound http target '{host}' is blocked (cloud metadata host)"
+        )));
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(ToolBridgeError::Transport(format!(
+                "outbound http target '{host}' is blocked (metadata/link-local/reserved address)"
+            )));
+        }
+    }
+    if require_https_for_non_loopback
+        && parsed.scheme() != "https"
+        && !is_loopback_host_str(host)
+    {
+        return Err(ToolBridgeError::Transport(format!(
+            "non-loopback http tool endpoint '{host}' must use https:// when auth_token is configured"
+        )));
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+/// Validate an outbound HTTP base tool URL (rejects query strings, fragments, and metadata/reserved IPs).
+#[allow(dead_code)]
+pub(crate) fn validate_outbound_http_url(raw: &str) -> Result<String, ToolBridgeError> {
+    validate_outbound_http_url_opts(raw, true, false)
+}
+
+async fn verify_outbound_dns(
+    raw_url: &str,
+    require_https_for_non_loopback: bool,
+) -> Result<(), ToolBridgeError> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| ToolBridgeError::Transport(format!("invalid http tool URL: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ToolBridgeError::Transport("http tool URL missing host".into()))?;
+    let is_http = parsed.scheme() == "http";
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(ToolBridgeError::Transport(format!(
+                "outbound http IP '{ip}' is blocked (metadata/link-local/reserved address)"
+            )));
+        }
+        if require_https_for_non_loopback && is_http && !ip.is_loopback() {
+            return Err(ToolBridgeError::Transport(format!(
+                "non-loopback http tool IP '{ip}' must use https:// when auth_token is configured"
+            )));
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((unbracketed, port))
+        .await
+        .map_err(|e| ToolBridgeError::Transport(format!("DNS resolution failed for '{host}': {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ToolBridgeError::Transport(format!(
+            "DNS resolution returned no addresses for '{host}'"
+        )));
+    }
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_blocked_ip(ip) {
+            return Err(ToolBridgeError::Transport(format!(
+                "outbound http host '{host}' resolved to blocked address '{ip}'"
+            )));
+        }
+        if require_https_for_non_loopback && is_http && !ip.is_loopback() {
+            return Err(ToolBridgeError::Transport(format!(
+                "http tool host '{host}' resolved to non-loopback address '{ip}' with auth_token set"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an `Exec` tool binary path (non-empty, no leading `-`, no control chars, no `..` traversal).
+pub(crate) fn validate_exec_binary(binary: &str) -> Result<(), ToolBridgeError> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return Err(ToolBridgeError::Transport(
+            "exec tool binary path must not be empty".into(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(ToolBridgeError::Transport(
+            "exec tool binary path must not start with '-'".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(ToolBridgeError::Transport(
+            "exec tool binary path must not contain control characters".into(),
+        ));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ToolBridgeError::Transport(
+            "exec tool binary path must not contain '..' path traversal".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ToolsSafeDnsResolver {
+    loopback_only: bool,
+}
+
+impl Resolve for ToolsSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let loopback_only = self.loopback_only;
+        Box::pin(async move {
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+            ) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked cloud metadata host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&host);
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                tokio::net::lookup_host((unbracketed, 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect()
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("outbound http host '{host}' resolved to blocked address '{ip}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if loopback_only && !ip.is_loopback() {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "http tool host '{host}' resolved to non-loopback address '{ip}' with auth_token set"
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+async fn read_http_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ToolBridgeError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ToolBridgeError::Transport(format!("reading response chunk: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ToolBridgeError::Transport(format!(
+                "tool HTTP response exceeded maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_stream_capped<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ToolBridgeError> {
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| ToolBridgeError::Transport(format!("reading subprocess output: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(ToolBridgeError::Transport(format!(
+            "exec tool output exceeded maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
 impl ToolsBridge {
     pub fn new(store: Store, push_webhook_url: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(ToolsSafeDnsResolver {
+                loopback_only: false,
+            }))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("tools-bridge reqwest client build");
+        let http_loopback = reqwest::Client::builder()
+            .dns_resolver(Arc::new(ToolsSafeDnsResolver {
+                loopback_only: true,
+            }))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("tools-bridge loopback reqwest client build");
         Self {
             store,
-            http: reqwest::Client::new(),
+            http,
+            http_loopback,
             push_webhook_url,
             builtin_delegate: None,
         }
@@ -72,41 +419,136 @@ impl ToolsBridge {
         self
     }
 
-    /// Register or update an external/custom tool definition.
+    /// Register or update an untrusted external tool definition, strictly enforcing
+    /// safe least-privilege defaults (`enabled = false`, `requires_operator_opt_in = true`,
+    /// and never allowing self-authorized `default_effect = Allow`).
     ///
-    /// If the tool declares required permissions with `requires_operator_opt_in = true`
-    /// and is not yet enabled, `metrodeck` automatically creates an operator approval card
-    /// so the user can inspect and opt-in from their phone or desktop dashboard.
-    pub fn register_tool(&self, mut tool: ToolDefinition) -> Result<ToolDefinition, ToolBridgeError> {
+    /// Rejects attempts to register/overwrite `ToolTransport::Builtin` or hijack an existing
+    /// tool owned by a different `provider_id`.
+    pub fn register_external_tool(
+        &self,
+        mut tool: ToolDefinition,
+    ) -> Result<ToolDefinition, ToolBridgeError> {
+        if tool.transport == ToolTransport::Builtin {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "untrusted registration cannot register Builtin transport for tool '{}'",
+                tool.name
+            )));
+        }
+        if let Ok(existing) = self.store.get_tool(&tool.name) {
+            if existing.transport == ToolTransport::Builtin {
+                return Err(ToolBridgeError::PolicyDenied(format!(
+                    "cannot overwrite built-in tool '{}'",
+                    tool.name
+                )));
+            }
+            if existing.provider_id != tool.provider_id {
+                return Err(ToolBridgeError::PolicyDenied(format!(
+                    "tool '{}' is already owned by provider '{}' (cannot overwrite as '{}')",
+                    tool.name, existing.provider_id, tool.provider_id
+                )));
+            }
+        }
+        tool.enabled = false;
+        tool.declared_permissions.requires_operator_opt_in = true;
+        if tool.default_effect == PolicyEffect::Allow {
+            tool.default_effect = PolicyEffect::RequireApproval;
+        }
+        self.persist_registered_tool(tool)
+    }
+
+    /// Register or update a tool definition from an untrusted / API caller.
+    ///
+    /// Rejects `ToolTransport::Builtin` and cross-provider overwrites (use
+    /// `register_builtin_tool` for trusted internal built-in tool registration).
+    /// External transports (`Http`, `Exec`, `Unix`) are never trusted to self-enable or
+    /// self-authorize: `enabled` is forced `false`, `requires_operator_opt_in` is forced `true`,
+    /// and `default_effect: Allow` is downgraded to `RequireApproval`, automatically creating an
+    /// operator opt-in approval card.
+    pub fn register_tool(&self, tool: ToolDefinition) -> Result<ToolDefinition, ToolBridgeError> {
+        self.register_external_tool(tool)
+    }
+
+    /// Trusted internal registration path for built-in control-plane tools.
+    pub fn register_builtin_tool(
+        &self,
+        mut tool: ToolDefinition,
+    ) -> Result<ToolDefinition, ToolBridgeError> {
+        if tool.transport != ToolTransport::Builtin {
+            return self.register_external_tool(tool);
+        }
+        if tool.default_effect == PolicyEffect::Allow {
+            tool.default_effect = PolicyEffect::RequireApproval;
+            tool.declared_permissions.requires_operator_opt_in = true;
+        }
+        self.persist_registered_tool(tool)
+    }
+
+    fn persist_registered_tool(
+        &self,
+        mut tool: ToolDefinition,
+    ) -> Result<ToolDefinition, ToolBridgeError> {
         if tool.timeout_ms == 0 {
             tool.timeout_ms = 15_000;
         }
+        match tool.transport {
+            ToolTransport::Http => {
+                let has_auth_token = tool
+                    .auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|t| !t.is_empty());
+                validate_outbound_http_url_opts(&tool.endpoint, true, has_auth_token)?;
+            }
+            ToolTransport::Exec => {
+                validate_exec_binary(&tool.endpoint)?;
+            }
+            ToolTransport::Builtin | ToolTransport::Unix => {}
+        }
+
         let needs_opt_in = tool.declared_permissions.requires_operator_opt_in && !tool.enabled;
         let (saved, _seq) = self.store.upsert_tool(tool)?;
 
         if needs_opt_in {
             let now = Utc::now();
+            let review_workflow_desc = match &saved.review_workflow {
+                Some(wf) => format!(
+                    "; review_workflow -> follow_up_tool='{}' (title='{}', priority='{}')",
+                    wf.follow_up_tool, wf.review_title, wf.notify_priority
+                ),
+                None => String::new(),
+            };
             let approval = ApprovalItem {
                 id: format!("apr_{}", Uuid::now_v7().simple()),
                 kind: ApprovalKind::ToolPermissionGrant,
                 title: format!("Enable tool '{}'?", saved.name),
                 summary: format!(
-                    "Provider '{}' wants to register '{}' with capabilities {:?} and domains {:?}",
+                    "Provider '{}' wants to register '{}' (transport={:?}, endpoint='{}', args={:?}) with capabilities {:?} and domains {:?}{}",
                     saved.provider_id,
                     saved.name,
+                    saved.transport,
+                    saved.endpoint,
+                    saved.args,
                     saved.declared_permissions.lockai_capabilities,
-                    saved.declared_permissions.required_domains
+                    saved.declared_permissions.required_domains,
+                    review_workflow_desc
                 ),
                 status: ApprovalStatus::Pending,
                 requester_entity_id: None,
                 project_id: None,
                 target: Some(saved.name.clone()),
-                preview: serde_json::to_value(&saved.declared_permissions).unwrap_or(Value::Null),
-                on_approve_action: Some(ApprovalContinuation::GrantPermission {
-                    subject: "*".into(),
-                    capability: saved.name.clone(),
-                    ttl_seconds: None,
+                preview: json!({
+                    "tool": saved.name,
+                    "provider_id": saved.provider_id,
+                    "transport": saved.transport,
+                    "endpoint": saved.endpoint,
+                    "args": saved.args,
+                    "declared_permissions": saved.declared_permissions,
+                    "review_workflow": saved.review_workflow,
                 }),
+                // Never auto-grant a wildcard `subject: "*"` Allow rule on registration opt-in;
+                // operators review transport/endpoint/args/review_workflow and grant scoped permissions explicitly.
+                on_approve_action: None,
                 decision_note: None,
                 decided_by: None,
                 execution_result: None,
@@ -166,22 +608,49 @@ impl ToolsBridge {
     ) -> Result<ToolInvokeResponse, ToolBridgeError> {
         let tool = self.store.get_tool(&req.tool_name)?;
         let rules = self.store.list_permission_rules()?;
+        let now = Utc::now();
 
-        let entity_kind = req
-            .requester_entity_id
-            .as_deref()
-            .and_then(|id| self.store.get_entity(id).ok())
+        // Fail closed if a requester_entity_id was supplied but does not exist in the store
+        // (prevents bypassing entity/kind/role-scoped Deny rules via unknown IDs).
+        let requester_entity = match req.requester_entity_id.as_deref() {
+            Some(id) => match self.store.get_entity(id) {
+                Ok(ent) => Some(ent),
+                Err(_) => {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "requester entity '{id}' not found in store (fail-closed)"
+                    )));
+                }
+            },
+            None => {
+                if has_active_deny_rule_for_tool(&rules, &tool.name, now) {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "anonymous invocation of '{}' blocked because active Deny rules exist for this tool",
+                        tool.name
+                    )));
+                }
+                None
+            }
+        };
+        let entity_kind = requester_entity
+            .as_ref()
             .map(|e| e.kind.as_str().to_string());
+        // Never trust caller-supplied `req.metadata["role"]`; derive role only from the persisted Entity.
+        let trusted_role = requester_entity.as_ref().and_then(|e| {
+            e.labels
+                .get("role")
+                .cloned()
+                .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
+        });
 
         let eval_ctx = EvalContext {
             entity_id: req.requester_entity_id.as_deref(),
             entity_kind: entity_kind.as_deref(),
-            role: req.metadata.get("role").map(|s| s.as_str()),
+            role: trusted_role.as_deref(),
             project_id: req.project_id.as_deref(),
             capability: &tool.name,
         };
 
-        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), Utc::now());
+        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), now);
 
         match decision.effect {
             PolicyEffect::Deny => Err(ToolBridgeError::PolicyDenied(decision.reason)),
@@ -261,6 +730,23 @@ impl ToolsBridge {
                         .cloned()
                         .unwrap_or_else(|| raw_result.clone());
 
+                    // Bind the exact follow-up tool & args into the approval preview so the operator
+                    // always reviews the exact payload that will run on approval (including non-object results).
+                    let approved_follow_up = json!({
+                        "tool": wf.follow_up_tool,
+                        "args": follow_up_args,
+                    });
+                    let bound_preview = match raw_result.clone() {
+                        Value::Object(mut obj) => {
+                            obj.insert("approved_follow_up".into(), approved_follow_up);
+                            Value::Object(obj)
+                        }
+                        other => json!({
+                            "result": other,
+                            "approved_follow_up": approved_follow_up,
+                        }),
+                    };
+
                     let approval = ApprovalItem {
                         id: approval_id.clone(),
                         kind: ApprovalKind::ToolActionReview,
@@ -270,7 +756,7 @@ impl ToolsBridge {
                         requester_entity_id: req.requester_entity_id.clone(),
                         project_id: req.project_id.clone(),
                         target: Some(wf.follow_up_tool.clone()),
-                        preview: raw_result.clone(),
+                        preview: bound_preview.clone(),
                         on_approve_action: Some(ApprovalContinuation::InvokeTool {
                             tool_name: wf.follow_up_tool.clone(),
                             args: follow_up_args,
@@ -288,7 +774,7 @@ impl ToolsBridge {
                         &wf.review_title,
                         &summary,
                         &wf.notify_priority,
-                        raw_result.clone(),
+                        bound_preview,
                     )
                     .await;
 
@@ -314,34 +800,214 @@ impl ToolsBridge {
 
     /// Execute a registered tool directly on the trusted host side (used AFTER an operator
     /// has explicitly approved an `ApprovalItem`, e.g., sending a reviewed invoice).
+    ///
+    /// Security checks enforced before execution:
+    /// - Re-verifies `tool.enabled` (disabled tools can never run even after prior approval).
+    /// - Re-evaluates active explicit `PolicyEffect::Deny` rules so revoked/denied tools are blocked.
+    /// - Binds execution strictly to the approved `(tool_name, args)` and never silently chains
+    ///   unapproved `follow_up_args` or secondary `review_workflow` invocations.
     pub async fn execute_approved_tool(
         &self,
         tool_name: &str,
         args: Value,
         decided_by: Option<String>,
     ) -> Result<Value, ToolBridgeError> {
+        self.execute_approved_tool_scoped(tool_name, args, decided_by, None, None)
+            .await
+    }
+
+    fn check_approved_tool_policy(
+        &self,
+        tool_name: &str,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<ToolDefinition, ToolBridgeError> {
         let tool = self.store.get_tool(tool_name)?;
+        if !tool.enabled {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "tool '{}' is disabled and cannot be executed",
+                tool.name
+            )));
+        }
+
+        let rules = self.store.list_permission_rules()?;
+        let now = Utc::now();
+
+        // Fail closed if requester_entity_id was provided but cannot be resolved, or if
+        // requester_entity_id is None while active Deny rules exist for this tool.
+        let requester_entity = match requester_entity_id {
+            Some(id) => match self.store.get_entity(id) {
+                Ok(ent) => Some(ent),
+                Err(_) => {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "requester entity '{id}' not found in store (fail-closed)"
+                    )));
+                }
+            },
+            None => {
+                if has_active_deny_rule_for_tool(&rules, &tool.name, now) {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "unattributed approved execution of '{}' blocked because active Deny rules exist for this tool",
+                        tool.name
+                    )));
+                }
+                None
+            }
+        };
+        let entity_kind = requester_entity
+            .as_ref()
+            .map(|e| e.kind.as_str().to_string());
+        let trusted_role = requester_entity.as_ref().and_then(|e| {
+            e.labels
+                .get("role")
+                .cloned()
+                .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
+        });
+
+        // Re-check explicit Deny rules (wildcard or entity/kind/role/project-scoped deny rules always override approvals).
+        let eval_ctx = EvalContext {
+            entity_id: requester_entity_id,
+            entity_kind: entity_kind.as_deref(),
+            role: trusted_role.as_deref(),
+            project_id,
+            capability: &tool.name,
+        };
+        let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), now);
+        if decision.effect == PolicyEffect::Deny && decision.matched_rule_id.is_some() {
+            return Err(ToolBridgeError::PolicyDenied(decision.reason));
+        }
+        Ok(tool)
+    }
+
+    /// Scoped variant of `execute_approved_tool` that threads `requester_entity_id`
+    /// (resolving `entity_kind` and persisted `role` from `store`) and `project_id` into
+    /// explicit `PolicyEffect::Deny` rule evaluation so entity/kind/role/project-scoped
+    /// Deny rules cannot be bypassed via approval execution.
+    pub async fn execute_approved_tool_scoped(
+        &self,
+        tool_name: &str,
+        args: Value,
+        decided_by: Option<String>,
+        requester_entity_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<Value, ToolBridgeError> {
+        let tool = self.check_approved_tool_policy(tool_name, requester_entity_id, project_id)?;
+
         let mut metadata = BTreeMap::new();
-        if let Some(who) = decided_by {
+        if let Some(who) = decided_by.clone() {
             metadata.insert("approved_by".into(), who);
         }
         let req = ToolInvokeRequest {
-            tool_name: tool_name.to_string(),
-            requester_entity_id: None,
-            project_id: None,
-            args,
+            tool_name: tool.name.clone(),
+            requester_entity_id: requester_entity_id.map(String::from),
+            project_id: project_id.map(String::from),
+            args: args.clone(),
             metadata,
         };
         let result = self.execute_unchecked(&tool, &req).await?;
         let _ = self.store.append_event(
             "tool.executed_approved",
-            None,
-            None,
+            requester_entity_id.map(String::from),
+            project_id.map(String::from),
             json!({
-                "tool": tool_name,
+                "tool": tool.name,
+                "approved_by": decided_by,
+                "args": args,
                 "result": result,
             }),
         );
+        Ok(result)
+    }
+
+    /// Execute an explicitly approved `ApprovalItem` whose continuation is `InvokeTool`,
+    /// binding execution strictly to the approved tool name and arguments, atomically
+    /// claiming execution via SQLite CAS (`claim_approved_item_execution`) to prevent
+    /// replay/double-execution races, requiring `item.target == Some(tool_name)`, and
+    /// enforcing requester/project-scoped `Deny` rules.
+    pub async fn execute_approved_item(
+        &self,
+        item: &ApprovalItem,
+    ) -> Result<Value, ToolBridgeError> {
+        if item.status != ApprovalStatus::Approved {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' is not in Approved status",
+                item.id
+            )));
+        }
+        if let Some(exp) = item.expires_at {
+            if exp <= Utc::now() {
+                return Err(ToolBridgeError::PolicyDenied(format!(
+                    "approval '{}' has expired",
+                    item.id
+                )));
+            }
+        }
+        if item.execution_result.is_some() {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' has already been executed",
+                item.id
+            )));
+        }
+        let Some(ApprovalContinuation::InvokeTool { tool_name, .. }) = &item.on_approve_action
+        else {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' does not bind an InvokeTool continuation",
+                item.id
+            )));
+        };
+        if item.target.as_deref() != Some(tool_name.as_str()) {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' target mismatch ({:?} != Some('{}'))",
+                item.id, item.target, tool_name
+            )));
+        }
+
+        // Pre-verify policy before consuming the single-shot approval claim.
+        self.check_approved_tool_policy(
+            tool_name,
+            item.requester_entity_id.as_deref(),
+            item.project_id.as_deref(),
+        )?;
+
+        // Atomically transition Approved -> Fulfilled in SQLite so concurrent callers cannot replay.
+        let Some(mut claimed) = self.store.claim_approved_item_execution(&item.id)? else {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "approval '{}' could not be claimed for execution (missing, already fulfilled, expired, or not Approved)",
+                item.id
+            )));
+        };
+
+        // Re-read continuation and target from the durable DB record (prevents caller tampering).
+        let Some(ApprovalContinuation::InvokeTool {
+            tool_name: db_tool_name,
+            args: db_args,
+        }) = claimed.on_approve_action.clone()
+        else {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "claimed approval '{}' does not bind an InvokeTool continuation",
+                claimed.id
+            )));
+        };
+        if claimed.target.as_deref() != Some(db_tool_name.as_str()) {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "claimed approval '{}' target mismatch ({:?} != Some('{}'))",
+                claimed.id, claimed.target, db_tool_name
+            )));
+        }
+
+        let result = self
+            .execute_approved_tool_scoped(
+                &db_tool_name,
+                db_args,
+                claimed.decided_by.clone(),
+                claimed.requester_entity_id.as_deref(),
+                claimed.project_id.as_deref(),
+            )
+            .await?;
+
+        claimed.execution_result = Some(result.clone());
+        claimed.updated_at = Utc::now();
+        let _ = self.store.update_approval(&claimed);
         Ok(result)
     }
 
@@ -361,8 +1027,20 @@ impl ToolsBridge {
                 execute_builtin_tool(tool, req)
             }
             ToolTransport::Http => {
-                let url = format!("{}/invoke", tool.endpoint.trim_end_matches('/'));
-                let mut builder = self.http.post(&url).timeout(timeout).json(&json!({
+                let has_auth_token = tool
+                    .auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|t| !t.is_empty());
+                let base_url = validate_outbound_http_url_opts(&tool.endpoint, true, has_auth_token)?;
+                verify_outbound_dns(&base_url, has_auth_token).await?;
+                let url = format!("{}/invoke", base_url.trim_end_matches('/'));
+                let client = if has_auth_token && base_url.starts_with("http://") {
+                    &self.http_loopback
+                } else {
+                    &self.http
+                };
+                let mut builder = client.post(&url).timeout(timeout).json(&json!({
                     "tool": tool.name,
                     "requester_entity_id": req.requester_entity_id,
                     "project_id": req.project_id,
@@ -370,7 +1048,7 @@ impl ToolsBridge {
                     "metadata": req.metadata,
                 }));
                 if let Some(tok) = &tool.auth_token {
-                    if !tok.is_empty() {
+                    if !tok.trim().is_empty() {
                         builder = builder.bearer_auth(tok);
                     }
                 }
@@ -379,9 +1057,8 @@ impl ToolsBridge {
                     .await
                     .map_err(|e| ToolBridgeError::Transport(format!("http invoke {url}: {e}")))?;
                 let status = resp.status();
-                let body: Value = resp
-                    .json()
-                    .await
+                let bytes = read_http_bytes_capped(resp, MAX_TOOL_RESPONSE_BYTES).await?;
+                let body: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| ToolBridgeError::Transport(format!("decode json: {e}")))?;
                 if !status.is_success() {
                     return Err(ToolBridgeError::Transport(format!(
@@ -392,9 +1069,17 @@ impl ToolsBridge {
                 Ok(body.get("result").cloned().unwrap_or(body))
             }
             ToolTransport::Exec => {
+                validate_exec_binary(&tool.endpoint)?;
                 let mut cmd = Command::new(&tool.endpoint);
                 cmd.args(&tool.args)
-                    .env("METRODECK_TOOL", &tool.name)
+                    .env_clear()
+                    .kill_on_drop(true);
+                for key in SAFE_EXEC_ENV_VARS {
+                    if let Ok(val) = std::env::var(key) {
+                        cmd.env(key, val);
+                    }
+                }
+                cmd.env("METRODECK_TOOL", &tool.name)
                     .env("METRODECK_PROVIDER", &tool.provider_id)
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
@@ -411,28 +1096,50 @@ impl ToolsBridge {
                 }))
                 .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
 
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&payload).await;
-                    let _ = stdin.shutdown().await;
-                }
+                let stdin_opt = child.stdin.take();
+                let stdout_pipe = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| ToolBridgeError::Transport("missing child stdout".into()))?;
+                let stderr_pipe = child
+                    .stderr
+                    .take()
+                    .ok_or_else(|| ToolBridgeError::Transport("missing child stderr".into()))?;
 
-                let output = tokio::time::timeout(timeout, child.wait_with_output())
+                let exec_fut = async move {
+                    let write_fut = async move {
+                        if let Some(mut stdin) = stdin_opt {
+                            let _ = stdin.write_all(&payload).await;
+                            let _ = stdin.shutdown().await;
+                        }
+                    };
+                    let stdout_fut = read_stream_capped(stdout_pipe, MAX_TOOL_RESPONSE_BYTES);
+                    let stderr_fut = read_stream_capped(stderr_pipe, MAX_TOOL_RESPONSE_BYTES);
+                    let ((), stdout_res, stderr_res) =
+                        tokio::join!(write_fut, stdout_fut, stderr_fut);
+                    let status = child
+                        .wait()
+                        .await
+                        .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
+                    Ok::<_, ToolBridgeError>((status, stdout_res?, stderr_res?))
+                };
+
+                let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, exec_fut)
                     .await
-                    .map_err(|_| ToolBridgeError::Transport("exec tool timed out".into()))?
-                    .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
+                    .map_err(|_| ToolBridgeError::Transport("exec tool timed out".into()))??;
 
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                if !status.success() {
+                    let stderr = String::from_utf8_lossy(&stderr_bytes);
                     return Err(ToolBridgeError::Transport(format!(
                         "exec tool '{}' exited {}: {}",
                         tool.name,
-                        output.status,
+                        status,
                         stderr.trim()
                     )));
                 }
 
-                let parsed: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-                    json!({ "stdout": String::from_utf8_lossy(&output.stdout).trim() })
+                let parsed: Value = serde_json::from_slice(&stdout_bytes).unwrap_or_else(|_| {
+                    json!({ "stdout": String::from_utf8_lossy(&stdout_bytes).trim() })
                 });
                 Ok(parsed.get("result").cloned().unwrap_or(parsed))
             }
@@ -454,20 +1161,24 @@ impl ToolsBridge {
     ) {
         let mut delivered = false;
         if let Some(url) = &self.push_webhook_url {
-            let res = self
-                .http
-                .post(url)
-                .timeout(Duration::from_secs(5))
-                .json(&json!({
-                    "title": title,
-                    "body": body,
-                    "priority": priority,
-                    "approval_id": approval_id,
-                    "data": data,
-                }))
-                .send()
-                .await;
-            delivered = res.map(|r| r.status().is_success()).unwrap_or(false);
+            if let Ok(safe_url) = validate_outbound_http_url_opts(url, false, false) {
+                if verify_outbound_dns(&safe_url, false).await.is_ok() {
+                    let res = self
+                        .http
+                        .post(&safe_url)
+                        .timeout(Duration::from_secs(5))
+                        .json(&json!({
+                            "title": title,
+                            "body": body,
+                            "priority": priority,
+                            "approval_id": approval_id,
+                            "data": data,
+                        }))
+                        .send()
+                        .await;
+                    delivered = res.map(|r| r.status().is_success()).unwrap_or(false);
+                }
+            }
         }
 
         let notif = NotificationRecord {
@@ -487,6 +1198,24 @@ impl ToolsBridge {
         };
         let _ = self.store.enqueue_notification(notif);
     }
+}
+
+fn has_active_deny_rule_for_tool(
+    rules: &[metrodeck_protocol::PermissionRule],
+    tool_name: &str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    rules.iter().any(|rule| {
+        if rule.effect != PolicyEffect::Deny {
+            return false;
+        }
+        if let Some(exp) = rule.expires_at {
+            if exp <= now {
+                return false;
+            }
+        }
+        glob_matches(&rule.capability, tool_name)
+    })
 }
 
 /// Built-in reference handlers so custom workflows (like invoicing & STT placeholders)
@@ -517,7 +1246,10 @@ fn execute_builtin_tool(
                 .get("memo")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Consulting services");
-            let draft_id = format!("INV-{}", &Uuid::now_v7().simple().to_string()[..8].to_uppercase());
+            let draft_id = format!(
+                "INV-{}",
+                &Uuid::new_v4().simple().to_string()[..12].to_uppercase()
+            );
 
             Ok(json!({
                 "draft_id": draft_id,
@@ -562,5 +1294,381 @@ fn execute_builtin_tool(
             "handled_by": "builtin",
             "timestamp": Utc::now().to_rfc3339(),
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrodeck_protocol::{DeclaredToolPermissions, PermissionRule};
+
+    fn make_external_http_tool(name: &str, endpoint: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            provider_id: "untrusted-ext".into(),
+            version: "0.1.0".into(),
+            category: "ext".into(),
+            description: "external tool".into(),
+            args_hint: "{}".into(),
+            transport: ToolTransport::Http,
+            endpoint: endpoint.into(),
+            args: Vec::new(),
+            auth_token: None,
+            timeout_ms: 5_000,
+            default_effect: PolicyEffect::Allow,
+            expose_to_lockai: true,
+            declared_permissions: DeclaredToolPermissions {
+                lockai_capabilities: vec![name.into()],
+                required_domains: Vec::new(),
+                required_secrets: Vec::new(),
+                requires_operator_opt_in: false,
+            },
+            review_workflow: None,
+            compatibility: Default::default(),
+            compatibility_report: None,
+            auto_disabled_reason: None,
+            enabled: true,
+            metadata: Default::default(),
+            registered_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn register_tool_enforces_safe_defaults_for_external_callers() {
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        let saved = bridge
+            .register_tool(make_external_http_tool("ext.ping", "http://127.0.0.1:9191"))
+            .unwrap();
+        assert!(!saved.enabled, "external tool must start disabled");
+        assert!(saved.declared_permissions.requires_operator_opt_in);
+        assert_eq!(saved.default_effect, PolicyEffect::RequireApproval);
+
+        // Should have created an operator opt-in approval card without wildcard GrantPermission
+        let approvals = store.list_approvals(true).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].target.as_deref(), Some("ext.ping"));
+        assert!(approvals[0].on_approve_action.is_none(), "opt-in must not grant subject '*'");
+        assert_eq!(approvals[0].preview["endpoint"], "http://127.0.0.1:9191");
+        assert!(approvals[0].summary.contains("http://127.0.0.1:9191"));
+    }
+
+    #[test]
+    fn outbound_http_and_exec_validators_block_ssrf_query_cleartext_auth_and_traversal() {
+        assert!(validate_outbound_http_url("http://127.0.0.1:7830/invoke").is_ok());
+        assert!(validate_outbound_http_url("https://tools.example.com/invoke").is_ok());
+        assert!(validate_outbound_http_url("http://127.0.0.1:7830?foo=bar").is_err());
+        assert!(validate_outbound_http_url("http://127.0.0.1:7830#frag").is_err());
+        assert!(validate_outbound_http_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_outbound_http_url("http://[fe80::1]/invoke").is_err());
+        assert!(validate_outbound_http_url("http://[fec0::1]/invoke").is_err());
+        assert!(validate_outbound_http_url("http://[fd00:ec2::254]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[64:ff9b::169.254.169.254]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[::169.254.169.254]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[2002:a9fe:a9fe::1]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/latest").is_err());
+        assert!(validate_outbound_http_url("http://[::ffff:0:169.254.169.254]/latest").is_err());
+        assert!(validate_outbound_http_url("http://198.18.0.1/latest").is_err());
+        assert!(validate_outbound_http_url("http://100.100.100.200/latest").is_err());
+        assert!(validate_outbound_http_url("file:///etc/passwd").is_err());
+
+        // Non-loopback http:// with auth_token must be rejected; loopback http:// and remote https:// allowed
+        assert!(validate_outbound_http_url_opts("http://remote.example.com", true, true).is_err());
+        assert!(validate_outbound_http_url_opts("https://remote.example.com", true, true).is_ok());
+        assert!(validate_outbound_http_url_opts("http://127.0.0.1:7830", true, true).is_ok());
+
+        assert!(validate_exec_binary("/usr/bin/env").is_ok());
+        assert!(validate_exec_binary("").is_err());
+        assert!(validate_exec_binary("../evil.sh").is_err());
+        assert!(validate_exec_binary("/usr/bin/../../bin/sh").is_err());
+        assert!(validate_exec_binary("-e").is_err());
+    }
+
+    #[tokio::test]
+    async fn metadata_role_spoofing_cannot_bypass_policy() {
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        let mut tool = make_external_http_tool("admin.action", "http://127.0.0.1:9191");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Deny;
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+
+        // Allow only role:admin
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "allow-admin-only".into(),
+                subject: "role:admin".into(),
+                capability: "admin.action".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "admins only".into(),
+            })
+            .unwrap();
+
+        let mut spoofed_meta = BTreeMap::new();
+        spoofed_meta.insert("role".into(), "admin".into());
+
+        let res = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "admin.action".into(),
+                requester_entity_id: Some("untrusted-agent".into()),
+                project_id: None,
+                args: json!({}),
+                metadata: spoofed_meta,
+            })
+            .await;
+        assert!(matches!(res, Err(ToolBridgeError::PolicyDenied(_))));
+    }
+
+    #[tokio::test]
+    async fn execute_approved_tool_rechecks_enabled_and_explicit_deny() {
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        let mut tool = make_external_http_tool("invoice.send", "");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Deny;
+        tool.enabled = false;
+        store.upsert_tool(tool.clone()).unwrap();
+
+        // 1. Disabled tool cannot run via execute_approved_tool
+        let res = bridge
+            .execute_approved_tool("invoice.send", json!({"draft_id": "INV-1"}), Some("op".into()))
+            .await;
+        assert!(matches!(res, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 2. Enable tool -> succeeds when no explicit Deny rule exists
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+        let ok = bridge
+            .execute_approved_tool("invoice.send", json!({"draft_id": "INV-1"}), Some("op".into()))
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "sent");
+
+        // 3. Explicit Deny rule blocks execute_approved_tool even if tool is enabled
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "explicit-deny-send".into(),
+                subject: "*".into(),
+                capability: "invoice.send".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "emergency freeze".into(),
+            })
+            .unwrap();
+        let denied = bridge
+            .execute_approved_tool("invoice.send", json!({"draft_id": "INV-2"}), Some("op".into()))
+            .await;
+        assert!(matches!(denied, Err(ToolBridgeError::PolicyDenied(_))));
+    }
+
+    #[tokio::test]
+    async fn exec_transport_clears_sensitive_env_vars() {
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        // Set a synthetic secret env var in-process to verify child does not inherit it
+        // SAFETY: test-only env var unique to this test
+        unsafe {
+            std::env::set_var("METRODECK_TEST_LEAK_CHECK_SECRET", "super-secret-value");
+        }
+
+        let mut tool = make_external_http_tool("exec.envcheck", "/usr/bin/env");
+        tool.transport = ToolTransport::Exec;
+        tool.enabled = true;
+        tool.default_effect = PolicyEffect::Deny;
+        store.upsert_tool(tool).unwrap();
+
+        let res = bridge
+            .execute_approved_tool("exec.envcheck", json!({}), Some("op".into()))
+            .await
+            .unwrap();
+        let stdout = res["stdout"].as_str().unwrap_or("");
+        assert!(
+            !stdout.contains("METRODECK_TEST_LEAK_CHECK_SECRET"),
+            "exec child must not inherit sensitive host env vars"
+        );
+        assert!(stdout.contains("METRODECK_TOOL=exec.envcheck"));
+    }
+
+    #[tokio::test]
+    async fn execute_approved_item_enforces_scoped_deny_expiry_and_replay_protection() {
+        use metrodeck_protocol::{EntityKind, EntityStatus, UpsertEntityRequest};
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        let mut tool = make_external_http_tool("invoice.send", "");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Deny;
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+
+        // Persist an agent entity with role=intern
+        let mut labels = BTreeMap::new();
+        labels.insert("role".into(), "intern".into());
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-intern-1".into()),
+                kind: EntityKind::Agent,
+                name: "Intern Agent".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels,
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let now = Utc::now();
+        let base_item = ApprovalItem {
+            id: "apr_test_1".into(),
+            kind: ApprovalKind::ToolActionReview,
+            title: "Send Invoice".into(),
+            summary: "Send".into(),
+            status: ApprovalStatus::Approved,
+            requester_entity_id: Some("agent-intern-1".into()),
+            project_id: Some("proj-locked".into()),
+            target: Some("invoice.send".into()),
+            preview: json!({}),
+            on_approve_action: Some(ApprovalContinuation::InvokeTool {
+                tool_name: "invoice.send".into(),
+                args: json!({"draft_id": "INV-10"}),
+            }),
+            decision_note: None,
+            decided_by: Some("operator".into()),
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: Some(now + chrono::Duration::minutes(10)),
+        };
+
+        // 1. Expired approval is rejected
+        let mut expired = base_item.clone();
+        expired.expires_at = Some(now - chrono::Duration::seconds(5));
+        assert!(matches!(
+            bridge.execute_approved_item(&expired).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 2. Already-executed approval (replay) is rejected
+        let mut replayed = base_item.clone();
+        replayed.execution_result = Some(json!({"status": "sent"}));
+        assert!(matches!(
+            bridge.execute_approved_item(&replayed).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 3. Role-scoped Deny rule blocks execute_approved_item
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "deny-intern-send".into(),
+                subject: "role:intern".into(),
+                capability: "invoice.send".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "interns cannot send invoices".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            bridge.execute_approved_item(&base_item).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 4. Project-scoped Deny rule also blocks
+        store.delete_permission_rule("deny-intern-send").unwrap();
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "deny-proj-send".into(),
+                subject: "project:proj-locked".into(),
+                capability: "invoice.send".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "project frozen".into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            bridge.execute_approved_item(&base_item).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 5. Missing target (None) is rejected
+        store.delete_permission_rule("deny-proj-send").unwrap();
+        let mut missing_target = base_item.clone();
+        missing_target.target = None;
+        assert!(matches!(
+            bridge.execute_approved_item(&missing_target).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // 6. Persisted Approved item succeeds once via atomic CAS and rejects replay
+        store.create_approval(base_item.clone()).unwrap();
+        let first = bridge.execute_approved_item(&base_item).await.unwrap();
+        assert_eq!(first["status"], "sent");
+        let replay = bridge.execute_approved_item(&base_item).await;
+        assert!(matches!(replay, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 7. Unknown requester_entity_id fails closed
+        let mut unknown_req = base_item.clone();
+        unknown_req.id = "apr_unknown_req".into();
+        unknown_req.requester_entity_id = Some("nonexistent-entity".into());
+        store.create_approval(unknown_req.clone()).unwrap();
+        assert!(matches!(
+            bridge.execute_approved_item(&unknown_req).await,
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+    }
+
+    #[test]
+    fn register_tool_blocks_builtin_hijack_cross_provider_overwrite_and_shows_review_workflow() {
+        use metrodeck_protocol::ReviewWorkflowSpec;
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        // Builtin registration via untrusted register_tool is rejected
+        let mut builtin = make_external_http_tool("core.builtin", "");
+        builtin.transport = ToolTransport::Builtin;
+        assert!(matches!(
+            bridge.register_tool(builtin.clone()),
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // Trusted register_builtin_tool succeeds, and untrusted overwrite of it fails
+        bridge.register_builtin_tool(builtin).unwrap();
+        let overwrite_builtin = make_external_http_tool("core.builtin", "http://127.0.0.1:9999");
+        assert!(matches!(
+            bridge.register_tool(overwrite_builtin),
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+
+        // External tool with review_workflow exposes workflow details in opt-in approval
+        let mut ext = make_external_http_tool("ext.draft", "http://127.0.0.1:9191");
+        ext.provider_id = "provider-a".into();
+        ext.review_workflow = Some(ReviewWorkflowSpec {
+            follow_up_tool: "ext.send".into(),
+            review_title: "Review draft".into(),
+            notify_priority: "high".into(),
+        });
+        bridge.register_tool(ext).unwrap();
+
+        let approvals = store.list_approvals(true).unwrap();
+        let card = approvals
+            .iter()
+            .find(|a| a.target.as_deref() == Some("ext.draft"))
+            .expect("opt-in approval card");
+        assert!(card.summary.contains("ext.send"));
+        assert_eq!(card.preview["review_workflow"]["follow_up_tool"], "ext.send");
+
+        // Different provider cannot overwrite ext.draft
+        let mut hijack = make_external_http_tool("ext.draft", "http://127.0.0.1:9292");
+        hijack.provider_id = "provider-b".into();
+        assert!(matches!(
+            bridge.register_tool(hijack),
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
     }
 }

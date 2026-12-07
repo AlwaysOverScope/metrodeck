@@ -36,6 +36,8 @@ pub enum StoreError {
     UnsupportedSchemaVersion { found: u32, max_supported: u32 },
     #[error("store lock poisoned")]
     LockPoisoned,
+    #[error("invalid database path: {0}")]
+    InvalidPath(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -51,13 +53,66 @@ impl Store {
     /// Open (or create) a durable WAL-mode SQLite database at `path`.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
         let path_ref = path.as_ref();
+        if let Ok(meta) = std::fs::symlink_metadata(path_ref) {
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::InvalidPath(format!(
+                    "refusing symlink database path '{}'",
+                    path_ref.display()
+                )));
+            }
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path_ref.display()));
+            if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::InvalidPath(format!(
+                        "refusing symlink database sidecar '{}'",
+                        sidecar.display()
+                    )));
+                }
+            }
+        }
         if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
+        let newly_created = std::fs::symlink_metadata(path_ref).is_err();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = std::fs::Permissions::from_mode(0o600);
+            if newly_created {
+                let _ = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path_ref);
+            } else {
+                let _ = std::fs::set_permissions(path_ref, mode.clone());
+            }
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path_ref.display()));
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(sidecar, mode.clone());
+                }
+            }
+        }
         let conn = Connection::open(path_ref)?;
-        Self::init_connection(conn, Some(path_ref))
+        let store = Self::init_connection(conn, Some(path_ref))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(path_ref, mode.clone());
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path_ref.display()));
+                if sidecar.exists() {
+                    let _ = std::fs::set_permissions(sidecar, mode.clone());
+                }
+            }
+        }
+        Ok(store)
     }
 
     /// Open an isolated in-memory SQLite database (great for tests and ephemeral sandboxes).
@@ -414,33 +469,127 @@ impl Store {
     // Generic Entity Graph
     // -------------------------------------------------------------------------
 
+    /// Upsert an entity while preventing self-escalation on updates:
+    /// when updating an existing entity, `kind`, `labels["role"]`, `attributes["role"]`,
+    /// and `granted_capabilities` are preserved from the persisted record.
     pub fn upsert_entity(&self, req: UpsertEntityRequest) -> StoreResult<(Entity, i64)> {
+        self.upsert_entity_inner(req, false)
+    }
+
+    /// Privileged entity upsert for trusted internal control-plane operations that
+    /// intentionally modify `kind` or `role`.
+    pub fn upsert_entity_privileged(&self, req: UpsertEntityRequest) -> StoreResult<(Entity, i64)> {
+        self.upsert_entity_inner(req, true)
+    }
+
+    fn upsert_entity_inner(
+        &self,
+        req: UpsertEntityRequest,
+        allow_privileged_fields: bool,
+    ) -> StoreResult<(Entity, i64)> {
         let now = Utc::now();
         let id = req
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| metrodeck_protocol::unique_id(&req.name, req.kind.as_str()));
 
-        let existing = self.get_entity(&id).ok();
-        let (created_at, granted_capabilities) = match existing {
-            Some(prev) => (prev.created_at, prev.granted_capabilities),
-            None => (now, Vec::new()),
+        let entity = {
+            let conn = self.lock()?;
+            let existing: Option<Entity> = conn
+                .query_row(
+                    "SELECT id, kind, name, status, parent_id, labels_json, attributes_json, granted_capabilities_json, created_at, updated_at
+                     FROM entities WHERE id = ?1",
+                    params![&id],
+                    row_to_entity,
+                )
+                .optional()?;
+
+            let (created_at, kind, mut labels, mut attributes, granted_capabilities) =
+                match existing {
+                    Some(prev) if !allow_privileged_fields => {
+                        let mut labels = req.labels;
+                        match prev.labels.get("role") {
+                            Some(prev_role) => {
+                                labels.insert("role".into(), prev_role.clone());
+                            }
+                            None => {
+                                labels.remove("role");
+                            }
+                        }
+                        let mut attributes = req.attributes;
+                        if let Some(obj) = attributes.as_object_mut() {
+                            match prev.attributes.get("role") {
+                                Some(prev_role) => {
+                                    obj.insert("role".into(), prev_role.clone());
+                                }
+                                None => {
+                                    obj.remove("role");
+                                }
+                            }
+                        }
+                        (
+                            prev.created_at,
+                            prev.kind,
+                            labels,
+                            attributes,
+                            prev.granted_capabilities,
+                        )
+                    }
+                    Some(prev) => (
+                        prev.created_at,
+                        req.kind,
+                        req.labels,
+                        req.attributes,
+                        prev.granted_capabilities,
+                    ),
+                    None => (now, req.kind, req.labels, req.attributes, Vec::new()),
+                };
+
+            // Suppress unused-mut warnings
+            let _ = (&mut labels, &mut attributes);
+
+            let entity = Entity {
+                id: id.clone(),
+                kind,
+                name: req.name,
+                status: req.status,
+                parent_id: req.parent_id,
+                labels,
+                attributes,
+                granted_capabilities,
+                created_at,
+                updated_at: now,
+            };
+
+            conn.execute(
+                "INSERT INTO entities
+                 (id, kind, name, status, parent_id, labels_json, attributes_json, granted_capabilities_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                   kind = excluded.kind,
+                   name = excluded.name,
+                   status = excluded.status,
+                   parent_id = excluded.parent_id,
+                   labels_json = excluded.labels_json,
+                   attributes_json = excluded.attributes_json,
+                   granted_capabilities_json = excluded.granted_capabilities_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    entity.id,
+                    entity.kind.as_str(),
+                    entity.name,
+                    serde_json::to_string(&entity.status)?,
+                    entity.parent_id,
+                    serde_json::to_string(&entity.labels)?,
+                    serde_json::to_string(&entity.attributes)?,
+                    serde_json::to_string(&entity.granted_capabilities)?,
+                    entity.created_at.to_rfc3339(),
+                    entity.updated_at.to_rfc3339(),
+                ],
+            )?;
+            entity
         };
 
-        let entity = Entity {
-            id: id.clone(),
-            kind: req.kind,
-            name: req.name,
-            status: req.status,
-            parent_id: req.parent_id,
-            labels: req.labels,
-            attributes: req.attributes,
-            granted_capabilities,
-            created_at,
-            updated_at: now,
-        };
-
-        self.save_entity_row(&entity)?;
         let ev = self.append_event(
             "entity.upserted",
             Some(entity.id.clone()),
@@ -661,12 +810,20 @@ impl Store {
         project_id: &str,
         resource: ProjectResource,
     ) -> StoreResult<(Project, i64)> {
-        let mut project = self.get_project(project_id)?;
-        project.resources.retain(|r| r.id != resource.id);
-        project.resources.push(resource);
-        project.updated_at = Utc::now();
-        {
+        let project = {
             let conn = self.lock()?;
+            let mut project = conn
+                .query_row(
+                    "SELECT id, name, description, category, status, workspace_seed, default_host_id, allowed_capabilities_json, resources_json, metadata_json, created_at, updated_at, default_infra_id, infra_bindings_json
+                     FROM projects WHERE id = ?1",
+                    params![project_id],
+                    row_to_project,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("project {project_id}")))?;
+            project.resources.retain(|r| r.id != resource.id);
+            project.resources.push(resource);
+            project.updated_at = Utc::now();
             conn.execute(
                 "UPDATE projects SET resources_json = ?2, updated_at = ?3 WHERE id = ?1",
                 params![
@@ -675,7 +832,8 @@ impl Store {
                     project.updated_at.to_rfc3339(),
                 ],
             )?;
-        }
+            project
+        };
         let ev = self.append_event(
             "project.updated",
             Some(project.id.clone()),
@@ -690,17 +848,25 @@ impl Store {
         project_id: &str,
         resource_id: &str,
     ) -> StoreResult<(Project, i64)> {
-        let mut project = self.get_project(project_id)?;
-        let before = project.resources.len();
-        project.resources.retain(|r| r.id != resource_id);
-        if project.resources.len() == before {
-            return Err(StoreError::NotFound(format!(
-                "resource {resource_id} on project {project_id}"
-            )));
-        }
-        project.updated_at = Utc::now();
-        {
+        let project = {
             let conn = self.lock()?;
+            let mut project = conn
+                .query_row(
+                    "SELECT id, name, description, category, status, workspace_seed, default_host_id, allowed_capabilities_json, resources_json, metadata_json, created_at, updated_at, default_infra_id, infra_bindings_json
+                     FROM projects WHERE id = ?1",
+                    params![project_id],
+                    row_to_project,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("project {project_id}")))?;
+            let before = project.resources.len();
+            project.resources.retain(|r| r.id != resource_id);
+            if project.resources.len() == before {
+                return Err(StoreError::NotFound(format!(
+                    "resource {resource_id} on project {project_id}"
+                )));
+            }
+            project.updated_at = Utc::now();
             conn.execute(
                 "UPDATE projects SET resources_json = ?2, updated_at = ?3 WHERE id = ?1",
                 params![
@@ -709,7 +875,8 @@ impl Store {
                     project.updated_at.to_rfc3339(),
                 ],
             )?;
-        }
+            project
+        };
         let ev = self.append_event(
             "project.updated",
             Some(project.id.clone()),
@@ -756,6 +923,27 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn delete_project(&self, id: &str) -> StoreResult<(Project, i64)> {
+        let existing = self.get_project(id)?;
+        {
+            let conn = self.lock()?;
+            let deleted = conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+            if deleted == 0 {
+                return Err(StoreError::NotFound(format!("project {id}")));
+            }
+        }
+        let ev = self.append_event(
+            "project.deleted",
+            None,
+            Some(id.to_string()),
+            serde_json::json!({
+                "project_id": id,
+                "name": existing.name,
+            }),
+        )?;
+        Ok((existing, ev.seq))
     }
 
     // -------------------------------------------------------------------------
@@ -856,7 +1044,7 @@ impl Store {
                 return Err(StoreError::NotFound(format!("managed infra {id}")));
             }
             // Also clean up any matching telemetry snapshot row for this infra ID.
-            let _ = conn.execute("DELETE FROM infra_nodes WHERE node_id = ?1", params![id]);
+            let _ = conn.execute("DELETE FROM infra_snapshots WHERE node_id = ?1", params![id]);
         }
         // Record a durable sync tombstone so Google Drive / Git / Account sync never resurrects it.
         let _ = self.record_sync_tombstone(id);
@@ -870,21 +1058,49 @@ impl Store {
     }
 
     pub fn record_sync_tombstone(&self, item_id: &str) -> StoreResult<chrono::DateTime<Utc>> {
-        let mut tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>> = self
-            .get_system_setting("sync_tombstones")?
-            .unwrap_or_default();
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM system_settings WHERE key = 'sync_tombstones'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>> = match raw {
+            Some(s) => serde_json::from_str(&s)?,
+            None => std::collections::BTreeMap::new(),
+        };
         let now = Utc::now();
         tombstones.insert(item_id.to_string(), now);
-        self.set_system_setting("sync_tombstones", &tombstones)?;
+        conn.execute(
+            "INSERT INTO system_settings (key, payload_json, updated_at)
+             VALUES ('sync_tombstones', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![serde_json::to_string(&tombstones)?, now.to_rfc3339()],
+        )?;
         Ok(now)
     }
 
     pub fn clear_sync_tombstone(&self, item_id: &str) -> StoreResult<()> {
-        let mut tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>> = self
-            .get_system_setting("sync_tombstones")?
-            .unwrap_or_default();
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM system_settings WHERE key = 'sync_tombstones'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>> = match raw {
+            Some(s) => serde_json::from_str(&s)?,
+            None => std::collections::BTreeMap::new(),
+        };
         if tombstones.remove(item_id).is_some() {
-            self.set_system_setting("sync_tombstones", &tombstones)?;
+            conn.execute(
+                "INSERT INTO system_settings (key, payload_json, updated_at)
+                 VALUES ('sync_tombstones', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                params![serde_json::to_string(&tombstones)?, Utc::now().to_rfc3339()],
+            )?;
         }
         Ok(())
     }
@@ -987,29 +1203,37 @@ impl Store {
     }
 
     pub fn update_task(&self, task_id: &str, patch: UpdateTaskRequest) -> StoreResult<(TaskItem, i64)> {
-        let mut task = self.get_task(task_id)?;
-        if let Some(t) = patch.title {
-            task.title = t;
-        }
-        if let Some(d) = patch.description {
-            task.description = d;
-        }
-        if let Some(s) = patch.status {
-            task.status = s;
-        }
-        if let Some(p) = patch.priority {
-            task.priority = p;
-        }
-        if let Some(assignee) = patch.assignee_entity_id {
-            task.assignee_entity_id = assignee;
-        }
-        if let Some(tags) = patch.tags {
-            task.tags = tags;
-        }
-        task.updated_at = Utc::now();
-
-        {
+        let task = {
             let conn = self.lock()?;
+            let mut task = conn
+                .query_row(
+                    "SELECT id, project_id, title, description, status, priority, assignee_entity_id, tags_json, due_at, created_at, updated_at
+                     FROM tasks WHERE id = ?1",
+                    params![task_id],
+                    row_to_task,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("task {task_id}")))?;
+            if let Some(t) = patch.title {
+                task.title = t;
+            }
+            if let Some(d) = patch.description {
+                task.description = d;
+            }
+            if let Some(s) = patch.status {
+                task.status = s;
+            }
+            if let Some(p) = patch.priority {
+                task.priority = p;
+            }
+            if let Some(assignee) = patch.assignee_entity_id {
+                task.assignee_entity_id = assignee;
+            }
+            if let Some(tags) = patch.tags {
+                task.tags = tags;
+            }
+            task.updated_at = Utc::now();
+
             conn.execute(
                 "UPDATE tasks SET title=?2, description=?3, status=?4, priority=?5, assignee_entity_id=?6, tags_json=?7, updated_at=?8
                  WHERE id = ?1",
@@ -1024,7 +1248,8 @@ impl Store {
                     task.updated_at.to_rfc3339(),
                 ],
             )?;
-        }
+            task
+        };
 
         let ev = self.append_event(
             "task.updated",
@@ -1036,11 +1261,15 @@ impl Store {
     }
 
     pub fn count_open_tasks(&self) -> StoreResult<usize> {
-        let tasks = self.list_tasks(None)?;
-        Ok(tasks
-            .into_iter()
-            .filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
-            .count())
+        let done = serde_json::to_string(&TaskStatus::Done)?;
+        let cancelled = serde_json::to_string(&TaskStatus::Cancelled)?;
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status != ?1 AND status != ?2",
+            params![done, cancelled],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     // -------------------------------------------------------------------------
@@ -1093,6 +1322,106 @@ impl Store {
         Ok(ev.seq)
     }
 
+    /// Atomically claim a `Pending` approval decision using SQLite CAS
+    /// (`WHERE id = ?1 AND status = '"pending"'`).
+    ///
+    /// Returns `Ok(Some(seq))` if this caller won the atomic claim and persisted `item`,
+    /// or `Ok(None)` if the approval does not exist or is no longer `Pending` (preventing
+    /// concurrent double-decision / double-execution races).
+    pub fn claim_approval_decision(&self, item: &ApprovalItem) -> StoreResult<Option<i64>> {
+        let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+        let affected = {
+            let conn = self.lock()?;
+            conn.execute(
+                "UPDATE approvals SET status = ?2, payload_json = ?3, updated_at = ?4
+                 WHERE id = ?1 AND status = ?5",
+                params![
+                    item.id,
+                    serde_json::to_string(&item.status)?,
+                    serde_json::to_string(item)?,
+                    item.updated_at.to_rfc3339(),
+                    pending_status,
+                ],
+            )?
+        };
+        if affected == 0 {
+            return Ok(None);
+        }
+        let ev = self.append_event(
+            "approval.updated",
+            item.requester_entity_id.clone(),
+            item.project_id.clone(),
+            serde_json::to_value(item)?,
+        )?;
+        Ok(Some(ev.seq))
+    }
+
+    /// Atomically claim an `Approved` item for single-shot execution using SQLite CAS
+    /// (`UPDATE approvals SET status = '"fulfilled"' WHERE id = ?1 AND status = '"approved"'`).
+    ///
+    /// Prevents replay / double-execution races across concurrent callers. Returns `Ok(Some(item))`
+    /// with status transitioned to `Fulfilled` if this caller won the atomic claim, or `Ok(None)`
+    /// if the item does not exist, is not in `Approved` status, is expired, or already has an
+    /// `execution_result`.
+    pub fn claim_approved_item_execution(&self, id: &str) -> StoreResult<Option<ApprovalItem>> {
+        let approved_status = serde_json::to_string(&ApprovalStatus::Approved)?;
+        let fulfilled_status = serde_json::to_string(&ApprovalStatus::Fulfilled)?;
+        let now = Utc::now();
+
+        let claimed = {
+            let conn = self.lock()?;
+            let tx = conn.unchecked_transaction()?;
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT status, payload_json FROM approvals WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((db_status, payload_json)) = row else {
+                return Ok(None);
+            };
+            if db_status != approved_status {
+                return Ok(None);
+            }
+            let mut item: ApprovalItem = serde_json::from_str(&payload_json)?;
+            if item.status != ApprovalStatus::Approved || item.execution_result.is_some() {
+                return Ok(None);
+            }
+            if let Some(exp) = item.expires_at {
+                if exp <= now {
+                    return Ok(None);
+                }
+            }
+            item.status = ApprovalStatus::Fulfilled;
+            item.updated_at = now;
+            let affected = tx.execute(
+                "UPDATE approvals SET status = ?2, payload_json = ?3, updated_at = ?4
+                 WHERE id = ?1 AND status = ?5",
+                params![
+                    item.id,
+                    fulfilled_status,
+                    serde_json::to_string(&item)?,
+                    item.updated_at.to_rfc3339(),
+                    approved_status,
+                ],
+            )?;
+            if affected == 0 {
+                return Ok(None);
+            }
+            tx.commit()?;
+            item
+        };
+
+        let _ = self.append_event(
+            "approval.updated",
+            claimed.requester_entity_id.clone(),
+            claimed.project_id.clone(),
+            serde_json::to_value(&claimed)?,
+        );
+        Ok(Some(claimed))
+    }
+
     pub fn get_approval(&self, id: &str) -> StoreResult<ApprovalItem> {
         let conn = self.lock()?;
         let json: Option<String> = conn
@@ -1110,15 +1439,23 @@ impl Store {
 
     pub fn list_approvals(&self, pending_only: bool) -> StoreResult<Vec<ApprovalItem>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM approvals ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
-        for r in rows {
-            let item: ApprovalItem = serde_json::from_str(&r?)?;
-            if !pending_only || item.status == ApprovalStatus::Pending {
-                out.push(item);
+        if pending_only {
+            let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM approvals WHERE status = ?1 ORDER BY created_at DESC LIMIT 500",
+            )?;
+            let rows = stmt.query_map(params![pending_status], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM approvals ORDER BY created_at DESC LIMIT 500",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
             }
         }
         Ok(out)
@@ -1484,15 +1821,22 @@ impl Store {
 
     pub fn list_notifications(&self, undelivered_only: bool) -> StoreResult<Vec<NotificationRecord>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM notifications ORDER BY created_at DESC LIMIT 200",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
-        for r in rows {
-            let n: NotificationRecord = serde_json::from_str(&r?)?;
-            if !undelivered_only || !n.delivered {
-                out.push(n);
+        if undelivered_only {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM notifications WHERE delivered = 0 ORDER BY created_at DESC LIMIT 200",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM notifications ORDER BY created_at DESC LIMIT 200",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
             }
         }
         Ok(out)
@@ -1956,9 +2300,9 @@ impl Store {
 
     pub fn delete_permission_rules_with_prefix(&self, prefix: &str) -> StoreResult<usize> {
         let conn = self.lock()?;
-        let like_pat = format!("{prefix}%");
+        let like_pat = escape_like_prefix(prefix);
         let affected = conn.execute(
-            "DELETE FROM permission_rules WHERE id LIKE ?1",
+            "DELETE FROM permission_rules WHERE id LIKE ?1 ESCAPE '\\'",
             params![like_pat],
         )?;
         Ok(affected)
@@ -2649,10 +2993,25 @@ fn row_to_infra_lease_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<InfraLe
     })
 }
 
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
 fn parse_dt(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
 fn row_to_entity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
@@ -2886,6 +3245,165 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_dt_fails_closed_on_corrupt_timestamp() {
+        let corrupt = parse_dt("not-a-valid-rfc3339-timestamp");
+        assert_eq!(corrupt, DateTime::<Utc>::UNIX_EPOCH);
+        assert!(corrupt < Utc::now(), "corrupt timestamps must never appear unexpired");
+    }
+
+    #[test]
+    fn delete_permission_rules_with_prefix_escapes_like_wildcards() {
+        use metrodeck_protocol::PolicyEffect;
+
+        let store = Store::open_in_memory().unwrap();
+        for id in ["ext_a_1", "extXaX1", "ext%a_1"] {
+            store
+                .upsert_permission_rule(PermissionRule {
+                    id: id.into(),
+                    subject: "*".into(),
+                    capability: "test.cap".into(),
+                    effect: PolicyEffect::Allow,
+                    expires_at: None,
+                    reason: "test".into(),
+                })
+                .unwrap();
+        }
+
+        let deleted = store.delete_permission_rules_with_prefix("ext_a_").unwrap();
+        assert_eq!(deleted, 1);
+
+        let remaining: Vec<String> = store
+            .list_permission_rules()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert!(remaining.contains(&"extXaX1".to_string()));
+        assert!(remaining.contains(&"ext%a_1".to_string()));
+        assert!(!remaining.contains(&"ext_a_1".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_creates_and_reopens_sqlite_db_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("mdt-perm-test-{}", Uuid::now_v7().simple()));
+        let db_path = tmp.join("secure.db");
+        {
+            let _store = Store::open(&db_path).unwrap();
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "newly created SQLite DB must be 0600");
+        }
+        // Loosen permissions and verify reopening tightens them back to 0600 unconditionally
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _reopened = Store::open(&db_path).unwrap();
+        let mode_after = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600, "reopened SQLite DB must be tightened to 0600");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claim_approval_decision_cas_prevents_double_claim() {
+        use metrodeck_protocol::ApprovalKind;
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let item = ApprovalItem {
+            id: "apr_cas_1".into(),
+            kind: ApprovalKind::ToolActionReview,
+            title: "Test CAS".into(),
+            summary: "Test".into(),
+            status: ApprovalStatus::Pending,
+            requester_entity_id: None,
+            project_id: None,
+            target: Some("invoice.send".into()),
+            preview: serde_json::json!({}),
+            on_approve_action: None,
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+        store.create_approval(item.clone()).unwrap();
+
+        let mut approved = item.clone();
+        approved.status = ApprovalStatus::Approved;
+        approved.decided_by = Some("op-1".into());
+        assert!(store.claim_approval_decision(&approved).unwrap().is_some());
+
+        // Second concurrent claim must lose CAS and return Ok(None)
+        let mut second = item;
+        second.status = ApprovalStatus::Approved;
+        second.decided_by = Some("op-2".into());
+        assert!(store.claim_approval_decision(&second).unwrap().is_none());
+
+        // Single-shot execution claim transitions Approved -> Fulfilled atomically
+        let claimed = store.claim_approved_item_execution("apr_cas_1").unwrap();
+        assert!(claimed.is_some());
+        assert_eq!(claimed.unwrap().status, ApprovalStatus::Fulfilled);
+        // Replay fails atomically
+        assert!(store.claim_approved_item_execution("apr_cas_1").unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_entity_prevents_role_and_kind_self_escalation_on_update() {
+        let store = Store::open_in_memory().unwrap();
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("role".into(), "worker".into());
+        let (created, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("ent-1".into()),
+                kind: EntityKind::Agent,
+                name: "Agent One".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels,
+                attributes: serde_json::json!({ "role": "worker", "note": "v1" }),
+            })
+            .unwrap();
+        assert_eq!(created.kind, EntityKind::Agent);
+        assert_eq!(created.labels.get("role").map(String::as_str), Some("worker"));
+
+        // Attempted update trying to escalate kind & role must preserve original kind & role
+        let mut esc_labels = std::collections::BTreeMap::new();
+        esc_labels.insert("role".into(), "admin".into());
+        esc_labels.insert("team".into(), "ops".into());
+        let (updated, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("ent-1".into()),
+                kind: EntityKind::Device,
+                name: "Agent One Renamed".into(),
+                status: EntityStatus::Working,
+                parent_id: None,
+                labels: esc_labels,
+                attributes: serde_json::json!({ "role": "admin", "note": "v2" }),
+            })
+            .unwrap();
+        assert_eq!(updated.kind, EntityKind::Agent);
+        assert_eq!(updated.labels.get("role").map(String::as_str), Some("worker"));
+        assert_eq!(updated.labels.get("team").map(String::as_str), Some("ops"));
+        assert_eq!(updated.attributes["role"], "worker");
+        assert_eq!(updated.attributes["note"], "v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_rejects_symlink_db_path() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("mdt-sym-test-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let real_db = tmp.join("real.db");
+        let link_db = tmp.join("link.db");
+        std::fs::write(&real_db, b"").unwrap();
+        symlink(&real_db, &link_db).unwrap();
+        assert!(matches!(Store::open(&link_db), Err(StoreError::InvalidPath(_))));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

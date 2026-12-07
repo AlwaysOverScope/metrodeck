@@ -1,12 +1,23 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
+import {
+  filterDismissedQueueItems,
+  mergeApprovalUpsert,
+  preserveLivePromptOnAgents,
+  preserveLivePromptOnClawtree,
+  reconcileApprovalsWithTerminalCache,
+  shouldAcceptQueueServerSeq,
+  shouldApplyTranscriptQueueSnapshot,
+} from '@/utils/syncReconcile';
 import type {
   AccountProfileResponse,
+  ActivateBranchRequest,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentRuntime,
   AgentSessionSpec,
   ApprovalItem,
+  BranchesOverviewResponse,
   BrowserPreviewTab,
   ClawtreeSendRequest,
   ClawtreeSendResponse,
@@ -57,6 +68,7 @@ import type {
   PermissionRule,
   Project,
   ProjectGitSetup,
+  ProjectTeardownSummary,
   ProjectVmTarget,
   PromptAgentRequest,
   ProviderIntegration,
@@ -117,23 +129,34 @@ import {
   type PlatformInfo,
 } from '@/services/tauriBridge';
 import {
+  clearPendingOAuthCallbackState,
   clearPendingPkce,
   createBrokerOAuthStartUrl,
+  createPendingOAuthCallbackState,
   exchangeBrokerOAuthCode,
   loadPendingPkce,
   type BrokerProvider,
 } from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
+import { safeVsCodeUri } from '@/utils/urlSafety';
 import {
+  clearAllDeviceSessions,
   clearCloudSyncSession,
   createInitialCloudBundle,
+  enrollDeviceSession,
   fetchGoogleUserInfo,
   getFreshCloudSession,
+  getJwtExpMs,
+  getLastCloudRefreshOutcome,
+  hydrateAuthSessionsFromDurableStorage,
   loadCachedDriveBundle,
   loadCloudSyncSession,
+  loadDeviceSession,
   onCloudSessionRefreshed,
   pullDriveBundleDirect,
   pushDriveBundleDirect,
+  refreshDeviceSession,
+  revokeDeviceSession,
   saveCachedDriveBundle,
   saveCloudSyncSession,
   type CloudSyncSession,
@@ -142,10 +165,11 @@ import {
   collectInfraCandidates,
   DesktopNotSetUpError,
   isLocalhostUrl,
+  probeEndpointRole,
   probeIsDaemonEndpoint,
   raceInfraEndpoints,
 } from '@/services/endpointRace';
-import { loadSavedInfras } from '@/services/pairing';
+import { clearSavedInfraTokens, loadSavedInfras } from '@/services/pairing';
 import { generateUuidV7 } from '@/services/uuid7';
 import {
   getAndroidDeviceInfo,
@@ -202,23 +226,101 @@ export const useAppStore = defineStore('app', () => {
   const settings = useSettingsStore();
 
   let inflightOidcRefresh: Promise<string | null> | null = null;
-  async function refreshOidcAuthToken(): Promise<string | null> {
-    if (!cloudSession.value?.refreshToken) return null;
-    if (!inflightOidcRefresh) {
-      inflightOidcRefresh = withTimeout(
-        getFreshCloudSession(true)
-          .then((updated) => {
-            if (updated?.idToken) {
-              syncOidcAuthTokenFromSession(updated, cloudSession.value?.idToken);
-              cloudSession.value = updated;
-              return updated.idToken;
-            }
-            return null;
-          })
-          .catch(() => null),
-        6_000,
+  const enrolledDeviceOrigins = new Set<string>();
+
+  async function maybeEnrollDeviceSession(
+    serverUrl = settings.serverUrl,
+    bearerOverride?: string
+  ): Promise<boolean> {
+    const base = serverUrl.trim().replace(/\/+$/, '');
+    if (!base || isLocalhostUrl(base)) return false;
+    let origin = base.toLowerCase();
+    try {
+      origin = new URL(base).origin.toLowerCase();
+    } catch {
+      // keep raw
+    }
+    const existing = loadDeviceSession(base);
+    if (existing && existing.refreshExpiresAt - Date.now() > 7 * 24 * 3600 * 1000) {
+      enrolledDeviceOrigins.add(origin);
+      // Prefer the longer-lived rotating device access token on remote OIDC daemons
+      if (
+        existing.accessExpiresAt > Date.now() + 60_000 &&
+        settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase().startsWith(origin) &&
+        settings.authToken !== existing.accessToken
+      ) {
+        settings.authToken = existing.accessToken;
+      }
+      return true;
+    }
+    if (enrolledDeviceOrigins.has(origin)) return false;
+
+    const oidcToken = (bearerOverride ?? cloudSession.value?.idToken ?? settings.authToken ?? '').trim();
+    if (!oidcToken || !oidcToken.startsWith('eyJ')) return false;
+
+    const devInfo = getAndroidDeviceInfo();
+    const deviceName = devInfo
+      ? `${devInfo.manufacturer} ${devInfo.model}`.trim()
+      : isAndroidNativeApp()
+        ? 'Android Device'
+        : 'MetroDeck Client';
+    enrolledDeviceOrigins.add(origin);
+    const rec = await enrollDeviceSession(base, oidcToken, settings.clientId, deviceName).catch(
+      () => null
+    );
+    if (rec && rec.accessToken) {
+      if (settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase().startsWith(origin)) {
+        settings.authToken = rec.accessToken;
+      }
+      return true;
+    }
+    enrolledDeviceOrigins.delete(origin);
+    return false;
+  }
+
+  async function ensureFreshSessionTokens(force = false): Promise<string | null> {
+    // 1. Prefer rotating daemon device session (`mdk_ds_` / `mdk_dr_`) when available — works
+    //    for 30 days even across Android Doze, local LAN/Tailscale without public broker, etc.
+    const devSess = loadDeviceSession(settings.serverUrl);
+    if (devSess) {
+      const refreshedDev = await withTimeout(
+        refreshDeviceSession(settings.serverUrl, settings.clientId, force),
+        12_000,
         null
-      ).finally(() => {
+      );
+      if (refreshedDev?.accessToken) {
+        if (settings.authToken !== refreshedDev.accessToken) {
+          settings.authToken = refreshedDev.accessToken;
+        }
+        // Keep Google Drive OAuth session warm opportunistically without blocking daemon auth
+        if (cloudSession.value?.refreshToken) {
+          void getFreshCloudSession(false).catch(() => null);
+        }
+        return refreshedDev.accessToken;
+      }
+    }
+
+    // 2. Fall back to Google OAuth broker refresh (`id_token`)
+    if (!cloudSession.value?.refreshToken) return null;
+    const updated = await withTimeout(
+      getFreshCloudSession(force).catch(() => null),
+      14_000,
+      null
+    );
+    if (updated?.idToken) {
+      syncOidcAuthTokenFromSession(updated, cloudSession.value?.idToken);
+      cloudSession.value = updated;
+      void maybeEnrollDeviceSession(settings.serverUrl, updated.idToken).catch(() => null);
+      return updated.idToken;
+    }
+    return null;
+  }
+
+  async function refreshOidcAuthToken(): Promise<string | null> {
+    const hasDeviceSess = Boolean(loadDeviceSession(settings.serverUrl));
+    if (!hasDeviceSess && !cloudSession.value?.refreshToken) return null;
+    if (!inflightOidcRefresh) {
+      inflightOidcRefresh = ensureFreshSessionTokens(true).finally(() => {
         inflightOidcRefresh = null;
       });
     }
@@ -251,11 +353,55 @@ export const useAppStore = defineStore('app', () => {
   const notifications = ref<NotificationRecord[]>([]);
   const eventLog = ref<ServerEvent[]>([]);
   const agentQueues = ref<Record<string, QueuedPromptItem[]>>({});
+  const queueMutationSeqByAgent = new Map<string, number>();
+  const lastQueueServerSeqByAgent = new Map<string, number>();
+  const dismissedQueueIdsByAgent = new Map<string, Map<string, number>>();
+  const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
+  const livePromptSightedAtByAgent = new Map<string, number>();
+
+  function getQueueMutationSeq(agentId: string): number {
+    return queueMutationSeqByAgent.get(agentId) ?? 0;
+  }
+
+  function markQueueItemDismissed(agentId: string, queueId: string) {
+    if (!agentId || !queueId || queueId.startsWith('opt-q-')) return;
+    let map = dismissedQueueIdsByAgent.get(agentId);
+    if (!map) {
+      map = new Map<string, number>();
+      dismissedQueueIdsByAgent.set(agentId, map);
+    }
+    map.set(queueId, Date.now());
+  }
+
+  function resetQueueSyncWatermarks() {
+    lastQueueServerSeqByAgent.clear();
+    dismissedQueueIdsByAgent.clear();
+  }
+
+  function markLivePromptSighted(agentId: string, active: boolean) {
+    if (!agentId) return;
+    if (active) {
+      livePromptSightedAtByAgent.set(agentId, Date.now());
+    } else {
+      livePromptSightedAtByAgent.delete(agentId);
+    }
+  }
+
+  function upsertApprovalLocal(item: ApprovalItem) {
+    approvals.value = mergeApprovalUpsert(
+      approvals.value,
+      item,
+      terminalApprovalsCache,
+      Date.now()
+    );
+  }
   const integrations = ref<ProviderIntegration[]>([]);
   const activeLogins = ref<Record<string, ProviderLoginSession>>({});
   const usageSummary = ref<UsageSummaryResponse | null>(null);
   const managedInfras = ref<ManagedInfraSpec[]>([]);
   const localInfra = ref<LocalInfraStatusResponse | null>(null);
+  const lastConnectedServerUrl = ref<string>('');
+  const lastConnectedInfraId = ref<string | null>(null);
   const storageStatus = ref<StorageStatusResponse | null>(null);
   const extensions = ref<ExtensionPackage[]>([]);
   const extensionCatalog = ref<ExtensionCatalogItem[]>([]);
@@ -282,6 +428,7 @@ export const useAppStore = defineStore('app', () => {
   let prefSyncInFlight = false;
   let lastSyncedPrefsSig = '';
   const projectSecrets = ref<ProjectSecretSpec[]>([]);
+  const projectToDelete = ref<Project | null>(null);
   const externalSecretClis = ref<ExternalSecretClis>({
     one_password: false,
     bitwarden: false,
@@ -300,6 +447,22 @@ export const useAppStore = defineStore('app', () => {
   const syncError = ref<string | null>(null);
   const syncAuthExpired = ref<boolean>(false);
   const autoStartingLocalDaemon = ref<boolean>(false);
+  const loginModalRequested = ref<boolean>(false);
+
+  function requestLoginModal() {
+    loginModalRequested.value = true;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('ae_first_run_dismissed');
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  function clearLoginModalRequest() {
+    loginModalRequested.value = false;
+  }
 
   // Unified browser/deep-link OAuth sign-in progress overlay state (Android + Desktop)
   const initialPendingPkce = isAndroidNativeApp() ? loadPendingPkce() : null;
@@ -407,18 +570,21 @@ export const useAppStore = defineStore('app', () => {
     Record<
       string,
       {
-        source?: 'agy_jsonl' | 'claude_jsonl' | 'events';
+        source?: 'agy_jsonl' | 'claude_jsonl' | 'codex_jsonl' | 'events' | string;
         messages: Array<{
           id: string;
-          role: 'user' | 'assistant' | 'error' | 'system';
+          role: string;
           text: string;
-          thinking?: string;
+          thinking?: string | null;
           tool_calls?: Array<{ name: string; summary: string; args?: unknown }>;
-          model?: string;
-          created_at?: string;
+          model?: string | null;
+          created_at?: string | null;
           queued?: boolean;
           images?: string[];
         }>;
+        totalCount?: number;
+        startIndex?: number;
+        hasMore?: boolean;
         queued_prompts?: QueuedPromptItem[];
         status?: AgentSessionSpec['status'];
       }
@@ -433,6 +599,13 @@ export const useAppStore = defineStore('app', () => {
   function syncOidcAuthTokenFromSession(next: CloudSyncSession, prevIdToken?: string) {
     if (!next.idToken) return;
     const current = settings.authToken?.trim() ?? '';
+    // Keep active rotating device session token (`mdk_ds_...`) intact unless expired
+    if (current.startsWith('mdk_ds_')) {
+      const dev = loadDeviceSession(settings.serverUrl);
+      if (dev && dev.accessExpiresAt > Date.now() + 60_000) {
+        return;
+      }
+    }
     const isOidcLike =
       !current ||
       current === prevIdToken ||
@@ -605,11 +778,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function tryFailoverSavedEndpoint(): Promise<boolean> {
     if (settings.simulatedOffline || attachingInfra.value) return false;
-    const bearer =
-      cloudSession.value?.idToken ||
-      cloudSession.value?.accessToken ||
-      settings.authToken ||
-      undefined;
+    const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
 
     if (managedInfras.value.length > 0) {
       const attached = await withTimeout(
@@ -658,7 +827,14 @@ export const useAppStore = defineStore('app', () => {
       syncState.value = state;
       reconnectInSec.value = retrySec;
       syncError.value = errMsg ?? null;
-      syncAuthExpired.value = Boolean(meta?.authExpired);
+      // Avoid flashing a false "Sign in" banner when we still hold a refresh token and the
+      // refresh attempt only failed due to a transient Doze/network timeout.
+      const isTransientRefreshMiss =
+        Boolean(meta?.authExpired) &&
+        (Boolean(loadDeviceSession(settings.serverUrl)) ||
+          (Boolean(cloudSession.value?.refreshToken) &&
+            getLastCloudRefreshOutcome() === 'transient_error'));
+      syncAuthExpired.value = Boolean(meta?.authExpired) && !isTransientRefreshMiss;
     },
     onReconnectFailed: ({ consecutiveFailures, isAuthError }) => {
       if (isAuthError || settings.simulatedOffline) return;
@@ -834,10 +1010,26 @@ export const useAppStore = defineStore('app', () => {
           'items' in ev.payload
         ) {
           const items = (ev.payload as { items?: QueuedPromptItem[] }).items ?? [];
-          agentQueues.value = {
-            ...agentQueues.value,
-            [ev.entity_id]: items,
-          };
+          setAgentQueue(ev.entity_id, items, { serverSeq: ev.seq });
+        }
+        if (
+          (ev.event_type === 'approval.created' || ev.event_type === 'approval.updated') &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'id' in ev.payload &&
+          'status' in ev.payload
+        ) {
+          upsertApprovalLocal(ev.payload as unknown as ApprovalItem);
+        }
+        if (ev.event_type === 'agent.interactive_prompt' && ev.entity_id) {
+          markLivePromptSighted(ev.entity_id, true);
+        } else if (
+          (ev.event_type === 'agent.approval_responded' ||
+            ev.event_type === 'agent.interactive_prompt_cleared' ||
+            ev.event_type === 'agent.prompted') &&
+          ev.entity_id
+        ) {
+          markLivePromptSighted(ev.entity_id, false);
         }
         if (
           ev.event_type === 'infra.health_changed' &&
@@ -929,9 +1121,26 @@ export const useAppStore = defineStore('app', () => {
             }
           }
         }
+        if (ev.event_type === 'project.deleted') {
+          const p = (ev.payload ?? {}) as { project_id?: string };
+          const pid = p.project_id ?? ev.project_id ?? null;
+          if (pid) {
+            pruneLocalProjectState(pid, true);
+          }
+          needsFullRefresh = true;
+        }
+        if (ev.event_type === 'project.resources_closed') {
+          const p = (ev.payload ?? {}) as { project_id?: string };
+          const pid = p.project_id ?? ev.project_id ?? null;
+          if (pid) {
+            pruneLocalProjectState(pid, false);
+          }
+          needsFullRefresh = true;
+        }
       }
       if (needsFullRefresh && (fromLive || events.length > 0)) {
         scheduleRefresh();
+        scheduleOfflineSnapshotSave();
       }
     },
     onAcks: (acks) => {
@@ -942,9 +1151,45 @@ export const useAppStore = defineStore('app', () => {
             `Command ${ack.command_id.slice(0, 8)} failed`,
             ack.error ?? 'See Outbox drawer for details'
           );
+          continue;
+        }
+        if (ack.result && typeof ack.result === 'object') {
+          const res = ack.result as {
+            agent_id?: string;
+            queued?: boolean;
+            items?: QueuedPromptItem[];
+            prompt?: string;
+          };
+          if (res.agent_id && Array.isArray(res.items)) {
+            setAgentQueue(res.agent_id, res.items, { serverSeq: ack.event_seq ?? undefined });
+          } else if (res.agent_id && !res.queued && typeof res.prompt === 'string') {
+            const norm = res.prompt
+              .replace(/^\[Attached image:[^\]]*\]\s*$/gm, '')
+              .trim()
+              .replace(/\s+/g, ' ');
+            const cur = agentQueues.value[res.agent_id];
+            if (cur && cur.length > 0) {
+              const filtered = cur.filter(
+                (q) =>
+                  !(
+                    q.id.startsWith('opt-q-') &&
+                    q.prompt
+                      .replace(/^\[Attached image:[^\]]*\]\s*$/gm, '')
+                      .trim()
+                      .replace(/\s+/g, ' ') === norm
+                  )
+              );
+              if (filtered.length !== cur.length) {
+                setAgentQueue(res.agent_id, filtered, { serverSeq: ack.event_seq ?? undefined });
+              }
+            }
+          }
         }
       }
       scheduleRefresh();
+    },
+    onCursorReset: () => {
+      resetQueueSyncWatermarks();
     },
   });
 
@@ -958,6 +1203,7 @@ export const useAppStore = defineStore('app', () => {
   watch(
     () => settings.serverUrl,
     (nextUrl) => {
+      resetQueueSyncWatermarks();
       if (isAndroidNativeApp() && isLocalhostUrl(nextUrl)) {
         syncEngine.stop();
         return;
@@ -987,11 +1233,7 @@ export const useAppStore = defineStore('app', () => {
     if (settings.simulatedOffline) return;
     if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
       if (managedInfras.value.length > 0 && !attachingInfra.value) {
-        const bearer =
-          cloudSession.value?.idToken ||
-          cloudSession.value?.accessToken ||
-          settings.authToken ||
-          undefined;
+        const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
         void tryAttachReachableInfraFromBundle(managedInfras.value, bearer);
       }
       return;
@@ -1043,46 +1285,38 @@ export const useAppStore = defineStore('app', () => {
     const controller = new AbortController();
     const tid = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const base = settings.serverUrl.replace(/\/+$/, '');
-      const headers: Record<string, string> = {};
-      if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-      const resp = await fetch(
-        `${base}/api/v1/agents/${encodeURIComponent(agentId)}/transcript`,
-        { headers, signal: controller.signal }
-      );
-      if (!resp.ok) return;
-      const data = (await resp.json()) as {
-        source?: 'agy_jsonl' | 'claude_jsonl' | 'events';
-        messages?: Array<{
-          id: string;
-          role: 'user' | 'assistant' | 'error' | 'system';
-          text: string;
-          thinking?: string;
-          tool_calls?: Array<{ name: string; summary: string; args?: unknown }>;
-          model?: string;
-          created_at?: string;
-          queued?: boolean;
-          images?: string[];
-        }>;
-        queued_prompts?: QueuedPromptItem[];
-        status?: AgentSessionSpec['status'];
-      };
+      const startQueueSeq = getQueueMutationSeq(agentId);
+      const initialLimit = isAndroidNativeApp() ? 45 : 75;
+      const data = await api.getAgentTranscript(agentId, {
+        limit: initialLimit,
+        signal: controller.signal,
+      });
+      const msgs = data.messages ?? [];
       prefetchedTranscripts.value = {
         ...prefetchedTranscripts.value,
         [agentId]: {
           source: data.source,
-          messages: data.messages ?? [],
+          messages: msgs,
+          totalCount: data.total_count ?? msgs.length,
+          startIndex: data.start_index ?? 0,
+          hasMore: Boolean(data.has_more),
           queued_prompts: data.queued_prompts,
           status: data.status,
         },
       };
       void durableStorage.saveTranscriptSnapshot(agentId, {
         source: data.source ?? null,
-        messages: data.messages ?? [],
-        fingerprint: `${data.source ?? 'none'}:${(data.messages ?? []).length}`,
+        messages: msgs,
+        fingerprint: `${data.source ?? 'none'}:${msgs.length}`,
+        totalCount: data.total_count ?? msgs.length,
+        startIndex: data.start_index ?? 0,
+        hasMore: Boolean(data.has_more),
       });
-      if (Array.isArray(data.queued_prompts)) {
-        setAgentQueue(agentId, data.queued_prompts);
+      if (
+        Array.isArray(data.queued_prompts) &&
+        shouldApplyTranscriptQueueSnapshot(startQueueSeq, getQueueMutationSeq(agentId))
+      ) {
+        setAgentQueue(agentId, data.queued_prompts, { serverSeq: data.queue_seq });
       }
     } catch {
       // Best-effort boot warm-up; WorkView will retry cleanly with its session loader
@@ -1103,16 +1337,24 @@ export const useAppStore = defineStore('app', () => {
 
     try {
       platform.value = await getPlatformInfo();
-      const [cached, offlineSnap, cachedTranscripts] = await Promise.all([
+      const [cached, offlineSnap, cachedTranscripts, restoredCloud] = await Promise.all([
         syncEngine.hydrate(),
         durableStorage.loadWorkspaceSnapshot().catch(() => null),
         durableStorage.loadAllTranscriptSnapshots().catch(() => ({})),
+        hydrateAuthSessionsFromDurableStorage().catch(() => null),
       ]);
+      if (!cloudSession.value && restoredCloud) {
+        cloudSession.value = restoredCloud;
+      }
       mergeEvents(cached);
 
-      // Hydrate full durable workspace snapshot (projects, sessions, approvals, tasks, infras)
+      // Hydrate full durable workspace snapshot (projects, sessions, approvals, tasks, infras, hosts)
       // so cold-starting completely offline in a subway tunnel immediately shows your full workspace!
       if (offlineSnap) {
+        if (offlineSnap.serverUrl) lastConnectedServerUrl.value = offlineSnap.serverUrl;
+        if (offlineSnap.connectedInfraId !== undefined) {
+          lastConnectedInfraId.value = offlineSnap.connectedInfraId;
+        }
         if (offlineSnap.overview) overview.value = offlineSnap.overview as DashboardOverview;
         if (Array.isArray(offlineSnap.projects) && offlineSnap.projects.length > 0) {
           projects.value = offlineSnap.projects as typeof projects.value;
@@ -1127,8 +1369,22 @@ export const useAppStore = defineStore('app', () => {
         if (Array.isArray(offlineSnap.managedInfras) && offlineSnap.managedInfras.length > 0) {
           managedInfras.value = offlineSnap.managedInfras as ManagedInfraSpec[];
         }
+        if (Array.isArray(offlineSnap.hosts) && offlineSnap.hosts.length > 0) {
+          hosts.value = offlineSnap.hosts as HostSpec[];
+        }
+        if (offlineSnap.localInfra) {
+          localInfra.value = offlineSnap.localInfra as LocalInfraStatusResponse;
+        }
         if (Array.isArray(offlineSnap.integrations)) {
           integrations.value = offlineSnap.integrations as ProviderIntegration[];
+        }
+      }
+
+      // Restore valid device session access token if active for current serverUrl
+      const restoredDevSess = loadDeviceSession(settings.serverUrl);
+      if (restoredDevSess && restoredDevSess.accessExpiresAt > Date.now() + 60_000) {
+        if (!settings.authToken || settings.authToken.startsWith('eyJ') || settings.authToken.startsWith('mdk_ds_')) {
+          settings.authToken = restoredDevSess.accessToken;
         }
       }
 
@@ -1140,6 +1396,9 @@ export const useAppStore = defineStore('app', () => {
             seeded[agentId] = {
               source: snap.source ?? undefined,
               messages: snap.messages as typeof seeded[string]['messages'],
+              totalCount: snap.totalCount ?? snap.messages.length,
+              startIndex: snap.startIndex ?? 0,
+              hasMore: Boolean(snap.hasMore),
             };
           }
         }
@@ -1166,6 +1425,19 @@ export const useAppStore = defineStore('app', () => {
 
       const skipUnconfiguredMobileLocalhost =
         isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
+
+      // Proactively refresh expiring tokens before booting syncEngine so waking from
+      // overnight Doze connects cleanly on the very first request instead of hitting 401.
+      if (!deviceOfflineNow && !skipUnconfiguredMobileLocalhost) {
+        const devSess = loadDeviceSession(settings.serverUrl);
+        const jwtExp = getJwtExpMs(settings.authToken);
+        const needsBootRefresh =
+          (devSess && devSess.accessExpiresAt - Date.now() < 2 * 60 * 60 * 1000) ||
+          (jwtExp !== null && jwtExp - Date.now() < 10 * 60 * 1000);
+        if (needsBootRefresh) {
+          await withTimeout(ensureFreshSessionTokens(false).catch(() => null), 4000, null);
+        }
+      }
 
       if (deviceOfflineNow) {
         if (!skipUnconfiguredMobileLocalhost) {
@@ -1233,11 +1505,7 @@ export const useAppStore = defineStore('app', () => {
         // race cached/synced Infras BEFORE dismissing boot screen so we don't flash empty projects!
         bootStatus.value = 'Connecting to workspace…';
         bootProgress.value = 54;
-        const bearer =
-          cloudSession.value?.idToken ||
-          cloudSession.value?.accessToken ||
-          settings.authToken ||
-          undefined;
+        const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
         let attached = false;
         if (managedInfras.value.length > 0) {
           attached = await withTimeout(
@@ -1258,7 +1526,7 @@ export const useAppStore = defineStore('app', () => {
             attached = await withTimeout(
               tryAttachReachableInfraFromBundle(
                 managedInfras.value,
-                cloudSession.value?.idToken || cloudSession.value?.accessToken || bearer,
+                cloudSession.value?.idToken || bearer,
                 true
               ),
               2400,
@@ -1308,9 +1576,110 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  let offlineSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resolveConnectedInfraId(): string | null {
+    const curUrl = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
+    if (curUrl && !isLocalhostUrl(curUrl)) {
+      let curHost = '';
+      try {
+        curHost = new URL(curUrl).hostname.toLowerCase();
+      } catch {
+        curHost = '';
+      }
+      const match = managedInfras.value.find((m) => {
+        if (m.id === 'local-pc') return false;
+        const urls = [
+          m.endpoint,
+          ...(m.endpoints ?? []).map((e) => e.url),
+          infraLiveEndpoints.value[m.id]?.url ?? '',
+        ]
+          .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
+          .filter(Boolean);
+        if (urls.includes(curUrl)) return true;
+        if (curHost) {
+          return urls.some((u) => {
+            try {
+              return new URL(u).hostname.toLowerCase() === curHost;
+            } catch {
+              return false;
+            }
+          });
+        }
+        return false;
+      });
+      if (match) return match.id;
+    }
+    const localUrls = [
+      ...(localInfra.value?.detected_urls ?? []),
+      ...(localInfra.value?.endpoints ?? []).map((e) => e.url),
+      localInfra.value?.config?.public_url ?? '',
+    ]
+      .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
+      .filter((u) => Boolean(u) && !isLocalhostUrl(u));
+    if (localUrls.length > 0) {
+      const byLocalUrl = managedInfras.value.find((m) => {
+        if (m.id === 'local-pc') return false;
+        const mUrls = [m.endpoint, ...(m.endpoints ?? []).map((e) => e.url)]
+          .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
+          .filter(Boolean);
+        return localUrls.some((lu) => mUrls.includes(lu));
+      });
+      if (byLocalUrl) return byLocalUrl.id;
+    }
+    const tsHost = localInfra.value?.tailscale?.dns_name?.trim().toLowerCase();
+    if (tsHost) {
+      const byTs = managedInfras.value.find(
+        (m) =>
+          m.id !== 'local-pc' &&
+          (m.endpoint.toLowerCase().includes(tsHost) ||
+            (m.endpoints ?? []).some((e) => e.url.toLowerCase().includes(tsHost)))
+      );
+      if (byTs) return byTs.id;
+    }
+    return lastConnectedInfraId.value;
+  }
+
+  function persistWorkspaceOfflineSnapshotNow() {
+    const connectedId = resolveConnectedInfraId();
+    if (settings.serverUrl && !isLocalhostUrl(settings.serverUrl)) {
+      lastConnectedServerUrl.value = settings.serverUrl;
+    }
+    if (connectedId) {
+      lastConnectedInfraId.value = connectedId;
+    }
+    void durableStorage.saveWorkspaceSnapshot({
+      savedAt: new Date().toISOString(),
+      serverUrl: lastConnectedServerUrl.value || settings.serverUrl,
+      connectedInfraId: connectedId,
+      overview: overview.value,
+      projects: projects.value,
+      tasks: tasks.value,
+      agents: agents.value,
+      entities: entities.value,
+      approvals: approvals.value,
+      clawtreeSessions: clawtreeSessions.value,
+      managedInfras: managedInfras.value,
+      hosts: hosts.value,
+      localInfra: localInfra.value,
+      integrations: integrations.value,
+    });
+  }
+
+  function scheduleOfflineSnapshotSave() {
+    if (offlineSnapshotTimer) return;
+    offlineSnapshotTimer = setTimeout(() => {
+      offlineSnapshotTimer = null;
+      persistWorkspaceOfflineSnapshotNow();
+    }, 650);
+  }
+
+  let refreshEpoch = 0;
+
   async function refreshAll(silent = false): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return false;
+    const myEpoch = ++refreshEpoch;
     if (!silent) loading.value = true;
     lastRefreshError.value = null;
 
@@ -1361,17 +1730,52 @@ export const useAppStore = defineStore('app', () => {
         api.getAccountProfile().catch(() => null),
       ]);
 
+      // Discard stale refresh responses superseded by a newer refresh or direct mutation
+      if (myEpoch !== refreshEpoch) {
+        return true;
+      }
+
+      const nowMs = Date.now();
+      const mergedAgents = preserveLivePromptOnAgents(
+        agentList,
+        livePromptSightedAtByAgent,
+        nowMs
+      );
+      const mergedCt = preserveLivePromptOnClawtree(
+        ctList,
+        livePromptSightedAtByAgent,
+        nowMs
+      );
+      const mergedApprovals = reconcileApprovalsWithTerminalCache(
+        apprList,
+        terminalApprovalsCache,
+        nowMs
+      );
+
       overview.value = ov;
       projects.value = projList;
+      // If the active project was an optimistic offline creation that has now synced to the daemon,
+      // seamlessly hand off activeProjectId to the canonical server project ID so it stays open.
+      if (
+        settings.activeProjectId &&
+        pendingOfflineProjectCreations.has(settings.activeProjectId)
+      ) {
+        const expectedName = pendingOfflineProjectCreations.get(settings.activeProjectId)!;
+        const syncedMatch = projList.find((p) => p.name === expectedName);
+        if (syncedMatch) {
+          pendingOfflineProjectCreations.delete(settings.activeProjectId);
+          setActiveProject(syncedMatch.id);
+        }
+      }
       tasks.value = taskList;
-      agents.value = agentList;
+      agents.value = mergedAgents;
       entities.value = entList;
-      approvals.value = apprList;
+      approvals.value = mergedApprovals;
       infraNodes.value = infraList;
       tools.value = toolList;
       permissions.value = permList;
       hosts.value = hostList;
-      clawtreeSessions.value = ctList;
+      clawtreeSessions.value = mergedCt;
       notifications.value = notifList;
       integrations.value = intRes.integrations ?? [];
       const loginMap: Record<string, ProviderLoginSession> = {};
@@ -1413,19 +1817,13 @@ export const useAppStore = defineStore('app', () => {
       if (ov.latest_seq > lastSeenSeq.value) {
         lastSeenSeq.value = ov.latest_seq;
       }
-      // Persist durable offline workspace snapshot so underground cold-starts are instant
-      void durableStorage.saveWorkspaceSnapshot({
-        savedAt: new Date().toISOString(),
-        overview: ov,
-        projects: projList,
-        tasks: taskList,
-        agents: agentList,
-        entities: entList,
-        approvals: apprList,
-        clawtreeSessions: ctList,
-        managedInfras: managedInfras.value,
-        integrations: integrations.value,
-      });
+      // Persist durable offline workspace snapshot so underground cold-starts are instant and
+      // preserve exact VM/machine grouping (hosts, localInfra, connectedInfraId, serverUrl)
+      persistWorkspaceOfflineSnapshotNow();
+      // Quietly upgrade Google OIDC JWT to a 30-day rotating device session on remote daemons
+      if (!isLocalhostUrl(settings.serverUrl) && settings.authToken?.startsWith('eyJ')) {
+        void maybeEnrollDeviceSession(settings.serverUrl, settings.authToken).catch(() => null);
+      }
       // Self-heal: if HTTP refresh succeeded, wake syncEngine out of any backoff/reconnecting state
       syncEngine.notifyDaemonReachable();
       return true;
@@ -1503,7 +1901,7 @@ export const useAppStore = defineStore('app', () => {
         cloudSession.value = session;
       }
 
-      const bearer = tokens.idToken || tokens.accessToken;
+      const bearer = tokens.idToken || '';
       if (bearer) {
         settings.authToken = bearer;
       }
@@ -1613,6 +2011,8 @@ export const useAppStore = defineStore('app', () => {
     return await syncEngine.enqueueCommand(action, summary);
   }
 
+  const pendingOfflineProjectCreations = new Map<string, string>();
+
   async function createProject(req: CreateProjectRequest) {
     // Serverless Cloud Sync Mode (Google Drive appDataFolder, zero core service needed)
     if (isCloudSyncMode.value) {
@@ -1638,26 +2038,42 @@ export const useAppStore = defineStore('app', () => {
         updated_at: now,
       };
       projects.value.unshift(proj);
-      settings.activeProjectId = id;
+      setActiveProject(id);
       void pushCloudBundleToDrive(true);
       addToast('success', `Project "${proj.name}" saved`, 'Synced to Google Drive');
       return { project: proj };
     }
 
-    // When creating a project hooked up to Git while online, call the direct endpoint
-    // so git clone / remote repo creation progress and any errors surface immediately.
-    if (req.git && !settings.simulatedOffline && syncState.value !== 'offline') {
-      const res = await api.createProjectDirect(req);
-      await refreshAll(true);
-      settings.activeProjectId = res.project.id;
-      addToast(
-        'success',
-        `Project "${res.project.name}" created`,
-        res.project.workspace_seed
-          ? `Git hooked up at ${res.project.workspace_seed}`
-          : 'Hooked up to Git.'
-      );
-      return res;
+    // Online: call POST /api/v1/projects directly so we receive the canonical project ID
+    // immediately (avoiding races with async outbox sync) and open the new project right away.
+    if (!settings.simulatedOffline && syncState.value !== 'offline') {
+      try {
+        const res = await api.createProjectDirect(req);
+        if (!projects.value.some((p) => p.id === res.project.id)) {
+          projects.value = [...projects.value, res.project];
+        }
+        setActiveProject(res.project.id);
+        await refreshAll(true);
+        setActiveProject(res.project.id);
+        if (req.git) {
+          addToast(
+            'success',
+            `Project "${res.project.name}" created`,
+            res.project.workspace_seed
+              ? `Git hooked up at ${res.project.workspace_seed}`
+              : 'Hooked up to Git.'
+          );
+        }
+        return res;
+      } catch (err) {
+        const isClientValidationErr =
+          err instanceof ApiHttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
+        // Surface validation errors and Git setup failures directly; fall back to offline outbox
+        // only on genuine network/transport unavailability for plain project creation.
+        if (req.git || isClientValidationErr) {
+          throw err;
+        }
+      }
     }
 
     const now = new Date().toISOString();
@@ -1665,29 +2081,25 @@ export const useAppStore = defineStore('app', () => {
       { type: 'create_project', ...req },
       `Create project "${req.name}"`
     );
-    if (settings.simulatedOffline || syncState.value !== 'live_sse') {
-      const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
-      projects.value.unshift({
-        id: localId,
-        name: req.name,
-        description: req.description ?? '',
-        category: req.category ?? 'ops',
-        status: 'active',
-        workspace_seed: req.workspace_seed ?? null,
-        default_host_id: req.default_host_id ?? null,
-        allowed_capabilities: req.allowed_capabilities ?? [],
-        resources: req.resources ?? [],
-        metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
-        created_at: now,
-        updated_at: now,
-      });
-      settings.activeProjectId = localId;
-    } else {
-      await refreshAll(true);
-      const created = projects.value.find((p) => p.name === req.name);
-      if (created) settings.activeProjectId = created.id;
-    }
-    return entry;
+    const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
+    const optimisticProject: Project = {
+      id: localId,
+      name: req.name,
+      description: req.description ?? '',
+      category: req.category ?? 'ops',
+      status: 'active',
+      workspace_seed: req.workspace_seed ?? null,
+      default_host_id: req.default_host_id ?? null,
+      allowed_capabilities: req.allowed_capabilities ?? [],
+      resources: req.resources ?? [],
+      metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
+      created_at: now,
+      updated_at: now,
+    };
+    projects.value.unshift(optimisticProject);
+    pendingOfflineProjectCreations.set(localId, req.name);
+    setActiveProject(localId);
+    return { project: optimisticProject, entry };
   }
 
   async function updateProject(
@@ -1725,6 +2137,120 @@ export const useAppStore = defineStore('app', () => {
     const label = patch.name ? `Renamed project to "${res.project.name}"` : `Updated "${res.project.name}"`;
     addToast('success', label);
     return res.project;
+  }
+
+  function requestDeleteProject(project: Project) {
+    projectToDelete.value = project;
+  }
+
+  function cancelDeleteProject() {
+    projectToDelete.value = null;
+  }
+
+  function formatTeardownSummary(t?: ProjectTeardownSummary | null): string {
+    if (!t) return 'All project resources closed';
+    const parts: string[] = [];
+    if (t.agents_deleted > 0) parts.push(`${t.agents_deleted} session${t.agents_deleted === 1 ? '' : 's'} removed`);
+    else if (t.agents_stopped > 0) parts.push(`${t.agents_stopped} session${t.agents_stopped === 1 ? '' : 's'} stopped`);
+    if (t.tmux_sessions_killed > 0) parts.push(`${t.tmux_sessions_killed} tmux killed`);
+    if (t.remote_environments_destroyed > 0) parts.push(`${t.remote_environments_destroyed} remote env${t.remote_environments_destroyed === 1 ? '' : 's'} destroyed`);
+    if (t.vm_terminals_closed > 0) parts.push(`${t.vm_terminals_closed} terminal${t.vm_terminals_closed === 1 ? '' : 's'} closed`);
+    if (t.browser_tabs_closed > 0) parts.push(`${t.browser_tabs_closed} browser tab${t.browser_tabs_closed === 1 ? '' : 's'} closed`);
+    if (t.queues_cleared > 0) parts.push(`${t.queues_cleared} queue${t.queues_cleared === 1 ? '' : 's'} cleared`);
+    if (t.goals_cancelled > 0) parts.push(`${t.goals_cancelled} goal${t.goals_cancelled === 1 ? '' : 's'} stopped`);
+    if (t.approvals_closed > 0) parts.push(`${t.approvals_closed} approval${t.approvals_closed === 1 ? '' : 's'} closed`);
+    if (t.secrets_deleted > 0) parts.push(`${t.secrets_deleted} secret${t.secrets_deleted === 1 ? '' : 's'} removed`);
+    return parts.length > 0 ? parts.join(' • ') : 'No active resources were open';
+  }
+
+  function pruneLocalProjectState(projectId: string, deleteProjectRecord: boolean) {
+    const projectAgentIds = new Set(
+      agents.value.filter((a) => a.project_id === projectId).map((a) => a.entity_id)
+    );
+
+    if (projectAgentIds.size > 0) {
+      const nextQueues = { ...agentQueues.value };
+      for (const aid of projectAgentIds) {
+        delete nextQueues[aid];
+      }
+      agentQueues.value = nextQueues;
+    }
+
+    browserTabs.value = browserTabs.value.filter((t) => t.project_id !== projectId);
+
+    approvals.value = approvals.value.map((a) => {
+      if (
+        a.status === 'pending' &&
+        (a.project_id === projectId ||
+          (a.requester_entity_id ? projectAgentIds.has(a.requester_entity_id) : false))
+      ) {
+        return { ...a, status: 'expired' as const };
+      }
+      return a;
+    });
+
+    if (deleteProjectRecord) {
+      agents.value = agents.value.filter((a) => a.project_id !== projectId);
+      tasks.value = tasks.value.filter((t) => t.project_id !== projectId);
+      projects.value = projects.value.filter((p) => p.id !== projectId);
+      if (projectToDelete.value?.id === projectId) {
+        projectToDelete.value = null;
+      }
+      if (settings.favoriteProjectIds.includes(projectId)) {
+        settings.favoriteProjectIds = settings.favoriteProjectIds.filter((id) => id !== projectId);
+      }
+      if (settings.projectTabOrder.includes(projectId)) {
+        settings.projectTabOrder = settings.projectTabOrder.filter((id) => id !== projectId);
+      }
+      if (settings.activeProjectId === projectId) {
+        settings.activeProjectId = projects.value[0]?.id ?? null;
+      }
+    } else {
+      agents.value = agents.value.map((a) =>
+        a.project_id === projectId ? { ...a, status: 'idle' } : a
+      );
+    }
+  }
+
+  async function closeProjectResources(
+    projectId: string,
+    opts?: { remove_sessions?: boolean }
+  ) {
+    const proj = projects.value.find((p) => p.id === projectId);
+    const label = proj?.name ?? projectId;
+
+    if (isCloudSyncMode.value) {
+      pruneLocalProjectState(projectId, false);
+      addToast('success', `Closed resources for "${label}"`, 'Cloud-only workspace');
+      return null;
+    }
+
+    const res = await api.closeProjectResources(projectId, opts);
+    pruneLocalProjectState(projectId, false);
+    if (opts?.remove_sessions) {
+      agents.value = agents.value.filter((a) => a.project_id !== projectId);
+    }
+    addToast('success', `Closed resources for "${label}"`, formatTeardownSummary(res.teardown));
+    void refreshAll(true);
+    return res;
+  }
+
+  async function deleteProject(projectId: string) {
+    const proj = projects.value.find((p) => p.id === projectId);
+    const label = proj?.name ?? projectId;
+
+    if (isCloudSyncMode.value) {
+      pruneLocalProjectState(projectId, true);
+      void pushCloudBundleToDrive(true);
+      addToast('success', `Deleted project "${label}"`, 'Removed from Google Drive sync');
+      return null;
+    }
+
+    const res = await api.deleteProject(projectId);
+    pruneLocalProjectState(projectId, true);
+    addToast('success', `Deleted project "${res.name || label}"`, formatTeardownSummary(res.teardown));
+    void refreshAll(true);
+    return res;
   }
 
   async function linkProjectResource(
@@ -1834,6 +2360,44 @@ export const useAppStore = defineStore('app', () => {
     );
   }
 
+  async function spawnAgentDirect(req: SpawnAgentRequest): Promise<AgentSessionSpec> {
+    const resp = await api.spawnAgentDirect(req);
+    if (resp.agent && !agents.value.some((a) => a.entity_id === resp.agent.entity_id)) {
+      agents.value = [resp.agent, ...agents.value];
+    }
+    void refreshAll(true);
+    return resp.agent;
+  }
+
+  async function getSpecFlowState(projectId?: string | null) {
+    return api.getSpecFlowState(projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function putSpecFlowState(
+    sfState: import('@/types/specflow').SpecFlowState,
+    projectId?: string | null
+  ) {
+    return api.putSpecFlowState(sfState, projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function mutateSpecFlowComment(
+    req: import('@/types/specflow').SpecFlowCommentMutationRequest
+  ) {
+    return api.mutateSpecFlowComment({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
+  async function saveSpecFlowMemory(
+    req: import('@/types/specflow').SpecFlowMemorySaveRequest
+  ) {
+    return api.saveSpecFlowMemory({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
   async function promptAgent(agentId: string, request: PromptAgentRequest) {
     return queueCommand(
       { type: 'prompt_agent', agent_id: agentId, request },
@@ -1889,33 +2453,76 @@ export const useAppStore = defineStore('app', () => {
     addToast('info', 'Interrupted turn', ag?.name || agentId);
   }
 
-  function setAgentQueue(agentId: string, items: QueuedPromptItem[]) {
+  function setAgentQueue(
+    agentId: string,
+    items: QueuedPromptItem[],
+    opts?: { serverSeq?: number }
+  ): boolean {
+    const incomingSeq = opts?.serverSeq;
+    const lastSeq = lastQueueServerSeqByAgent.get(agentId);
+    if (!shouldAcceptQueueServerSeq(incomingSeq, lastSeq)) {
+      return false;
+    }
+    if (typeof incomingSeq === 'number' && Number.isFinite(incomingSeq)) {
+      lastQueueServerSeqByAgent.set(
+        agentId,
+        lastSeq === undefined ? incomingSeq : Math.max(lastSeq, incomingSeq)
+      );
+    }
+    const filtered = filterDismissedQueueItems(
+      items,
+      dismissedQueueIdsByAgent.get(agentId),
+      Date.now()
+    );
+    queueMutationSeqByAgent.set(agentId, (queueMutationSeqByAgent.get(agentId) ?? 0) + 1);
     agentQueues.value = {
       ...agentQueues.value,
-      [agentId]: items,
+      [agentId]: filtered,
     };
+    return true;
+  }
+
+  function queuedCountForAgent(entityId?: string | null): number {
+    if (!entityId) return 0;
+    const serverItems = agentQueues.value[entityId] ?? [];
+    const seen = new Set(
+      serverItems.map((q) => q.prompt.trim().replace(/\s+/g, ' '))
+    );
+    let extraOutbox = 0;
+    for (const entry of outbox.value) {
+      if (
+        entry.status !== 'failed' &&
+        entry.command.action.type === 'prompt_agent' &&
+        entry.command.action.agent_id === entityId
+      ) {
+        const norm = entry.command.action.request.prompt.trim().replace(/\s+/g, ' ');
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          extraOutbox += 1;
+        }
+      }
+    }
+    return serverItems.length + extraOutbox;
   }
 
   async function sendQueuedPromptNow(agentId: string, queueId: string) {
-    const prev = agentQueues.value[agentId] ?? [];
-    setAgentQueue(
-      agentId,
-      prev.filter((q) => q.id !== queueId)
-    );
     const ag = agents.value.find((a) => a.entity_id === agentId);
     if (ag) ag.status = 'working';
     const res = await api.sendQueuedPromptNow(agentId, queueId);
-    setAgentQueue(agentId, res.items ?? []);
+    markQueueItemDismissed(agentId, queueId);
+    setAgentQueue(agentId, res.items ?? [], { serverSeq: res.seq });
+    return res;
   }
 
   async function deleteQueuedPrompt(agentId: string, queueId: string) {
     const prev = agentQueues.value[agentId] ?? [];
+    markQueueItemDismissed(agentId, queueId);
     setAgentQueue(
       agentId,
       prev.filter((q) => q.id !== queueId)
     );
     const res = await api.deleteQueuedPrompt(agentId, queueId);
-    setAgentQueue(agentId, res.items ?? []);
+    setAgentQueue(agentId, res.items ?? [], { serverSeq: res.seq });
   }
 
   async function updateAgentQueuedPrompt(agentId: string, queueId: string, prompt: string) {
@@ -1925,7 +2532,7 @@ export const useAppStore = defineStore('app', () => {
       prev.map((q) => (q.id === queueId ? { ...q, prompt } : q))
     );
     const res = await api.updateAgentQueuedPrompt(agentId, queueId, prompt);
-    setAgentQueue(agentId, res.items ?? []);
+    setAgentQueue(agentId, res.items ?? [], { serverSeq: res.seq });
     return res;
   }
 
@@ -1995,8 +2602,11 @@ export const useAppStore = defineStore('app', () => {
     return api.uploadAgentAttachment(agentId, payload);
   }
 
-  async function getAgentTranscript(agentId: string) {
-    return api.getAgentTranscript(agentId);
+  async function getAgentTranscript(
+    agentId: string,
+    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+  ) {
+    return api.getAgentTranscript(agentId, opts);
   }
 
   async function captureAgentTmux(agentId: string) {
@@ -2018,13 +2628,15 @@ export const useAppStore = defineStore('app', () => {
     // Optimistic 0ms UI update so clicking a question option or approval feels instantaneous.
     if (idx >= 0) {
       const next = [...approvals.value];
-      next[idx] = {
+      const optimistic: ApprovalItem = {
         ...next[idx],
         status: decision.approve ? 'approved' : 'denied',
         decision_note: decision.note ?? next[idx].decision_note ?? null,
         updated_at: new Date().toISOString(),
       };
+      next[idx] = optimistic;
       approvals.value = next;
+      terminalApprovalsCache.set(approvalId, { item: optimistic, at: Date.now() });
     }
 
     // When live online, submit directly to /api/v1/approvals/:id/decide for 0ms turnaround.
@@ -2034,17 +2646,15 @@ export const useAppStore = defineStore('app', () => {
     if (!settings.simulatedOffline && syncState.value === 'live_sse') {
       try {
         const res = await api.decideApprovalDirect(approvalId, payload);
-        const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
-        if (curIdx >= 0 && res.approval) {
-          const next = [...approvals.value];
-          next[curIdx] = res.approval;
-          approvals.value = next;
+        if (res.approval) {
+          upsertApprovalLocal(res.approval);
         }
         return res;
       } catch (err) {
         const isClientRejection =
           err instanceof ApiHttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
         if (isClientRejection) {
+          terminalApprovalsCache.delete(approvalId);
           if (prevItem) {
             const curIdx = approvals.value.findIndex((a) => a.id === approvalId);
             if (curIdx >= 0) {
@@ -2474,6 +3084,29 @@ export const useAppStore = defineStore('app', () => {
     return res.agent;
   }
 
+  async function setAgentTransport(
+    agentId: string,
+    transport: 'acp' | 'tmux'
+  ): Promise<AgentSessionSpec> {
+    refreshEpoch += 1;
+    const res = await api.setAgentTransport(agentId, transport);
+    refreshEpoch += 1;
+    const idx = agents.value.findIndex((a) => a.entity_id === agentId);
+    if (idx >= 0) {
+      const next = [...agents.value];
+      next[idx] = res.agent;
+      agents.value = next;
+    }
+    addToast(
+      'success',
+      transport === 'acp' ? 'Switched to ACP Mode' : 'Switched to Tmux Mode',
+      transport === 'acp'
+        ? 'Direct JSON-RPC streaming & native approvals active on the same conversation.'
+        : 'Interactive tmux terminal active on the same conversation.'
+    );
+    return res.agent;
+  }
+
   async function syncIntegrationSessions(integrationId: string) {
     const res = await api.syncIntegrationSessions(integrationId, true, true);
     await refreshAll(true);
@@ -2512,8 +3145,20 @@ export const useAppStore = defineStore('app', () => {
     return api.projectWorkspaceInfo(projectId, subpath);
   }
 
-  async function projectReadFile(projectId: string, subpath: string) {
-    return api.projectReadFile(projectId, subpath);
+  async function projectCodeOverview(projectId: string, repoId?: string | null) {
+    return api.projectCodeOverview(projectId, repoId);
+  }
+
+  async function projectCodeDiff(
+    projectId: string,
+    subpath: string,
+    opts?: { repo?: string | null; scope?: 'working' | 'commit'; sha?: string | null }
+  ) {
+    return api.projectCodeDiff(projectId, subpath, opts);
+  }
+
+  async function projectReadFile(projectId: string, subpath: string, repoId?: string | null) {
+    return api.projectReadFile(projectId, subpath, repoId);
   }
 
   async function notesList(projectId?: string | null) {
@@ -2773,10 +3418,8 @@ export const useAppStore = defineStore('app', () => {
   function projectPipelineMode(projectId?: string | null): 'direct' | 'branch_approval' {
     const pid = projectId ?? activeProject.value?.id;
     const proj = projects.value.find((p) => p.id === pid);
-    const raw = (proj?.metadata?.git_pipeline_mode ?? '').toLowerCase();
-    return raw === 'branch_approval' || raw === 'pr_approval' || raw === 'protected'
-      ? 'branch_approval'
-      : 'direct';
+    const raw = (proj?.metadata?.git_pipeline_mode ?? '').trim().toLowerCase();
+    return raw === 'direct' ? 'direct' : 'branch_approval';
   }
 
   async function getVsCodeStatus(
@@ -2807,8 +3450,13 @@ export const useAppStore = defineStore('app', () => {
     if (res.launched) {
       addToast('success', 'Opened in VS Code', res.file ? `${res.file}` : res.target_path);
     } else if (res.vscode_uri) {
-      window.open(res.vscode_uri, '_blank');
-      addToast('info', 'Opening VS Code URI', res.vscode_uri);
+      const safeUri = safeVsCodeUri(res.vscode_uri);
+      if (safeUri) {
+        window.open(safeUri, '_blank', 'noopener,noreferrer');
+        addToast('info', 'Opening VS Code URI', safeUri);
+      } else {
+        addToast('warning', 'Blocked invalid VS Code URI', 'Only vscode:// and vscode-insiders:// URIs are allowed.');
+      }
     } else if (res.error) {
       addToast('warning', 'Could not launch VS Code', res.error);
     }
@@ -2842,7 +3490,9 @@ export const useAppStore = defineStore('app', () => {
     projectId: string,
     mode: 'direct' | 'branch_approval'
   ) {
+    refreshEpoch += 1;
     const res = await api.setProjectPipelineMode(projectId, mode);
+    refreshEpoch += 1;
     if (res.project) {
       projects.value = projects.value.map((p) => (p.id === res.project.id ? res.project : p));
     }
@@ -2894,8 +3544,7 @@ export const useAppStore = defineStore('app', () => {
       };
       return infraLiveEndpoints.value[infra.id];
     }
-    const bearer =
-      cloudSession.value?.idToken || settings.authToken || cloudSession.value?.accessToken || undefined;
+    const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
     const race = await raceInfraEndpoints(candidates, bearer, 2400, {
       preferTailscale: isAndroidNativeApp(),
     });
@@ -3801,10 +4450,67 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function signOutAccount() {
-    const res = await api.signOutAccount();
-    await refreshAccountProfile();
-    addToast('info', 'Signed out to Local Only', 'All local projects & data remain safe.');
+    await revokeDeviceSession(settings.serverUrl).catch(() => {});
+    clearAllDeviceSessions();
+    enrolledDeviceOrigins.clear();
+    let res: Awaited<ReturnType<typeof api.signOutAccount>> | null = null;
+    try {
+      res = await api.signOutAccount();
+    } catch {
+      // Best-effort server sign-out: if the token is already expired (HTTP 401) or the daemon
+      // is unreachable, still wipe all local credentials so the user is never trapped signed in.
+    }
+    clearCloudSyncSession();
+    clearPendingPkce();
+    clearPendingOAuthCallbackState();
+    clearSavedInfraTokens();
+    cloudSession.value = null;
+    desktopSetupMissing.value = false;
+    syncAuthExpired.value = false;
+    settings.clearAuthToken();
+    await durableStorage.clearAllLocalData().catch(() => {});
+
+    if (res?.profile) {
+      if (accountProfileRes.value) {
+        accountProfileRes.value = { ...accountProfileRes.value, profile: res.profile };
+      }
+      await refreshAccountProfile().catch(() => null);
+    } else {
+      accountProfileRes.value = null;
+    }
+
+    if (isAndroidNativeApp()) {
+      settings.setupComplete = false;
+      settings.setServerUrl('http://127.0.0.1:8420');
+      syncEngine.stop();
+    } else {
+      if (!isLocalhostUrl(settings.serverUrl)) {
+        syncEngine.stop();
+      }
+      requestLoginModal();
+    }
+
+    addToast(
+      'info',
+      res ? 'Signed out' : 'Signed out locally',
+      'Choose Local Only or sign in again to continue.'
+    );
     return res;
+  }
+
+  async function switchToLocalWorkspace(): Promise<boolean> {
+    settings.clearAuthToken();
+    syncAuthExpired.value = false;
+    settings.setServerUrl('http://127.0.0.1:8420');
+    settings.setupComplete = true;
+    settings.setSimulatedOffline(false);
+    if (isTauriRuntime() && !isAndroidNativeApp()) {
+      await tryAutoStartDesktopLocalDaemon().catch(() => false);
+    }
+    syncEngine.start();
+    const ok = await syncEngine.forceReconnectNow().catch(() => false);
+    await refreshAll(true).catch(() => {});
+    return ok;
   }
 
   const lastOAuthError = ref<string | null>(null);
@@ -3822,6 +4528,18 @@ export const useAppStore = defineStore('app', () => {
 
   async function startOAuthLink(req: StartOAuthLinkRequest) {
     lastOAuthError.value = null;
+    if (
+      req.mobile_redirect_uri &&
+      /^metrodeck:\/\/auth\/callback/i.test(req.mobile_redirect_uri) &&
+      !req.mobile_redirect_uri.includes('state=')
+    ) {
+      const state = createPendingOAuthCallbackState(settings.serverUrl);
+      const sep = req.mobile_redirect_uri.includes('?') ? '&' : '?';
+      return api.startOAuthLink({
+        ...req,
+        mobile_redirect_uri: `${req.mobile_redirect_uri}${sep}state=${encodeURIComponent(state)}`,
+      });
+    }
     return api.startOAuthLink(req);
   }
 
@@ -3926,6 +4644,8 @@ export const useAppStore = defineStore('app', () => {
 
   const systemUpdateStatus = ref<SystemUpdateStatusResponse | null>(null);
   const checkingUpdates = ref(false);
+  const branchesOverview = ref<BranchesOverviewResponse | null>(null);
+  const loadingBranches = ref(false);
 
   const daemonVersion = computed(
     () => systemUpdateStatus.value?.version_info.version ?? null
@@ -4033,6 +4753,106 @@ export const useAppStore = defineStore('app', () => {
       void refreshAll(true);
       void refreshUpdateStatus(true);
     }, 2200);
+    return res;
+  }
+
+  function buildUrlWithPort(baseUrl: string, port: number): string {
+    try {
+      const u = new URL(baseUrl);
+      u.port = String(port);
+      return u.origin;
+    } catch {
+      return `http://127.0.0.1:${port}`;
+    }
+  }
+
+  async function refreshBranches(refresh = false): Promise<BranchesOverviewResponse | null> {
+    loadingBranches.value = true;
+    try {
+      const res = await api.listBranches(refresh);
+      branchesOverview.value = res;
+      if (res.is_sandbox_daemon && res.sandbox_branch_name) {
+        settings.activeBranchName = res.sandbox_branch_name;
+        settings.activeBranchMode = 'sandbox';
+      } else if (res.active) {
+        settings.activeBranchName = res.active.branch;
+        settings.activeBranchMode = res.active.mode;
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      loadingBranches.value = false;
+    }
+  }
+
+  async function pollBranchStatus() {
+    try {
+      const res = await api.getBranchStatus();
+      if (branchesOverview.value) {
+        branchesOverview.value = {
+          ...branchesOverview.value,
+          is_sandbox_daemon: res.is_sandbox_daemon,
+          sandbox_branch_name: res.sandbox_branch_name,
+          alpha_fallback_available: res.alpha_fallback_available,
+          active: res.active ?? null,
+          job: res.job,
+        };
+      }
+      if (res.active) {
+        settings.activeBranchName = res.active.branch;
+        settings.activeBranchMode = res.active.mode;
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function activateBranch(req: ActivateBranchRequest) {
+    const res = await api.activateBranch(req);
+    if (branchesOverview.value) {
+      branchesOverview.value = {
+        ...branchesOverview.value,
+        job: res.job,
+      };
+    }
+    return res;
+  }
+
+  async function connectThisDesktopToSandbox(branchName: string, sandboxPort: number) {
+    const controlUrl = settings.branchReturnServerUrl || settings.serverUrl;
+    const sandboxUrl = buildUrlWithPort(controlUrl, sandboxPort);
+    if (!settings.branchReturnServerUrl) {
+      settings.branchReturnServerUrl = controlUrl;
+    }
+    settings.activeBranchName = branchName;
+    settings.activeBranchMode = 'sandbox';
+    settings.setServerUrl(sandboxUrl);
+    void syncEngine.forceReconnectNow();
+    await refreshAll(true);
+    await refreshBranches(false);
+  }
+
+  async function stopBranchAndReturnToAlpha(restoreLiveAlpha = false) {
+    const returnUrl = settings.branchReturnServerUrl;
+    if (returnUrl && returnUrl !== settings.serverUrl) {
+      settings.setServerUrl(returnUrl);
+      void syncEngine.forceReconnectNow();
+    }
+    const res = await api.stopBranch({ restore_live_alpha: restoreLiveAlpha });
+    settings.activeBranchName = null;
+    settings.activeBranchMode = null;
+    settings.branchReturnServerUrl = null;
+    try {
+      await saveUpdateConfig({ channel: 'alpha' });
+    } catch {
+      // non-fatal if daemon is mid-restart after restoring live Alpha
+    }
+    if (!res.restored_live_alpha) {
+      await refreshAll(true);
+      await refreshBranches(false);
+    }
     return res;
   }
 
@@ -4525,12 +5345,16 @@ export const useAppStore = defineStore('app', () => {
 
   function signOutCloudSession() {
     clearCloudSyncSession();
+    clearPendingPkce();
+    clearPendingOAuthCallbackState();
+    clearSavedInfraTokens();
     cloudSession.value = null;
     desktopSetupMissing.value = false;
     settings.setupComplete = false;
-    settings.authToken = '';
+    settings.clearAuthToken();
     settings.setServerUrl('http://127.0.0.1:8420');
     syncEngine.stop();
+    void durableStorage.clearAllLocalData().catch(() => {});
     addToast('info', 'Signed out', 'Sign in or scan a QR code to reconnect.');
   }
 
@@ -4553,12 +5377,42 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function hydrateFromCloudBundle(bundle: SetupSyncBundle) {
-    projects.value = Array.isArray(bundle.projects) ? [...bundle.projects] : [];
-    managedInfras.value = Array.isArray(bundle.managed_infras)
-      ? bundle.managed_infras.map((inf) =>
-          isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
-        )
-      : [];
+    if (Array.isArray(bundle.projects) && (bundle.projects.length > 0 || projects.value.length === 0)) {
+      projects.value = [...bundle.projects];
+    }
+    if (Array.isArray(bundle.managed_infras)) {
+      // Merge with already-hydrated offlineSnap managedInfras so fresher local endpoint metadata
+      // is never clobbered by a slightly older cached Google Drive bundle!
+      const merged = new Map<string, ManagedInfraSpec>();
+      for (const inf of bundle.managed_infras) {
+        merged.set(inf.id, isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf);
+      }
+      for (const existing of managedInfras.value) {
+        const fromBundle = merged.get(existing.id);
+        if (!fromBundle) {
+          merged.set(existing.id, existing);
+        } else {
+          const combinedEndpoints = [
+            ...(existing.endpoints ?? []),
+            ...(fromBundle.endpoints ?? []),
+          ];
+          const dedupEp: InfraEndpointCandidate[] = [];
+          const seenUrl = new Set<string>();
+          for (const ep of combinedEndpoints) {
+            const k = ep.url.trim().replace(/\/+$/, '').toLowerCase();
+            if (!k || seenUrl.has(k)) continue;
+            seenUrl.add(k);
+            dedupEp.push(ep);
+          }
+          merged.set(existing.id, {
+            ...fromBundle,
+            endpoint: existing.endpoint || fromBundle.endpoint,
+            endpoints: dedupEp,
+          });
+        }
+      }
+      managedInfras.value = Array.from(merged.values());
+    }
     if (Array.isArray(bundle.tasks)) {
       tasks.value = [...bundle.tasks];
     }
@@ -4589,16 +5443,17 @@ export const useAppStore = defineStore('app', () => {
   ): Promise<boolean> {
     attachingInfra.value = true;
     try {
-      // Auto-heal: if Android previously saved a standalone ae-infra (:8430) URL as settings.serverUrl,
-      // clear it so /api/v1/* calls don't spam HTTP 404s.
+      // Auto-heal: ONLY reset settings.serverUrl if the endpoint actually answered HTTP 200 as a
+      // standalone ae-infra (:8430) compute node. NEVER wipe a valid remote daemon URL just
+      // because the phone is temporarily offline or the machine is asleep!
       if (
         isAndroidNativeApp() &&
         settings.serverUrl &&
         !settings.serverUrl.includes('127.0.0.1') &&
         !settings.serverUrl.includes('localhost')
       ) {
-        const stillDaemon = await probeIsDaemonEndpoint(settings.serverUrl, bearerToken, 1800);
-        if (!stillDaemon) {
+        const role = await probeEndpointRole(settings.serverUrl, bearerToken, 1800);
+        if (role === 'standalone_infra') {
           syncEngine.stop();
           settings.setServerUrl('http://127.0.0.1:8420');
         }
@@ -4669,7 +5524,7 @@ export const useAppStore = defineStore('app', () => {
       if (syncState.value !== 'live_sse' && !attachingInfra.value) {
         void tryAttachReachableInfraFromBundle(
           bundle.managed_infras ?? [],
-          session.idToken || session.accessToken
+          session.idToken || settings.authToken || undefined
         );
       }
       return bundle;
@@ -4806,6 +5661,10 @@ export const useAppStore = defineStore('app', () => {
     syncError,
     syncAuthExpired,
     autoStartingLocalDaemon,
+    loginModalRequested,
+    requestLoginModal,
+    clearLoginModalRequest,
+    switchToLocalWorkspace,
     outbox,
     recentAcks,
     outboxDrawerOpen,
@@ -4853,6 +5712,11 @@ export const useAppStore = defineStore('app', () => {
     switchToLastProject,
     createProject,
     updateProject,
+    projectToDelete,
+    requestDeleteProject,
+    cancelDeleteProject,
+    closeProjectResources,
+    deleteProject,
     linkProjectResource,
     unlinkProjectResource,
     createTask,
@@ -4864,6 +5728,9 @@ export const useAppStore = defineStore('app', () => {
     renameAgent,
     interruptAgent,
     setAgentQueue,
+    getQueueMutationSeq,
+    markLivePromptSighted,
+    queuedCountForAgent,
     sendQueuedPromptNow,
     deleteQueuedPrompt,
     updateAgentQueuedPrompt,
@@ -4908,10 +5775,13 @@ export const useAppStore = defineStore('app', () => {
     verifyIntegration,
     logoutIntegration,
     setAgentIntegration,
+    setAgentTransport,
     syncIntegrationSessions,
     listIntegrationRepos,
     createIntegrationRepo,
     projectWorkspaceInfo,
+    projectCodeOverview,
+    projectCodeDiff,
     projectReadFile,
     notesList,
     notesReadFile,
@@ -4962,6 +5832,11 @@ export const useAppStore = defineStore('app', () => {
     getApprovalDiff,
     setProjectPipelineMode,
     refreshLocalInfra,
+    lastConnectedServerUrl,
+    lastConnectedInfraId,
+    ensureFreshSessionTokens,
+    maybeEnrollDeviceSession,
+    refreshOidcAuthToken,
     hostEnvironments,
     refreshHostEnvironments,
     updateLocalInfra,
@@ -5028,6 +5903,13 @@ export const useAppStore = defineStore('app', () => {
     applySystemUpdate,
     rollbackSystemUpdate,
     restartSystemDaemon,
+    branchesOverview,
+    loadingBranches,
+    refreshBranches,
+    pollBranchStatus,
+    activateBranch,
+    connectThisDesktopToSandbox,
+    stopBranchAndReturnToAlpha,
     refreshProjectSecrets,
     createProjectSecret,
     pushExternalSecret,
@@ -5083,5 +5965,10 @@ export const useAppStore = defineStore('app', () => {
     hydrateFromCloudBundle,
     syncFromGoogleDrive,
     pushCloudBundleToDrive,
+    spawnAgentDirect,
+    getSpecFlowState,
+    putSpecFlowState,
+    mutateSpecFlowComment,
+    saveSpecFlowMemory,
   };
 });

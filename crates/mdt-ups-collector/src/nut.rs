@@ -1,7 +1,49 @@
 use mdt_sdk::{HealthState, UpsTelemetry};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
+use std::time::Duration;
 use tokio::process::Command;
+
+const UPSC_TIMEOUT: Duration = Duration::from_secs(15);
+const SAFE_UPSC_ENV_VARS: &[&str] = &["PATH", "LANG", "LC_ALL"];
+
+/// Validate a `upsc` executable path/name (non-empty, no leading `-`, no control chars, no `..`).
+pub fn validate_upsc_bin(upsc_bin: &str) -> Result<&str> {
+    let trimmed = upsc_bin.trim();
+    if trimmed.is_empty() {
+        bail!("invalid upsc_bin: must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid upsc_bin: must not start with '-'");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        bail!("invalid upsc_bin: must not contain control characters");
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!("invalid upsc_bin: must not contain '..' path traversal");
+    }
+    Ok(trimmed)
+}
+
+/// Validate a NUT UPS identifier (e.g. `cyberpower@localhost`): non-empty, no leading `-`,
+/// no whitespace or control characters.
+pub fn validate_ups_name(ups_name: &str) -> Result<&str> {
+    let trimmed = ups_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        bail!("invalid ups_name: empty or too long");
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid ups_name: must not start with '-'");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid ups_name: must not contain whitespace or control characters");
+    }
+    Ok(trimmed)
+}
 
 /// Parse raw stdout from NUT `upsc <ups_name>` into `UpsTelemetry`.
 ///
@@ -114,16 +156,27 @@ pub fn derive_ups_health(ups: &UpsTelemetry) -> HealthState {
 
 /// Execute `upsc <ups_name>` and parse its output into `UpsTelemetry`.
 pub async fn collect_ups_telemetry(upsc_bin: &str, ups_name: &str) -> Result<UpsTelemetry> {
-    let output = Command::new(upsc_bin)
-        .arg(ups_name)
-        .output()
+    let bin = validate_upsc_bin(upsc_bin)?;
+    let name = validate_ups_name(ups_name)?;
+
+    let mut cmd = Command::new(bin);
+    cmd.env_clear().kill_on_drop(true);
+    for key in SAFE_UPSC_ENV_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.arg(name);
+
+    let output = tokio::time::timeout(UPSC_TIMEOUT, cmd.output())
         .await
-        .with_context(|| format!("spawn '{upsc_bin} {ups_name}'"))?;
+        .map_err(|_| anyhow::anyhow!("'{bin} {name}' timed out after {}s", UPSC_TIMEOUT.as_secs()))?
+        .with_context(|| format!("spawn '{bin} {name}'"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "'{upsc_bin} {ups_name}' failed ({}): {}",
+            "'{bin} {name}' failed ({}): {}",
             output.status,
             stderr.trim()
         );
@@ -208,5 +261,19 @@ battery.runtime: 1800.4
         assert_eq!(ups.battery_runtime_sec, Some(1800));
         assert_eq!(ups.load_pct, None);
         assert_eq!(derive_ups_health(&ups), HealthState::Healthy);
+    }
+
+    #[test]
+    fn nut_validators_reject_flags_and_control_chars() {
+        assert!(validate_upsc_bin("upsc").is_ok());
+        assert!(validate_upsc_bin("/usr/bin/upsc").is_ok());
+        assert!(validate_upsc_bin("-V").is_err());
+        assert!(validate_upsc_bin("upsc\n--help").is_err());
+        assert!(validate_upsc_bin("../upsc").is_err());
+
+        assert!(validate_ups_name("cyberpower@localhost").is_ok());
+        assert!(validate_ups_name("-l").is_err());
+        assert!(validate_ups_name("ups\0evil").is_err());
+        assert!(validate_ups_name("ups name").is_err());
     }
 }

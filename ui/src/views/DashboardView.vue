@@ -22,6 +22,12 @@ import {
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeDrawer from '@/components/AeDrawer.vue';
+import {
+  buildProjectContextMenu,
+  copyTextWithToast,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
 
 const app = useAppStore();
 const router = useRouter();
@@ -674,8 +680,12 @@ async function fetchAgentSnippet(entityId: string, force = false) {
     }),
     loading: !existing,
   };
+  const startQueueSeq = app.getQueueMutationSeq(entityId);
   try {
-    const res = await app.getAgentTranscript(entityId);
+    const res = await app.getAgentTranscript(entityId, { limit: 12 });
+    if (Array.isArray(res.queued_prompts) && app.getQueueMutationSeq(entityId) === startQueueSeq) {
+      app.setAgentQueue(entityId, res.queued_prompts);
+    }
     const summary = summarizeTranscript(res.messages ?? []);
     snippets[entityId] = { ...summary, loading: false, fetchedAt: Date.now() };
   } catch {
@@ -1351,6 +1361,193 @@ const criticalBannerItems = computed(() => {
   }
   return items;
 });
+
+function openStationContextMenu(ev: MouseEvent, st: UnifiedStationCard) {
+  const items: ContextMenuItem[] = [];
+  if (st.isManaged) {
+    items.push({
+      id: 'probe',
+      label: 'Probe Live Telemetry',
+      icon: 'refresh',
+      disabled: busyStationId.value === st.id,
+      action: () => void probeStation(st.id),
+    });
+  }
+  items.push(
+    {
+      id: 'ssh',
+      label: 'Open SSH Terminal',
+      icon: 'terminal',
+      action: () => void router.push({ path: '/terminals', query: { open: '1' } }),
+    },
+    {
+      id: 'machines',
+      label: 'Manage in Machines',
+      icon: 'settings',
+      action: () => void router.push('/infra'),
+    }
+  );
+  if (st.endpoint) {
+    items.push({
+      id: 'copy-endpoint',
+      label: 'Copy Endpoint URL',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(st.endpoint, 'Endpoint URL', app.addToast),
+    });
+  }
+  if (st.canPowerControl) {
+    items.push({
+      id: 'reboot',
+      label: confirmRebootId.value === st.id ? 'Confirm Machine Reboot' : 'Reboot Machine…',
+      icon: 'power',
+      danger: true,
+      separatorBefore: true,
+      disabled: busyStationId.value === st.id,
+      action: () => void rebootStation(st.id),
+    });
+  }
+  openContextMenu(ev, {
+    title: st.name,
+    subtitle: `${st.mode} · ${st.health}`,
+    items,
+  });
+}
+
+function openDashboardAgentContextMenu(ev: MouseEvent, agent: FleetAgent) {
+  const items: ContextMenuItem[] = [
+    {
+      id: 'open-chat',
+      label: 'Open Chat',
+      icon: 'chat',
+      action: () => jumpToAgent(agent, 'chat'),
+    },
+  ];
+  if (agent.entityId) {
+    items.push(
+      {
+        id: 'open-tmux',
+        label: 'Open Tmux Terminal',
+        icon: 'terminal',
+        action: () => jumpToAgent(agent, 'tmux'),
+      },
+      {
+        id: 'quick-reply',
+        label: promptOpenKey.value === agent.key ? 'Hide Quick Reply' : 'Quick Reply',
+        icon: 'edit',
+        action: () => toggleQuickPrompt(agent),
+      },
+      {
+        id: 'peek',
+        label: expandedPeeks.value.has(agent.key) ? 'Hide Recent Turns' : 'Peek Recent Turns',
+        icon: 'open',
+        action: () => togglePeek(agent),
+      },
+      {
+        id: 'fork',
+        label: 'Fork Session',
+        icon: 'split',
+        separatorBefore: true,
+        action: () => void handleFork(agent),
+      }
+    );
+    if (agent.status === 'working' || agent.rawStatus === 'provisioning') {
+      items.push({
+        id: 'interrupt',
+        label: 'Interrupt / Stop Turn',
+        icon: 'stop',
+        danger: true,
+        action: () => void handleInterrupt(agent),
+      });
+    }
+    items.push(
+      {
+        id: 'copy-id',
+        label: 'Copy Session ID',
+        hint: agent.entityId.slice(0, 12),
+        icon: 'copy',
+        separatorBefore: true,
+        action: () => void copyTextWithToast(agent.entityId!, 'Session ID', app.addToast),
+      },
+      {
+        id: 'shutdown',
+        label: confirmShutdownKey.value === agent.key ? 'Confirm Shutdown Session' : 'Shutdown Session',
+        icon: 'trash',
+        danger: true,
+        action: () => void handleShutdown(agent),
+      }
+    );
+  }
+  openContextMenu(ev, {
+    title: agent.label,
+    subtitle: `${agent.projectName} · ${agent.runtime}`,
+    items,
+  });
+}
+
+function openDashboardApprovalContextMenu(ev: MouseEvent, item: ApprovalItem) {
+  openContextMenu(ev, {
+    title: item.title,
+    subtitle: formatKind(item.kind),
+    items: [
+      {
+        id: 'inspect',
+        label: 'Inspect Details',
+        icon: 'open',
+        action: () => {
+          inspectingApproval.value = item;
+        },
+      },
+      {
+        id: 'approve',
+        label: 'Approve',
+        icon: 'check',
+        separatorBefore: true,
+        disabled: busyApprovalId.value === item.id,
+        action: () => void quickDecideApproval(item, true),
+      },
+      {
+        id: 'deny',
+        label: 'Deny',
+        icon: 'deny',
+        danger: true,
+        disabled: busyApprovalId.value === item.id,
+        action: () => void quickDecideApproval(item, false),
+      },
+      {
+        id: 'copy',
+        label: 'Copy Summary',
+        icon: 'copy',
+        separatorBefore: true,
+        action: () =>
+          void copyTextWithToast(`${item.title}\n${item.summary || ''}`.trim(), 'Summary', app.addToast),
+      },
+    ],
+  });
+}
+
+function openDashboardGitRowContextMenu(
+  ev: MouseEvent,
+  repo: { projectId: string; projectName: string; repoLabel: string; branch: string }
+) {
+  const proj = projectMap.value.get(repo.projectId);
+  if (proj) {
+    openContextMenu(ev, buildProjectContextMenu(proj, { app, router }));
+    return;
+  }
+  openContextMenu(ev, {
+    title: repo.repoLabel,
+    subtitle: `${repo.projectName} · ${repo.branch}`,
+    items: [
+      {
+        id: 'open-code',
+        label: 'Open in Code & Diffs',
+        icon: 'code',
+        action: () => openProjectIn(repo.projectId, '/code'),
+      },
+    ],
+  });
+}
 </script>
 
 <template>
@@ -1569,7 +1766,12 @@ const criticalBannerItems = computed(() => {
             </div>
 
             <div v-else class="station-cards">
-              <div v-for="st in unifiedStations" :key="st.id" class="station-card">
+              <div
+                v-for="st in unifiedStations"
+                :key="st.id"
+                class="station-card"
+                @contextmenu="openStationContextMenu($event, st)"
+              >
                 <div class="station-card__top">
                   <div class="station-card__id">
                     <span
@@ -1756,6 +1958,7 @@ const criticalBannerItems = computed(() => {
                   'agent-row--blue': agent.status === 'working',
                   'agent-row--violet': agent.status === 'waiting_on_subagents',
                 }"
+                @contextmenu="openDashboardAgentContextMenu($event, agent)"
               >
                 <div class="agent-row__top">
                   <div class="agent-row__who">
@@ -1770,6 +1973,13 @@ const criticalBannerItems = computed(() => {
                   </div>
 
                   <div class="agent-row__actions">
+                    <span
+                      v-if="app.queuedCountForAgent(agent.entityId) > 0"
+                      class="state-pill state-pill--amber mono"
+                      :title="`${app.queuedCountForAgent(agent.entityId)} queued message(s)`"
+                    >
+                      {{ app.queuedCountForAgent(agent.entityId) }} QUEUED
+                    </span>
                     <span
                       class="state-pill mono"
                       :class="
@@ -1966,7 +2176,12 @@ const criticalBannerItems = computed(() => {
             <div v-else class="queue-list">
               <!-- Pending Approvals & Code Reviews -->
               <template v-if="queueTab === 'all' || queueTab === 'reviews'">
-                <div v-for="item in filteredApprovals.slice(0, 6)" :key="item.id" class="queue-row queue-row--amber">
+                <div
+                  v-for="item in filteredApprovals.slice(0, 6)"
+                  :key="item.id"
+                  class="queue-row queue-row--amber"
+                  @contextmenu="openDashboardApprovalContextMenu($event, item)"
+                >
                   <div class="queue-row__main" @click="inspectingApproval = item">
                     <div class="queue-row__head">
                       <span class="mini-tag mini-tag--amber">{{ formatKind(item.kind) }}</span>
@@ -2068,7 +2283,12 @@ const criticalBannerItems = computed(() => {
             </div>
 
             <div v-else class="git-list">
-              <div v-for="repo in gitRepoPulses" :key="repo.key" class="git-row">
+              <div
+                v-for="repo in gitRepoPulses"
+                :key="repo.key"
+                class="git-row"
+                @contextmenu="openDashboardGitRowContextMenu($event, repo)"
+              >
                 <div class="git-row__top">
                   <div class="git-row__id">
                     <strong>{{ repo.repoLabel }}</strong>

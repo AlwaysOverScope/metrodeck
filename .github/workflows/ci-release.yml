@@ -26,7 +26,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -48,10 +48,40 @@ jobs:
       ui_desktop: ${{ steps.resolve.outputs.ui_desktop }}
       site: ${{ steps.resolve.outputs.site }}
       deploy: ${{ steps.resolve.outputs.deploy }}
+      is_release: ${{ steps.resolve.outputs.is_release }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # Always enforce strict version consistency across every manifest & lockfile.
+      # Stops immediately if any version file disagrees with Cargo.toml.
+      - name: Verify version consistency across all manifests
+        shell: bash
+        run: bash scripts/check-version-consistency.sh
+
+      # Pull requests must NEVER bump or alter package versions — releases are cut
+      # exclusively via the manual `Cut Release` workflow (which merges directly to main).
+      - name: Block version changes in pull requests
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin "${BASE_REF}"
+          BASE_VER="$(git show "origin/${BASE_REF}:Cargo.toml" | awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}')"
+          if [[ -z "${BASE_VER}" ]]; then
+            echo "::error::Could not determine base version from origin/${BASE_REF}:Cargo.toml"
+            exit 1
+          fi
+          if ! bash scripts/check-version-consistency.sh "${BASE_VER}"; then
+            echo "::error::Pull requests cannot bump or modify package versions (base ${BASE_REF} is v${BASE_VER}). Use the manual 'Cut Release' workflow to release a new version."
+            exit 1
+          fi
+          echo "PR version check OK: all manifests remain at base v${BASE_VER}"
 
       - name: Check modified paths
         id: filter
@@ -90,6 +120,17 @@ jobs:
       - name: Resolve component flags
         id: resolve
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMPONENT: ${{ inputs.component }}
+          BUILD_DESKTOP_UI: ${{ inputs.build_desktop_ui }}
+          GITHUB_REF: ${{ github.ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          FILTER_CORE: ${{ steps.filter.outputs.core }}
+          FILTER_TOOLS: ${{ steps.filter.outputs.tools }}
+          FILTER_UI: ${{ steps.filter.outputs.ui }}
+          FILTER_SITE: ${{ steps.filter.outputs.site }}
+          FILTER_DESKTOP: ${{ steps.filter.outputs.desktop }}
         run: |
           CORE="false"
           TOOLS="false"
@@ -97,39 +138,83 @@ jobs:
           UI_DESKTOP="false"
           SITE="false"
           DEPLOY="false"
+          IS_RELEASE="false"
+          RELEASE_VERSION=""
+          RELEASE_TAG=""
 
-          # Releases are published ONLY from a pushed version tag (v1.2.3). Pushes to main,
-          # pull requests and manual runs test and build but never publish, so a main merge
-          # can't silently replace the installers of an already released version.
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            COMP="${{ inputs.component }}"
+          newest() { printf '%s\n' "$@" | sort -V | tail -n1; }
+          CUR="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' Cargo.toml)"
+          LAST_TAG="$(git tag -l 'v[0-9]*' | sed 's/^v//' | sort -V | tail -n1 || true)"
+
+          # Releases publish automatically from:
+          #   1. A `push` to `main` whose verified manifest version (`CUR`) is strictly newer than
+          #      the latest `v*` git tag (created by the manual `Cut Release` workflow or a version bump PR), OR
+          #   2. A pushed `v*` version tag (legacy / explicit tag cut).
+          # Normal PRs, manual component dispatch, and dev pushes where `CUR == LAST_TAG` test & build
+          # selectively without notarizing or publishing, so versions remain strictly immutable.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            COMP="$COMPONENT"
             [[ "$COMP" == "all" || "$COMP" == "core" ]] && CORE="true"
             [[ "$COMP" == "all" || "$COMP" == "tools" ]] && TOOLS="true"
             if [[ "$COMP" == "all" || "$COMP" == "ui" ]]; then
               UI="true"
-              [[ "${{ inputs.build_desktop_ui }}" == "true" ]] && UI_DESKTOP="true"
+              [[ "$BUILD_DESKTOP_UI" == "true" ]] && UI_DESKTOP="true"
             fi
             [[ "$COMP" == "all" || "$COMP" == "site" ]] && SITE="true"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            IS_RELEASE="true"
+            RELEASE_VERSION="${TAG#v}"
+            RELEASE_TAG="${TAG}"
             CORE="true"
             TOOLS="true"
             UI="true"
             UI_DESKTOP="true"
             SITE="true"
             DEPLOY="true"
-          elif [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "$EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]]; then
+            if [[ -n "${LAST_TAG}" && "${CUR}" != "${LAST_TAG}" && "$(newest "${CUR}" "${LAST_TAG}")" != "${CUR}" ]]; then
+              echo "::error::main manifest version v${CUR} is older than latest released tag v${LAST_TAG}."
+              exit 1
+            fi
+            if [[ -z "${LAST_TAG}" || ( "${CUR}" != "${LAST_TAG}" && "$(newest "${CUR}" "${LAST_TAG}")" == "${CUR}" ) ]]; then
+              echo "Detected new unreleased version v${CUR} on main (latest tag: v${LAST_TAG:-none}) — enabling full release build, macOS notarization, and automatic tag cut."
+              IS_RELEASE="true"
+              RELEASE_VERSION="${CUR}"
+              RELEASE_TAG="v${CUR}"
+              CORE="true"
+              TOOLS="true"
+              UI="true"
+              UI_DESKTOP="true"
+              SITE="true"
+              DEPLOY="true"
+            elif [[ "$EVENT_BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+              CORE="true"
+              TOOLS="true"
+              UI="true"
+              SITE="true"
+            else
+              CORE="${FILTER_CORE:-false}"
+              TOOLS="${FILTER_TOOLS:-false}"
+              UI="${FILTER_UI:-false}"
+              SITE="${FILTER_SITE:-false}"
+              if [[ "$FILTER_DESKTOP" == "true" ]]; then
+                UI_DESKTOP="true"
+              fi
+            fi
+          elif [[ "$EVENT_BEFORE" == "0000000000000000000000000000000000000000" ]]; then
             CORE="true"
             TOOLS="true"
             UI="true"
             SITE="true"
           else
-            CORE="${{ steps.filter.outputs.core || 'false' }}"
-            TOOLS="${{ steps.filter.outputs.tools || 'false' }}"
-            UI="${{ steps.filter.outputs.ui || 'false' }}"
-            SITE="${{ steps.filter.outputs.site || 'false' }}"
+            CORE="${FILTER_CORE:-false}"
+            TOOLS="${FILTER_TOOLS:-false}"
+            UI="${FILTER_UI:-false}"
+            SITE="${FILTER_SITE:-false}"
             # Changes to the desktop app, installer or bundled daemon build and verify all
             # three installers (on PRs and main; nothing is published).
-            if [[ "${{ steps.filter.outputs.desktop }}" == "true" ]]; then
+            if [[ "$FILTER_DESKTOP" == "true" ]]; then
               UI_DESKTOP="true"
             fi
           fi
@@ -140,38 +225,32 @@ jobs:
           echo "ui_desktop=${UI_DESKTOP}" >> "$GITHUB_OUTPUT"
           echo "site=${SITE}" >> "$GITHUB_OUTPUT"
           echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
-          echo "Resolved matrix: core=${CORE} tools=${TOOLS} ui=${UI} ui_desktop=${UI_DESKTOP} site=${SITE} deploy=${DEPLOY}"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved matrix: core=${CORE} tools=${TOOLS} ui=${UI} ui_desktop=${UI_DESKTOP} site=${SITE} deploy=${DEPLOY} is_release=${IS_RELEASE} tag=${RELEASE_TAG:-none}"
 
-      # A version tag publishes only when it is a NEW version: every manifest must carry the
-      # tag's version, the commit must be on main, and no release of that version may exist
-      # for a different commit (re-running the same tag's workflow is allowed).
+      # A release publishes ONLY when it is a NEW version: every manifest & lockfile must agree,
+      # the commit must be on main, and no release of that version may exist for a different commit
+      # (re-running the same commit's workflow is allowed).
       - name: Release guard
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.resolve.outputs.is_release == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.release_tag }}
+          VER: ${{ steps.resolve.outputs.release_version }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF#refs/tags/}"
-          VER="${TAG#v}"
           [[ "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::Tag ${TAG} is not vMAJOR.MINOR.PATCH"; exit 1; }
-          ws_ver() { awk -F'"' '/^\[(workspace\.)?package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' "$1"; }
-          js_ver() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$1"; }
           FAIL=0
-          # The release sets every manifest to the tag's version itself (no manual bump needed),
-          # but the manifests on main must agree with each other first.
-          CUR="$(ws_ver Cargo.toml)"
-          for pair in \
-            "ui/src-tauri/Cargo.toml=$(ws_ver ui/src-tauri/Cargo.toml)" \
-            "ui/win-installer/Cargo.toml=$(ws_ver ui/win-installer/Cargo.toml)" \
-            "ui/package.json=$(js_ver ui/package.json)" \
-            "ui/src-tauri/tauri.conf.json=$(js_ver ui/src-tauri/tauri.conf.json)"; do
-            f="${pair%%=*}"; v="${pair#*=}"
-            if [[ "${v}" != "${CUR}" ]]; then
-              echo "::error file=${f}::version ${v} disagrees with Cargo.toml ${CUR}. Fix the manifests on main (scripts/bump-version.sh ${CUR}) before tagging."
-              FAIL=1
-            fi
-          done
+          # Verify every manifest & lockfile agrees with Cargo.toml (and with VER when releasing from main)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            bash scripts/check-version-consistency.sh || FAIL=1
+          else
+            bash scripts/check-version-consistency.sh "${VER}" || FAIL=1
+          fi
+          CUR="$(awk -F'"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s && /^version *=/{print $2; exit}' Cargo.toml)"
           newest() { printf '%s\n' "$@" | sort -V | tail -n1; }
           if [[ "${VER}" != "${CUR}" && "$(newest "${VER}" "${CUR}")" != "${VER}" ]]; then
             echo "::error::${TAG} is older than the version on main (${CUR}). Tag a newer version."
@@ -245,7 +324,7 @@ jobs:
         run: cargo run -p mdt-cli -- register-dir custom-tools/ --dry-run
 
   test-ui:
-    name: Typecheck, Unit Test & Build UI (ui/)
+    name: Typecheck & Build UI (ui/)
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
@@ -289,7 +368,7 @@ jobs:
         run: npm ci
       - name: Install Playwright Chromium
         run: |
-          python3 -m pip install --upgrade playwright
+          python3 -m pip install playwright==1.65.3
           python3 -m playwright install --with-deps chromium
       - name: Build daemon & run Playwright UI E2E flows
         run: |
@@ -565,19 +644,25 @@ jobs:
           open -a Finder || true
           osascript -e 'tell application "Finder" to get name of startup disk'
 
-      - name: Build Tauri v2 desktop bundle
+      - name: Build Tauri v2 desktop bundle (signed release)
+        if: >-
+          github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))
         working-directory: ui
         # The DMG layout waits on Finder with no timeout of its own; never hang the job.
-        timeout-minutes: 30
+        # Release builds (v* tag or main release bump) also wait for Apple notarization (~25 min+).
+        timeout-minutes: ${{ needs.changes.outputs.is_release == 'true' && 120 || 30 }}
         env:
           NO_STRIP: "true"
+          IS_RELEASE: ${{ needs.changes.outputs.is_release }}
           # Run Tauri's Finder layout step on CI too (see preflight above);
           # without it the DMG ships with no background or icon positions.
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
-          # macOS Developer ID signing + notarization. Secrets are staged under
-          # MD_* names and only exported to Tauri when set, because Tauri treats
-          # an empty APPLE_CERTIFICATE as "present" and fails the build. Without
-          # them the app falls back to the ad-hoc "-" identity in tauri.conf.json.
+          # macOS Developer ID signing + notarization — strictly gated to v* tag releases and
+          # protected main release bumps (is_release == 'true'), never mapped into pull_request
+          # or dev push jobs. Secrets are staged under MD_* names and only exported to Tauri
+          # when set, because Tauri treats an empty APPLE_CERTIFICATE as "present" and fails.
           MD_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           MD_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           MD_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -592,11 +677,13 @@ jobs:
           else
             if [[ -n "${MD_APPLE_CERTIFICATE}" && -n "${MD_APPLE_SIGNING_IDENTITY}" ]]; then
               echo "Signing with Developer ID"
+              touch /tmp/md_apple_signed
               export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
               export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD}"
               export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
               if [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
                 echo "Notarization enabled"
+                touch /tmp/md_apple_notarized
                 export APPLE_ID="${MD_APPLE_ID}"
                 export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
                 export APPLE_TEAM_ID="${MD_APPLE_TEAM_ID}"
@@ -606,6 +693,27 @@ jobs:
             else
               echo "::warning::Apple signing secrets not set; building ad-hoc signed app (users must use Open Anyway)"
             fi
+            npm run tauri:build -- --bundles dmg
+          fi
+        shell: bash
+
+      - name: Build Tauri v2 desktop bundle (unsigned verification)
+        if: >-
+          ${{ !(github.event_name != 'pull_request' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.is_release == 'true'))) }}
+        working-directory: ui
+        timeout-minutes: 30
+        env:
+          NO_STRIP: "true"
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+        run: |
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            npm run tauri:build -- --bundles deb,appimage
+          elif [[ "${RUNNER_OS}" == "Windows" ]]; then
+            npm run tauri:build -- --no-bundle
+          else
+            echo "Non-release / PR build; building ad-hoc signed app without production Apple signing secrets"
             npm run tauri:build -- --bundles dmg
           fi
         shell: bash
@@ -620,6 +728,8 @@ jobs:
       - name: Verify macOS app signature
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          IS_RELEASE: ${{ needs.changes.outputs.is_release }}
         run: |
           set -euo pipefail
           # Verify the app inside the shipped DMG (Tauri removes the
@@ -663,11 +773,25 @@ jobs:
           test -x "${APP}/Contents/MacOS/metrodeck-daemon"
           codesign --verify --strict --verbose=2 "${APP}/Contents/MacOS/metrodeck-daemon"
           "${APP}/Contents/MacOS/metrodeck-daemon" --version
-          codesign -dv --verbose=2 "${APP}" 2>&1 | grep -E "Authority|TeamIdentifier|Signature|flags" || true
+          SIGN_INFO="$(codesign -dv --verbose=2 "${APP}" 2>&1 || true)"
+          echo "${SIGN_INFO}" | grep -E "Authority|TeamIdentifier|Signature|flags" || true
+          if [[ -f /tmp/md_apple_signed ]]; then
+            if ! echo "${SIGN_INFO}" | grep -q "Authority=Developer ID Application:"; then
+              echo "::error::Signed macOS release build is missing Developer ID Application authority"
+              exit 1
+            fi
+          fi
           if xcrun stapler validate "${APP}"; then
             spctl -a -vvv -t exec "${APP}"
           else
-            echo "::warning::App is not notarized; Gatekeeper will require Open Anyway"
+            if [[ -f /tmp/md_apple_notarized ]]; then
+              echo "::error::Notarized macOS release build failed xcrun stapler validate"
+              exit 1
+            elif [[ "${IS_RELEASE}" == "true" || "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::warning::App is not notarized; Gatekeeper will require Open Anyway"
+            else
+              echo "App not notarized (expected: only release builds are notarized)"
+            fi
           fi
 
       - name: Build custom OLED Ink Windows installer
@@ -769,6 +893,183 @@ jobs:
           path: dist-ui-desktop/*
           if-no-files-found: warn
 
+  build-ui-android:
+    name: Build UI Android (arm64-v8a APK)
+    needs: [changes, test-ui]
+    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
+      - name: Apply release version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/bump-version.sh "${GITHUB_REF_NAME#v}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri -> target
+
+      - name: Configure Android SDK & NDK environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK}" || ! -d "${NDK}" ]]; then
+            NDK="$(ls -d "${SDK}/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [[ -z "${NDK}" || ! -d "${NDK}" ]]; then
+            echo "::error::Android NDK not found under ${SDK}/ndk"
+            exit 1
+          fi
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK}" >> "$GITHUB_ENV"
+          if [[ -x "${SDK}/cmdline-tools/latest/bin/sdkmanager" ]]; then
+            yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          echo "Using ANDROID_HOME=${SDK} and NDK_HOME=${NDK}"
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Initialize Tauri v2 Android project & build release APK
+        working-directory: ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf src-tauri/gen/android
+          npx tauri android init --ci
+          # Generate Android launcher & adaptive mipmap icons from MetroDeck's real 512x512 logo
+          npx tauri icon src-tauri/icons/icon.png
+          # Apply tracked MetroDeck Android native overlay (MainActivity.kt with MetroDeckAndroid
+          # JS bridge + Chrome Custom Tabs openAuthBrowser + deep-link onNewIntent, LiveStatusService,
+          # AndroidManifest.xml metrodeck:// intent filter + singleTask, ProGuard @JavascriptInterface
+          # keep rules, androidx.browser:browser, targetSdk=35, cleartext HTTP for LAN/Tailscale).
+          node scripts/android-apply-overlay.mjs
+          npx tauri android build --apk --target aarch64
+
+      - name: Align, sign & verify Android APK
+        shell: bash
+        env:
+          MD_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MD_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MD_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MD_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import json; print(json.load(open("ui/src-tauri/tauri.conf.json"))["version"])')"
+          UNSIGNED="$(find ui/src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n1)"
+          if [[ -z "${UNSIGNED}" || ! -f "${UNSIGNED}" ]]; then
+            echo "::error::Could not locate built release-unsigned APK"
+            find ui/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)"
+          mkdir -p dist-android
+          ALIGNED="/tmp/metrodeck-aligned.apk"
+          SIGNED="dist-android/MetroDeck_${VER}_arm64.apk"
+          KS_PATH="/tmp/metrodeck-release.jks"
+          trap 'rm -f "${ALIGNED}" "${KS_PATH}"' EXIT
+
+          "${BUILD_TOOLS}/zipalign" -P 16 -f 4 "${UNSIGNED}" "${ALIGNED}"
+
+          if [[ -n "${MD_ANDROID_KEYSTORE_B64}" && -n "${MD_ANDROID_KEYSTORE_PASS}" && -n "${MD_ANDROID_KEY_ALIAS}" ]]; then
+            echo "Signing APK with configured release keystore"
+            printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
+            KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --v4-signing-enabled false \
+              --ks "${KS_PATH}" \
+              --ks-pass "pass:${MD_ANDROID_KEYSTORE_PASS}" \
+              --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
+              --key-pass "pass:${KEY_PASS}" \
+              --out "${SIGNED}" \
+              "${ALIGNED}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set; signing alpha APK with ephemeral keystore (configure ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS for in-place upgrades)"
+            keytool -genkeypair \
+              -keystore "${KS_PATH}" \
+              -storepass android \
+              -alias metrodeck \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=MetroDeck Alpha, OU=Release, O=AlwaysOverScope, C=US" >/dev/null 2>&1
+            "${BUILD_TOOLS}/apksigner" sign \
+              --v4-signing-enabled false \
+              --ks "${KS_PATH}" \
+              --ks-pass pass:android \
+              --ks-key-alias metrodeck \
+              --key-pass pass:android \
+              --out "${SIGNED}" \
+              "${ALIGNED}"
+          fi
+          rm -f "${SIGNED}.idsig"
+
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED}"
+          # Verify native Android bridge, @JavascriptInterface annotation, Chrome Custom Tabs,
+          # metrodeck:// deep-link intent filter, singleTask, and LiveStatusService survived R8.
+          MANIFEST_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file AndroidManifest.xml)"
+          grep -q 'scheme.*="metrodeck"' <<< "${MANIFEST_DUMP}"
+          grep -q 'launchMode.*=2' <<< "${MANIFEST_DUMP}"
+          grep -q 'dev.metrodeck.app.LiveStatusService' <<< "${MANIFEST_DUMP}"
+          # Verify MetroDeck adaptive launcher icon foreground survived (not shadowed by stock Android robot drawable-v24)
+          FG_FILE="$("${BUILD_TOOLS}/aapt2" dump resources "${SIGNED}" | awk '/drawable\/ic_launcher_foreground/{flag=1;next} flag && /res\//{for(i=1;i<=NF;i++) if($i ~ /^res\//){print $i; exit}}')"
+          test -n "${FG_FILE}"
+          FG_DUMP="$("${BUILD_TOOLS}/aapt2" dump xmltree "${SIGNED}" --file "${FG_FILE}")"
+          if grep -q 'M65.3,45.828' <<< "${FG_DUMP}"; then
+            echo "::error::APK shipped stock Android robot icon in ${FG_FILE} instead of MetroDeck logo"
+            exit 1
+          fi
+          grep -qi 'fff3f4fa' <<< "${FG_DUMP}"
+          grep -qi 'ff34d399' <<< "${FG_DUMP}"
+          python3 - "${SIGNED}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+          required = [
+              b"Ldev/metrodeck/app/MainActivity$AndroidBridge;",
+              b"Landroid/webkit/JavascriptInterface;",
+              b"MetroDeckAndroid",
+              b"isAndroidNative",
+              b"openAuthBrowser",
+              b"consumePendingDeepLink",
+              b"android.support.customtabs.extra.SESSION",
+          ]
+          missing = [r.decode() for r in required if r not in dex]
+          if missing:
+              raise SystemExit(f"Release APK missing required Android native symbols: {missing}")
+          print("Release APK native bridge, CustomTabs, and manifest verified OK.")
+          PY
+          ls -lh "${SIGNED}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-android
+          path: dist-android/*
+
   build-site:
     name: Build & Deploy Site
     needs: [changes, test-site]
@@ -801,7 +1102,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'metrodeck-site' }}
-        run: npx --yes wrangler pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
+        run: npx --yes wrangler@3.114.17 pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
       - uses: actions/upload-artifact@v4
         with:
           name: site-web
@@ -812,6 +1113,8 @@ jobs:
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish Split GitHub Releases & Manifest
+    permissions:
+      contents: write
     needs:
       - changes
       - test-core
@@ -823,6 +1126,7 @@ jobs:
       - build-tools
       - build-ui-web
       - build-ui-desktop
+      - build-ui-android
       - build-site
     if: |
       always() &&
@@ -838,35 +1142,76 @@ jobs:
       needs.build-tools.result != 'failure' &&
       needs.build-ui-web.result != 'failure' &&
       needs.build-ui-desktop.result != 'failure' &&
+      needs.build-ui-android.result != 'failure' &&
       needs.build-site.result != 'failure' &&
       (
         needs.build-core.result == 'success' ||
         needs.build-tools.result == 'success' ||
         needs.build-ui-web.result == 'success' ||
         needs.build-ui-desktop.result == 'success' ||
+        needs.build-ui-android.result == 'success' ||
         needs.build-site.result == 'success'
       )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
           path: artifacts-raw
 
-      - name: Determine release version
+      - name: Determine & re-verify release version
         id: ver
         shell: bash
+        env:
+          RESOLVED_TAG: ${{ needs.changes.outputs.release_tag }}
+          RESOLVED_VER: ${{ needs.changes.outputs.release_version }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ -n "${RESOLVED_TAG}" ]]; then
+            TAG="${RESOLVED_TAG}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
             CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version *=/{print $2; exit}' Cargo.toml)"
             TAG="v${CARGO_VER}"
           fi
+          VER="${TAG#v}"
+          # Re-verify every manifest & lockfile matches the release version before cutting tags
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            bash scripts/check-version-consistency.sh "${VER}"
+          else
+            bash scripts/check-version-consistency.sh
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cut & push release tag (if releasing from main)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags -q origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            EXISTING_SHA="$(git rev-list -n1 "refs/tags/${TAG}")"
+            if [[ "${EXISTING_SHA}" != "${GIT_SHA}" ]]; then
+              echo "::error::Tag ${TAG} already exists on commit ${EXISTING_SHA} (expected ${GIT_SHA}). Refusing to overwrite."
+              exit 1
+            fi
+            echo "Tag ${TAG} already points at ${GIT_SHA}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" "${GIT_SHA}" -m "MetroDeck ${TAG}"
+          # Pushing with GITHUB_TOKEN does not recursively re-trigger ci-release.yml on the tag
+          git push origin "refs/tags/${TAG}"
+          echo "Cut and pushed release tag ${TAG} -> ${GIT_SHA}"
 
       - name: Partition artifacts, generate SHA256SUMS.txt, release notes, and releases.json
         env:
@@ -882,7 +1227,7 @@ jobs:
 
           shopt -s nullglob
           for d in artifacts-raw/core-*; do cp -a "$d"/* out/core/ 2>/dev/null || true; done
-          for d in artifacts-raw/ui-desktop-* artifacts-raw/ui-web; do cp -a "$d"/* out/app/ 2>/dev/null || true; done
+          for d in artifacts-raw/ui-desktop-* artifacts-raw/ui-android artifacts-raw/ui-web; do cp -a "$d"/* out/app/ 2>/dev/null || true; done
           for d in artifacts-raw/tools-*; do cp -a "$d"/* out/tools/ 2>/dev/null || true; done
           for d in artifacts-raw/site-web; do cp -a "$d"/* out/site/ 2>/dev/null || true; done
 
@@ -982,7 +1327,7 @@ jobs:
               rows_md = "\n".join(rows)
               notes = textwrap.dedent(f"""\
                 ### Looking for another MetroDeck download?
-                - **Desktop & Web App (Windows / macOS / Linux / Web):** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})
+                - **Desktop, Android & Web App (Windows / macOS / Linux / Android APK / Web):** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})
                 - **Tools Bundle (`mdt`, invoice, STT, UPS collector):** [`{tools_tag}`](https://github.com/{repo}/releases/tag/{tools_tag})
                 - **Homelab / Remote Infra Node (`metrodeck-infra`):** [`{org}/metrodeck-infra`](https://github.com/{org}/metrodeck-infra/releases/latest)
 
@@ -1012,6 +1357,8 @@ jobs:
                       plat = "Linux (Ubuntu/Debian — .deb)"
                   elif low.endswith(".appimage"):
                       plat = "Linux (Universal — AppImage)"
+                  elif low.endswith(".apk"):
+                      plat = "Android (ARM64 — APK)"
                   elif fname == "metrodeck-ui-web.tar.gz":
                       plat = "Self-Hosted Web UI (Static Bundle)"
                   else:
@@ -1019,7 +1366,7 @@ jobs:
                   rows.append(f"| {plat} | {link(app_tag, fname)} |")
               rows_md = "\n".join(rows)
               notes = textwrap.dedent(f"""\
-                ### MetroDeck Desktop & Web App (`{tag}`)
+                ### MetroDeck Desktop, Android & Web App (`{tag}`)
 
                 | Platform | Download |
                 |---|---|
@@ -1168,8 +1515,15 @@ jobs:
           fi
 
   # After a tag release, record the released version on main (the build already used it).
+  # Because `main` is branch-protected (PR + required checks), GITHUB_TOKEN cannot push directly.
+  # If a bypass token (secrets.RELEASE_SYNC_TOKEN) is configured, push directly to main;
+  # otherwise push a release-sync branch `chore/release-v<VER>` and open a PR (or link the
+  # one-click compare/PR URL in the job summary if Actions PR creation is disabled).
   sync-release-version:
     name: Commit release version to main
+    permissions:
+      contents: write
+      pull-requests: write
     needs: [changes, publish-release]
     if: startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success'
     runs-on: ubuntu-latest
@@ -1178,8 +1532,13 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
+          token: ${{ secrets.RELEASE_SYNC_TOKEN || github.token }}
       - name: Bump manifests on main to the tag
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_SYNC_TOKEN || github.token }}
+          HAS_BYPASS_TOKEN: ${{ secrets.RELEASE_SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
@@ -1192,9 +1551,74 @@ jobs:
             echo "::warning::main is already at ${CUR} (newer than ${VER}); leaving it alone"
             exit 0
           fi
+
           bash scripts/bump-version.sh "${VER}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "chore(release): v${VER} [skip ci]"
-          git push origin HEAD:main
+          git add -- \
+            Cargo.toml \
+            Cargo.lock \
+            CHANGELOG.md \
+            ui/package.json \
+            ui/package-lock.json \
+            ui/src-tauri/Cargo.toml \
+            ui/src-tauri/Cargo.lock \
+            ui/src-tauri/tauri.conf.json \
+            ui/win-installer/Cargo.toml \
+            ui/win-installer/Cargo.lock \
+            site/package.json \
+            site/package-lock.json
+
+          GIT_AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${GIT_AUTH_B64}"
+          git_push_authed() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${GIT_AUTH_B64}" \
+              git push "$@"
+          }
+
+          # 1. If a bypass token (RELEASE_SYNC_TOKEN) is configured, push directly to main.
+          if [[ "${HAS_BYPASS_TOKEN}" == "true" ]]; then
+            git commit -m "chore(release): v${VER} [skip ci]"
+            if git_push_authed origin HEAD:main; then
+              echo "Pushed v${VER} version bump directly to main."
+              exit 0
+            fi
+            echo "::warning::Direct push to main rejected; falling back to release-sync PR branch."
+            git reset --soft HEAD~1
+          fi
+
+          # 2. Protected-branch safe path: push `chore/release-v${VER}` (without [skip ci] so PR
+          #    status checks run) and open/update a PR to main.
+          BRANCH="chore/release-v${VER}"
+          git commit -m "chore(release): v${VER}"
+          git_push_authed --force origin "HEAD:refs/heads/${BRANCH}"
+
+          COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
+          EXISTING_PR="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --base main --state open --json url --jq '.[0].url' 2>/dev/null || true)"
+          if [[ -n "${EXISTING_PR}" ]]; then
+            echo "Updated existing release-sync PR: ${EXISTING_PR}"
+            echo "Updated release version bump PR for \`v${VER}\`: ${EXISTING_PR}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if PR_URL="$(gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(release): v${VER}" \
+            --body "Automated manifest version sync after publishing release \`v${VER}\`." 2>&1)"; then
+            echo "Opened release-sync PR: ${PR_URL}"
+            echo "Opened release version bump PR for \`v${VER}\`: ${PR_URL}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::notice::Pushed ${BRANCH} for v${VER} version sync, but Actions is not permitted to create PRs (${PR_URL}). Open the PR here: ${COMPARE_URL}"
+            {
+              echo "### Release version bump ready (\`v${VER}\`)"
+              echo ""
+              echo "Branch \`${BRANCH}\` was pushed with the \`v${VER}\` manifest bump because \`main\` is branch-protected and GitHub Actions cannot create pull requests automatically."
+              echo ""
+              echo "- [Open PR for \`${BRANCH}\`](${COMPARE_URL})"
+              echo "- To automate this PR on future tags, enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** (or configure a \`RELEASE_SYNC_TOKEN\` secret)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi

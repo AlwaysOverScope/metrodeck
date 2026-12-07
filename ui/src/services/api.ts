@@ -1,16 +1,22 @@
 import type {
   AccountProfileResponse,
+  ActivateBranchRequest,
+  ActiveBranchSession,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentSessionSpec,
   AgentTranscriptResponse,
   ApplyUpdateRequest,
   ApprovalItem,
+  BranchesOverviewResponse,
+  BranchJobStatus,
   BrowserPreviewTab,
   BuildVersionInfo,
   ClawtreeSendRequest,
   ClawtreeSendResponse,
   ClawtreeSession,
+  CloseProjectResourcesResponse,
+  CodeFileDiffResponse,
   CompatibilityReconciliationResult,
   CompatibilitySelfTestReport,
   CompleteOnboardingRequest,
@@ -22,6 +28,7 @@ import type {
   DashboardOverview,
   DecideApprovalRequest,
   DefaultSecretVaultResponse,
+  DeleteProjectResponse,
   Entity,
   ExtensionCatalogItem,
   ExtensionPackage,
@@ -59,6 +66,7 @@ import type {
   NotificationRecord,
   PermissionRule,
   Project,
+  ProjectCodeOverview,
   ProjectGitSetup,
   ProjectSecretSpec,
   ProjectVmTarget,
@@ -76,9 +84,11 @@ import type {
   SetupTailscaleRequest,
   SetupTailscaleResponse,
   SimulateCompatibilityRequest,
+  SpawnAgentRequest,
   StartOAuthLinkRequest,
   StartProviderLoginRequest,
   StorageStatusResponse,
+  StopBranchRequest,
   SubmitCodeReviewRequest,
   SyncRequest,
   SyncResponse,
@@ -103,6 +113,15 @@ import type {
   VmTerminalSession,
   VsCodeStatusResponse,
 } from '@/types/protocol';
+import type {
+  SpecFlowCommentCard,
+  SpecFlowCommentMutationRequest,
+  SpecFlowDomainMemory,
+  SpecFlowMemorySaveRequest,
+  SpecFlowState,
+  SpecFlowStateResponse,
+} from '@/types/specflow';
+import { isSafeBearerEndpoint } from './endpointRace';
 
 export class ApiHttpError extends Error {
   constructor(
@@ -134,7 +153,7 @@ export class AeApiClient {
       Accept: 'application/json',
     };
     const token = (tokenOverride ?? this.getConfig().authToken)?.trim();
-    if (token) {
+    if (token && isSafeBearerEndpoint(this.base())) {
       h.Authorization = `Bearer ${token}`;
     }
     return h;
@@ -254,6 +273,30 @@ export class AeApiClient {
         method: 'PATCH',
         body: JSON.stringify(patch),
       }
+    );
+  }
+
+  async closeProjectResources(
+    id: string,
+    opts?: { remove_sessions?: boolean }
+  ): Promise<CloseProjectResourcesResponse> {
+    return this.request<CloseProjectResourcesResponse>(
+      `/api/v1/projects/${encodeURIComponent(id)}/close-resources`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ remove_sessions: Boolean(opts?.remove_sessions) }),
+      },
+      30_000
+    );
+  }
+
+  async deleteProject(id: string): Promise<DeleteProjectResponse> {
+    return this.request<DeleteProjectResponse>(
+      `/api/v1/projects/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+      30_000
     );
   }
 
@@ -403,6 +446,7 @@ export class AeApiClient {
     agent_id: string;
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
+    seq?: number;
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}/send_now`,
@@ -418,6 +462,7 @@ export class AeApiClient {
     agent_id: string;
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
+    seq?: number;
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}`,
@@ -434,6 +479,7 @@ export class AeApiClient {
     agent_id: string;
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
+    seq?: number;
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(queueId)}`,
@@ -530,9 +576,22 @@ export class AeApiClient {
     });
   }
 
-  async getAgentTranscript(id: string): Promise<AgentTranscriptResponse> {
+  async getAgentTranscript(
+    id: string,
+    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+  ): Promise<AgentTranscriptResponse> {
+    const params = new URLSearchParams();
+    if (typeof opts?.limit === 'number' && opts.limit > 0) {
+      params.set('limit', String(Math.floor(opts.limit)));
+    }
+    if (typeof opts?.beforeIndex === 'number' && opts.beforeIndex >= 0) {
+      params.set('before_index', String(Math.floor(opts.beforeIndex)));
+    }
+    const qs = params.toString();
+    const suffix = qs ? `?${qs}` : '';
     return this.request<AgentTranscriptResponse>(
-      `/api/v1/agents/${encodeURIComponent(id)}/transcript`
+      `/api/v1/agents/${encodeURIComponent(id)}/transcript${suffix}`,
+      opts?.signal ? { signal: opts.signal } : undefined
     );
   }
 
@@ -730,6 +789,19 @@ export class AeApiClient {
     );
   }
 
+  async setAgentTransport(
+    agentId: string,
+    transport: 'acp' | 'tmux'
+  ): Promise<{ ok: boolean; agent: AgentSessionSpec; seq: number }> {
+    return this.request<{ ok: boolean; agent: AgentSessionSpec; seq: number }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/transport`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ transport }),
+      }
+    );
+  }
+
   async syncIntegrationSessions(
     integrationId: string,
     setAsDefault = true,
@@ -799,12 +871,39 @@ export class AeApiClient {
     );
   }
 
+  async projectCodeOverview(
+    projectId: string,
+    repoId?: string | null
+  ): Promise<ProjectCodeOverview> {
+    const qs = repoId ? `?repo=${encodeURIComponent(repoId)}` : '';
+    return this.request<ProjectCodeOverview>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/code${qs}`
+    );
+  }
+
+  async projectCodeDiff(
+    projectId: string,
+    subpath: string,
+    opts?: { repo?: string | null; scope?: 'working' | 'commit'; sha?: string | null }
+  ): Promise<CodeFileDiffResponse> {
+    const params = new URLSearchParams({ subpath });
+    if (opts?.repo) params.set('repo', opts.repo);
+    if (opts?.scope) params.set('scope', opts.scope);
+    if (opts?.sha) params.set('sha', opts.sha);
+    return this.request<CodeFileDiffResponse>(
+      `/api/v1/projects/${encodeURIComponent(projectId)}/code/diff?${params.toString()}`
+    );
+  }
+
   async projectReadFile(
     projectId: string,
-    subpath: string
+    subpath: string,
+    repoId?: string | null
   ): Promise<FilePreviewResponse> {
+    const params = new URLSearchParams({ subpath });
+    if (repoId) params.set('repo', repoId);
     return this.request<FilePreviewResponse>(
-      `/api/v1/projects/${encodeURIComponent(projectId)}/fs/file?subpath=${encodeURIComponent(subpath)}`
+      `/api/v1/projects/${encodeURIComponent(projectId)}/fs/file?${params.toString()}`
     );
   }
 
@@ -841,6 +940,51 @@ export class AeApiClient {
         project_id: projectId || null,
         path,
       }),
+    });
+  }
+
+  async getSpecFlowState(projectId?: string | null): Promise<SpecFlowStateResponse> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return this.request<SpecFlowStateResponse>(`/api/v1/specflow/state${qs}`);
+  }
+
+  async putSpecFlowState(
+    state: SpecFlowState,
+    projectId?: string | null
+  ): Promise<SpecFlowStateResponse> {
+    return this.request<SpecFlowStateResponse>('/api/v1/specflow/state', {
+      method: 'PUT',
+      body: JSON.stringify({
+        project_id: projectId || null,
+        state,
+      }),
+    });
+  }
+
+  async mutateSpecFlowComment(
+    req: SpecFlowCommentMutationRequest
+  ): Promise<{ ok: boolean; comment: SpecFlowCommentCard }> {
+    return this.request<{ ok: boolean; comment: SpecFlowCommentCard }>('/api/v1/specflow/comments', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async saveSpecFlowMemory(
+    req: SpecFlowMemorySaveRequest
+  ): Promise<{ ok: boolean; memory: SpecFlowDomainMemory }> {
+    return this.request<{ ok: boolean; memory: SpecFlowDomainMemory }>('/api/v1/specflow/memory', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async spawnAgentDirect(
+    req: SpawnAgentRequest
+  ): Promise<{ agent: AgentSessionSpec; seq?: number }> {
+    return this.request<{ agent: AgentSessionSpec; seq?: number }>('/api/v1/agents', {
+      method: 'POST',
+      body: JSON.stringify(req),
     });
   }
 
@@ -1897,6 +2041,40 @@ export class AeApiClient {
     restart_required: boolean;
   }> {
     return this.request('/api/v1/system/update/rollback', { method: 'POST' });
+  }
+
+  async listBranches(refresh = false): Promise<BranchesOverviewResponse> {
+    const qs = refresh ? '?refresh=true' : '';
+    return this.request(`/api/v1/system/branches${qs}`);
+  }
+
+  async getBranchStatus(): Promise<{
+    ok: boolean;
+    is_sandbox_daemon: boolean;
+    sandbox_branch_name?: string | null;
+    alpha_fallback_available: boolean;
+    active?: ActiveBranchSession | null;
+    job: BranchJobStatus;
+  }> {
+    return this.request('/api/v1/system/branches/status');
+  }
+
+  async activateBranch(
+    req: ActivateBranchRequest
+  ): Promise<{ ok: boolean; job: BranchJobStatus }> {
+    return this.request('/api/v1/system/branches/activate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async stopBranch(
+    req: StopBranchRequest = {}
+  ): Promise<{ ok: boolean; restored_live_alpha: boolean }> {
+    return this.request('/api/v1/system/branches/stop', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
   }
 
   async restartSystemDaemon(): Promise<{

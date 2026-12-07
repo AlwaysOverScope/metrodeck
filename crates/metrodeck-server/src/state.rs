@@ -14,6 +14,7 @@ use chrono::Utc;
 use serde_json::Value;
 use serde::{Deserialize, Serialize};
 
+use crate::compute::ComputeManager;
 use crate::integrations::IntegrationManager;
 use crate::vm_terminal::VmTerminalManager;
 
@@ -59,6 +60,9 @@ pub struct AppConfig {
     /// Allowed OIDC subject (`sub`) identifiers when `auth_mode == Oidc`.
     #[serde(default)]
     pub oidc_allowed_subs: Vec<String>,
+    /// Expected OIDC audience (`aud` / OAuth client ID) values when `auth_mode == Oidc`.
+    #[serde(default)]
+    pub oidc_audiences: Vec<String>,
     /// Optional shared pairing bearer token when `auth_mode == PairingToken` (or machine override in OIDC mode).
     #[serde(default)]
     pub pairing_token: Option<String>,
@@ -116,6 +120,7 @@ impl Default for AppConfig {
             oidc_issuer: None,
             oidc_allowed_emails: Vec::new(),
             oidc_allowed_subs: Vec::new(),
+            oidc_audiences: Vec::new(),
             pairing_token: None,
             hub_url: None,
             hub_refresh_token: None,
@@ -134,10 +139,28 @@ pub struct AppState {
     pub clawtree: ClawtreeBridge,
     pub integrations: IntegrationManager,
     pub vm_terminals: VmTerminalManager,
+    /// Compute infrastructure catalog, host yield mode, kill switch & offloaded build job manager.
+    pub compute: ComputeManager,
+    /// Native Agent Client Protocol (ACP) stdio session manager (`agy acp --stdio`).
+    pub acp: Arc<crate::acp::AcpManager>,
     /// Tier 3 Enterprise plugin registry (empty in Tier 1/2 Core; plugins attach at startup).
     pub vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     /// Client-side auto-rotating per-infra lease manager (active on remote Stations enrolled with a Control Plane).
     pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
+    /// Daemon-lifetime random HMAC-SHA256 signing key for per-session MCP tokens.
+    pub mcp_signing_key: Arc<[u8; 32]>,
+}
+
+fn generate_daemon_signing_key() -> Arc<[u8; 32]> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut key = [0u8; 32];
+    if SystemRandom::new().fill(&mut key).is_err() {
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        key[..16].copy_from_slice(u1.as_bytes());
+        key[16..].copy_from_slice(u2.as_bytes());
+    }
+    Arc::new(key)
 }
 
 impl AppState {
@@ -164,20 +187,26 @@ impl AppState {
         let integrations = IntegrationManager::new(store.clone(), config.credentials_dir.clone())
             .with_daemon_url(daemon_url);
         let vm_terminals = VmTerminalManager::new();
+        let compute = ComputeManager::new();
+        let acp = Arc::new(crate::acp::AcpManager::new());
         let vault_plugins = Arc::new(metrodeck_vault::VaultPluginRegistry::new());
         let hub_lease = Arc::new(crate::infra_leases::HubLeaseClient::new(
             &config.db_path,
             config.hub_url.as_deref(),
             config.hub_refresh_token.as_deref(),
         ));
+        let mcp_signing_key = generate_daemon_signing_key();
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
             hosts: hosts.clone(),
             integrations: integrations.clone(),
             vm_terminals: vm_terminals.clone(),
+            compute: compute.clone(),
+            acp: acp.clone(),
             vault_plugins: vault_plugins.clone(),
             hub_lease: hub_lease.clone(),
+            mcp_signing_key: mcp_signing_key.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -185,6 +214,7 @@ impl AppState {
         seed_builtin_git_tools(&store);
         seed_builtin_notes_tools(&store);
         seed_builtin_orchestrator_tools(&store);
+        seed_builtin_invoice_tools(&store);
         let app = Self {
             config,
             store,
@@ -193,8 +223,11 @@ impl AppState {
             clawtree,
             integrations,
             vm_terminals,
+            compute,
+            acp,
             vault_plugins,
             hub_lease,
+            mcp_signing_key,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         crate::compat::reconcile_compatibility_sync_on_startup(&app);
@@ -211,8 +244,11 @@ struct GitBuiltinToolDelegate {
     hosts: HostManager,
     integrations: IntegrationManager,
     vm_terminals: VmTerminalManager,
+    compute: ComputeManager,
+    acp: Arc<crate::acp::AcpManager>,
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
+    mcp_signing_key: Arc<[u8; 32]>,
 }
 
 #[async_trait]
@@ -260,8 +296,11 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         ),
                         integrations: self.integrations.clone(),
                         vm_terminals: self.vm_terminals.clone(),
+                        compute: self.compute.clone(),
+                        acp: self.acp.clone(),
                         vault_plugins: self.vault_plugins.clone(),
                         hub_lease: self.hub_lease.clone(),
+                        mcp_signing_key: self.mcp_signing_key.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -289,8 +328,11 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             clawtree: ClawtreeBridge::new(self.store.clone(), self.config.clawtree_endpoint.clone()),
             integrations: self.integrations.clone(),
             vm_terminals: self.vm_terminals.clone(),
+            compute: self.compute.clone(),
+            acp: self.acp.clone(),
             vault_plugins: self.vault_plugins.clone(),
             hub_lease: self.hub_lease.clone(),
+            mcp_signing_key: self.mcp_signing_key.clone(),
         };
 
         if tool.name.starts_with("notes.") {
@@ -828,4 +870,99 @@ fn seed_builtin_orchestrator_tools(store: &Store) {
         };
         let _ = store.seed_tool_quiet(def);
     }
+}
+
+fn seed_builtin_invoice_tools(store: &Store) {
+    let now = Utc::now();
+    let create_draft = ToolDefinition {
+        name: "invoice.create_draft".into(),
+        provider_id: "metrodeck-tools-invoice".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        category: "billing".into(),
+        description: "Generate a structured invoice draft for operator review before sending.".into(),
+        args_hint: r#"{"client":"XYZ Corp","amount":4250,"currency":"USD","memo":"Sprint work"}"#
+            .into(),
+        transport: ToolTransport::Builtin,
+        endpoint: String::new(),
+        args: Vec::new(),
+        auth_token: None,
+        timeout_ms: 15_000,
+        default_effect: PolicyEffect::Allow,
+        expose_to_lockai: true,
+        declared_permissions: DeclaredToolPermissions {
+            lockai_capabilities: vec!["invoice.create_draft".into()],
+            required_domains: Vec::new(),
+            required_secrets: Vec::new(),
+            requires_operator_opt_in: false,
+        },
+        review_workflow: Some(metrodeck_protocol::ReviewWorkflowSpec {
+            follow_up_tool: "invoice.send".into(),
+            review_title: "Review & Send Invoice".into(),
+            notify_priority: "high".into(),
+        }),
+        compatibility: metrodeck_protocol::CompatibilityRequirements {
+            min_daemon_version: Some("0.2.0".into()),
+            max_daemon_version: None,
+            protocol_version: Some(1),
+            uses_apis: vec![
+                "daemon.protocol.v1".into(),
+                "runtime.builtin.v1".into(),
+                "api.approvals.two_phase.v1".into(),
+                "tools.lockai_spi.v1".into(),
+            ],
+            min_sdk_version: None,
+        },
+        compatibility_report: None,
+        auto_disabled_reason: None,
+        enabled: true,
+        metadata: [("phase".to_string(), "1-draft".to_string())]
+            .into_iter()
+            .collect(),
+        registered_at: now,
+    };
+
+    let send_invoice = ToolDefinition {
+        name: "invoice.send".into(),
+        provider_id: "metrodeck-tools-invoice".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        category: "billing".into(),
+        description: "Trusted host-only follow-up tool that dispatches an approved invoice.".into(),
+        args_hint: r#"{"draft_id":"INV-...","client":"XYZ Corp","amount":4250,"memo":"..."}"#
+            .into(),
+        transport: ToolTransport::Builtin,
+        endpoint: String::new(),
+        args: Vec::new(),
+        auth_token: None,
+        timeout_ms: 15_000,
+        default_effect: PolicyEffect::RequireApproval,
+        expose_to_lockai: false,
+        declared_permissions: DeclaredToolPermissions {
+            lockai_capabilities: Vec::new(),
+            required_domains: vec!["api.stripe.com".into()],
+            required_secrets: vec!["STRIPE_API_KEY".into()],
+            requires_operator_opt_in: false,
+        },
+        review_workflow: None,
+        compatibility: metrodeck_protocol::CompatibilityRequirements {
+            min_daemon_version: Some("0.2.0".into()),
+            max_daemon_version: None,
+            protocol_version: Some(1),
+            uses_apis: vec![
+                "daemon.protocol.v1".into(),
+                "runtime.builtin.v1".into(),
+                "api.approvals.two_phase.v1".into(),
+            ],
+            min_sdk_version: None,
+        },
+        compatibility_report: None,
+        auto_disabled_reason: None,
+        enabled: true,
+        metadata: [("phase".to_string(), "2-commit".to_string())]
+            .into_iter()
+            .collect(),
+        registered_at: now,
+    };
+
+    let _ = store.seed_tool_quiet(create_draft);
+    let _ = store.seed_tool_quiet(send_invoice);
 }

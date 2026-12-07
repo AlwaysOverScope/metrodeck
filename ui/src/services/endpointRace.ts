@@ -46,6 +46,71 @@ function looksLikeCoreDaemon(info?: Record<string, unknown>): boolean {
   return false;
 }
 
+function isPrivateOrMeshHttpHost(host: string): boolean {
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!clean) return false;
+  // Loopback
+  if (clean === 'localhost' || clean === '127.0.0.1' || clean === '::1') {
+    return true;
+  }
+  // WireGuard mesh VPN hostnames (encrypted end-to-end at Layer 3) & mDNS/LAN domains
+  if (
+    clean.endsWith('.ts.net') ||
+    clean.endsWith('.netbird.cloud') ||
+    clean.endsWith('.netbird.selfhosted') ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.lan') ||
+    clean.endsWith('.home.arpa')
+  ) {
+    return true;
+  }
+  // IPv4: RFC1918 private LAN & RFC6598 Tailscale/NetBird CGNAT (100.64.0.0/10).
+  // Explicitly excludes link-local / cloud metadata (169.254.0.0/16), 0.0.0.0, and public IPs.
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    const c = Number(ipv4[3]);
+    const d = Number(ipv4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 10) return true; // 10.0.0.0/8 RFC1918
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale / NetBird WireGuard
+    return false;
+  }
+  // IPv6 Unique Local Address (fc00::/7, includes Tailscale fd7a:115c:a1e0::/48).
+  // Explicitly excludes link-local fe80::/10 and global unicast.
+  if (clean.includes(':')) {
+    const firstHextet = clean.split(':')[0];
+    if (firstHextet && /^[0-9a-f]{1,4}$/i.test(firstHextet)) {
+      const val = Number.parseInt(firstHextet, 16);
+      if ((val & 0xfe00) === 0xfc00) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when an endpoint is safe to receive a `Bearer` token:
+ * - Any `https://` endpoint (TLS-encrypted)
+ * - `http://` ONLY on loopback, WireGuard mesh VPN (Tailscale/NetBird), or private RFC1918 LAN
+ * - Never plaintext public-internet `http://` or link-local/cloud-metadata (`169.254.x.x`, `fe80::`)
+ */
+export function isSafeBearerEndpoint(url: string): boolean {
+  const raw = url.trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol !== 'http:') return false;
+    return isPrivateOrMeshHttpHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 async function probeSingleEndpoint(
   cand: InfraEndpointCandidate,
   bearerToken?: string,
@@ -71,16 +136,18 @@ async function probeSingleEndpoint(
     }
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (bearerToken?.trim()) {
-    headers.Authorization = `Bearer ${bearerToken.trim()}`;
+  const publicHeaders: Record<string, string> = { Accept: 'application/json' };
+  const authHeaders: Record<string, string> = { Accept: 'application/json' };
+  if (bearerToken?.trim() && isSafeBearerEndpoint(base)) {
+    authHeaders.Authorization = `Bearer ${bearerToken.trim()}`;
   }
 
   try {
-    // Check /health first — fast on both ae-daemon (service:"metrodeck") and ae-infra (infra_id:...)
+    // Check /health unauthenticated first — /health is public and must never leak Bearer tokens
+    // to unverified plaintext LAN endpoints during parallel endpoint races.
     const healthResp = await fetch(`${base}/health`, {
       method: 'GET',
-      headers,
+      headers: publicHeaders,
       signal: ctrl.signal,
     });
     const latencyMs = Math.round(performance.now() - start);
@@ -97,7 +164,7 @@ async function probeSingleEndpoint(
 
     const resp = await fetch(`${base}/infra/v1/info`, {
       method: 'GET',
-      headers,
+      headers: authHeaders,
       signal: ctrl.signal,
     });
     const infoMs = Math.round(performance.now() - start);
@@ -121,6 +188,26 @@ async function probeSingleEndpoint(
 }
 
 /**
+ * Distinguishes whether a base URL is a core `ae-daemon`, a standalone `ae-infra` compute node,
+ * or simply unreachable (e.g., device is offline / server is asleep).
+ */
+export async function probeEndpointRole(
+  baseUrl: string,
+  bearerToken?: string,
+  timeoutMs = 2000
+): Promise<'daemon' | 'standalone_infra' | 'unreachable'> {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (!clean) return 'unreachable';
+  const res = await probeSingleEndpoint(
+    { kind: 'lan', url: clean, priority: 10 },
+    bearerToken,
+    timeoutMs
+  );
+  if (!res.ok) return 'unreachable';
+  return res.isDaemon ? 'daemon' : 'standalone_infra';
+}
+
+/**
  * Checks whether a given base URL serves the core `ae-daemon` API (`/health` with `service: "metrodeck"`),
  * as opposed to a standalone `ae-infra` compute node (`/infra/v1/*` only).
  */
@@ -129,14 +216,7 @@ export async function probeIsDaemonEndpoint(
   bearerToken?: string,
   timeoutMs = 2000
 ): Promise<boolean> {
-  const clean = baseUrl.trim().replace(/\/+$/, '');
-  if (!clean) return false;
-  const res = await probeSingleEndpoint(
-    { kind: 'lan', url: clean, priority: 10 },
-    bearerToken,
-    timeoutMs
-  );
-  return res.ok && res.isDaemon;
+  return (await probeEndpointRole(baseUrl, bearerToken, timeoutMs)) === 'daemon';
 }
 
 /**
@@ -529,7 +609,8 @@ export async function bootstrapFromGoogleDrive(
   for (const infra of ordered) {
     const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');
     if (candidates.length === 0) continue;
-    const race = await raceInfraEndpoints(candidates, oidcIdToken || googleAccessToken, 2400, {
+    // Never pass googleAccessToken (Drive OAuth token) to MetroDeck daemon/infra endpoints!
+    const race = await raceInfraEndpoints(candidates, oidcIdToken, 2400, {
       preferTailscale,
     });
     if (race.reachable) {

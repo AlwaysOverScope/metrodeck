@@ -125,7 +125,7 @@ mod tests {
         let sealed = prov
             .seal_entry("project-secrets/ssh_prod.secret", b"PRIVATE_KEY_DATA", None, now)
             .unwrap();
-        assert_eq!(sealed.version, 2);
+        assert_eq!(sealed.version, 3);
         assert_eq!(sealed.kdf, "argon2id");
         assert!(!sealed.ciphertext_b64.is_empty());
 
@@ -141,7 +141,7 @@ mod tests {
         let prov = PassphraseArgon2Provider::with_params("super-secret-pass", 8192, 1, 1).unwrap();
         let payload = br#"{"project-secrets/a.secret":"MTIz"}"#;
         let arch = prov.seal_archive(payload, 1, None).unwrap();
-        assert_eq!(arch.version, 2);
+        assert_eq!(arch.version, 3);
         assert_eq!(arch.kdf, "argon2id");
         assert_eq!(prov.open_archive(&arch).unwrap(), payload);
 

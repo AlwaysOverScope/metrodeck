@@ -6,6 +6,117 @@
 
 use serde::Serialize;
 
+const SECURITY_HEADERS: &str =
+    "Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
+
+const DAEMON_DEFAULT_PORT: u16 = 8420;
+
+fn is_http_get_request(first_line: &str) -> bool {
+    first_line.split_whitespace().next() == Some("GET")
+}
+
+fn is_valid_loopback_host_header(req: &str, expected_port: u16) -> bool {
+    let header_block = req.split("\r\n\r\n").next().unwrap_or(req);
+    let mut host_val: Option<&str> = None;
+    for line in header_block.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                if host_val.is_some() {
+                    // Reject duplicate Host headers
+                    return false;
+                }
+                host_val = Some(val.trim());
+            }
+        }
+    }
+    let Some(raw_host) = host_val else {
+        return false;
+    };
+    let lower = raw_host.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                == Some(expected_port);
+    }
+    let (host, port_opt) = match lower.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (lower.as_str(), None),
+    };
+    if host != "localhost" && host != "127.0.0.1" {
+        return false;
+    }
+    match port_opt {
+        None => true,
+        Some(p) => p.parse::<u16>().ok() == Some(expected_port),
+    }
+}
+
+fn is_oauth_callback_path(path_and_query: &str) -> bool {
+    path_and_query == "/api/v1/account/oauth/callback"
+        || path_and_query.starts_with("/api/v1/account/oauth/callback?")
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn validate_external_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Refusing to open empty URL in system browser".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\0'))
+    {
+        return Err(
+            "Refusing to open URL containing whitespace, quotes, or control characters".to_string(),
+        );
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid URL for system browser: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Refusing to open non-HTTP(S) URL in system browser".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Refusing to open URL without a valid host".to_string());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn validate_auth_url_template(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("Invalid OAuth auth_url_template".to_string());
+    }
+    let probe = trimmed
+        .replace("%7BREDIRECT_URI%7D", "http%3A%2F%2F127.0.0.1%3A8080%2Fcb")
+        .replace("{REDIRECT_URI}", "http%3A%2F%2F127.0.0.1%3A8080%2Fcb");
+    let parsed = reqwest::Url::parse(&probe)
+        .map_err(|e| format!("Invalid OAuth auth_url_template URL: {e}"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]"
+            {
+                Ok(())
+            } else {
+                Err(
+                    "OAuth auth_url_template must use https:// (plaintext http:// is only allowed for loopback dev endpoints)"
+                        .to_string(),
+                )
+            }
+        }
+        other => Err(format!(
+            "Refusing unsupported OAuth auth_url_template scheme '{other}'"
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DesktopOAuthCallbackResult {
     pub callback_url: String,
@@ -40,17 +151,19 @@ mod desktop {
     }
 
     pub fn open_browser(url: &str) -> Result<(), String> {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return Err("Refusing to open non-HTTP(S) URL in system browser".to_string());
-        }
+        let safe_url = validate_external_browser_url(url)?;
 
         #[cfg(target_os = "windows")]
         {
-            // Use rundll32 url.dll,FileProtocolHandler so query params with `&` are never
-            // misinterpreted as cmd.exe command separators!
-            let mut cmd = Command::new("rundll32.exe");
-            cmd.args(["url.dll,FileProtocolHandler", trimmed])
+            // Use System32 rundll32.exe url.dll,FileProtocolHandler so query params with `&` are
+            // never misinterpreted as cmd.exe command separators and PATH cannot be hijacked.
+            let root = std::env::var_os("SystemRoot")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let rundll = root.join("System32").join("rundll32.exe");
+            let mut cmd = Command::new(rundll);
+            cmd.args(["url.dll,FileProtocolHandler", safe_url.as_str()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -63,7 +176,7 @@ mod desktop {
         #[cfg(target_os = "macos")]
         {
             Command::new("open")
-                .arg(trimmed)
+                .arg(&safe_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -75,7 +188,7 @@ mod desktop {
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             Command::new("xdg-open")
-                .arg(trimmed)
+                .arg(&safe_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -88,6 +201,7 @@ mod desktop {
     pub fn run_loopback_oauth(
         auth_url_template: String,
     ) -> Result<DesktopOAuthCallbackResult, String> {
+        validate_auth_url_template(&auth_url_template)?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to bind local OAuth callback port: {e}"))?;
         let port = listener
@@ -110,19 +224,38 @@ mod desktop {
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
+                    if !is_http_get_request(first_line) {
+                        let resp = format!(
+                            "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n{SECURITY_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        continue;
+                    }
+                    if !is_valid_loopback_host_header(&req, port) {
+                        let resp = format!(
+                            "HTTP/1.1 403 Forbidden\r\n{SECURITY_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        continue;
+                    }
                     let path_and_query = first_line
                         .split_whitespace()
                         .nth(1)
                         .unwrap_or("/");
 
-                    if !path_and_query.starts_with("/api/v1/account/oauth/callback") {
-                        let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    if !is_oauth_callback_path(path_and_query) {
+                        let resp = format!(
+                            "HTTP/1.1 204 No Content\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n"
+                        );
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
                         continue;
@@ -139,7 +272,7 @@ mod desktop {
                         "<script>setTimeout(function(){window.close();},1200);</script></div></body></html>"
                     );
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n{}",
                         html.len(),
                         html
                     );
@@ -209,6 +342,11 @@ fn run_cli_loopback_relay_listener(
     if port < 1024 {
         return Err("Refusing to bind privileged port".to_string());
     }
+    if port == DAEMON_DEFAULT_PORT {
+        return Err(format!(
+            "Refusing to bind MetroDeck daemon port {DAEMON_DEFAULT_PORT}"
+        ));
+    }
     // Bind BOTH IPv4 (127.0.0.1) and IPv6 ([::1]) so browsers resolving `localhost` to either
     // family on Windows 11 / macOS / Linux / Android never hit ERR_CONNECTION_REFUSED.
     // If one address family is already bound by a local CLI/WSL2 forwarder, keep the other.
@@ -226,7 +364,14 @@ fn run_cli_loopback_relay_listener(
         ));
     }
 
-    let norm_expected = expected_path.trim().trim_end_matches('/').to_string();
+    let norm_expected = {
+        let trimmed = expected_path.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(180);
 
     while Instant::now() < deadline {
@@ -245,24 +390,46 @@ fn run_cli_loopback_relay_listener(
             }
         }
         if let Some(mut stream) = accepted {
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut buf = [0u8; 8192];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
             let first_line = req.lines().next().unwrap_or("");
+            if !is_http_get_request(first_line) {
+                let resp = format!(
+                    "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n{SECURITY_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            if !is_valid_loopback_host_header(&req, port) {
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\n{SECURITY_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
             let path_and_query = first_line
                 .split_whitespace()
                 .nth(1)
                 .unwrap_or("/");
-            let req_path = path_and_query
-                .split('?')
-                .next()
-                .unwrap_or("/")
-                .trim_end_matches('/');
+            let req_path = {
+                let raw = path_and_query
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .trim_end_matches('/');
+                if raw.is_empty() { "/" } else { raw }
+            };
 
-            if !norm_expected.is_empty() && req_path != norm_expected {
-                let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            if req_path != norm_expected {
+                let resp = format!(
+                    "HTTP/1.1 204 No Content\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n"
+                );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
                 continue;
@@ -297,7 +464,7 @@ fn run_cli_loopback_relay_listener(
             );
 
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n{}",
                 html.len(),
                 html
             );
@@ -456,5 +623,117 @@ mod tests {
         assert!(desktop::open_browser("javascript:alert(1)").is_err());
         assert!(desktop::open_browser("file:///etc/passwd").is_err());
         assert!(desktop::open_browser("cmd://calc").is_err());
+    }
+
+    fn send_raw_http(addr: &str, method: &str, path: &str, host: &str) -> String {
+        let mut last_err = None;
+        for _ in 0..30 {
+            match TcpStream::connect(addr) {
+                Ok(mut s) => {
+                    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+                    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                    s.write_all(req.as_bytes()).unwrap();
+                    s.flush().unwrap();
+                    let mut resp = String::new();
+                    let _ = s.read_to_string(&mut resp);
+                    return resp;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        panic!("failed to connect to {addr}: {last_err:?}");
+    }
+
+    #[test]
+    fn cli_loopback_relay_blocks_daemon_port_8420() {
+        let _guard = RELAY_TEST_LOCK.lock().unwrap();
+        let gen = CLI_RELAY_GEN.load(Ordering::SeqCst);
+        let err = run_cli_loopback_relay_listener(8420, "/callback".into(), gen).unwrap_err();
+        assert!(err.contains("8420"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cli_loopback_relay_blocks_dns_rebinding_non_get_and_root_favicon() {
+        let _guard = RELAY_TEST_LOCK.lock().unwrap();
+        let port = pick_free_port();
+        let my_gen = CLI_RELAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let handle = std::thread::spawn(move || {
+            run_cli_loopback_relay_listener(port, "/".into(), my_gen)
+        });
+
+        let addr = format!("127.0.0.1:{port}");
+        // Non-GET method must get 405 and keep listening
+        let post_resp = send_raw_http(&addr, "POST", "/?code=x", "localhost");
+        assert!(post_resp.starts_with("HTTP/1.1 405"), "got: {post_resp}");
+        assert!(post_resp.contains("Referrer-Policy: no-referrer"));
+        assert!(post_resp.contains("X-Content-Type-Options: nosniff"));
+
+        // Non-loopback Host header (DNS rebinding) must get 403 and keep listening
+        let rebind_resp = send_raw_http(&addr, "GET", "/?code=x", "evil.example.com");
+        assert!(rebind_resp.starts_with("HTTP/1.1 403"), "got: {rebind_resp}");
+
+        // /favicon.ico must NOT resolve a callback expecting "/"
+        let fav_resp = send_raw_http(&addr, "GET", "/favicon.ico", &format!("127.0.0.1:{port}"));
+        assert!(fav_resp.starts_with("HTTP/1.1 204"), "got: {fav_resp}");
+
+        // Valid GET to "/" with loopback Host resolves and includes security headers
+        let ok_resp = send_raw_http(&addr, "GET", "/?code=ROOT_OK&state=s3", &format!("[::1]:{port}"));
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+        assert!(ok_resp.contains("Referrer-Policy: no-referrer"));
+        assert!(ok_resp.contains("Cache-Control: no-store"));
+        assert!(ok_resp.contains("X-Content-Type-Options: nosniff"));
+
+        let result = handle.join().unwrap().expect("root callback should resolve");
+        assert_eq!(result, format!("http://localhost:{port}/?code=ROOT_OK&state=s3"));
+    }
+
+    #[test]
+    fn auth_url_template_validation_enforces_https_or_loopback() {
+        assert!(validate_auth_url_template("https://accounts.google.com/o/oauth2/v2/auth?redirect_uri={REDIRECT_URI}").is_ok());
+        assert!(validate_auth_url_template("http://127.0.0.1:9000/auth?redirect_uri=%7BREDIRECT_URI%7D").is_ok());
+        assert!(validate_auth_url_template("http://localhost:9000/auth").is_ok());
+        assert!(validate_auth_url_template("http://evil.example.com/auth").is_err());
+        assert!(validate_auth_url_template("javascript:alert(1)").is_err());
+        assert!(validate_auth_url_template("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn external_url_host_port_and_callback_path_validation() {
+        assert!(validate_external_browser_url("https://accounts.google.com/o/oauth2/v2/auth?a=1&b=2").is_ok());
+        assert!(validate_external_browser_url("http://127.0.0.1:8080/cb").is_ok());
+        for bad in [
+            "",
+            "https://example.com/foo bar",
+            "https://example.com/\"evil\"",
+            "https://example.com/'evil'",
+            "https://example.com/`whoami`",
+            "https://example.com/line\nbreak",
+            "https://example.com/null\0byte",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_external_browser_url(bad).is_err(),
+                "expected rejection for external URL: {bad:?}"
+            );
+        }
+
+        // Exact bound port check (bare loopback stays valid for existing test/client compat)
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: 127.0.0.1:43210\r\n\r\n", 43210));
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: localhost:43210\r\n\r\n", 43210));
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: [::1]:43210\r\n\r\n", 43210));
+        assert!(is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 43210));
+        assert!(!is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n", 43210));
+        assert!(!is_valid_loopback_host_header("GET / HTTP/1.1\r\nHost: [::1]:9999\r\n\r\n", 43210));
+
+        // Exact OAuth callback path boundary
+        assert!(is_oauth_callback_path("/api/v1/account/oauth/callback"));
+        assert!(is_oauth_callback_path("/api/v1/account/oauth/callback?code=abc&state=123"));
+        assert!(!is_oauth_callback_path("/api/v1/account/oauth/callback-evil"));
+        assert!(!is_oauth_callback_path("/api/v1/account/oauth/callback/extra"));
     }
 }

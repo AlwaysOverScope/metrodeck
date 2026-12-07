@@ -37,7 +37,7 @@ const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "production",
 pub const PIPELINE_MODE_DIRECT: &str = "direct";
 pub const PIPELINE_MODE_BRANCH_APPROVAL: &str = "branch_approval";
 
-/// Read the active git pipeline mode for a project (`"direct"` or `"branch_approval"`).
+/// Read the active git pipeline mode for a project (`"branch_approval"` by default, or `"direct"`).
 pub fn project_git_pipeline_mode(project: &Project) -> &'static str {
     match project
         .metadata
@@ -45,10 +45,10 @@ pub fn project_git_pipeline_mode(project: &Project) -> &'static str {
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("branch_approval") | Some("pr_approval") | Some("protected") => {
-            PIPELINE_MODE_BRANCH_APPROVAL
-        }
-        _ => PIPELINE_MODE_DIRECT,
+        Some("direct") => PIPELINE_MODE_DIRECT,
+        Some("branch_approval") | Some("pr_approval") | Some("pr") | Some("protected") | None
+        | Some("") => PIPELINE_MODE_BRANCH_APPROVAL,
+        _ => PIPELINE_MODE_BRANCH_APPROVAL,
     }
 }
 
@@ -123,7 +123,7 @@ if [ ! -x "$REAL_GIT" ]; then
   REAL_GIT="/usr/bin/git"
 fi
 
-MODE="${AE_GIT_PIPELINE_MODE:-direct}"
+MODE="${AE_GIT_PIPELINE_MODE:-branch_approval}"
 if [ -n "${AE_PIPELINE_MODE_FILE:-}" ] && [ -f "$AE_PIPELINE_MODE_FILE" ]; then
   FILE_MODE="$(tr -d ' \t\r\n' < "$AE_PIPELINE_MODE_FILE" 2>/dev/null || true)"
   if [ -n "$FILE_MODE" ]; then
@@ -224,9 +224,22 @@ pub struct CodeReviewCommitSummary {
 async fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let real_git = find_real_git_binary();
     let out = Command::new(&real_git)
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.sshCommand=false",
+        ])
         .arg("-C")
         .arg(repo)
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await
         .map_err(|e| format!("git {:?} failed to execute: {e}", args))?;
@@ -246,7 +259,22 @@ async fn run_git_with_creds(
 ) -> Result<String, String> {
     let real_git = find_real_git_binary();
     let mut cmd = Command::new(&real_git);
-    cmd.arg("-C").arg(repo).args(args);
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.sshCommand=false",
+    ])
+    .arg("-C")
+    .arg(repo)
+    .args(args)
+    .env("GIT_TERMINAL_PROMPT", "0");
     if let Some(gb) = bundle {
         for (k, v) in &gb.env {
             cmd.env(k, v);
@@ -300,10 +328,60 @@ pub async fn resolve_repo_for_project(
     let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
 
     if let Some(sub) = repo_subpath.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_sub = sub.trim_start_matches('/').replace("..", "");
-        let cand = canon_root.join(&safe_sub);
-        if is_git_worktree_dir(&cand) {
-            return Ok(std::fs::canonicalize(&cand).unwrap_or(cand));
+        if sub.contains('\0') || sub.contains('\\') {
+            return Err(format!("invalid repo_subpath '{sub}'"));
+        }
+        let mut rel = PathBuf::new();
+        for comp in Path::new(sub).components() {
+            match comp {
+                std::path::Component::Normal(seg) => rel.push(seg),
+                _ => {
+                    return Err(format!(
+                        "repo_subpath '{sub}' must be a clean relative path without traversal"
+                    ));
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            return Err(format!("invalid repo_subpath '{sub}'"));
+        }
+        let mut cur = canon_root.clone();
+        for comp in rel.components() {
+            cur.push(comp.as_os_str());
+            let meta = std::fs::symlink_metadata(&cur).map_err(|_| {
+                format!(
+                    "subpath '{sub}' inside project '{}' does not exist",
+                    project.name
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                let resolved_link = std::fs::canonicalize(&cur).map_err(|_| {
+                    format!(
+                        "subpath '{sub}' inside project '{}' contains an invalid symlink",
+                        project.name
+                    )
+                })?;
+                if !resolved_link.starts_with(&canon_root) {
+                    return Err(format!(
+                        "subpath '{sub}' escapes project root via symlink"
+                    ));
+                }
+            }
+        }
+        let canon_cand = std::fs::canonicalize(&cur).map_err(|_| {
+            format!(
+                "subpath '{sub}' inside project '{}' cannot be resolved",
+                project.name
+            )
+        })?;
+        if !canon_cand.starts_with(&canon_root) {
+            return Err(format!(
+                "subpath '{sub}' escapes project '{}' root",
+                project.name
+            ));
+        }
+        if is_git_worktree_dir(&canon_cand) {
+            return Ok(canon_cand);
         }
         return Err(format!(
             "subpath '{sub}' inside project '{}' is not a git worktree",
@@ -455,9 +533,16 @@ pub async fn submit_code_review(
         .await
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".into());
+    if initial_branch != "HEAD" {
+        crate::git::validate_git_ref_or_remote(&initial_branch, "branch")?;
+    }
 
+    if let Some(explicit_base) = req.base_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::git::validate_git_ref_or_remote(explicit_base, "base_branch")?;
+    }
     let base_branch =
         detect_base_branch(&repo, req.base_branch.as_deref(), &initial_branch).await;
+    crate::git::validate_git_ref_or_remote(&base_branch, "base_branch")?;
 
     let dirty_before = !run_git(&repo, &["status", "--porcelain"])
         .await
@@ -495,6 +580,7 @@ pub async fn submit_code_review(
         let short = &Uuid::new_v4().simple().to_string()[..6];
         target_branch = format!("ae/review-{short}");
     }
+    crate::git::validate_git_ref_or_remote(&target_branch, "branch")?;
 
     // Switch to or create the feature branch (preserving dirty working tree changes)
     if target_branch != initial_branch {
@@ -518,7 +604,12 @@ pub async fn submit_code_review(
     if dirty_before {
         run_git(&repo, &["add", "-A"]).await?;
         // Double-check something is staged
-        let has_staged = run_git(&repo, &["diff", "--cached", "--quiet"]).await.is_err();
+        let has_staged = run_git(
+            &repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"],
+        )
+        .await
+        .is_err();
         if has_staged {
             let has_name = run_git(&repo, &["config", "user.name"])
                 .await
@@ -612,12 +703,34 @@ pub async fn submit_code_review(
     }
 
     // Collect changed file stats (`--name-status` + `--numstat`)
-    let status_raw = run_git(&repo, &["diff", "--name-status", &diff_base, "HEAD"])
-        .await
-        .unwrap_or_default();
-    let numstat_raw = run_git(&repo, &["diff", "--numstat", &diff_base, "HEAD"])
-        .await
-        .unwrap_or_default();
+    let status_raw = run_git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            &diff_base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let numstat_raw = run_git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            &diff_base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+    .unwrap_or_default();
 
     let mut status_by_path: HashMap<String, String> = HashMap::new();
     for line in status_raw.lines() {
@@ -661,9 +774,20 @@ pub async fn submit_code_review(
     }
 
     // Collect unified diff patch (safely truncated for preview payload; full file diff available via API)
-    let full_diff = run_git(&repo, &["diff", "--no-color", &diff_base, "HEAD"])
-        .await
-        .unwrap_or_default();
+    let full_diff = run_git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &diff_base,
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+    .unwrap_or_default();
     let (diff_patch, diff_truncated) = if full_diff.len() > MAX_DIFF_PREVIEW_BYTES {
         let mut end = MAX_DIFF_PREVIEW_BYTES;
         while end > 0 && !full_diff.is_char_boundary(end) {
@@ -835,19 +959,156 @@ fn parse_remote_owner_repo(url: &str) -> Option<(String, String, String)> {
     None
 }
 
-async fn try_create_forge_pr(
-    state: &AppState,
-    project: &Project,
-    remote_url: &str,
+async fn try_create_gh_cli_pr(
+    repo: &Path,
     branch: &str,
     base_branch: &str,
     title: &str,
     body: &str,
 ) -> (Option<String>, Option<String>) {
-    let Some((host, owner, repo_name)) = parse_remote_owner_repo(remote_url) else {
+    let Ok(out) = Command::new("gh")
+        .current_dir(repo)
+        .args([
+            "pr",
+            "create",
+            "--head",
+            branch,
+            "--base",
+            base_branch,
+            "--title",
+            title,
+            "--body",
+            body,
+        ])
+        .output()
+        .await
+    else {
         return (None, None);
     };
-    let compare_fallback = if host.to_ascii_lowercase().contains("gitlab") {
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        if let Some(url) = stdout.lines().rev().find(|l| l.starts_with("http")) {
+            return (Some(url.trim().to_string()), None);
+        }
+    }
+    // If a PR already exists for this branch, `gh pr create` fails with "already exists" — look it up.
+    if stderr.to_ascii_lowercase().contains("already exists") {
+        if let Ok(view) = Command::new("gh")
+            .current_dir(repo)
+            .args(["pr", "view", branch, "--json", "url", "--jq", ".url"])
+            .output()
+            .await
+        {
+            let existing = String::from_utf8_lossy(&view.stdout).trim().to_string();
+            if view.status.success() && existing.starts_with("http") {
+                return (Some(existing), None);
+            }
+        }
+    }
+    (None, if stderr.is_empty() { None } else { Some(stderr) })
+}
+
+async fn try_create_github_pr_via_api(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    owner: &str,
+    repo_name: &str,
+    branch: &str,
+    base_branch: &str,
+    title: &str,
+    body: &str,
+) -> (Option<String>, Option<String>) {
+    let url = format!("{}/repos/{owner}/{repo_name}/pulls", api_base.trim_end_matches('/'));
+    match http
+        .post(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "metrodeck")
+        .json(&json!({
+            "title": title,
+            "head": branch,
+            "base": base_branch,
+            "body": body,
+        }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(html_url) = v.get("html_url").and_then(|s| s.as_str()) {
+                    return (Some(html_url.to_string()), None);
+                }
+            }
+            (None, Some("GitHub returned success without html_url".into()))
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+            // Common when pushing follow-up review commits to an existing PR branch: look up open PR.
+            let err_body = resp.text().await.unwrap_or_default();
+            let list_url = format!(
+                "{}/repos/{owner}/{repo_name}/pulls?head={owner}:{branch}&state=open",
+                api_base.trim_end_matches('/')
+            );
+            if let Ok(list_resp) = http
+                .get(&list_url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "metrodeck")
+                .send()
+                .await
+            {
+                if list_resp.status().is_success() {
+                    if let Ok(arr) = list_resp.json::<Vec<Value>>().await {
+                        if let Some(existing_url) = arr
+                            .first()
+                            .and_then(|v| v.get("html_url"))
+                            .and_then(|s| s.as_str())
+                        {
+                            return (Some(existing_url.to_string()), None);
+                        }
+                    }
+                }
+            }
+            (
+                None,
+                Some(format!(
+                    "GitHub PR creation returned HTTP 422: {}",
+                    err_body.chars().take(200).collect::<String>()
+                )),
+            )
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            (
+                None,
+                Some(format!(
+                    "GitHub PR API returned HTTP {status}: {}",
+                    err_body.chars().take(200).collect::<String>()
+                )),
+            )
+        }
+        Err(e) => (None, Some(format!("GitHub PR API request failed: {e}"))),
+    }
+}
+
+async fn try_create_forge_pr(
+    state: &AppState,
+    project: &Project,
+    repo: &Path,
+    remote_url: &str,
+    branch: &str,
+    base_branch: &str,
+    title: &str,
+    body: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some((host, owner, repo_name)) = parse_remote_owner_repo(remote_url) else {
+        return (None, None, None);
+    };
+    let is_gitlab = host.to_ascii_lowercase().contains("gitlab");
+    let is_github = host.to_ascii_lowercase().contains("github");
+    let compare_fallback = if is_gitlab {
         format!(
             "https://{host}/{owner}/{repo_name}/-/merge_requests/new?merge_request[source_branch]={branch}&merge_request[target_branch]={base_branch}"
         )
@@ -868,84 +1129,117 @@ async fn try_create_forge_pr(
             return i.id == pref;
         }
         match i.provider {
-            AiProviderKind::Github => host.to_ascii_lowercase().contains("github"),
-            AiProviderKind::Gitlab => host.to_ascii_lowercase().contains("gitlab"),
+            AiProviderKind::Github => is_github,
+            AiProviderKind::Gitlab => is_gitlab,
             _ => false,
         }
     });
 
-    let Some(intg) = matched else {
-        return (None, Some(compare_fallback));
-    };
+    let mut pr_error: Option<String> = None;
 
-    let Ok(http) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-    else {
-        return (None, Some(compare_fallback));
-    };
-
-    if let Some(token) = state.integrations.read_secret(&intg.id) {
-        let api_base = git_api_base_url(&intg);
-        match intg.provider {
-            AiProviderKind::Github => {
-                let url = format!("{api_base}/repos/{owner}/{repo_name}/pulls");
-                if let Ok(resp) = http
-                    .post(&url)
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "metrodeck")
-                    .json(&json!({
-                        "title": title,
-                        "head": branch,
-                        "base": base_branch,
-                        "body": body,
-                    }))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(v) = resp.json::<Value>().await {
-                            if let Some(html_url) = v.get("html_url").and_then(|s| s.as_str()) {
-                                return (Some(html_url.to_string()), Some(compare_fallback));
+    if let Some(intg) = matched {
+        if let (Ok(http), Some(token)) = (
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false),
+            state.integrations.read_secret(&intg.id),
+        ) {
+            let api_base = git_api_base_url(&intg);
+            match intg.provider {
+                AiProviderKind::Github => {
+                    let (url_opt, err_opt) = try_create_github_pr_via_api(
+                        &http,
+                        &api_base,
+                        &token,
+                        &owner,
+                        &repo_name,
+                        branch,
+                        base_branch,
+                        title,
+                        body,
+                    )
+                    .await;
+                    if url_opt.is_some() {
+                        return (url_opt, Some(compare_fallback), None);
+                    }
+                    pr_error = err_opt;
+                }
+                AiProviderKind::Gitlab => {
+                    let encoded = format!("{owner}/{repo_name}").replace('/', "%2F");
+                    let url = format!("{api_base}/projects/{encoded}/merge_requests");
+                    match http
+                        .post(&url)
+                        .header("PRIVATE-TOKEN", &token)
+                        .json(&json!({
+                            "source_branch": branch,
+                            "target_branch": base_branch,
+                            "title": title,
+                            "description": body,
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(v) = resp.json::<Value>().await {
+                                if let Some(web_url) = v.get("web_url").and_then(|s| s.as_str()) {
+                                    return (Some(web_url.to_string()), Some(compare_fallback), None);
+                                }
                             }
+                        }
+                        Ok(resp) if resp.status() == reqwest::StatusCode::CONFLICT => {
+                            let list_url = format!(
+                                "{api_base}/projects/{encoded}/merge_requests?source_branch={branch}&state=opened"
+                            );
+                            if let Ok(list_resp) = http
+                                .get(&list_url)
+                                .header("PRIVATE-TOKEN", &token)
+                                .send()
+                                .await
+                            {
+                                if let Ok(arr) = list_resp.json::<Vec<Value>>().await {
+                                    if let Some(web_url) = arr
+                                        .first()
+                                        .and_then(|v| v.get("web_url"))
+                                        .and_then(|s| s.as_str())
+                                    {
+                                        return (
+                                            Some(web_url.to_string()),
+                                            Some(compare_fallback),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            pr_error = Some("GitLab MR already exists (HTTP 409)".into());
+                        }
+                        Ok(resp) => {
+                            pr_error = Some(format!("GitLab MR API returned HTTP {}", resp.status()));
+                        }
+                        Err(e) => {
+                            pr_error = Some(format!("GitLab MR API request failed: {e}"));
                         }
                     }
                 }
+                _ => {}
             }
-            AiProviderKind::Gitlab => {
-                let encoded = format!("{owner}/{repo_name}").replace('/', "%2F");
-                let url = format!("{api_base}/projects/{encoded}/merge_requests");
-                if let Ok(resp) = http
-                    .post(&url)
-                    .header("PRIVATE-TOKEN", &token)
-                    .json(&json!({
-                        "source_branch": branch,
-                        "target_branch": base_branch,
-                        "title": title,
-                        "description": body,
-                    }))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(v) = resp.json::<Value>().await {
-                            if let Some(web_url) = v.get("web_url").and_then(|s| s.as_str()) {
-                                return (Some(web_url.to_string()), Some(compare_fallback));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
-    (None, Some(compare_fallback))
+    // Host CLI fallback for GitHub remotes when no MetroDeck OAuth integration token is configured
+    if is_github {
+        let (cli_url, cli_err) = try_create_gh_cli_pr(repo, branch, base_branch, title, body).await;
+        if cli_url.is_some() {
+            return (cli_url, Some(compare_fallback), None);
+        }
+        if pr_error.is_none() {
+            pr_error = cli_err;
+        }
+    }
+
+    (None, Some(compare_fallback), pr_error)
 }
 
 /// Trusted host continuation executed by `engine::decide_approval` when the operator approves a
 /// `CodeReview` item.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_approved_code_review(
     state: &AppState,
     project_id: &str,
@@ -956,11 +1250,16 @@ pub async fn execute_approved_code_review(
     title: &str,
     summary: &str,
     note: Option<&str>,
+    expected_head_sha: Option<&str>,
+    expected_remote_url: Option<&str>,
 ) -> Result<Value, String> {
+    crate::routes::api::validate_workspace_seed(state, repo_path)?;
     let repo = Path::new(repo_path);
     if !repo.is_dir() {
         return Err(format!("repository directory '{}' no longer exists", repo_path));
     }
+    let branch = crate::git::validate_git_ref_or_remote(branch, "branch")?;
+    let base_branch = crate::git::validate_git_ref_or_remote(base_branch, "base_branch")?;
 
     let project = state
         .store
@@ -982,6 +1281,52 @@ pub async fn execute_approved_code_review(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // Security (SRV-R3-H5): Verify the repository's origin remote URL and reviewed commit SHA
+    // have NOT been mutated between review submission and operator approval (defeats TOCTOU).
+    if let Some(exp_remote) = expected_remote_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if remote_url.as_deref() != Some(exp_remote) {
+            return Err(format!(
+                "origin remote URL changed after code review submission (expected '{}', found '{}'); resubmit for review",
+                exp_remote,
+                remote_url.as_deref().unwrap_or("<none>")
+            ));
+        }
+    }
+    let pinned_sha: Option<String> = match expected_head_sha.map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some(exp) => {
+            if exp.len() < 7 || exp.len() > 40 || !exp.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("invalid expected_head_sha '{exp}' in approval record"));
+            }
+            let branch_ref = format!("refs/heads/{branch}");
+            let actual_branch_sha = run_git(repo, &["rev-parse", "--verify", &branch_ref])
+                .await
+                .map(|s| s.trim().to_string())
+                .map_err(|e| format!("failed to resolve branch '{branch}' for SHA verification: {e}"))?;
+            if !actual_branch_sha.eq_ignore_ascii_case(exp) {
+                return Err(format!(
+                    "code review commit SHA mismatch on branch '{branch}': reviewed {exp}, current {actual_branch_sha}; resubmit for review"
+                ));
+            }
+            // Also verify HEAD if the worktree currently has this branch checked out.
+            if let Ok(cur_branch) = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await {
+                if cur_branch.trim() == branch {
+                    let cur_head = run_git(repo, &["rev-parse", "HEAD"])
+                        .await
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    if !cur_head.eq_ignore_ascii_case(exp) {
+                        return Err(format!(
+                            "code review HEAD SHA mismatch: reviewed {exp}, current HEAD {cur_head}; resubmit for review"
+                        ));
+                    }
+                }
+            }
+            Some(actual_branch_sha)
+        }
+        None => None,
+    };
+
     let effective_action = match action.trim().to_ascii_lowercase().as_str() {
         "create_pr" | "pr" => "create_pr",
         "merge_and_push" => "merge_and_push",
@@ -996,10 +1341,17 @@ pub async fn execute_approved_code_review(
         }
     };
 
+    let push_refspec = match pinned_sha.as_deref() {
+        Some(sha) => format!("{sha}:refs/heads/{branch}"),
+        None => branch.to_string(),
+    };
+    let merge_target = pinned_sha.as_deref().unwrap_or(branch);
+
     let mut merged = false;
     let mut pushed = false;
     let mut pr_url: Option<String> = None;
     let mut compare_url: Option<String> = None;
+    let mut pr_error: Option<String> = None;
 
     match effective_action {
         "create_pr" => {
@@ -1008,7 +1360,7 @@ pub async fn execute_approved_code_review(
             }
             run_git_with_creds(
                 repo,
-                &["push", "-u", "origin", branch],
+                &["push", "-u", "--", "origin", &push_refspec],
                 git_bundle.as_ref(),
             )
             .await?;
@@ -1018,9 +1370,10 @@ pub async fn execute_approved_code_review(
                     Some(n) => format!("{summary}\n\n---\nApproved note: {n}"),
                     None => summary.to_string(),
                 };
-                let (created_pr, cmp) = try_create_forge_pr(
+                let (created_pr, cmp, err) = try_create_forge_pr(
                     state,
                     &project,
+                    repo,
                     rurl,
                     branch,
                     base_branch,
@@ -1030,6 +1383,7 @@ pub async fn execute_approved_code_review(
                 .await;
                 pr_url = created_pr;
                 compare_url = cmp;
+                pr_error = err;
             }
         }
         "push_branch" => {
@@ -1038,7 +1392,7 @@ pub async fn execute_approved_code_review(
             }
             run_git_with_creds(
                 repo,
-                &["push", "-u", "origin", branch],
+                &["push", "-u", "--", "origin", &push_refspec],
                 git_bundle.as_ref(),
             )
             .await?;
@@ -1047,10 +1401,10 @@ pub async fn execute_approved_code_review(
         "merge_and_push" => {
             run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", branch, "-m", &merge_msg]).await?;
+            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
             merged = true;
             if remote_url.is_some() {
-                run_git_with_creds(repo, &["push", "origin", base_branch], git_bundle.as_ref())
+                run_git_with_creds(repo, &["push", "--", "origin", base_branch], git_bundle.as_ref())
                     .await?;
                 pushed = true;
             }
@@ -1058,7 +1412,7 @@ pub async fn execute_approved_code_review(
         "merge_local" => {
             run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", branch, "-m", &merge_msg]).await?;
+            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
             merged = true;
         }
         _ => {}
@@ -1079,6 +1433,7 @@ pub async fn execute_approved_code_review(
         "head_sha": head_sha,
         "pr_url": pr_url,
         "compare_url": compare_url,
+        "pr_error": pr_error,
     }))
 }
 
@@ -1186,13 +1541,35 @@ pub async fn api_approval_diff(
 
     let repo = Path::new(repo_path);
     let diff = if let Some(file) = q.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        run_git(repo, &["diff", "--no-color", diff_base, head_ref, "--", file])
-            .await
-            .unwrap_or_default()
+        run_git(
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                diff_base,
+                head_ref,
+                "--",
+                file,
+            ],
+        )
+        .await
+        .unwrap_or_default()
     } else {
-        run_git(repo, &["diff", "--no-color", diff_base, head_ref])
-            .await
-            .unwrap_or_default()
+        run_git(
+            repo,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                diff_base,
+                head_ref,
+            ],
+        )
+        .await
+        .unwrap_or_default()
     };
 
     Ok(Json(json!({
@@ -1217,7 +1594,7 @@ pub async fn api_set_project_pipeline_mode(
     Json(req): Json<SetPipelineModeRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let normalized = match req.mode.trim().to_ascii_lowercase().as_str() {
-        "branch_approval" | "pr_approval" | "protected" => PIPELINE_MODE_BRANCH_APPROVAL,
+        "branch_approval" | "pr_approval" | "pr" | "protected" => PIPELINE_MODE_BRANCH_APPROVAL,
         "direct" => PIPELINE_MODE_DIRECT,
         other => {
             return Err((
@@ -1467,5 +1844,278 @@ mod tests {
         assert_eq!(cur_branch.trim(), "main");
         let content = std::fs::read_to_string(repo_dir.join("new_file.rs")).unwrap();
         assert!(content.contains("42"));
+    }
+
+    #[tokio::test]
+    async fn default_pipeline_mode_is_branch_approval_and_shim_fails_closed() {
+        let now = Utc::now();
+        let mut project = Project {
+            id: "proj_default_pr".into(),
+            name: "Default PR Project".into(),
+            description: String::new(),
+            category: "dev".into(),
+            status: ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        // Unset metadata MUST default to PR / branch_approval (NOT direct push).
+        assert_eq!(project_git_pipeline_mode(&project), PIPELINE_MODE_BRANCH_APPROVAL);
+
+        project.metadata.insert("git_pipeline_mode".into(), "pr".into());
+        assert_eq!(project_git_pipeline_mode(&project), PIPELINE_MODE_BRANCH_APPROVAL);
+
+        project.metadata.insert("git_pipeline_mode".into(), "direct".into());
+        assert_eq!(project_git_pipeline_mode(&project), PIPELINE_MODE_DIRECT);
+
+        // Git shim with NO AE_GIT_PIPELINE_MODE env var must fail closed (block `git push`).
+        let dir = TestDir::new("shim-default");
+        let bin_dir = ensure_git_pipeline_shim(dir.path()).unwrap();
+        let shim_git = bin_dir.join("git");
+        let real_git = find_real_git_binary();
+        let blocked = Command::new(&shim_git)
+            .args(["push", "origin", "main"])
+            .env_remove("AE_GIT_PIPELINE_MODE")
+            .env_remove("AE_PIPELINE_MODE_FILE")
+            .env("AE_REAL_GIT", &real_git)
+            .output()
+            .await
+            .unwrap();
+        assert!(!blocked.status.success(), "shim must block `git push` by default");
+        assert!(
+            String::from_utf8_lossy(&blocked.stderr).contains("Branch Approval"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&blocked.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_branch_approval_push_and_create_pr_with_remote_and_github_api() {
+        let dir = TestDir::new("e2e-pr");
+        let bare_remote = dir.path().join("origin.git");
+        let repo_dir = dir.path().join("work-repo");
+        std::fs::create_dir_all(&bare_remote).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        // 1. Set up a real bare remote + working repo on `main`.
+        run_git(&bare_remote, &["init", "--bare", "-b", "main"]).await.unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]).await.unwrap();
+        run_git(
+            &repo_dir,
+            &["remote", "add", "origin", bare_remote.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        std::fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]).await.unwrap();
+        run_git(&repo_dir, &["commit", "-m", "initial commit"]).await.unwrap();
+        run_git(&repo_dir, &["push", "-u", "origin", "main"]).await.unwrap();
+        let main_before = run_git(&bare_remote, &["rev-parse", "refs/heads/main"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let cfg = AppConfig {
+            db_path: dir.path().join("ae.db"),
+            credentials_dir: dir.path().join("creds"),
+            workspaces_dir: dir.path().join("ws"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let now = Utc::now();
+        let (project, _) = state
+            .store
+            .create_project(Project {
+                id: format!("proj_{}", Uuid::now_v7().simple()),
+                name: "PR Pipeline Repo".into(),
+                description: String::new(),
+                category: "dev".into(),
+                status: ProjectStatus::Active,
+                workspace_seed: Some(repo_dir.to_string_lossy().into_owned()),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 2. Edit a file on `main` and submit code review — default action MUST be `create_pr`.
+        std::fs::write(repo_dir.join("feature.rs"), "pub fn pr_mode() -> bool { true }\n").unwrap();
+        let (approval, _) = submit_code_review(
+            &state,
+            SubmitCodeReviewRequest {
+                project_id: Some(project.id.clone()),
+                title: Some("Add PR mode test".into()),
+                summary: Some("Verifies branch push + PR creation".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("submit_code_review succeeds");
+
+        let branch = approval.preview["branch"].as_str().unwrap().to_string();
+        assert!(branch.starts_with("ae/add-pr-mode-test-"), "unexpected branch: {branch}");
+        assert_eq!(approval.preview["has_remote"], json!(true));
+        assert_eq!(approval.preview["action"], json!("create_pr"));
+
+        // 3. Approve -> executes `create_pr`, pushes feature branch to `origin`, leaves `main` untouched.
+        let (decided, _) = crate::engine::decide_approval(
+            &state,
+            &approval.id,
+            DecideApprovalRequest {
+                approve: true,
+                note: Some("Ship PR".into()),
+                decided_by: Some("operator".into()),
+                override_args: None,
+            },
+        )
+        .await
+        .expect("decide_approval succeeds");
+
+        assert_eq!(decided.status, ApprovalStatus::Fulfilled);
+        let exec = decided.execution_result.expect("execution_result present");
+        assert_eq!(exec["action"], json!("create_pr"));
+        assert_eq!(exec["pushed"], json!(true));
+        assert_eq!(exec["merged"], json!(false));
+
+        // Bare remote MUST contain the feature branch, and `main` MUST remain at initial commit!
+        let remote_branch_sha = run_git(&bare_remote, &["rev-parse", &format!("refs/heads/{branch}")])
+            .await
+            .expect("feature branch was pushed to origin");
+        assert!(!remote_branch_sha.trim().is_empty());
+        let main_after = run_git(&bare_remote, &["rev-parse", "refs/heads/main"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(main_before, main_after, "PR mode must NOT push directly to main");
+
+        // 4. Verify GitHub API PR creation (201 Created) AND existing-PR fallback (422 -> GET open PR).
+        use axum::routing::post;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let post_calls_clone = post_calls.clone();
+        let mock_app = axum::Router::new().route(
+            "/repos/acme/demo/pulls",
+            post(move || {
+                let calls = post_calls_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if calls == 0 {
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({ "html_url": "https://github.com/acme/demo/pull/42" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({ "message": "Validation Failed: A pull request already exists" })),
+                        )
+                    }
+                }
+            })
+            .get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!([{ "html_url": "https://github.com/acme/demo/pull/42" }])),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let http = reqwest::Client::new();
+        let api_base = format!("http://{mock_addr}");
+
+        let (pr1, err1) = try_create_github_pr_via_api(
+            &http,
+            &api_base,
+            "ghp_test",
+            "acme",
+            "demo",
+            &branch,
+            "main",
+            "Add PR mode test",
+            "Body",
+        )
+        .await;
+        assert_eq!(pr1.as_deref(), Some("https://github.com/acme/demo/pull/42"));
+        assert!(err1.is_none());
+
+        // Second call hits 422 and must automatically resolve the existing open PR URL!
+        let (pr2, err2) = try_create_github_pr_via_api(
+            &http,
+            &api_base,
+            "ghp_test",
+            "acme",
+            "demo",
+            &branch,
+            "main",
+            "Add PR mode test",
+            "Follow-up push",
+        )
+        .await;
+        assert_eq!(pr2.as_deref(), Some("https://github.com/acme/demo/pull/42"));
+        assert!(err2.is_none());
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn repo_subpath_blocks_dotdot_obfuscation_and_symlink_escape() {
+        let dir = TestDir::new("subpath-sec");
+        let proj_dir = dir.path().join("project");
+        let outside_repo = dir.path().join("outside-repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&outside_repo).unwrap();
+        run_git(&outside_repo, &["init", "-b", "main"]).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_repo, proj_dir.join("escape_link")).unwrap();
+        }
+
+        let now = Utc::now();
+        let project = Project {
+            id: "proj_subpath_sec".into(),
+            name: "Subpath Sec".into(),
+            description: String::new(),
+            category: "dev".into(),
+            status: ProjectStatus::Active,
+            workspace_seed: Some(proj_dir.to_string_lossy().into_owned()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert!(resolve_repo_for_project(&project, Some("../outside-repo")).await.is_err());
+        assert!(resolve_repo_for_project(&project, Some("....//outside-repo")).await.is_err());
+        assert!(resolve_repo_for_project(&project, Some("/etc")).await.is_err());
+        #[cfg(unix)]
+        assert!(resolve_repo_for_project(&project, Some("escape_link")).await.is_err());
     }
 }

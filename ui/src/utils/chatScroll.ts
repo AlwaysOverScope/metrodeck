@@ -1,0 +1,208 @@
+export interface SessionScrollSnapshot {
+  /** True when the user was pinned at/near the bottom of this session. */
+  atBottom: boolean;
+  /** Exact scrollTop to restore when `atBottom === false`. */
+  scrollTop: number;
+  /** Observed scrollHeight when captured. */
+  scrollHeight: number;
+  /** Capture timestamp for LRU eviction. */
+  updatedAt: number;
+}
+
+export interface ScrollMetrics {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}
+
+export interface RestoreScrollTarget {
+  scrollTop: number;
+  atBottom: boolean;
+}
+
+export const NEAR_BOTTOM_PX = 36;
+export const REPIN_BOTTOM_PX = 16;
+export const MAX_SAVED_SESSION_SCROLLS = 80;
+export const USER_SCROLL_UP_COOLDOWN_MS = 1200;
+export const TOUCH_SCROLL_COOLDOWN_MS = 500;
+
+export class ChatScrollStore {
+  private readonly snapshots = new Map<string, SessionScrollSnapshot>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = MAX_SAVED_SESSION_SCROLLS) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  get(sessionKey: string): SessionScrollSnapshot | undefined {
+    return this.snapshots.get(sessionKey);
+  }
+
+  delete(sessionKey: string): void {
+    this.snapshots.delete(sessionKey);
+  }
+
+  clear(): void {
+    this.snapshots.clear();
+  }
+
+  get size(): number {
+    return this.snapshots.size;
+  }
+
+  capture(
+    sessionKey: string,
+    metrics: ScrollMetrics,
+    opts?: { nearBottomPx?: number; nowMs?: number }
+  ): SessionScrollSnapshot | null {
+    if (!sessionKey) return null;
+    // Never overwrite a valid saved position with detached/hidden/unmounted DOM metrics
+    if (
+      !Number.isFinite(metrics.clientHeight) ||
+      !Number.isFinite(metrics.scrollHeight) ||
+      !Number.isFinite(metrics.scrollTop) ||
+      metrics.clientHeight <= 0 ||
+      metrics.scrollHeight <= 0
+    ) {
+      return null;
+    }
+
+    const nearPx = opts?.nearBottomPx ?? NEAR_BOTTOM_PX;
+    const maxScroll = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+    const clampedTop = Math.max(0, Math.min(metrics.scrollTop, maxScroll));
+    const distFromBottom = Math.max(0, maxScroll - clampedTop);
+    const atBottom = distFromBottom <= nearPx;
+
+    const snap: SessionScrollSnapshot = {
+      atBottom,
+      scrollTop: clampedTop,
+      scrollHeight: metrics.scrollHeight,
+      updatedAt: opts?.nowMs ?? Date.now(),
+    };
+    this.setLru(sessionKey, snap);
+    return snap;
+  }
+
+  markPinnedToBottom(
+    sessionKey: string,
+    metrics?: Partial<ScrollMetrics>,
+    nowMs = Date.now()
+  ): SessionScrollSnapshot | null {
+    if (!sessionKey) return null;
+    const scrollHeight =
+      typeof metrics?.scrollHeight === 'number' && Number.isFinite(metrics.scrollHeight)
+        ? Math.max(0, metrics.scrollHeight)
+        : 0;
+    const clientHeight =
+      typeof metrics?.clientHeight === 'number' && Number.isFinite(metrics.clientHeight)
+        ? Math.max(0, metrics.clientHeight)
+        : 0;
+    const maxScroll = Math.max(0, scrollHeight - clientHeight);
+    const snap: SessionScrollSnapshot = {
+      atBottom: true,
+      scrollTop: maxScroll,
+      scrollHeight,
+      updatedAt: nowMs,
+    };
+    this.setLru(sessionKey, snap);
+    return snap;
+  }
+
+  computeRestoreTarget(sessionKey: string, metrics: ScrollMetrics): RestoreScrollTarget {
+    const maxScroll = Math.max(
+      0,
+      (Number.isFinite(metrics.scrollHeight) ? metrics.scrollHeight : 0) -
+        (Number.isFinite(metrics.clientHeight) ? metrics.clientHeight : 0)
+    );
+    const saved = this.snapshots.get(sessionKey);
+    if (!saved || saved.atBottom) {
+      return {
+        scrollTop: maxScroll,
+        atBottom: true,
+      };
+    }
+    return {
+      scrollTop: Math.max(0, Math.min(saved.scrollTop, maxScroll)),
+      atBottom: false,
+    };
+  }
+
+  private setLru(key: string, snap: SessionScrollSnapshot): void {
+    if (this.snapshots.has(key)) {
+      this.snapshots.delete(key);
+    }
+    this.snapshots.set(key, snap);
+    while (this.snapshots.size > this.maxEntries) {
+      const oldestKey = this.snapshots.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.snapshots.delete(oldestKey);
+    }
+  }
+}
+
+export function shouldAutoScrollOnUpdate(params: {
+  force: boolean;
+  isUserNearBottom: boolean;
+  hasActiveSelection: boolean;
+  nowMs: number;
+  userScrolledUpAtMs: number;
+  scrollUpCooldownMs?: number;
+  isTouching?: boolean;
+  lastTouchEndAtMs?: number;
+  touchCooldownMs?: number;
+}): boolean {
+  if (params.force) return true;
+  if (params.isTouching) return false;
+  if (!params.isUserNearBottom) return false;
+  if (params.hasActiveSelection) return false;
+  const cooldown = params.scrollUpCooldownMs ?? USER_SCROLL_UP_COOLDOWN_MS;
+  if (params.userScrolledUpAtMs > 0 && params.nowMs - params.userScrolledUpAtMs < cooldown) {
+    return false;
+  }
+  const touchCooldown = params.touchCooldownMs ?? TOUCH_SCROLL_COOLDOWN_MS;
+  if (
+    params.lastTouchEndAtMs &&
+    params.lastTouchEndAtMs > 0 &&
+    params.nowMs - params.lastTouchEndAtMs < touchCooldown
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Decides whether a `scroll` event on `.stage-stream` is a synthetic echo of a
+ * programmatic scroll / session restore vs. real user scrolling.
+ *
+ * Crucially, never drops scroll events while a finger is touching the stream or
+ * when `currentScrollTop` moved upward away from the programmatic target (e.g.,
+ * an Android fling starting right after a background poll auto-scrolled).
+ */
+export function shouldIgnoreProgrammaticScrollEvent(params: {
+  nowMonoMs: number;
+  ignoreUntilMonoMs: number;
+  hasPendingRestore: boolean;
+  isTouching: boolean;
+  currentScrollTop: number;
+  lastScrollTop: number;
+  programmaticTargetTop: number | null;
+}): boolean {
+  if (params.isTouching) return false;
+  if (params.hasPendingRestore) return true;
+  if (params.nowMonoMs >= params.ignoreUntilMonoMs) return false;
+  const refTop =
+    params.programmaticTargetTop !== null
+      ? Math.min(params.lastScrollTop, params.programmaticTargetTop)
+      : params.lastScrollTop;
+  if (params.currentScrollTop < refTop - 6) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Module-scoped singleton so saved per-session scroll positions survive both
+ * `<KeepAlive>` deactivation (desktop tabs) and full component unmount/remount
+ * (mobile navigation & Desktop Work <-> Dashboard/Config switches).
+ */
+export const sessionScrollStore = new ChatScrollStore();

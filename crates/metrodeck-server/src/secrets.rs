@@ -83,7 +83,7 @@ fn load_local_secret_value(state: &AppState, secret_id: &str) -> Option<String> 
         .filter(|s| !s.is_empty())
 }
 
-fn delete_local_secret_value(state: &AppState, secret_id: &str) {
+pub(crate) fn delete_local_secret_value(state: &AppState, secret_id: &str) {
     let _ = std::fs::remove_file(project_secret_vault_path(state, secret_id));
 }
 
@@ -212,6 +212,20 @@ async fn ensure_bws_installed(state: &AppState) -> Result<PathBuf, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .user_agent("metrodeck")
+        .dns_resolver(std::sync::Arc::new(
+            crate::net_security::SsrfBlockingResolver::remote(),
+        ))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if let Err(reason) =
+                crate::extensions::validate_outbound_remote_http_url(attempt.url().as_str(), &[])
+            {
+                return attempt.error(format!("blocked unsafe redirect: {reason}"));
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -250,54 +264,54 @@ async fn ensure_bws_installed(state: &AppState) -> Result<PathBuf, String> {
         format!("Could not find a bws release asset for {arch_triple} on bitwarden/sdk-sm")
     })?;
 
-    let bytes = client
+    crate::extensions::validate_outbound_remote_http_url(&url, &[])
+        .map_err(|e| format!("Blocked unsafe bws release URL: {e}"))?;
+    let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("Failed to download bws archive: {e}"))?
-        .bytes()
+        .map_err(|e| format!("Failed to download bws archive: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Failed to download bws archive: HTTP {}",
+            resp.status()
+        ));
+    }
+    const MAX_BWS_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, MAX_BWS_ARCHIVE_BYTES)
         .await
         .map_err(|e| format!("Failed to read bws archive bytes: {e}"))?;
 
     let bin_dir = state.config.credentials_dir.join("bitwarden").join("bin");
     std::fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("mkdir {} failed: {e}", bin_dir.display()))?;
-    let zip_path = bin_dir.join("bws-download.zip");
+    let tmp_extract = bin_dir.join(format!("bws-extract-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&tmp_extract)
+        .map_err(|e| format!("mkdir {} failed: {e}", tmp_extract.display()))?;
+    let zip_path = tmp_extract.join("bws-download.zip");
     std::fs::write(&zip_path, &bytes).map_err(|e| format!("write zip failed: {e}"))?;
 
-    // Extract `bws` using `unzip` or `python3 -m zipfile` (whichever is present on host)
-    let target_bin = bin_dir.join("bws");
-    let extracted = if cli_available("unzip") {
-        let out = Command::new("unzip")
-            .args([
-                "-o",
-                "-q",
-                &zip_path.to_string_lossy(),
-                "-d",
-                &bin_dir.to_string_lossy(),
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("unzip failed: {e}"))?;
-        out.status.success()
-    } else if cli_available("python3") {
-        let out = Command::new("python3")
-            .args([
-                "-c",
-                "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])",
-                &zip_path.to_string_lossy(),
-                &bin_dir.to_string_lossy(),
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("python3 zipfile extract failed: {e}"))?;
-        out.status.success()
-    } else {
-        false
+    let extract_res = {
+        let bytes_owned = bytes;
+        let zp = zip_path.clone();
+        let td = tmp_extract.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::net_security::safe_extract_zip(&bytes_owned, &zp, &td, 128 * 1024 * 1024)
+        })
+        .await
+        .map_err(|e| format!("bws extract task failed: {e}"))
+        .and_then(|r| r)
     };
-    let _ = std::fs::remove_file(&zip_path);
+    let extracted_bin = tmp_extract.join("bws");
+    let target_bin = bin_dir.join("bws");
+    if extract_res.is_ok() && extracted_bin.is_file() {
+        let _ = std::fs::rename(&extracted_bin, &target_bin)
+            .or_else(|_| std::fs::copy(&extracted_bin, &target_bin).map(|_| ()));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_extract);
 
-    if !extracted || !target_bin.is_file() {
+    extract_res.map_err(|e| format!("Failed to safely extract `bws` archive: {e}"))?;
+    if !target_bin.is_file() {
         return Err("Failed to extract `bws` binary from downloaded zip (install `unzip` or place `bws` in PATH)".into());
     }
     #[cfg(unix)]
@@ -425,16 +439,8 @@ fn bw_vault_file(state: &AppState, name: &str) -> PathBuf {
 
 fn write_bw_vault_secret(state: &AppState, name: &str, value: &str) -> Result<(), String> {
     let path = bw_vault_file(state, name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir bitwarden vault failed: {e}"))?;
-    }
-    std::fs::write(&path, value.trim()).map_err(|e| format!("write bitwarden vault failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::net_security::write_secret_file_atomic(&path, value.trim().as_bytes())
+        .map_err(|e| format!("write bitwarden vault failed: {e}"))
 }
 
 fn read_bw_vault_secret(state: &AppState, name: &str) -> Option<String> {
@@ -880,25 +886,44 @@ pub async fn resolve_ssh_key_for_target(
         return None;
     }
 
-    let target_lower = ssh_target.trim().to_lowercase();
-    let target_host = target_lower
-        .rsplit('@')
-        .next()
-        .unwrap_or(&target_lower)
-        .split(':')
-        .next()
-        .unwrap_or(&target_lower);
+    let normalize_ssh_target = |raw: &str| -> (Option<String>, String) {
+        let s = raw.trim().to_ascii_lowercase();
+        let (user, host_port) = match s.rsplit_once('@') {
+            Some((u, hp)) => {
+                let clean_u = u.trim();
+                (
+                    (!clean_u.is_empty()).then(|| clean_u.to_string()),
+                    hp.trim(),
+                )
+            }
+            None => (None, s.as_str()),
+        };
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(host_port)
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        (user, host.to_string())
+    };
+    let (target_user, target_host) = normalize_ssh_target(ssh_target);
 
     let chosen = explicit_secret_id
         .and_then(|eid| candidates.iter().find(|c| c.id == eid))
         .or_else(|| {
             candidates.iter().find(|c| {
                 c.ssh_host_hint.as_deref().is_some_and(|hint| {
-                    let h = hint.trim().to_lowercase();
-                    !h.is_empty()
-                        && (h == target_lower
-                            || h.contains(target_host)
-                            || target_lower.contains(&h))
+                    let trimmed = hint.trim();
+                    if trimmed.is_empty() || target_host.is_empty() {
+                        return false;
+                    }
+                    let (hint_user, hint_host) = normalize_ssh_target(trimmed);
+                    if hint_host.is_empty() || hint_host != target_host {
+                        return false;
+                    }
+                    match hint_user {
+                        Some(hu) => target_user.as_deref() == Some(hu.as_str()),
+                        None => true,
+                    }
                 })
             })
         })
@@ -1636,6 +1661,79 @@ fn is_syncable_credential_rel(cred_rel: &str, policy: &CliSessionSyncPolicy) -> 
     }
 }
 
+fn resolve_safe_vault_entry_path(
+    vault_dir: &Path,
+    creds_dir: &Path,
+    rel: &str,
+) -> Result<(PathBuf, bool), String> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.contains("..")
+    {
+        return Err(format!("unsafe vault entry path '{rel}'"));
+    }
+    // Reject Windows drive letters like `C:foo` or `C:/foo`
+    if rel.as_bytes().get(1) == Some(&b':') || rel.contains(':') {
+        return Err(format!("unsafe drive/colon in vault entry path '{rel}'"));
+    }
+
+    let (root, inner_rel, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
+        (creds_dir, cred_rel, true)
+    } else {
+        (vault_dir, rel, false)
+    };
+    if inner_rel.is_empty() || inner_rel.starts_with('/') {
+        return Err(format!("empty or rooted vault entry path '{rel}'"));
+    }
+
+    let mut clean_rel = PathBuf::new();
+    for comp in Path::new(inner_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean_rel.push(seg),
+            _ => return Err(format!("disallowed path component in vault entry '{rel}'")),
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err(format!("empty normalized vault entry path '{rel}'"));
+    }
+
+    // Walk every existing prefix component to ensure no symlink escapes the vault/credentials root.
+    let mut cur = root.to_path_buf();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to traverse or delete symlink in vault path '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        if cur.exists() {
+            let canon_target = std::fs::canonicalize(&cur)
+                .map_err(|e| format!("canonicalize vault target {}: {e}", cur.display()))?;
+            if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+                return Err(format!("vault path '{rel}' escapes root directory"));
+            }
+        } else if let Some(parent) = cur.parent() {
+            if parent.exists() {
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("canonicalize vault parent {}: {e}", parent.display()))?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(format!("vault parent for '{rel}' escapes root directory"));
+                }
+            }
+        }
+    }
+
+    Ok((cur, is_cred))
+}
+
 fn write_restored_vault_entry(
     vault_dir: &Path,
     creds_dir: &Path,
@@ -1643,18 +1741,13 @@ fn write_restored_vault_entry(
     bytes: &[u8],
     policy: &CliSessionSyncPolicy,
 ) -> Option<bool> {
-    if rel.contains("..") || rel.starts_with('/') {
-        return None;
-    }
-    let (dst, is_cred) = if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
+    if let Some(cred_rel) = rel.strip_prefix("__credentials__/") {
         if !is_syncable_credential_rel(cred_rel, policy) {
             // A CLI OAuth session this device does not accept: never install it.
             return None;
         }
-        (creds_dir.join(cred_rel), true)
-    } else {
-        (vault_dir.join(rel), false)
-    };
+    }
+    let (dst, is_cred) = resolve_safe_vault_entry_path(vault_dir, creds_dir, rel).ok()?;
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1695,16 +1788,40 @@ pub fn import_encrypted_vault(
         if !merged.is_empty() {
             for env in &merged {
                 if env.deleted {
-                    let target = if let Some(cred_rel) = env.rel_path.strip_prefix("__credentials__/") {
+                    if env.ciphertext_b64.trim().is_empty() {
+                        return Err(format!(
+                            "tombstone missing authenticated AEAD payload for '{}'",
+                            env.rel_path
+                        ));
+                    }
+                    provider.open_entry(env).map_err(|e| {
+                        format!(
+                            "tombstone AEAD verification failed for '{}': {e}",
+                            env.rel_path
+                        )
+                    })?;
+                    if let Some(cred_rel) = env.rel_path.strip_prefix("__credentials__/") {
                         if !is_syncable_credential_rel(cred_rel, &session_policy) {
                             // Never let a synced tombstone sign this device out of a CLI session.
                             continue;
                         }
-                        creds_dir.join(cred_rel)
-                    } else {
-                        vault_dir.join(&env.rel_path)
-                    };
-                    let _ = std::fs::remove_file(target);
+                    }
+                    match resolve_safe_vault_entry_path(&vault_dir, creds_dir, &env.rel_path) {
+                        Ok((target, _)) => {
+                            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                                if meta.file_type().is_file() {
+                                    let _ = std::fs::remove_file(&target);
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                rel_path = %env.rel_path,
+                                error = %reason,
+                                "Skipping vault tombstone deletion for unsafe rel_path"
+                            );
+                        }
+                    }
                     continue;
                 }
                 let pt = provider.open_entry(env).map_err(|e| e.to_string())?;
@@ -2354,17 +2471,21 @@ pub async fn api_bitwarden_configure(
     Json(req): Json<ConfigureBitwardenRequest>,
 ) -> ApiResult<Value> {
     let mut cfg = load_bitwarden_config(&state);
+    let old_server_url = cfg.server_url.clone();
     if let Some(mode) = req.mode.as_deref().map(str::trim) {
         if mode == "vault" || mode == "secrets_manager" {
             cfg.mode = mode.to_string();
         }
     }
     if let Some(url) = req.server_url.as_deref().map(str::trim) {
-        cfg.server_url = if url.is_empty() {
+        let next_url = if url.is_empty() {
             default_bw_server_url()
         } else {
             url.trim_end_matches('/').to_string()
         };
+        crate::extensions::validate_outbound_http_url(&next_url, &[])
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid Bitwarden server_url: {e}")))?;
+        cfg.server_url = next_url;
     }
     if let Some(em) = req.email.as_deref().map(str::trim) {
         cfg.email = if em.is_empty() {
@@ -2372,6 +2493,25 @@ pub async fn api_bitwarden_configure(
         } else {
             Some(em.to_string())
         };
+    }
+    // Security (SRV-R3-H1): Clear stored Bitwarden credentials whenever the server origin changes
+    // unless explicitly re-submitted in this request.
+    let origin_changed = crate::net_security::endpoint_origin_changed(
+        Some(&old_server_url),
+        Some(&cfg.server_url),
+    );
+    if origin_changed {
+        let bw_dir = vault_root_dir(&state).join("bitwarden");
+        for (file, resubmitted) in [
+            ("client_id.token", req.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+            ("client_secret.token", req.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+            ("session.token", req.session_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+            ("bws.token", req.bws_access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some()),
+        ] {
+            if !resubmitted {
+                let _ = std::fs::remove_file(bw_dir.join(file));
+            }
+        }
     }
     cfg.updated_at = Some(Utc::now().to_rfc3339());
     save_bitwarden_config(&state, &cfg).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -3420,5 +3560,139 @@ mod tests {
         assert_eq!(cli_session_provider("home/.gemini/oauth_creds.json"), Some("gemini"));
         assert_eq!(cli_session_provider("home/.config/glab-cli/config.yml"), Some("gitlab"));
         assert_eq!(cli_session_provider("vault.json"), None);
+    }
+
+    #[test]
+    fn vault_tombstone_path_validator_blocks_traversal_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("ae-vault-path-sec-{}", Uuid::now_v7()));
+        let vault_dir = tmp.join("vault");
+        let creds_dir = tmp.join("creds");
+        let outside = tmp.join("outside.txt");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::write(&outside, "do-not-delete").unwrap();
+
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "../outside.txt").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "/etc/passwd").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "a\\b").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "C:secret.json").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "").is_err());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "__credentials__/../outside.txt").is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = vault_dir.join("escape.json");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "escape.json").is_err());
+        }
+
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "api-keys/demo.json").is_ok());
+        assert!(resolve_safe_vault_entry_path(&vault_dir, &creds_dir, "__credentials__/intg-1/vault.json").is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ssh_host_hint_requires_exact_host_match_and_empty_tombstone_fails_aead() {
+        let tmp = std::env::temp_dir().join(format!("ae-sec-r2-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Seed two SSH keys so single-key fallback doesn't trigger
+        let now = Utc::now();
+        for (id, name, hint) in [
+            ("sec_ssh_1", "PROD_KEY", "prod.example.com"),
+            ("sec_ssh_2", "STAGE_KEY", "deploy@stage.example.com"),
+        ] {
+            state
+                .store
+                .upsert_project_secret(ProjectSecretSpec {
+                    id: id.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    kind: SecretKind::SshKey,
+                    source: SecretSource::LocalVault,
+                    external_ref: None,
+                    injection_mode: SecretInjectionMode::HostBrokerOnly,
+                    env_var_name: None,
+                    owner_project_id: Some("proj_1".into()),
+                    shared_with_projects: vec![],
+                    target_infra_id: None,
+                    ssh_host_hint: Some(hint.into()),
+                    require_approval: true,
+                    org_id: None,
+                    is_set: true,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+            save_local_secret_value(&state, id, "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n").unwrap();
+        }
+
+        // Exact host match works; substring spoofing fails
+        assert_eq!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "ubuntu@prod.example.com:22", None)
+                .await
+                .map(|(n, _)| n),
+            Some("PROD_KEY".into())
+        );
+        assert!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "ubuntu@evil-prod.example.com", None)
+                .await
+                .is_none()
+        );
+        assert!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "root@stage.example.com", None)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            resolve_ssh_key_for_target(&state, Some("proj_1"), "deploy@stage.example.com:2222", None)
+                .await
+                .map(|(n, _)| n),
+            Some("STAGE_KEY".into())
+        );
+
+        // SRV-R2-C6: Empty ciphertext_b64 tombstone must fail closed (never delete local file)
+        let vault_dir = crate::infra_registry::vault_root_dir(&state);
+        let victim = vault_dir.join("project-secrets").join("victim.secret");
+        std::fs::create_dir_all(victim.parent().unwrap()).unwrap();
+        std::fs::write(&victim, "keep-me").unwrap();
+
+        let pdir = default_portable_dir(&state);
+        let forged_tomb = EncryptedVaultEntry {
+            version: 3,
+            entry_id: metrodeck_vault::entry_id_for_rel_path("project-secrets/victim.secret"),
+            rel_path: "project-secrets/victim.secret".into(),
+            org_id: None,
+            updated_at: Utc::now(),
+            deleted: true,
+            kdf: "argon2id".into(),
+            kdf_params: None,
+            cipher: "chacha20-poly1305".into(),
+            salt_b64: String::new(),
+            nonce_b64: String::new(),
+            ciphertext_b64: String::new(),
+        };
+        FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted)
+            .write_merged_sync(&[forged_tomb])
+            .unwrap();
+
+        let unlock_err = import_encrypted_vault(&state, "correct horse battery staple", None)
+            .unwrap_err();
+        assert!(
+            unlock_err.contains("tombstone missing authenticated AEAD payload"),
+            "unexpected error: {unlock_err}"
+        );
+        assert!(victim.exists(), "forged empty tombstone must not delete local secret file");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

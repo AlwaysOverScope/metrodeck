@@ -6,8 +6,8 @@ const LS_PREFIX = 'ae_durable_v1:';
 const TRANSCRIPT_SNAP_PREFIX = 'transcript_snap:';
 const TRANSCRIPT_INDEX_KEY = 'transcript_snap_index_v2';
 const LEGACY_TRANSCRIPT_KEY = 'transcript_snapshots_v1';
-const MAX_TRANSCRIPT_MESSAGES = 250;
-const MAX_TRANSCRIPT_SESSIONS = 40;
+const MAX_TRANSCRIPT_MESSAGES = 300;
+const MAX_TRANSCRIPT_SESSIONS = 80;
 
 export interface SyncMeta {
   lastSeenSeq: number;
@@ -23,6 +23,8 @@ export interface LocalDraft {
 
 export interface WorkspaceOfflineSnapshot {
   savedAt: string;
+  serverUrl?: string;
+  connectedInfraId?: string | null;
   overview?: unknown;
   projects?: unknown[];
   tasks?: unknown[];
@@ -31,14 +33,19 @@ export interface WorkspaceOfflineSnapshot {
   approvals?: unknown[];
   clawtreeSessions?: unknown[];
   managedInfras?: unknown[];
+  hosts?: unknown[];
+  localInfra?: unknown;
   integrations?: unknown[];
 }
 
 export interface PersistedTranscriptSnapshot {
-  source: 'agy_jsonl' | 'claude_jsonl' | 'events' | null;
+  source: 'agy_jsonl' | 'claude_jsonl' | 'codex_jsonl' | 'events' | string | null;
   messages: unknown[];
   fingerprint: string;
   updatedAt: number;
+  totalCount?: number;
+  startIndex?: number;
+  hasMore?: boolean;
 }
 
 class DurableStorage {
@@ -609,6 +616,9 @@ class DurableStorage {
       messages: JSON.parse(JSON.stringify(trimmedMsgs)) as unknown[],
       fingerprint: snap.fingerprint,
       updatedAt: now,
+      totalCount: snap.totalCount,
+      startIndex: snap.startIndex,
+      hasMore: snap.hasMore,
     };
     const snapKey = `${TRANSCRIPT_SNAP_PREFIX}${agentId}`;
 
@@ -655,6 +665,113 @@ class DurableStorage {
     if (!ok) {
       this.saveTranscriptSnapshotToLocalStorage(agentId, record);
     }
+  }
+
+  async getMetaValue<T>(key: string): Promise<T | null> {
+    if (!key) return null;
+    const db = await this.openDb();
+    if (!db) {
+      return this.lsGet<T | null>(`meta:${key}`, null);
+    }
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction('meta', 'readonly');
+        const req = tx.objectStore('meta').get(key);
+        req.onsuccess = () => {
+          const rec = req.result as { key: string; value: T } | undefined;
+          resolve(rec?.value ?? this.lsGet<T | null>(`meta:${key}`, null));
+        };
+        req.onerror = () => resolve(this.lsGet<T | null>(`meta:${key}`, null));
+      } catch {
+        resolve(this.lsGet<T | null>(`meta:${key}`, null));
+      }
+    });
+  }
+
+  async setMetaValue<T>(key: string, value: T): Promise<void> {
+    if (!key) return;
+    const clean = JSON.parse(JSON.stringify(value)) as T;
+    const db = await this.openDb();
+    if (!db) {
+      this.lsSet(`meta:${key}`, clean);
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction('meta', 'readwrite');
+        tx.objectStore('meta').put({ key, value: clean });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        this.dbPromise = null;
+        this.lsSet(`meta:${key}`, clean);
+        resolve();
+      }
+    });
+  }
+
+  async deleteMetaValue(key: string): Promise<void> {
+    if (!key) return;
+    this.lsRemove(`meta:${key}`);
+    const db = await this.openDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction('meta', 'readwrite');
+        tx.objectStore('meta').delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        this.dbPromise = null;
+        resolve();
+      }
+    });
+  }
+
+  /**
+   * Clears all locally cached workspace snapshots, transcripts, events, outbox entries, and drafts
+   * from IndexedDB and localStorage (called on account / cloud session sign-out).
+   */
+  async clearAllLocalData(): Promise<void> {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith(LS_PREFIX)) {
+            localStorage.removeItem(key);
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    const db = await this.openDb();
+    if (!db) return;
+
+    await new Promise<void>((resolve) => {
+      try {
+        const storeNames = ['meta', 'outbox', 'events', 'drafts'].filter((name) =>
+          db.objectStoreNames.contains(name)
+        );
+        if (storeNames.length === 0) {
+          resolve();
+          return;
+        }
+        const tx = db.transaction(storeNames, 'readwrite');
+        for (const name of storeNames) {
+          tx.objectStore(name).clear();
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        this.dbPromise = null;
+        resolve();
+      }
+    });
   }
 }
 

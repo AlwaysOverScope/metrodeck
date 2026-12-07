@@ -5,6 +5,8 @@ mod native_ssh;
 mod pqc_tls;
 #[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
+mod window_state;
 
 use serde::Serialize;
 #[cfg(not(mobile))]
@@ -49,6 +51,23 @@ fn get_platform_info() -> PlatformInfo {
     }
 }
 
+#[cfg(not(mobile))]
+fn normalize_loopback_host(host: Option<String>) -> Result<String, String> {
+    let raw = host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        Ok("localhost".to_string())
+    } else if trimmed == "127.0.0.1" {
+        Ok("127.0.0.1".to_string())
+    } else if trimmed == "::1" || trimmed == "[::1]" {
+        Ok("[::1]".to_string())
+    } else {
+        Err(format!(
+            "Refusing to probe non-loopback host '{trimmed}' (only 127.0.0.1, localhost, or ::1 are permitted)"
+        ))
+    }
+}
+
 #[tauri::command]
 async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonProbeResult {
     #[cfg(mobile)]
@@ -64,8 +83,18 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
 
     #[cfg(not(mobile))]
     {
-        let host_str = host.unwrap_or_else(|| "127.0.0.1".to_string());
         let port_num = port.unwrap_or(8420);
+        let host_str = match normalize_loopback_host(host) {
+            Ok(h) => h,
+            Err(detail) => {
+                return DaemonProbeResult {
+                    reachable: false,
+                    address: String::new(),
+                    latency_ms: 0,
+                    detail,
+                };
+            }
+        };
         let target = format!("{host_str}:{port_num}");
         let start = Instant::now();
 
@@ -74,9 +103,9 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
             let resolved: Option<SocketAddr> = target_clone
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut iter| iter.next());
+                .and_then(|mut iter| iter.find(|a| a.ip().is_loopback()));
             let Some(addr) = resolved else {
-                return Err("Could not resolve daemon host address".to_string());
+                return Err("Could not resolve loopback daemon host address".to_string());
             };
             TcpStream::connect_timeout(&addr, Duration::from_millis(900))
                 .map(|_| ())
@@ -121,7 +150,10 @@ pub fn run() {
         .setup(|_app| {
             daemon_supervisor::spawn_startup_auto_ensure();
             #[cfg(desktop)]
-            tray::init(_app.handle())?;
+            {
+                window_state::init(_app.handle());
+                tray::init(_app.handle())?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -162,6 +194,8 @@ pub fn run() {
             // Quitting MetroDeck (window close, Cmd+Q, tray Quit) stops the Core daemon the
             // app started, unless the user turned on Host mode.
             if let tauri::RunEvent::Exit = event {
+                #[cfg(desktop)]
+                window_state::flush_on_exit(_app);
                 daemon_supervisor::shutdown_on_app_exit();
             }
         });
@@ -193,5 +227,33 @@ mod tests {
                 "additionalBrowserArgs missing required flag `{required}`: {args}"
             );
         }
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn check_local_daemon_restricts_host_to_loopback() {
+        use super::normalize_loopback_host;
+        assert_eq!(normalize_loopback_host(None).unwrap(), "127.0.0.1");
+        assert_eq!(normalize_loopback_host(Some("127.0.0.1".into())).unwrap(), "127.0.0.1");
+        assert_eq!(normalize_loopback_host(Some("localhost".into())).unwrap(), "localhost");
+        assert_eq!(normalize_loopback_host(Some("LOCALHOST".into())).unwrap(), "localhost");
+        assert_eq!(normalize_loopback_host(Some("::1".into())).unwrap(), "[::1]");
+        assert_eq!(normalize_loopback_host(Some("[::1]".into())).unwrap(), "[::1]");
+        assert!(normalize_loopback_host(Some("192.168.1.1".into())).is_err());
+        assert!(normalize_loopback_host(Some("169.254.169.254".into())).is_err());
+        assert!(normalize_loopback_host(Some("example.com".into())).is_err());
+        assert!(normalize_loopback_host(Some("0.0.0.0".into())).is_err());
+    }
+
+    #[test]
+    fn tauri_conf_starts_main_window_hidden_for_flicker_free_restore() {
+        let raw = include_str!("../tauri.conf.json");
+        let cfg: serde_json::Value =
+            serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
+        assert_eq!(
+            cfg["app"]["windows"][0]["visible"],
+            serde_json::Value::Bool(false),
+            "main window should start hidden so window_state::init can restore bounds before showing"
+        );
     }
 }

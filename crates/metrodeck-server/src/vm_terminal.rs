@@ -152,6 +152,35 @@ impl VmTerminalManager {
         }
     }
 
+    /// Close & kill every live VM/SSH terminal session belonging to `project_id`.
+    /// Returns the IDs of all closed terminal sessions.
+    pub fn close_for_project(&self, project_id: &str) -> Vec<String> {
+        let removed: Vec<(String, Arc<LiveVmTerminal>)> = {
+            let mut map = self.sessions.lock().unwrap();
+            let matching_ids: Vec<String> = map
+                .iter()
+                .filter_map(|(id, live)| {
+                    let meta = live.meta.lock().unwrap();
+                    if meta.project_id.as_deref() == Some(project_id) {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            matching_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id).map(|live| (id, live)))
+                .collect()
+        };
+        let mut closed_ids = Vec::with_capacity(removed.len());
+        for (id, live) in removed {
+            live.kill();
+            closed_ids.push(id);
+        }
+        closed_ids
+    }
+
     /// Discover all VMs, hosts, containers, and local workspaces associated with a project
     /// (plus remaining registered hosts so operators can jump into any node in their fleet).
     pub fn list_project_vms(
@@ -692,7 +721,7 @@ impl VmTerminalManager {
                     wsl_cwd,
                 )
             } else if let Some(ref ssh) = explicit_ssh {
-                let cmd = build_ssh_command(ssh, None, brokered_identity.as_deref(), None);
+                let cmd = build_ssh_command(ssh, None, brokered_identity.as_deref(), None)?;
                 (
                     cmd,
                     infra_name_fallback.unwrap_or_else(|| ssh.clone()),
@@ -753,7 +782,7 @@ impl VmTerminalManager {
         let killer = child.clone_killer();
 
         let id = format!("term_{}", &Uuid::now_v7().simple().to_string()[..12]);
-        let label = req
+        let raw_label = req
             .label
             .as_deref()
             .map(str::trim)
@@ -766,11 +795,25 @@ impl VmTerminalManager {
                     host_name.clone()
                 }
             });
+        let project_id_opt = project.map(|p| p.id);
+        let existing_labels: Vec<String> = {
+            let guard = self.sessions.lock().unwrap();
+            guard
+                .values()
+                .map(|s| s.snapshot_meta())
+                .filter(|m| match project_id_opt.as_deref() {
+                    Some(pid) => m.project_id.as_deref() == Some(pid),
+                    None => m.project_id.is_none(),
+                })
+                .map(|m| m.label)
+                .collect()
+        };
+        let label = crate::engine::deduplicate_session_name(&raw_label, &existing_labels);
 
         let session_meta = VmTerminalSession {
             id: id.clone(),
             label,
-            project_id: project.map(|p| p.id),
+            project_id: project_id_opt,
             host_id: host_spec
                 .as_ref()
                 .map(|h| h.id.clone())
@@ -1020,7 +1063,7 @@ fn build_command_for_host(
     match spec.provider {
         HostProviderKind::Local => {
             if let Some(ssh) = explicit_ssh {
-                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None);
+                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None)?;
                 return Ok((
                     cmd,
                     spec.name.clone(),
@@ -1047,14 +1090,38 @@ fn build_command_for_host(
             ))
         }
         HostProviderKind::Docker => {
-            let runtime = config_str(&spec.config, "runtime").unwrap_or_else(|| "docker".into());
+            let runtime_raw =
+                config_str(&spec.config, "runtime").unwrap_or_else(|| "docker".into());
+            let runtime = match runtime_raw.trim().to_ascii_lowercase().as_str() {
+                "docker" => "docker",
+                "podman" => "podman",
+                "nerdctl" => "nerdctl",
+                other => {
+                    return Err(format!(
+                        "unsupported Docker runtime '{other}'; allowed values are docker, podman, nerdctl"
+                    ));
+                }
+            };
             let container = config_str(&spec.config, "container_name")
                 .unwrap_or_else(|| format!("lockai-{}", spec.id));
-            let mut cmd = CommandBuilder::new(&runtime);
+            let container_trimmed = container.trim();
+            if container_trimmed.is_empty()
+                || container_trimmed.starts_with('-')
+                || container_trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                || !container_trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
+                return Err(format!("invalid container_name '{container_trimmed}'"));
+            }
+            let mut cmd = CommandBuilder::new(runtime);
             cmd.args([
                 "exec",
                 "-it",
-                &container,
+                "--",
+                container_trimmed,
                 "/bin/sh",
                 "-lc",
                 "exec bash || exec sh",
@@ -1066,13 +1133,13 @@ fn build_command_for_host(
                 spec.name.clone(),
                 HostProviderKind::Docker,
                 VmTerminalTransport::DockerExec,
-                format!("{runtime} exec -it {container}"),
+                format!("{runtime} exec -it {container_trimmed}"),
                 None,
             ))
         }
         HostProviderKind::Proxmox => {
             if let Some(ssh) = explicit_ssh {
-                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None);
+                let cmd = build_ssh_command(&ssh, ssh_port, ssh_identity.as_deref(), None)?;
                 return Ok((
                     cmd,
                     spec.name.clone(),
@@ -1102,7 +1169,7 @@ fn build_command_for_host(
                     ssh_port,
                     ssh_identity.as_deref(),
                     Some(&remote_cmd),
-                );
+                )?;
                 return Ok((
                     cmd,
                     spec.name.clone(),
@@ -1118,7 +1185,7 @@ fn build_command_for_host(
                     spec.name
                 )
             })?;
-            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None);
+            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None)?;
             Ok((
                 cmd,
                 spec.name.clone(),
@@ -1141,7 +1208,7 @@ fn build_command_for_host(
                         spec.name
                     )
                 })?;
-            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None);
+            let cmd = build_ssh_command(&target, ssh_port, ssh_identity.as_deref(), None)?;
             Ok((
                 cmd,
                 spec.name.clone(),
@@ -1191,7 +1258,8 @@ fn build_ssh_command(
     port: Option<u64>,
     identity_file: Option<&str>,
     remote_cmd: Option<&str>,
-) -> CommandBuilder {
+) -> Result<CommandBuilder, String> {
+    let target = crate::infra_registry::validate_ssh_target(target)?;
     let mut cmd = CommandBuilder::new("ssh");
     cmd.args([
         "-tt",
@@ -1208,13 +1276,14 @@ fn build_ssh_command(
         cmd.arg("-i");
         cmd.arg(id_file);
     }
+    cmd.arg("--");
     cmd.arg(target);
     if let Some(rc) = remote_cmd.filter(|s| !s.trim().is_empty()) {
         cmd.arg(rc);
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd
+    Ok(cmd)
 }
 
 fn config_str(cfg: &Value, key: &str) -> Option<String> {

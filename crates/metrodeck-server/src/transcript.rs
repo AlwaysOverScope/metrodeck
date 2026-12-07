@@ -6,19 +6,122 @@
 //! profile directories (`HOME/.gemini/antigravity-cli/brain/.../transcript.jsonl` and
 //! `CLAUDE_CONFIG_DIR/projects/.../*.jsonl`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metrodeck_protocol::AgentRuntime;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TranscriptQuery {
+    /// Max number of messages to return (newest window, chronological order).
+    /// When omitted, returns the entire transcript for backward compatibility.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Load messages strictly older than this 0-based index into the full transcript.
+    #[serde(default)]
+    pub before_index: Option<usize>,
+}
+
+struct CachedParsedTranscript {
+    len: u64,
+    mtime: SystemTime,
+    messages: Arc<Vec<TranscriptMessage>>,
+    last_hit: Instant,
+}
+
+fn parsed_transcript_cache() -> &'static Mutex<HashMap<PathBuf, CachedParsedTranscript>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedParsedTranscript>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_cached_or_parse<F>(path: &Path, parser: F) -> Result<Vec<TranscriptMessage>, String>
+where
+    F: FnOnce(&Path) -> Result<Vec<TranscriptMessage>, String>,
+{
+    let meta = std::fs::metadata(path).ok();
+    let key_sig = meta
+        .as_ref()
+        .map(|m| (m.len(), m.modified().unwrap_or(UNIX_EPOCH)));
+
+    if let Some((len, mtime)) = key_sig {
+        let mut guard = parsed_transcript_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(path) {
+            if entry.len == len && entry.mtime == mtime {
+                entry.last_hit = Instant::now();
+                return Ok((*entry.messages).clone());
+            }
+        }
+    }
+
+    let parsed = parser(path)?;
+    if let Some((len, mtime)) = key_sig {
+        let arc_msgs = Arc::new(parsed.clone());
+        let mut guard = parsed_transcript_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 64 && !guard.contains_key(path) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_hit)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedParsedTranscript {
+                len,
+                mtime,
+                messages: arc_msgs,
+                last_hit: Instant::now(),
+            },
+        );
+    }
+    Ok(parsed)
+}
+
+/// Slice a chronological transcript for fast recent-first paginated loading.
+///
+/// - `limit = None`: returns `[0 .. before_index.min(total)]` (100% backward compatible).
+/// - `limit = Some(n)`: returns the newest `n` messages strictly before `before_index` (or tail
+///   when `before_index` is `None`), preserving chronological order within the returned page.
+pub fn paginate_messages_recent_first(
+    all: Vec<TranscriptMessage>,
+    limit: Option<usize>,
+    before_index: Option<usize>,
+) -> (Vec<TranscriptMessage>, usize, usize, bool) {
+    let total_count = all.len();
+    let end = before_index.map(|b| b.min(total_count)).unwrap_or(total_count);
+    let start = match limit {
+        Some(raw_lim) => {
+            let lim = raw_lim.clamp(1, 500);
+            end.saturating_sub(lim)
+        }
+        None => 0,
+    };
+    let has_more = start > 0;
+    let slice = if start == 0 && end == total_count {
+        all
+    } else if start >= end {
+        Vec::new()
+    } else {
+        all.into_iter().skip(start).take(end - start).collect()
+    };
+    (slice, total_count, start, has_more)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptToolCall {
@@ -56,7 +159,17 @@ pub struct TranscriptResponse {
     pub conversation_id: Option<String>,
     pub messages: Vec<TranscriptMessage>,
     #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub start_index: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
     pub queued_prompts: Vec<crate::engine::QueuedPromptItem>,
+    /// Server event log sequence captured right before reading `queued_prompts` so mobile/desktop
+    /// clients can discard stale out-of-order `/transcript` queue snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<metrodeck_protocol::EntityStatus>,
     /// Live interactive permission/choice dialog detected directly in the agent's tmux pane.
@@ -211,22 +324,46 @@ async fn tmux_env_var(spec: &metrodeck_protocol::AgentSessionSpec, key: &str) ->
 pub async fn api_agent_transcript(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<TranscriptQuery>,
 ) -> Result<Json<TranscriptResponse>, (StatusCode, Json<Value>)> {
     if state.store.get_agent_session(&id).is_err() {
         if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let mut qs_parts: Vec<String> = Vec::new();
+            if let Some(lim) = query.limit {
+                qs_parts.push(format!("limit={lim}"));
+            }
+            if let Some(bi) = query.before_index {
+                qs_parts.push(format!("before_index={bi}"));
+            }
+            let suffix = if qs_parts.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", qs_parts.join("&"))
+            };
             let val = crate::peer_federation::proxy_peer_get(
                 &state,
                 &peer,
-                &format!("/api/v1/agents/{id}/transcript"),
+                &format!("/api/v1/agents/{id}/transcript{suffix}"),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
-            let resp: TranscriptResponse = serde_json::from_value(val).map_err(|e| {
+            let mut resp: TranscriptResponse = serde_json::from_value(val).map_err(|e| {
                 (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({ "ok": false, "error": format!("peer transcript decode: {e}") })),
                 )
             })?;
+            // Backward-compatible pagination fallback if the remote peer daemon predates `limit`/`before_index`.
+            if resp.total_count == 0 && !resp.messages.is_empty() {
+                let (sliced, total_count, start_index, has_more) =
+                    paginate_messages_recent_first(resp.messages, query.limit, query.before_index);
+                resp.messages = sliced;
+                resp.total_count = total_count;
+                resp.start_index = start_index;
+                resp.has_more = has_more;
+            }
+            // Peer's event sequence space is distinct from the hub daemon's sequence space.
+            resp.queue_seq = None;
             return Ok(Json(resp));
         }
     }
@@ -237,6 +374,153 @@ pub async fn api_agent_transcript(
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
     })?;
+
+    // Fast path for native ACP sessions: never touch tmux! Merge canonical AGY disk transcript
+    // (when present) with live streaming ACP chunks, tool calls, and native permission prompts.
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        let live_snap = state.acp.live_snapshot(&id).await;
+        let effective_cid = live_snap
+            .as_ref()
+            .and_then(|s| s.session_id.clone())
+            .or_else(|| spec.conversation_id.clone());
+
+        let resolved_env = state
+            .integrations
+            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+            .ok()
+            .map(|(_, m)| m);
+
+        let mut disk_messages: Vec<TranscriptMessage> = Vec::new();
+        if let Some(ref cid) = effective_cid {
+            let claimed = HashSet::new();
+            let disk_path = match &spec.runtime {
+                AgentRuntime::Agy => resolved_env
+                    .as_ref()
+                    .and_then(|m| m.get("HOME"))
+                    .and_then(|home| {
+                        find_agy_transcript(Path::new(home), Some(cid.as_str()), &claimed, None)
+                            .map(|(_, p)| p)
+                    })
+                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
+                AgentRuntime::Claude => resolved_env
+                    .as_ref()
+                    .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
+                    .and_then(|dir| {
+                        find_claude_transcript(Path::new(dir), Some(cid.as_str()), &claimed, None)
+                            .map(|(_, p)| p)
+                    })
+                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
+                AgentRuntime::Codex => resolved_env
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("CODEX_HOME")
+                            .map(PathBuf::from)
+                            .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
+                    })
+                    .and_then(|dir| {
+                        find_codex_transcript(&dir, Some(cid.as_str()), &claimed, None)
+                            .map(|(_, p)| p)
+                    })
+                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
+                AgentRuntime::Custom(_) => None,
+            };
+            if let Some(path) = disk_path {
+                let parsed = match &spec.runtime {
+                    AgentRuntime::Agy => parse_agy_transcript(&path, &id),
+                    AgentRuntime::Claude => parse_claude_transcript(&path),
+                    AgentRuntime::Codex => parse_codex_transcript(&path, &id),
+                    AgentRuntime::Custom(_) => Err("unsupported".into()),
+                };
+                if let Ok(msgs) = parsed {
+                    disk_messages = msgs;
+                }
+            }
+        }
+
+        let live_messages = live_snap
+            .as_ref()
+            .map(|s| s.messages.clone())
+            .unwrap_or_default();
+
+        // If the live ACP handle has messages (including active streaming turns), prefer live
+        // streaming tail when disk hasn't flushed yet, or combine historical disk messages with
+        // newer live ACP messages cleanly.
+        let mut messages = if disk_messages.is_empty() {
+            live_messages
+        } else if live_messages.is_empty() {
+            disk_messages
+        } else {
+            // Keep disk messages up to the last user turn that already appears in disk, and
+            // append any active/unflushed live ACP tail (streaming assistant text / tool calls).
+            let mut merged = disk_messages;
+            let last_disk_user = merged
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.text.trim().to_string());
+            let last_live_user = live_messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.text.trim().to_string());
+            if last_live_user != last_disk_user {
+                // New turn started in ACP that hasn't hit disk JSONL yet: append its user + assistant.
+                if let Some(u_idx) = live_messages.iter().rposition(|m| m.role == "user") {
+                    merged.extend_from_slice(&live_messages[u_idx..]);
+                }
+            } else if let Some(last_live) = live_messages.last() {
+                if last_live.role == "assistant"
+                    && (!last_live.text.is_empty()
+                        || last_live.thinking.is_some()
+                        || !last_live.tool_calls.is_empty())
+                {
+                    let disk_has_assistant_after_user = merged
+                        .last()
+                        .map(|m| m.role == "assistant")
+                        .unwrap_or(false);
+                    if disk_has_assistant_after_user {
+                        if let Some(last_disk) = merged.last_mut() {
+                            if last_live.text.len() > last_disk.text.len()
+                                || last_live.tool_calls.len() > last_disk.tool_calls.len()
+                            {
+                                *last_disk = last_live.clone();
+                            }
+                        }
+                    } else {
+                        merged.push(last_live.clone());
+                    }
+                }
+            }
+            merged
+        };
+
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+
+        let status = live_snap
+            .as_ref()
+            .and_then(|s| s.status)
+            .unwrap_or(spec.status);
+        let interactive_prompt = live_snap.and_then(|s| s.interactive_prompt);
+
+        let queue_seq = state.store.latest_seq().ok();
+        let queued_prompts = crate::engine::list_queued_prompts(&id);
+        let (messages, total_count, start_index, has_more) =
+            paginate_messages_recent_first(messages, query.limit, query.before_index);
+
+        return Ok(Json(TranscriptResponse {
+            ok: true,
+            source: "acp".into(),
+            conversation_id: effective_cid,
+            messages,
+            total_count,
+            start_index,
+            has_more,
+            queued_prompts,
+            queue_seq,
+            status: Some(status),
+            interactive_prompt,
+        }));
+    }
 
     // Reconcile status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`) and inspect
     // the live tmux pane for any active interactive permission dialog in one pass so Chat always
@@ -271,13 +555,36 @@ pub async fn api_agent_transcript(
             Some(UNIX_EPOCH + Duration::from_secs(secs))
         });
 
+    let queue_seq = state.store.latest_seq().ok();
     let queued_prompts = crate::engine::list_queued_prompts(&id);
+
+    let make_paginated_response = |source: &str,
+                                   conversation_id: Option<String>,
+                                   all_messages: Vec<TranscriptMessage>| {
+        let (messages, total_count, start_index, has_more) =
+            paginate_messages_recent_first(all_messages, query.limit, query.before_index);
+        Ok(Json(TranscriptResponse {
+            ok: true,
+            source: source.into(),
+            conversation_id,
+            messages,
+            total_count,
+            start_index,
+            has_more,
+            queued_prompts: queued_prompts.clone(),
+            queue_seq,
+            status: Some(spec.status),
+            interactive_prompt: interactive_prompt.clone(),
+        }))
+    };
 
     match &spec.runtime {
         AgentRuntime::Agy => {
-            let home_dir = tmux_env_var(&spec, "HOME")
-                .await
-                .or_else(|| resolved_env.as_ref().and_then(|m| m.get("HOME").cloned()));
+            // Prefer fast in-process `resolved_env` before spawning a `tmux show-environment` subprocess
+            let mut home_dir = resolved_env.as_ref().and_then(|m| m.get("HOME").cloned());
+            if home_dir.is_none() {
+                home_dir = tmux_env_var(&spec, "HOME").await;
+            }
             // Before falling back to newest-mtime AGY discovery, inspect live tmux `/proc/<pid>/fd`
             // so a freshly spawned AGY session binds its true UUID immediately instead of colliding!
             let mut effective_conv_id = spec
@@ -307,7 +614,7 @@ pub async fn api_agent_transcript(
                     }
                 }
             }
-            let found = home_dir
+            let mut found = home_dir
                 .as_deref()
                 .and_then(|home| {
                     find_agy_transcript(
@@ -322,45 +629,49 @@ pub async fn api_agent_transcript(
                     let path = find_pinned_across_profiles(&state, &spec.runtime, cid)?;
                     Some((cid.to_string(), path))
                 });
+            if found.is_none() {
+                if let Some(tmux_home) = tmux_env_var(&spec, "HOME").await {
+                    if home_dir.as_deref() != Some(tmux_home.as_str()) {
+                        found = find_agy_transcript(
+                            Path::new(&tmux_home),
+                            effective_conv_id.as_deref(),
+                            &claimed_by_others,
+                            created_cutoff,
+                        );
+                        home_dir = Some(tmux_home);
+                    }
+                }
+            }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) = parse_agy_transcript(&path, &id) {
+                if let Ok(mut messages) =
+                    read_cached_or_parse(&path, |p| parse_agy_transcript(p, &id))
+                {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                         let mut updated = spec.clone();
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
                     overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                    return Ok(Json(TranscriptResponse {
-                        ok: true,
-                        source: "agy_jsonl".into(),
-                        conversation_id: Some(conv_id),
-                        messages,
-                        queued_prompts,
-                        status: Some(spec.status),
-                        interactive_prompt,
-                    }));
+                    return make_paginated_response("agy_jsonl", Some(conv_id), messages);
                 }
             } else if home_dir.is_some() {
                 let mut messages = vec![];
                 overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                return Ok(Json(TranscriptResponse {
-                    ok: true,
-                    source: "agy_jsonl".into(),
-                    conversation_id: effective_conv_id.or(spec.conversation_id),
+                return make_paginated_response(
+                    "agy_jsonl",
+                    effective_conv_id.or(spec.conversation_id),
                     messages,
-                    queued_prompts,
-                    status: Some(spec.status),
-                    interactive_prompt,
-                }));
+                );
             }
         }
         AgentRuntime::Claude => {
-            let claude_dir = tmux_env_var(&spec, "CLAUDE_CONFIG_DIR").await.or_else(|| {
-                resolved_env
-                    .as_ref()
-                    .and_then(|m| m.get("CLAUDE_CONFIG_DIR").cloned())
-            });
-            let found = claude_dir
+            let mut claude_dir = resolved_env
+                .as_ref()
+                .and_then(|m| m.get("CLAUDE_CONFIG_DIR").cloned());
+            if claude_dir.is_none() {
+                claude_dir = tmux_env_var(&spec, "CLAUDE_CONFIG_DIR").await;
+            }
+            let mut found = claude_dir
                 .as_deref()
                 .and_then(|dir| {
                     find_claude_transcript(
@@ -375,53 +686,48 @@ pub async fn api_agent_transcript(
                     let path = find_pinned_across_profiles(&state, &spec.runtime, cid)?;
                     Some((cid.to_string(), path))
                 });
+            if found.is_none() {
+                if let Some(tmux_dir) = tmux_env_var(&spec, "CLAUDE_CONFIG_DIR").await {
+                    if claude_dir.as_deref() != Some(tmux_dir.as_str()) {
+                        found = find_claude_transcript(
+                            Path::new(&tmux_dir),
+                            spec.conversation_id.as_deref(),
+                            &claimed_by_others,
+                            created_cutoff,
+                        );
+                    }
+                }
+            }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) = parse_claude_transcript(&path) {
+                if let Ok(mut messages) = read_cached_or_parse(&path, parse_claude_transcript) {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                         let mut updated = spec.clone();
                         updated.conversation_id = Some(conv_id.clone());
                         let _ = state.store.upsert_agent_session(updated);
                     }
                     overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                    return Ok(Json(TranscriptResponse {
-                        ok: true,
-                        source: "claude_jsonl".into(),
-                        conversation_id: Some(conv_id),
-                        messages,
-                        queued_prompts,
-                        status: Some(spec.status),
-                        interactive_prompt,
-                    }));
+                    return make_paginated_response("claude_jsonl", Some(conv_id), messages);
                 }
             } else if spec.conversation_id.is_some() {
                 let mut messages = vec![];
                 overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                return Ok(Json(TranscriptResponse {
-                    ok: true,
-                    source: "claude_jsonl".into(),
-                    conversation_id: spec.conversation_id,
-                    messages,
-                    queued_prompts,
-                    status: Some(spec.status),
-                    interactive_prompt,
-                }));
+                return make_paginated_response("claude_jsonl", spec.conversation_id, messages);
             }
         }
         AgentRuntime::Codex => {
-            let codex_dir = tmux_env_var(&spec, "CODEX_HOME")
-                .await
-                .or_else(|| {
-                    resolved_env
-                        .as_ref()
-                        .and_then(|m| m.get("CODEX_HOME").cloned())
-                })
+            let mut codex_dir = resolved_env
+                .as_ref()
+                .and_then(|m| m.get("CODEX_HOME").cloned())
                 .or_else(|| {
                     resolved_env
                         .as_ref()
                         .and_then(|m| m.get("HOME"))
                         .map(|h| Path::new(h).join(".codex").to_string_lossy().into_owned())
                 });
-            let found = codex_dir
+            if codex_dir.is_none() {
+                codex_dir = tmux_env_var(&spec, "CODEX_HOME").await;
+            }
+            let mut found = codex_dir
                 .as_deref()
                 .and_then(|dir| {
                     find_codex_transcript(
@@ -436,8 +742,22 @@ pub async fn api_agent_transcript(
                     let path = find_pinned_across_profiles(&state, &spec.runtime, cid)?;
                     Some((cid.to_string(), path))
                 });
+            if found.is_none() {
+                if let Some(tmux_dir) = tmux_env_var(&spec, "CODEX_HOME").await {
+                    if codex_dir.as_deref() != Some(tmux_dir.as_str()) {
+                        found = find_codex_transcript(
+                            Path::new(&tmux_dir),
+                            spec.conversation_id.as_deref(),
+                            &claimed_by_others,
+                            created_cutoff,
+                        );
+                    }
+                }
+            }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) = parse_codex_transcript(&path, &id) {
+                if let Ok(mut messages) =
+                    read_cached_or_parse(&path, |p| parse_codex_transcript(p, &id))
+                {
                     if !messages.is_empty() {
                         if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                             let mut updated = spec.clone();
@@ -445,15 +765,7 @@ pub async fn api_agent_transcript(
                             let _ = state.store.upsert_agent_session(updated);
                         }
                         overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                        return Ok(Json(TranscriptResponse {
-                            ok: true,
-                            source: "codex_jsonl".into(),
-                            conversation_id: Some(conv_id),
-                            messages,
-                            queued_prompts,
-                            status: Some(spec.status),
-                            interactive_prompt,
-                        }));
+                        return make_paginated_response("codex_jsonl", Some(conv_id), messages);
                     }
                 }
             }
@@ -463,15 +775,7 @@ pub async fn api_agent_transcript(
 
     // Fallback to durable SQLite event log for Codex / custom / remote lock-ai sessions
     let messages = build_event_fallback(&state, &id);
-    Ok(Json(TranscriptResponse {
-        ok: true,
-        source: "events".into(),
-        conversation_id: spec.conversation_id,
-        messages,
-        queued_prompts,
-        status: Some(spec.status),
-        interactive_prompt,
-    }))
+    make_paginated_response("events", spec.conversation_id, messages)
 }
 
 fn file_mtime(p: &Path) -> SystemTime {
@@ -480,7 +784,21 @@ fn file_mtime(p: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// Locate THIS agent's AGY `transcript.jsonl` inside `<home>/.gemini/antigravity-cli/brain/`.
+fn resolve_agy_transcript_file(logs_dir: &Path) -> Option<PathBuf> {
+    let full = logs_dir.join("transcript_full.jsonl");
+    if full.is_file() {
+        return Some(full);
+    }
+    let compact = logs_dir.join("transcript.jsonl");
+    if compact.is_file() {
+        return Some(compact);
+    }
+    None
+}
+
+/// Locate THIS agent's AGY transcript (`transcript_full.jsonl` preferred so long assistant
+/// messages never display compact `<truncated N bytes>` placeholders; falls back to
+/// `transcript.jsonl`) inside `<home>/.gemini/antigravity-cli/brain/`.
 /// Strictly respects `pinned_conv_id` when present; otherwise only binds to an UNCLAIMED
 /// transcript created/modified at or after this agent was spawned so two sessions never collide.
 fn find_agy_transcript(
@@ -492,12 +810,11 @@ fn find_agy_transcript(
     let brain_dir = home.join(".gemini").join("antigravity-cli").join("brain");
 
     if let Some(cid) = pinned_conv_id.filter(|s| !s.trim().is_empty()) {
-        let p = brain_dir
+        let logs_dir = brain_dir
             .join(cid)
             .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        if p.is_file() {
+            .join("logs");
+        if let Some(p) = resolve_agy_transcript_file(&logs_dir) {
             return Some((cid.to_string(), p));
         }
         // Dedicated pinned conversation hasn't written its transcript yet — NEVER fall through
@@ -512,12 +829,11 @@ fn find_agy_transcript(
             if claimed_by_others.contains(&cid) {
                 continue;
             }
-            let p = entry
+            let logs_dir = entry
                 .path()
                 .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if p.is_file() {
+                .join("logs");
+            if let Some(p) = resolve_agy_transcript_file(&logs_dir) {
                 let mtime = file_mtime(&p);
                 if let Some(cutoff) = created_cutoff {
                     if mtime < cutoff {
@@ -2418,5 +2734,98 @@ mod tests {
         let st3 = parse_agy_jsonl_turn_state_str(done_after_daemon, 400);
         assert!(!st3.awaiting_tool_result);
         assert_eq!(st3.last_stop_reason.as_deref(), Some("end_turn"));
+    }
+
+    #[test]
+    fn paginate_messages_recent_first_pages_newest_then_older_cleanly() {
+        let mk = |n: usize| -> Vec<TranscriptMessage> {
+            (0..n)
+                .map(|i| TranscriptMessage {
+                    id: format!("m-{i}"),
+                    role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                    text: format!("msg {i}"),
+                    thinking: None,
+                    tool_calls: vec![],
+                    model: None,
+                    created_at: None,
+                    queued: false,
+                    images: vec![],
+                })
+                .collect()
+        };
+
+        // Initial recent-first page of 30 out of 100 -> indices 70..100
+        let (p1, total, start1, more1) = paginate_messages_recent_first(mk(100), Some(30), None);
+        assert_eq!(total, 100);
+        assert_eq!(start1, 70);
+        assert!(more1);
+        assert_eq!(p1.len(), 30);
+        assert_eq!(p1.first().unwrap().id, "m-70");
+        assert_eq!(p1.last().unwrap().id, "m-99");
+
+        // Second older page using before_index=70 -> indices 40..70
+        let (p2, _, start2, more2) = paginate_messages_recent_first(mk(100), Some(30), Some(start1));
+        assert_eq!(start2, 40);
+        assert!(more2);
+        assert_eq!(p2.first().unwrap().id, "m-40");
+        assert_eq!(p2.last().unwrap().id, "m-69");
+
+        // Final older page reaching index 0 -> has_more = false
+        let (p3, _, start3, more3) = paginate_messages_recent_first(mk(100), Some(50), Some(start2));
+        assert_eq!(start3, 0);
+        assert!(!more3);
+        assert_eq!(p3.len(), 40);
+        assert_eq!(p3.first().unwrap().id, "m-0");
+        assert_eq!(p3.last().unwrap().id, "m-39");
+
+        // Backward compatible when limit is omitted -> full transcript
+        let (full, full_total, full_start, full_more) =
+            paginate_messages_recent_first(mk(100), None, None);
+        assert_eq!(full.len(), 100);
+        assert_eq!(full_total, 100);
+        assert_eq!(full_start, 0);
+        assert!(!full_more);
+    }
+
+    #[test]
+    fn find_agy_transcript_prefers_full_untruncated_jsonl_over_compact() {
+        let dir = std::env::temp_dir().join(format!("ae-tr-agy-full-{}", uuid::Uuid::new_v4()));
+        let logs = dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-full-test")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+        std::fs::write(
+            &compact,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"<truncated 1055 bytes>\"}\n",
+        )
+        .unwrap();
+
+        // Falls back to transcript.jsonl when transcript_full.jsonl does not exist
+        let (_, p_compact) = find_agy_transcript(&dir, Some("conv-full-test"), &HashSet::new(), None)
+            .expect("should find compact transcript");
+        assert_eq!(p_compact, compact);
+
+        // Prefers transcript_full.jsonl once present so messages are never truncated
+        std::fs::write(
+            &full,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"Complete untruncated response\"}\n",
+        )
+        .unwrap();
+        let (_, p_full) = find_agy_transcript(&dir, Some("conv-full-test"), &HashSet::new(), None)
+            .expect("should find full transcript");
+        assert_eq!(p_full, full);
+
+        let msgs = parse_agy_transcript(&p_full, "agent-1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Complete untruncated response");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

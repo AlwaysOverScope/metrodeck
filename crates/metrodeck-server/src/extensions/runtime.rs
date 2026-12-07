@@ -232,6 +232,32 @@ fn build_core_extension_context(state: &AppState, ext: &ExtensionPackage) -> Val
 // MCP JSON-RPC 2.0 Helpers (stdio & HTTP)
 // ============================================================================
 
+fn apply_scrubbed_extension_env(cmd: &mut Command) {
+    cmd.env_clear();
+    const SAFE_VARS: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        #[cfg(windows)]
+        "SYSTEMROOT",
+        #[cfg(windows)]
+        "COMSPEC",
+        #[cfg(windows)]
+        "PATHEXT",
+    ];
+    for key in SAFE_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    if std::env::var_os("PATH").is_none() {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+}
+
 pub(super) async fn mcp_stdio_call(
     command: &str,
     args: &[String],
@@ -243,6 +269,7 @@ pub(super) async fn mcp_stdio_call(
         return Err("MCP stdio command is empty".into());
     }
     let mut cmd = Command::new(command);
+    apply_scrubbed_extension_env(&mut cmd);
     cmd.args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -322,6 +349,8 @@ pub(super) async fn mcp_stdio_call(
     result
 }
 
+const MAX_EXTENSION_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 pub(super) async fn mcp_http_call(
     endpoint: &str,
     secrets: &BTreeMap<String, String>,
@@ -330,11 +359,7 @@ pub(super) async fn mcp_http_call(
     params: Value,
 ) -> Result<Value, String> {
     let parsed_url = validate_outbound_http_url(endpoint, required_domains)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -357,7 +382,12 @@ pub(super) async fn mcp_http_call(
         .await
         .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let bytes = crate::net_security::read_bounded_response_bytes(
+        resp,
+        MAX_EXTENSION_HTTP_RESPONSE_BYTES,
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if !status.is_success() {
         return Err(format!("MCP HTTP {status}: {text}"));
     }
@@ -432,16 +462,15 @@ pub async fn execute_extension_action(
         .filter(|s| !s.trim().is_empty() && *s != "local-pc")
     {
         if let Ok(infra) = state.store.get_managed_infra(infra_id) {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client =
+                crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
             let url = format!(
                 "{}/infra/v1/extensions/{}/invoke",
                 infra.endpoint.trim_end_matches('/'),
                 ext.id
             );
-            let mut builder = client.post(&url).json(&json!({
+            let parsed_infra_url = validate_outbound_http_url(&url, &[])?;
+            let mut builder = client.post(parsed_infra_url).json(&json!({
                 "extension_id": ext.id,
                 "action": req.tool_name,
                 "args": req.args,
@@ -455,7 +484,13 @@ pub async fn execute_extension_action(
             }
             match builder.send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                    let bytes = crate::net_security::read_bounded_response_bytes(
+                        resp,
+                        MAX_EXTENSION_HTTP_RESPONSE_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
                     return Ok(json!({
                         "routed_infra": infra.name,
                         "result": body,
@@ -463,7 +498,10 @@ pub async fn execute_extension_action(
                 }
                 Ok(resp) if resp.status() != reqwest::StatusCode::NOT_FOUND => {
                     let st = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
+                    let bytes = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let body = String::from_utf8_lossy(&bytes);
                     return Err(format!("Infra '{}' returned HTTP {st}: {body}", infra.name));
                 }
                 _ => {
@@ -484,6 +522,7 @@ pub async fn execute_extension_action(
                 ));
             }
             let mut cmd = Command::new(ext.endpoint.trim());
+            apply_scrubbed_extension_env(&mut cmd);
             cmd.args(&ext.args)
                 .env("METRODECK_EXTENSION_ID", &ext.id)
                 .env("METRODECK_TOOL", &req.tool_name)
@@ -561,11 +600,8 @@ pub async fn execute_extension_action(
                 format!("{base}/invoke")
             };
             let parsed_url = validate_outbound_http_url(&url, &ext.required_domains)?;
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())?;
+            let client =
+                crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
             let mut builder = client.post(parsed_url).json(&json!({
                 "extension_id": ext.id,
                 "tool": req.tool_name,
@@ -588,7 +624,12 @@ pub async fn execute_extension_action(
                 .await
                 .map_err(|e| format!("HTTP invoke {url} failed: {e}"))?;
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let bytes = crate::net_security::read_bounded_response_bytes(
+                resp,
+                MAX_EXTENSION_HTTP_RESPONSE_BYTES,
+            )
+            .await?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             if !status.is_success() {
                 return Err(format!("HTTP {status}: {text}"));
             }
@@ -794,11 +835,8 @@ async fn execute_core_builtin(
             let mut webhook_dispatched = false;
             if let Some(url) = webhook {
                 let parsed_webhook = validate_outbound_http_url(url, &ext.required_domains)?;
-                let http = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|e| e.to_string())?;
+                let http =
+                    crate::net_security::build_lan_http_client(Duration::from_secs(10), false)?;
                 let mut b = http.post(parsed_webhook).json(&req.args);
                 if let Some(key) = secrets.get("INVOICE_API_KEY") {
                     b = b.bearer_auth(key);
@@ -920,11 +958,10 @@ async fn execute_core_builtin(
                     if let Some(ref lang) = language {
                         form = form.text("language", lang.clone());
                     }
-                    let client = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(45))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .map_err(|e| format!("http client: {e}"))?;
+                    let client = crate::net_security::build_lan_http_client(
+                        std::time::Duration::from_secs(45),
+                        false,
+                    )?;
                     let mut http_req = client.post(parsed_stt_url).multipart(form);
                     if let Some(key) = secrets.get("STT_API_KEY").filter(|k| !k.trim().is_empty()) {
                         http_req = http_req.bearer_auth(key.trim());
@@ -934,7 +971,12 @@ async fn execute_core_builtin(
                         .await
                         .map_err(|e| format!("STT request to {url} failed: {e}"))?;
                     let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body_bytes = crate::net_security::read_bounded_response_bytes(
+                        resp,
+                        MAX_EXTENSION_HTTP_RESPONSE_BYTES,
+                    )
+                    .await?;
+                    let body = String::from_utf8_lossy(&body_bytes).into_owned();
                     if !status.is_success() {
                         return Err(format!("STT endpoint returned HTTP {status}: {}", body.trim()));
                     }

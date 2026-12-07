@@ -144,12 +144,8 @@ fn save_account_vault_bundle(
         "saved_at": Utc::now().to_rfc3339(),
     }))
     .map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("write account vault: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write account vault: {e}"))?;
     Ok(())
 }
 
@@ -172,17 +168,20 @@ fn save_oauth_client_secret(
     let mut map = load_oauth_client_secrets(state);
     map.insert(provider_key.to_string(), secret.to_string());
     let path = oauth_client_secrets_path(state);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir vault: {e}"))?;
-    }
     let body = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("write oauth client secrets: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write oauth client secrets: {e}"))?;
     Ok(())
+}
+
+fn delete_oauth_client_secret(state: &AppState, provider_key: &str) {
+    let mut map = load_oauth_client_secrets(state);
+    if map.remove(provider_key).is_some() {
+        let path = oauth_client_secrets_path(state);
+        if let Ok(body) = serde_json::to_string_pretty(&map) {
+            let _ = crate::net_security::write_secret_file_atomic(&path, body.as_bytes());
+        }
+    }
 }
 
 fn load_oauth_client_config(state: &AppState) -> OAuthClientPublicConfig {
@@ -227,8 +226,14 @@ fn persist_oauth_client_config(
     auth_broker_url: Option<&str>,
 ) -> Result<OAuthClientPublicConfig, String> {
     let mut cfg = load_oauth_client_config(state);
+    let old_broker = cfg.auth_broker_url.clone();
+    let old_issuer = cfg.oidc_issuer_url.clone();
     if let Some(broker) = auth_broker_url {
         let trimmed = broker.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            crate::extensions::validate_outbound_http_url(&trimmed, &[])
+                .map_err(|e| format!("invalid auth_broker_url: {e}"))?;
+        }
         cfg.auth_broker_url = if trimmed.is_empty() { None } else { Some(trimmed) };
     }
     let cid = client_id.trim().to_string();
@@ -240,6 +245,8 @@ fn persist_oauth_client_config(
             SyncIdentityProvider::Oidc => {
                 cfg.oidc_client_id = Some(cid);
                 if let Some(iss) = oidc_issuer_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    crate::extensions::validate_outbound_http_url(iss, &[])
+                        .map_err(|e| format!("invalid oidc_issuer_url: {e}"))?;
                     cfg.oidc_issuer_url = Some(iss.trim_end_matches('/').to_string());
                 }
             }
@@ -250,11 +257,24 @@ fn persist_oauth_client_config(
     } else if cfg.auth_broker_url.is_none() {
         return Err("client_id or auth_broker_url is required".into());
     }
+    let broker_changed = crate::net_security::endpoint_origin_changed(
+        old_broker.as_deref(),
+        cfg.auth_broker_url.as_deref(),
+    );
+    let issuer_changed = provider == SyncIdentityProvider::Oidc
+        && crate::net_security::endpoint_origin_changed(
+            old_issuer.as_deref(),
+            cfg.oidc_issuer_url.as_deref(),
+        );
+    let provided_secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
+    if (broker_changed || issuer_changed) && provided_secret.is_none() {
+        delete_oauth_client_secret(state, provider.as_str());
+    }
     state
         .store
         .set_system_setting(OAUTH_CLIENT_CONFIG_KEY, &cfg)
         .map_err(|e| e.to_string())?;
-    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sec) = provided_secret {
         save_oauth_client_secret(state, provider.as_str(), sec)?;
     }
     Ok(cfg)
@@ -511,10 +531,9 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
 
         if is_stale {
             if let Some(ref_tok) = refresh_token.as_deref() {
-                if let Ok(client) = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(12))
-                    .build()
-                {
+                if let Ok(client) = crate::net_security::build_remote_http_client(
+                    std::time::Duration::from_secs(12),
+                ) {
                     let refresh_resp = if let Some(cid) =
                         resolve_provider_client_id(state, SyncIdentityProvider::Google, None)
                     {
@@ -866,6 +885,12 @@ fn collect_project_notes_for_bundle(
         dir: &std::path::Path,
         out: &mut std::collections::BTreeMap<String, String>,
     ) {
+        let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -876,17 +901,33 @@ fn collect_project_notes_for_bundle(
             if name_str.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 walk(base, &path, out);
-            } else if name_str.to_lowercase().ends_with(".md") {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    // Enforce secret-leak guard before adding any note to a cloud sync bundle.
-                    if text.len() <= 256 * 1024
-                        && crate::storage_sync::scan_for_secrets(&text).is_ok()
-                    {
-                        if let Ok(rel) = path.strip_prefix(base) {
-                            let rel_key = rel.to_string_lossy().replace('\\', "/");
-                            out.insert(rel_key, text);
+            } else if meta.is_file() {
+                let low = name_str.to_lowercase();
+                let max_bytes = if low.ends_with(".board.json") {
+                    512 * 1024
+                } else if low.ends_with(".md") {
+                    256 * 1024
+                } else {
+                    0
+                };
+                if max_bytes > 0 {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        // Enforce secret-leak guard before adding any note/board to a cloud sync bundle.
+                        if text.len() <= max_bytes
+                            && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                        {
+                            if let Ok(rel) = path.strip_prefix(base) {
+                                let rel_key = rel.to_string_lossy().replace('\\', "/");
+                                out.insert(rel_key, text);
+                            }
                         }
                     }
                 }
@@ -901,6 +942,27 @@ fn collect_project_notes_for_bundle(
             if notes_dir.is_dir() {
                 let mut proj_notes = std::collections::BTreeMap::new();
                 walk(&notes_dir, &notes_dir, &mut proj_notes);
+                // Explicitly include versioned SpecFlow state (`.specflow/state.json`) when secret-clean & non-symlink
+                let sf_dir = notes_dir.join(".specflow");
+                let sf_file = sf_dir.join("state.json");
+                let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let sf_file_ok = std::fs::symlink_metadata(&sf_file)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if sf_dir_ok && sf_file_ok {
+                    if let Ok(text) = std::fs::read_to_string(&sf_file) {
+                        if text.len() <= 512 * 1024
+                            && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                        {
+                            proj_notes.insert(
+                                crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(),
+                                text,
+                            );
+                        }
+                    }
+                }
                 if !proj_notes.is_empty() {
                     by_project.insert(proj.id.clone(), proj_notes);
                 }
@@ -1284,9 +1346,8 @@ async fn discover_oidc_endpoints(
 ) -> (String, String, Option<String>) {
     let base = issuer.trim_end_matches('/');
     let well_known = format!("{base}/.well-known/openid-configuration");
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
+    if let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
     {
         if let Ok(resp) = client.get(&well_known).send().await {
             if let Ok(doc) = resp.json::<Value>().await {
@@ -1319,10 +1380,9 @@ async fn exchange_oauth_code_for_tokens(
     pending: &PendingOAuthState,
     code: &str,
 ) -> Result<OAuthTokenBundle, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http client init: {e}"))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+            .map_err(|e| format!("http client init: {e}"))?;
 
     let resp = if let Some(ref broker) = pending.broker_url {
         client
@@ -1427,9 +1487,8 @@ async fn fetch_verified_oauth_identity(
         }
     }
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
     else {
         return id;
     };
@@ -1716,16 +1775,41 @@ pub struct OAuthCallbackQuery {
     pub error_description: Option<String>,
 }
 
-fn oauth_html_page(title: &str, subtitle: &str, ok: bool) -> Html<String> {
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn oauth_html_page(title: &str, subtitle: &str, ok: bool) -> Response {
     let color = if ok { "#34d399" } else { "#f87171" };
-    let autoclose = if ok {
-        "<script>setTimeout(() => { try { window.close(); } catch (e) {} }, 1600);</script>"
-    } else {
-        ""
-    };
-    Html(format!(
-        "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head><body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#0b0d12;color:#e5e7eb'><div style='max-width:420px;padding:32px;border-radius:16px;background:#131720;border:1px solid #262c3a;text-align:center'><div style='width:12px;height:12px;border-radius:50%;background:{color};margin:0 auto 14px'></div><h2 style='margin:0 0 8px;font-size:18px'>{title}</h2><p style='margin:0;color:#9ca3af;font-size:13.5px;line-height:1.5'>{subtitle}</p></div>{autoclose}</body></html>"
-    ))
+    let safe_title = html_escape(title);
+    let safe_subtitle = html_escape(subtitle);
+    let html = Html(format!(
+        "<!doctype html><html><head><meta charset='utf-8'><title>{safe_title}</title></head><body style='margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#0b0d12;color:#e5e7eb'><div style='max-width:420px;padding:32px;border-radius:16px;background:#131720;border:1px solid #262c3a;text-align:center'><div style='width:12px;height:12px;border-radius:50%;background:{color};margin:0 auto 14px'></div><h2 style='margin:0 0 8px;font-size:18px'>{safe_title}</h2><p style='margin:0;color:#9ca3af;font-size:13.5px;line-height:1.5'>{safe_subtitle}</p></div></body></html>"
+    ));
+    (
+        [
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/account/oauth/callback` — Real OAuth2 + PKCE token exchange, verified UserInfo lookup,
@@ -2074,5 +2158,45 @@ mod tests {
         assert!(!bundle_json.contains("ya29.secret-google-token"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn oauth_html_page_escapes_html_and_sets_security_headers() {
+        let resp = oauth_html_page(
+            "Err <script>alert(1)</script>",
+            "Detail \"'><img src=x onerror=alert(2)>",
+            true,
+        );
+        let headers = resp.headers().clone();
+        assert_eq!(
+            headers
+                .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let body = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(!body.contains("<script>"));
+        assert!(!body.contains("<img "));
+        assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(body.contains("&lt;img src=x onerror=alert(2)&gt;"));
     }
 }

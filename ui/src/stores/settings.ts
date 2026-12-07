@@ -8,6 +8,7 @@ export type ThemePreference = 'system' | 'dark' | 'light';
 export type ThemePresetId =
   | 'oled-ink'
   | 'led-ink'
+  | 'neutral-studio'
   | 'obsidian-glass'
   | 'metro-signal'
   | 'warm-carbon'
@@ -183,6 +184,14 @@ export const THEME_PRESET_OPTIONS: ThemePresetMeta[] = [
     swatches: ['#090A0E', '#141720', '#8B7DFF'],
   },
   {
+    id: 'neutral-studio',
+    name: 'Neutral Studio',
+    tagline: 'Calm neutral charcoal & crisp paper like Claude and ChatGPT',
+    darkBg: '#212121',
+    lightBg: '#FFFFFF',
+    swatches: ['#212121', '#2F2F2F', '#ECECEC'],
+  },
+  {
     id: 'obsidian-glass',
     name: 'Obsidian Glass',
     tagline: 'Deep navy-charcoal with electric blue',
@@ -257,6 +266,11 @@ interface PersistedSettings {
   voiceAutoSend: boolean;
   uiZoom: number;
   developerMode: boolean;
+  useAcpMode?: boolean;
+  /** Device-local only (never cloud-synced): active dev branch session & Alpha return URL */
+  activeBranchName?: string | null;
+  activeBranchMode?: string | null;
+  branchReturnServerUrl?: string | null;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -309,16 +323,21 @@ function loadInitialSettings(): PersistedSettings {
     voiceAutoSend: false,
     uiZoom: 1,
     developerMode: false,
+    useAcpMode: false,
+    activeBranchName: null,
+    activeBranchMode: null,
+    branchReturnServerUrl: null,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<PersistedSettings>;
     const rawVer = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1;
-    // Preserve a safety backup copy of legacy unversioned settings before upgrading in place.
+    // Preserve a secret-free safety backup copy of legacy unversioned settings before upgrading in place.
     if (rawVer < SETTINGS_SCHEMA_VERSION) {
       try {
-        localStorage.setItem(`${STORAGE_KEY}_backup_v${rawVer}`, raw);
+        const sanitizedBackup = { ...parsed, authToken: '' };
+        localStorage.setItem(`${STORAGE_KEY}_backup_v${rawVer}`, JSON.stringify(sanitizedBackup));
       } catch {
         // ignore backup write errors
       }
@@ -380,6 +399,7 @@ function loadInitialSettings(): PersistedSettings {
       lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
+      useAcpMode: Boolean(parsed.useAcpMode),
     };
   } catch {
     return defaults;
@@ -411,12 +431,16 @@ export const useSettingsStore = defineStore('settings', () => {
   const projectTabOrder = ref<string[]>(initial.projectTabOrder);
   const favoriteProjectIds = ref<string[]>(initial.favoriteProjectIds);
   const spawnYoloMode = ref<boolean>(initial.spawnYoloMode);
+  const useAcpMode = ref<boolean>(Boolean(initial.useAcpMode));
   const voiceEnabled = ref<boolean>(initial.voiceEnabled);
   const voiceHotkey = ref<string>(initial.voiceHotkey);
   const voiceMode = ref<VoiceHotkeyMode>(initial.voiceMode);
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
   const uiZoom = ref<number>(initial.uiZoom);
   const developerMode = ref<boolean>(initial.developerMode);
+  const activeBranchName = ref<string | null>(initial.activeBranchName ?? null);
+  const activeBranchMode = ref<string | null>(initial.activeBranchMode ?? null);
+  const branchReturnServerUrl = ref<string | null>(initial.branchReturnServerUrl ?? null);
 
   async function applyUiZoom(scale: number = uiZoom.value) {
     const safe = clampUiZoom(scale);
@@ -507,8 +531,31 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
+  function clearLegacySettingBackups() {
+    try {
+      localStorage.removeItem(`${STORAGE_KEY}_backup_v1`);
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(`${STORAGE_KEY}_backup_v`)) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }
+
+  function clearAuthToken() {
+    authToken.value = '';
+    clearLegacySettingBackups();
+    persist();
+  }
+
   function persist() {
     try {
+      if (!authToken.value) {
+        clearLegacySettingBackups();
+      }
       const data: PersistedSettings = {
         schemaVersion: SETTINGS_SCHEMA_VERSION,
         serverUrl: serverUrl.value,
@@ -538,6 +585,10 @@ export const useSettingsStore = defineStore('settings', () => {
         voiceAutoSend: voiceAutoSend.value,
         uiZoom: uiZoom.value,
         developerMode: developerMode.value,
+        useAcpMode: useAcpMode.value,
+        activeBranchName: activeBranchName.value,
+        activeBranchMode: activeBranchMode.value,
+        branchReturnServerUrl: branchReturnServerUrl.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -600,6 +651,10 @@ export const useSettingsStore = defineStore('settings', () => {
       voiceAutoSend,
       uiZoom,
       developerMode,
+      useAcpMode,
+      activeBranchName,
+      activeBranchMode,
+      branchReturnServerUrl,
     ],
     () => {
       persist();
@@ -749,6 +804,14 @@ export const useSettingsStore = defineStore('settings', () => {
     lastWorkMode.value = mode;
   }
 
+  function setUseAcpMode(enabled: boolean) {
+    useAcpMode.value = Boolean(enabled);
+  }
+
+  function toggleUseAcpMode() {
+    useAcpMode.value = !useAcpMode.value;
+  }
+
   return {
     serverUrl,
     authToken,
@@ -788,6 +851,12 @@ export const useSettingsStore = defineStore('settings', () => {
     voiceAutoSend,
     uiZoom,
     developerMode,
+    useAcpMode,
+    activeBranchName,
+    activeBranchMode,
+    branchReturnServerUrl,
+    setUseAcpMode,
+    toggleUseAcpMode,
     setDeveloperMode,
     toggleDeveloperMode,
     applyUiZoom,
@@ -800,6 +869,7 @@ export const useSettingsStore = defineStore('settings', () => {
     setSimulatedOffline,
     toggleSimulatedOffline,
     setServerUrl,
+    clearAuthToken,
     setProjectTabOrder,
     setFavoriteProjectIds,
     isProjectFavorite,

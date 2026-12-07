@@ -179,29 +179,40 @@ fn every_desktop_installer_ships_core() {
 #[test]
 fn releases_publish_only_from_new_version_tags() {
     // A main merge once re-published new installers under an already released version.
+    // Releases now publish ONLY when a commit on main advances all manifests to a strictly newer
+    // unreleased version (cut via cut-release.yml) OR from a new v* tag — never re-publishing an
+    // existing version.
     for needle in [
-        "elif [[ \"${{ github.ref }}\" == refs/tags/v* ]]; then",
+        "elif [[ \"$GITHUB_REF\" == refs/tags/v* ]]; then",
+        "elif [[ \"$EVENT_NAME\" == \"push\" && \"$GITHUB_REF\" == \"refs/heads/main\" ]]; then",
+        "bash scripts/check-version-consistency.sh",
+        "- name: Block version changes in pull requests",
+        "Pull requests cannot bump or modify package versions",
         "- name: Release guard",
         "Versions are immutable",
         "needs.changes.outputs.deploy == 'true' &&",
         "--target \"${GIT_SHA}\"",
-        // Tag releases set every manifest to the tag's version (no manual bump), refuse
-        // versions older than main or the last tag, then record the version on main.
+        "Cut & push release tag (if releasing from main)",
+        // Refuse versions older than main or the last tag, and keep legacy tag version sync safe.
         "is older than the version on main",
         "is not newer than the latest version tag",
         "sync-release-version:",
+        "pull-requests: write",
+        "chore/release-v${VER}",
+        "build-ui-android:",
+        "apksigner\" verify",
     ] {
         assert!(CI_WORKFLOW.contains(needle), "release gating lost: {needle}");
     }
     assert_eq!(
         CI_WORKFLOW.matches("- name: Apply release version from tag").count(),
-        5,
+        6,
         "every build job must build with the tag's version"
     );
     assert_eq!(
         CI_WORKFLOW.matches("DEPLOY=\"true\"").count(),
-        1,
-        "only the v* tag branch may set DEPLOY=true"
+        2,
+        "only the new-version main branch and v* tag branch may set DEPLOY=true"
     );
 }
 
@@ -217,7 +228,8 @@ fn dmg_opens_as_branded_drag_to_install_window() {
     for needle in [
         "TAURI_BUNDLER_DMG_IGNORE_CI: \"true\"",
         "DMG has no .DS_Store",
-        "timeout-minutes: 30",
+        // Bounded even on release builds, which also wait for Apple notarization.
+        "timeout-minutes: ${{ needs.changes.outputs.is_release == 'true' && 120 || 30 }}",
     ] {
         assert!(CI_WORKFLOW.contains(needle), "DMG layout CI guard lost: {needle}");
     }

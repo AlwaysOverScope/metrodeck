@@ -14,6 +14,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         // Health & Dashboard Overview
         .route("/health", get(api::health))
+        .route("/healthz", get(api::health))
         .route(
             "/api/v1/system/environments",
             get(crate::interop::api_system_environments),
@@ -61,6 +62,35 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/system/restart",
             post(crate::updater::api_system_restart),
         )
+        // Isolated Git Branch Runner & Preview Server (Alpha vs Branch dev mode)
+        .route(
+            "/api/v1/system/branches",
+            get(crate::branch_runner::api_list_branches),
+        )
+        .route(
+            "/api/v1/system/branches/status",
+            get(crate::branch_runner::api_branch_status),
+        )
+        .route(
+            "/api/v1/system/branches/activate",
+            post(crate::branch_runner::api_activate_branch),
+        )
+        .route(
+            "/api/v1/system/branches/stop",
+            post(crate::branch_runner::api_stop_branch),
+        )
+        .route(
+            "/branch-ui/{slug}",
+            get(crate::branch_runner::api_serve_branch_ui_root),
+        )
+        .route(
+            "/branch-ui/{slug}/",
+            get(crate::branch_runner::api_serve_branch_ui_root),
+        )
+        .route(
+            "/branch-ui/{slug}/{*path}",
+            get(crate::branch_runner::api_serve_branch_ui_asset),
+        )
         // Durable Offline-First Sync & Resumable SSE Event Stream (NYC Subway Proof)
         .route("/api/v1/sync", post(sync::batch_sync))
         .route("/api/v1/events/stream", get(sync::event_stream))
@@ -70,9 +100,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/entities/{id}", get(api::get_entity))
         // Projects, Git Operations & Todo / Task Lists
         .route("/api/v1/projects", get(api::list_projects).post(api::create_project))
-        .route("/api/v1/projects/{id}", patch(api::update_project))
+        .route(
+            "/api/v1/projects/{id}",
+            patch(api::update_project).delete(api::delete_project),
+        )
+        .route(
+            "/api/v1/projects/{id}/close-resources",
+            post(api::close_project_resources),
+        )
         .route("/api/v1/projects/{id}/infras", put(api::update_project_infras))
         .route("/api/v1/projects/{id}/info", get(api::project_workspace_info))
+        .route("/api/v1/projects/{id}/code", get(api::project_code_overview))
+        .route("/api/v1/projects/{id}/code/diff", get(api::project_code_diff))
         .route("/api/v1/projects/{id}/fs/file", get(api::project_read_file))
         // SDD Disk-Backed Notes / Scratchpad Vault (shared by Obsidian UI & AI Agents)
         .route("/api/v1/notes", get(api::notes_list))
@@ -95,6 +134,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/notes/sync/google-drive",
             post(crate::notes::api_sync_notes_google_drive),
+        )
+        // SpecFlow Mode disk-backed metadata, agent-owned comment cards & central ACP memory
+        .route(
+            "/api/v1/specflow/state",
+            get(crate::specflow::api_get_state).put(crate::specflow::api_put_state),
+        )
+        .route(
+            "/api/v1/specflow/comments",
+            post(crate::specflow::api_mutate_comment),
+        )
+        .route(
+            "/api/v1/specflow/memory",
+            post(crate::specflow::api_save_memory),
         )
         // Project Orchestrator & Inter-Session Routing (Clawtree-style direct typing)
         .route(
@@ -119,6 +171,19 @@ pub fn router(state: AppState) -> Router {
         )
         // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge)
         .route("/mcp", post(crate::mcp::api_mcp_http))
+        // Rotating Device-Bound Mobile/Client Sessions (24h access + 30d single-use rotating refresh)
+        .route(
+            "/api/v1/auth/device-session",
+            post(crate::auth::api_create_device_session),
+        )
+        .route(
+            "/api/v1/auth/device-session/refresh",
+            post(crate::auth::api_refresh_device_session),
+        )
+        .route(
+            "/api/v1/auth/device-session/revoke",
+            post(crate::auth::api_revoke_device_session),
+        )
         .route(
             "/api/v1/projects/{id}/git/status",
             get(api::project_git_status),
@@ -253,6 +318,10 @@ pub fn router(state: AppState) -> Router {
             patch(api::set_agent_integration).post(api::set_agent_integration),
         )
         .route(
+            "/api/v1/agents/{id}/transport",
+            post(api::set_agent_transport).patch(api::set_agent_transport),
+        )
+        .route(
             "/api/v1/agents/{id}/tmux/ensure",
             post(crate::tmux::api_tmux_ensure),
         )
@@ -303,6 +372,44 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/local-infra/netbird/setup",
             post(crate::infra_registry::api_setup_local_netbird),
+        )
+        // Compute Infrastructure Catalog, Host Yield Mode, Offloaded Jobs & Emergency Kill Switch
+        .route(
+            "/api/v1/compute/catalog",
+            get(crate::compute::api_compute_catalog),
+        )
+        .route(
+            "/api/v1/compute/jobs",
+            get(crate::compute::api_list_compute_jobs).post(crate::compute::api_start_compute_job),
+        )
+        .route(
+            "/api/v1/compute/jobs/{id}",
+            get(crate::compute::api_get_compute_job).delete(crate::compute::api_cancel_compute_job),
+        )
+        .route(
+            "/api/v1/compute/audit",
+            get(crate::compute::api_compute_audit),
+        )
+        .route(
+            "/api/v1/local-infra/compute-policy",
+            get(crate::compute::api_get_local_compute_policy)
+                .put(crate::compute::api_update_local_compute_policy),
+        )
+        .route(
+            "/api/v1/local-infra/kill-switch",
+            post(crate::compute::api_local_kill_switch),
+        )
+        .route(
+            "/api/v1/local-infra/owner-activity",
+            post(crate::compute::api_local_owner_activity),
+        )
+        .route(
+            "/api/v1/infras/{id}/compute-policy",
+            put(crate::compute::api_update_infra_compute_policy),
+        )
+        .route(
+            "/api/v1/infras/{id}/kill-switch",
+            post(crate::compute::api_infra_kill_switch),
         )
         .route(
             "/api/v1/stack/topology",
@@ -372,6 +479,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/infra/v1/environments",
             get(crate::infra_registry::infra_v1_environments),
+        )
+        .route(
+            "/infra/v1/compute/capabilities",
+            get(crate::compute::infra_v1_compute_capabilities),
+        )
+        .route(
+            "/infra/v1/compute/exec",
+            post(crate::compute::infra_v1_compute_exec),
+        )
+        .route(
+            "/infra/v1/compute/kill-switch",
+            post(crate::compute::infra_v1_compute_kill_switch),
         )
         // Pluggable Secret-Free Portable Storage & Private GitHub Sync
         .route(

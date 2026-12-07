@@ -5,6 +5,8 @@
  * inline code, bold, italic, strikethrough, and links.
  */
 
+import { safeHttpUrl } from './urlSafety.ts';
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -14,33 +16,83 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function restorePlaceholdersOutsideTags(
+  html: string,
+  pattern: RegExp,
+  lookup: (idx: number) => string
+): string {
+  return html
+    .split(/(<[^>]*>)/g)
+    .map((part, i) =>
+      i % 2 === 1 ? part : part.replace(pattern, (_m, idx: string) => lookup(Number(idx)))
+    )
+    .join('');
+}
+
+function applyEmphasis(text: string): string {
+  // Bold + Italic
+  let out = text.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  // Bold
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  // Strikethrough
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  // Italic
+  out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  return out;
+}
+
 function renderInline(raw: string): string {
+  // Strip NUL bytes first so user input can never spoof internal placeholder sentinels.
+  const sanitized = raw.replace(/\u0000/g, '');
   // Extract inline code spans first so markdown syntax inside backticks isn't parsed
   const codeSpans: string[] = [];
-  let text = escapeHtml(raw).replace(/`([^`]+)`/g, (_m, code: string) => {
+  let text = escapeHtml(sanitized).replace(/`([^`]+)`/g, (_m, code: string) => {
     const idx = codeSpans.length;
     codeSpans.push(`<code class="md-inline-code">${code}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Links [label](https://...)
+  // Links [label](https://...) — sanitize URLs with safeHttpUrl() and store generated <a>
+  // tags behind placeholders BEFORE running emphasis regexes so URLs containing `__` or `*`
+  // cannot be corrupted into broken HTML tags.
+  const linkSpans: string[] = [];
   text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a class="md-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+    /\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g,
+    (_m, label: string, escapedUrl: string) => {
+      if (/&(?:quot|#39|lt|gt);/.test(escapedUrl)) {
+        return applyEmphasis(label);
+      }
+      const unescapedUrl = escapedUrl.replace(/&amp;/g, '&');
+      const safe = safeHttpUrl(unescapedUrl);
+      if (!safe) {
+        return applyEmphasis(label);
+      }
+      const hrefVal =
+        !unescapedUrl.endsWith('/') && safe === `${unescapedUrl}/` ? unescapedUrl : safe;
+      const idx = linkSpans.length;
+      const renderedLabel = applyEmphasis(label);
+      linkSpans.push(
+        `<a class="md-link" href="${escapeHtml(hrefVal)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`
+      );
+      return `\u0000LINK${idx}\u0000`;
+    }
   );
 
-  // Bold + Italic
-  text = text.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
-  // Bold
-  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-  // Strikethrough
-  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  // Italic
-  text = text.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  text = applyEmphasis(text);
 
-  // Restore code spans
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeSpans[Number(idx)] ?? '');
+  // Restore link spans first, then code spans strictly outside HTML tags so attributes can
+  // never be broken out of.
+  text = restorePlaceholdersOutsideTags(
+    text,
+    /\u0000LINK(\d+)\u0000/g,
+    (idx) => linkSpans[idx] ?? ''
+  );
+  text = restorePlaceholdersOutsideTags(
+    text,
+    /\u0000CODE(\d+)\u0000/g,
+    (idx) => codeSpans[idx] ?? ''
+  );
   return text;
 }
 

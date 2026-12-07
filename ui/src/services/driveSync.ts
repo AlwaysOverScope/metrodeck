@@ -1,13 +1,327 @@
 import type { SetupSyncBundle } from '@/types/protocol';
 import { DEFAULT_AUTH_BROKER_URL } from './authBroker';
-import { DesktopNotSetUpError, fetchGoogleDriveSyncBundle } from './endpointRace';
+import {
+  DesktopNotSetUpError,
+  fetchGoogleDriveSyncBundle,
+  isSafeBearerEndpoint,
+} from './endpointRace';
+import { durableStorage } from './storage';
 
 const GOOGLE_DRIVE_BUNDLE_NAME = 'metrodeck-portable-bundle.json';
 const CLOUD_SESSION_KEY = 'ae_cloud_sync_session_v1';
+const DEVICE_SESSIONS_KEY = 'ae_device_sessions_v1';
 const CACHED_BUNDLE_KEY = 'ae_cached_drive_bundle_v1';
 const SETTINGS_STORAGE_KEY = 'metrodeck_settings_v1';
+const PROACTIVE_REFRESH_MARGIN_MS = 10 * 60 * 1000; // Refresh 10 min before expiry
+const DEVICE_SESSION_REFRESH_MARGIN_MS = 2 * 60 * 60 * 1000; // Refresh 24h access token 2h before expiry
 export const CLOUD_SESSION_SCHEMA_VERSION = 2;
 export const SETUP_BUNDLE_SCHEMA_VERSION = 2;
+
+export interface DeviceSessionRecord {
+  serverOrigin: string;
+  sessionId: string;
+  accessToken: string;
+  refreshToken: string;
+  accessExpiresAt: number; // ms epoch
+  refreshExpiresAt: number; // ms epoch
+  clientId: string;
+}
+
+export type CloudRefreshOutcome = 'ok' | 'transient_error' | 'revoked' | 'no_refresh_token';
+let lastCloudRefreshOutcome: CloudRefreshOutcome = 'ok';
+
+export function getLastCloudRefreshOutcome(): CloudRefreshOutcome {
+  return lastCloudRefreshOutcome;
+}
+
+/**
+ * Safely decodes the `exp` claim (in milliseconds epoch) of a JWT without external deps.
+ */
+export function getJwtExpMs(token?: string | null): number | null {
+  if (!token) return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const decoded = atob(b64 + pad);
+    const payload = JSON.parse(decoded) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {
+    // ignore malformed JWT
+  }
+  return null;
+}
+
+function normalizeServerOrigin(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function loadDeviceSessionMap(): Record<string, DeviceSessionRecord> {
+  try {
+    const raw = localStorage.getItem(DEVICE_SESSIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, DeviceSessionRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDeviceSessionMap(map: Record<string, DeviceSessionRecord>): void {
+  try {
+    localStorage.setItem(DEVICE_SESSIONS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+  void durableStorage.setMetaValue(DEVICE_SESSIONS_KEY, map).catch(() => {});
+}
+
+export function loadDeviceSession(serverUrl: string): DeviceSessionRecord | null {
+  const origin = normalizeServerOrigin(serverUrl);
+  if (!origin) return null;
+  const rec = loadDeviceSessionMap()[origin];
+  if (!rec || !rec.accessToken || !rec.refreshToken) return null;
+  return rec;
+}
+
+export function saveDeviceSession(serverUrl: string, rec: DeviceSessionRecord): void {
+  const origin = normalizeServerOrigin(serverUrl);
+  if (!origin) return;
+  const map = loadDeviceSessionMap();
+  map[origin] = { ...rec, serverOrigin: origin };
+  saveDeviceSessionMap(map);
+}
+
+export function clearDeviceSession(serverUrl: string): void {
+  const origin = normalizeServerOrigin(serverUrl);
+  if (!origin) return;
+  const map = loadDeviceSessionMap();
+  if (origin in map) {
+    delete map[origin];
+    saveDeviceSessionMap(map);
+  }
+}
+
+export function clearAllDeviceSessions(): void {
+  try {
+    localStorage.removeItem(DEVICE_SESSIONS_KEY);
+  } catch {
+    // ignore
+  }
+  void durableStorage.deleteMetaValue(DEVICE_SESSIONS_KEY).catch(() => {});
+}
+
+export async function hydrateAuthSessionsFromDurableStorage(): Promise<CloudSyncSession | null> {
+  let cloud = loadCloudSyncSession();
+  if (!cloud) {
+    const backed = await durableStorage.getMetaValue<CloudSyncSession>(CLOUD_SESSION_KEY).catch(() => null);
+    if (backed && (backed.accessToken || backed.refreshToken)) {
+      saveCloudSyncSession(backed);
+      cloud = backed;
+    }
+  }
+  const existingDevMap = loadDeviceSessionMap();
+  if (Object.keys(existingDevMap).length === 0) {
+    const backedDev = await durableStorage
+      .getMetaValue<Record<string, DeviceSessionRecord>>(DEVICE_SESSIONS_KEY)
+      .catch(() => null);
+    if (backedDev && Object.keys(backedDev).length > 0) {
+      saveDeviceSessionMap(backedDev);
+    }
+  }
+  return cloud;
+}
+
+const deviceRefreshInFlight = new Map<string, Promise<DeviceSessionRecord | null>>();
+
+/**
+ * Enrolls a long-lived rotating device session (`mdk_ds_` 24h access + `mdk_dr_` 30d single-use
+ * rotating refresh) on an OIDC-protected daemon using an already-verified Google ID token.
+ * Safe no-op on older daemons (404) or non-HTTPS remote endpoints.
+ */
+export async function enrollDeviceSession(
+  serverUrl: string,
+  oidcBearerToken: string,
+  clientId: string,
+  deviceName: string
+): Promise<DeviceSessionRecord | null> {
+  const base = serverUrl.trim().replace(/\/+$/, '');
+  const tok = oidcBearerToken.trim();
+  if (!base || !tok || !isSafeBearerEndpoint(base)) return null;
+  // Already have a healthy non-expiring device session for this server
+  const existing = loadDeviceSession(base);
+  if (existing && existing.refreshExpiresAt - Date.now() > 7 * 24 * 3600 * 1000) {
+    return existing;
+  }
+  try {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 10_000);
+    const resp = await fetch(`${base}/api/v1/auth/device-session`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${tok}`,
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        device_name: deviceName,
+      }),
+      signal: ctrl.signal,
+    }).finally(() => clearTimeout(tid));
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => null)) as {
+      ok?: boolean;
+      session_id?: string;
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      refresh_expires_in?: number;
+      expires_at?: number;
+      refresh_expires_at?: number;
+    } | null;
+    if (!data?.ok || !data.access_token || !data.refresh_token) return null;
+    const now = Date.now();
+    const rec: DeviceSessionRecord = {
+      serverOrigin: normalizeServerOrigin(base),
+      sessionId: data.session_id || '',
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      accessExpiresAt: data.expires_at ? data.expires_at * 1000 : now + (data.expires_in ?? 86400) * 1000,
+      refreshExpiresAt: data.refresh_expires_at
+        ? data.refresh_expires_at * 1000
+        : now + (data.refresh_expires_in ?? 30 * 86400) * 1000,
+      clientId,
+    };
+    saveDeviceSession(base, rec);
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rotates a stored `mdk_dr_...` refresh token for a fresh `mdk_ds_...` 24h access token directly
+ * against the daemon (works on LAN/Tailscale even without public internet or auth broker!).
+ */
+export async function refreshDeviceSession(
+  serverUrl: string,
+  clientId: string,
+  force = false
+): Promise<DeviceSessionRecord | null> {
+  const base = serverUrl.trim().replace(/\/+$/, '');
+  const origin = normalizeServerOrigin(base);
+  if (!origin || !isSafeBearerEndpoint(base)) return null;
+  const current = loadDeviceSession(base);
+  if (!current) return null;
+  const now = Date.now();
+  if (!force && current.accessExpiresAt - now > DEVICE_SESSION_REFRESH_MARGIN_MS) {
+    return current;
+  }
+  if (current.refreshExpiresAt <= now) {
+    clearDeviceSession(base);
+    return null;
+  }
+  const existingFlight = deviceRefreshInFlight.get(origin);
+  if (existingFlight) return existingFlight;
+
+  const task = (async (): Promise<DeviceSessionRecord | null> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 12_000);
+        const resp = await fetch(`${base}/api/v1/auth/device-session/refresh`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            refresh_token: current.refreshToken,
+            client_id: clientId || current.clientId,
+          }),
+          signal: ctrl.signal,
+        }).finally(() => clearTimeout(tid));
+        if (resp.status === 401 || resp.status === 403) {
+          clearDeviceSession(base);
+          return null;
+        }
+        if (!resp.ok) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
+          return null;
+        }
+        const data = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          session_id?: string;
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+          refresh_expires_in?: number;
+          expires_at?: number;
+          refresh_expires_at?: number;
+        } | null;
+        if (!data?.ok || !data.access_token || !data.refresh_token) return null;
+        const ts = Date.now();
+        const next: DeviceSessionRecord = {
+          serverOrigin: origin,
+          sessionId: data.session_id || current.sessionId,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token,
+          accessExpiresAt: data.expires_at ? data.expires_at * 1000 : ts + (data.expires_in ?? 86400) * 1000,
+          refreshExpiresAt: data.refresh_expires_at
+            ? data.refresh_expires_at * 1000
+            : ts + (data.refresh_expires_in ?? 30 * 86400) * 1000,
+          clientId: clientId || current.clientId,
+        };
+        saveDeviceSession(base, next);
+        return next;
+      } catch {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        return null;
+      }
+    }
+    return null;
+  })().finally(() => {
+    deviceRefreshInFlight.delete(origin);
+  });
+
+  deviceRefreshInFlight.set(origin, task);
+  return task;
+}
+
+export async function revokeDeviceSession(serverUrl: string): Promise<void> {
+  const base = serverUrl.trim().replace(/\/+$/, '');
+  const rec = loadDeviceSession(base);
+  clearDeviceSession(base);
+  if (!rec || !base || !isSafeBearerEndpoint(base)) return;
+  try {
+    await fetch(`${base}/api/v1/auth/device-session/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        refresh_token: rec.refreshToken,
+        access_token: rec.accessToken,
+      }),
+    });
+  } catch {
+    // best-effort revoke
+  }
+}
 
 export interface CloudSyncSession {
   schemaVersion?: number;
@@ -38,6 +352,8 @@ function syncPersistedOidcAuthToken(nextIdToken: string, prevSession: CloudSyncS
     if (!raw) return;
     const parsed = JSON.parse(raw) as { authToken?: string } & Record<string, unknown>;
     const current = typeof parsed.authToken === 'string' ? parsed.authToken.trim() : '';
+    // Never clobber an active rotating device session token (`mdk_ds_...`) with a shorter-lived Google JWT
+    if (current.startsWith('mdk_ds_')) return;
     const isOidcLike =
       !current ||
       current === prevSession.idToken ||
@@ -76,14 +392,14 @@ export function loadCloudSyncSession(): CloudSyncSession | null {
 }
 
 export function saveCloudSyncSession(session: CloudSyncSession): void {
+  const payload = { ...session, schemaVersion: CLOUD_SESSION_SCHEMA_VERSION };
   try {
-    localStorage.setItem(
-      CLOUD_SESSION_KEY,
-      JSON.stringify({ ...session, schemaVersion: CLOUD_SESSION_SCHEMA_VERSION })
-    );
+    localStorage.setItem(CLOUD_SESSION_KEY, JSON.stringify(payload));
   } catch {
     // ignore storage failure
   }
+  // Mirror to IndexedDB so Android WebView localStorage eviction never logs the user out
+  void durableStorage.setMetaValue(CLOUD_SESSION_KEY, payload).catch(() => {});
 }
 
 export function clearCloudSyncSession(): void {
@@ -93,6 +409,7 @@ export function clearCloudSyncSession(): void {
   } catch {
     // ignore
   }
+  void durableStorage.deleteMetaValue(CLOUD_SESSION_KEY).catch(() => {});
 }
 
 /**
@@ -152,24 +469,38 @@ export async function fetchGoogleUserInfo(
 let refreshInFlight: Promise<CloudSyncSession | null> | null = null;
 
 /**
- * Returns a fresh Google OAuth access token, auto-refreshing via the stateless
- * `metrodeck-auth` broker whenever within 2 minutes of expiry or forced.
- * Deduplicates concurrent refresh calls and never returns an already-expired token on failure.
+ * Returns a fresh Google OAuth access & ID token, auto-refreshing via the stateless
+ * `metrodeck-auth` broker whenever within 10 minutes of expiry (checking both `expiresAt`
+ * and the JWT `exp` claim of `idToken`) or forced.
+ * Deduplicates concurrent refresh calls, retries once on transient network/Doze hiccups,
+ * and never returns an already-expired token on failure.
  */
 export async function getFreshCloudSession(
   forceRefresh = false,
   brokerUrl = DEFAULT_AUTH_BROKER_URL
 ): Promise<CloudSyncSession | null> {
   const session = loadCloudSyncSession();
-  if (!session) return null;
+  if (!session) {
+    lastCloudRefreshOutcome = 'no_refresh_token';
+    return null;
+  }
 
-  const isExpired = !session.accessToken || session.expiresAt <= Date.now();
-  const needsRefresh = forceRefresh || isExpired || session.expiresAt - Date.now() < 120_000;
+  const now = Date.now();
+  const idExpMs = getJwtExpMs(session.idToken);
+  const effectiveExpMs =
+    idExpMs !== null && session.expiresAt > 0
+      ? Math.min(session.expiresAt, idExpMs)
+      : idExpMs ?? session.expiresAt;
+  const isExpired = !session.accessToken || effectiveExpMs <= now;
+  const needsRefresh =
+    forceRefresh || isExpired || effectiveExpMs - now < PROACTIVE_REFRESH_MARGIN_MS;
   if (!needsRefresh) {
+    lastCloudRefreshOutcome = 'ok';
     return session;
   }
 
   if (!session.refreshToken) {
+    lastCloudRefreshOutcome = isExpired ? 'no_refresh_token' : 'ok';
     return !isExpired && session.accessToken ? session : null;
   }
 
@@ -178,51 +509,74 @@ export async function getFreshCloudSession(
   }
 
   refreshInFlight = (async (): Promise<CloudSyncSession | null> => {
-    try {
-      const controller = new AbortController();
-      const tid = setTimeout(() => controller.abort(), 15_000);
-      const resp = await fetch(`${brokerUrl.replace(/\/+$/, '')}/v1/oauth/google/refresh`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ refresh_token: session.refreshToken }),
-        signal: controller.signal,
-      }).finally(() => clearTimeout(tid));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 15_000);
+        const resp = await fetch(`${brokerUrl.replace(/\/+$/, '')}/v1/oauth/google/refresh`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ refresh_token: session.refreshToken }),
+          signal: controller.signal,
+        }).finally(() => clearTimeout(tid));
 
-      if (!resp.ok) {
-        return !isExpired && !forceRefresh && session.accessToken ? session : null;
-      }
-      const data = (await resp.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        id_token?: string;
-        expires_in?: number;
-      };
-      if (data.access_token) {
-        const updated: CloudSyncSession = {
-          ...session,
-          accessToken: data.access_token,
-          refreshToken: data.refresh_token || session.refreshToken,
-          idToken: data.id_token || session.idToken,
-          expiresAt: Date.now() + (data.expires_in ?? 3500) * 1000,
-        };
-        saveCloudSyncSession(updated);
-        if (data.id_token && updated.idToken) {
-          syncPersistedOidcAuthToken(updated.idToken, session);
-        }
-        for (const listener of cloudSessionRefreshListeners) {
-          try {
-            listener(updated, session.idToken);
-          } catch {
-            // ignore listener errors
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          const isRevoked =
+            (resp.status === 400 || resp.status === 401) &&
+            /invalid_grant|unauthorized_client|revoked|expired/i.test(errText);
+          if (isRevoked) {
+            lastCloudRefreshOutcome = 'revoked';
+            return !isExpired && !forceRefresh && session.accessToken ? session : null;
           }
+          lastCloudRefreshOutcome = 'transient_error';
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
+          }
+          return !isExpired && !forceRefresh && session.accessToken ? session : null;
         }
-        return updated;
+        const data = (await resp.json()) as {
+          access_token?: string;
+          refresh_token?: string;
+          id_token?: string;
+          expires_in?: number;
+        };
+        if (data.access_token) {
+          const nextIdToken = data.id_token || session.idToken;
+          const nextIdExp = getJwtExpMs(nextIdToken);
+          const accessExp = Date.now() + (data.expires_in ?? 3500) * 1000;
+          const updated: CloudSyncSession = {
+            ...session,
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || session.refreshToken,
+            idToken: nextIdToken,
+            expiresAt: nextIdExp ? Math.min(accessExp, nextIdExp) : accessExp,
+          };
+          saveCloudSyncSession(updated);
+          if (data.id_token && updated.idToken) {
+            syncPersistedOidcAuthToken(updated.idToken, session);
+          }
+          lastCloudRefreshOutcome = 'ok';
+          for (const listener of cloudSessionRefreshListeners) {
+            try {
+              listener(updated, session.idToken);
+            } catch {
+              // ignore listener errors
+            }
+          }
+          return updated;
+        }
+      } catch {
+        lastCloudRefreshOutcome = 'transient_error';
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
       }
-    } catch {
-      // Offline / transient network error: keep non-expired token if still valid
     }
     return !isExpired && !forceRefresh && session.accessToken ? session : null;
   })().finally(() => {

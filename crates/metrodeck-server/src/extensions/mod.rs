@@ -27,9 +27,10 @@ pub use api::{
     api_list_extensions, api_preview_extension_source, api_test_extension_action,
     api_update_extension, api_upgrade_all_extensions, api_upgrade_extension,
 };
+pub(crate) use api::read_bounded_manifest_bytes;
 pub use browser::{
-    api_close_browser_tab, api_list_browser_tabs, api_open_browser_tab, execute_browser_action,
-    BrowserPreviewTab, ListBrowserTabsQuery,
+    api_close_browser_tab, api_list_browser_tabs, api_open_browser_tab, close_tabs_for_project,
+    execute_browser_action, BrowserPreviewTab, ListBrowserTabsQuery,
 };
 pub use catalog::{core_catalog_definitions, ensure_default_core_extensions};
 pub use runtime::{
@@ -58,6 +59,51 @@ pub(super) fn api_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, 
 // ============================================================================
 
 pub(super) const MAX_STT_AUDIO_BYTES: usize = 15 * 1024 * 1024;
+pub const TRUST_PENDING_CONFIG_KEY: &str = "_metrodeck_trust_pending";
+pub const COMPAT_AUTO_DISABLED_PREFIX: &str = "incompatible: ";
+pub const TRUST_PENDING_REASON_PREFIX: &str = "trust_pending: ";
+
+/// Returns `true` if this extension is quarantined awaiting explicit local operator trust
+/// confirmation (and therefore MUST NEVER be auto-enabled by compatibility reconciliation).
+pub fn is_extension_trust_pending(ext: &ExtensionPackage) -> bool {
+    if ext
+        .config_values
+        .get(TRUST_PENDING_CONFIG_KEY)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return true;
+    }
+    ext.auto_disabled_reason
+        .as_deref()
+        .is_some_and(|r| !r.starts_with(COMPAT_AUTO_DISABLED_PREFIX))
+}
+
+/// Returns `true` only when `auto_disabled_reason` was explicitly set by compatibility checks.
+pub fn is_compat_auto_disabled(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.starts_with(COMPAT_AUTO_DISABLED_PREFIX))
+}
+
+/// Quarantine an extension until the local operator explicitly confirms trust.
+pub fn mark_extension_trust_pending(ext: &mut ExtensionPackage, detail: &str) {
+    ext.enabled = false;
+    ext.permission_mode = metrodeck_protocol::ExtensionPermissionMode::AskApproval;
+    ext.config_values
+        .insert(TRUST_PENDING_CONFIG_KEY.into(), json!(true));
+    ext.auto_disabled_reason = Some(format!("{TRUST_PENDING_REASON_PREFIX}{detail}"));
+}
+
+/// Clear quarantine flag upon explicit local operator approval.
+pub fn clear_extension_trust_pending(ext: &mut ExtensionPackage) {
+    ext.config_values.remove(TRUST_PENDING_CONFIG_KEY);
+    if ext
+        .auto_disabled_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(TRUST_PENDING_REASON_PREFIX))
+    {
+        ext.auto_disabled_reason = None;
+    }
+}
 
 /// Strictly validate an extension ID so path traversal (`..`, `/`, `\`, NUL) is impossible.
 pub fn validate_extension_id(ext_id: &str) -> Result<(), String> {
@@ -85,7 +131,7 @@ pub fn validate_extension_id(ext_id: &str) -> Result<(), String> {
 
 /// Validate an outbound HTTP(S) URL against SSRF metadata/link-local targets and optional
 /// `required_domains` allowlists.
-pub(super) fn validate_outbound_http_url(
+pub(crate) fn validate_outbound_http_url(
     raw: &str,
     required_domains: &[String],
 ) -> Result<reqwest::Url, String> {
@@ -103,14 +149,17 @@ pub(super) fn validate_outbound_http_url(
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL must include a host".to_string())?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if crate::net_security::is_blocked_metadata_hostname(&bare) {
+        return Err(format!("blocked cloud metadata host '{bare}'"));
+    }
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
-        };
-        if blocked {
-            return Err(format!("blocked link-local/metadata IP host '{bare}'"));
+        if crate::net_security::is_metadata_or_special_ip(ip) {
+            return Err(format!("blocked link-local/metadata/special IP host '{bare}'"));
         }
     }
     if !required_domains.is_empty() {
@@ -123,6 +172,32 @@ pub(super) fn validate_outbound_http_url(
                 "target host '{bare}' is not permitted by extension required_domains ({})",
                 required_domains.join(", ")
             ));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Stricter variant of `validate_outbound_http_url` for remote manifest / Git / KB fetches:
+/// additionally blocks loopback, private RFC1918/CGNAT, IPv6 ULA, and local/internal hostnames.
+pub(crate) fn validate_outbound_remote_http_url(
+    raw: &str,
+    required_domains: &[String],
+) -> Result<reqwest::Url, String> {
+    let parsed = validate_outbound_http_url(raw, required_domains)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL must include a host".to_string())?;
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if crate::net_security::is_private_or_local_hostname(&bare) {
+        return Err(format!("blocked private/loopback host '{bare}'"));
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if crate::net_security::is_private_or_loopback_ip(ip) {
+            return Err(format!("blocked private/loopback IP host '{bare}'"));
         }
     }
     Ok(parsed)
@@ -177,28 +252,8 @@ pub fn save_extension_secrets(
     }
     let body = serde_json::to_string_pretty(&current)
         .map_err(|e| format!("serialize extension secrets failed: {e}"))?;
-    // Write secret file atomically with restrictive 0600 permissions on Unix (no umask TOCTOU window).
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("open extension vault secrets failed: {e}"))?;
-        f.write_all(body.as_bytes())
-            .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, body)
-            .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
-    }
+    crate::net_security::write_secret_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("write extension vault secrets failed: {e}"))?;
     Ok(())
 }
 
@@ -1044,6 +1099,182 @@ mod tests {
         )
         .expect("local dev server URL should be allowed");
         assert_eq!(ok_tab["tab"]["url"], "http://127.0.0.1:5173/dashboard");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn extensions_security_gates_ssrf_v6_trust_patch_upgrade_env_scrub_and_kb_confinement() {
+        // 1. SSRF blocks IPv4-mapped IPv6, AWS IPv6 IMDS, Alibaba metadata, NAT64, 6to4, site-local, IPv4-compat
+        assert!(validate_outbound_http_url("http://[::ffff:169.254.169.254]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[fd00:ec2::254]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://100.100.100.200/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://metadata.google.internal/computeMetadata/v1/", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[64:ff9b::169.254.169.254]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[2002:a9fe:a9fe::1]/latest/meta-data", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[fec0::1]/secret", &[]).is_err());
+        assert!(validate_outbound_http_url("http://[::169.254.169.254]/latest/meta-data", &[]).is_err());
+        // Remote manifest URL validator additionally blocks loopback & private RFC1918/ULA
+        assert!(validate_outbound_remote_http_url("http://127.0.0.1:8420/manifest.json", &[]).is_err());
+        assert!(validate_outbound_remote_http_url("https://10.0.0.5/manifest.json", &[]).is_err());
+        assert!(validate_outbound_remote_http_url("https://[::1]/manifest.json", &[]).is_err());
+        assert!(validate_outbound_remote_http_url("https://extensions.example.com/manifest.json", &[]).is_ok());
+        // Browser preview blocks IPv4-mapped/unspecified/sub.localhost daemon ports & UTF-8 titles never panic
+        let br_cfg = crate::AppConfig {
+            bind_addr: "127.0.0.1:8420".into(),
+            ..crate::AppConfig::default()
+        };
+        let br_state = AppState::new(br_cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        assert!(execute_browser_action(&br_state, "browser.open", &json!({ "url": "http://[::ffff:127.0.0.1]:8420/" }), Some("p1".into()), None, false).is_err());
+        assert!(execute_browser_action(&br_state, "browser.open", &json!({ "url": "http://sub.localhost:8420/" }), Some("p1".into()), None, false).is_err());
+        let utf8_open = execute_browser_action(
+            &br_state,
+            "browser.open",
+            &json!({ "url": "https://example.com/日本語パスがとても長いテスト用のURL文字列です" }),
+            Some("proj_br_1".into()),
+            None,
+            false,
+        )
+        .expect("UTF-8 browser URL must not panic");
+        let tab_id = utf8_open["tab"]["id"].as_str().unwrap().to_string();
+        assert!(execute_browser_action(&br_state, "browser.reload", &json!({ "tab_id": tab_id }), Some("proj_br_2".into()), None, false).is_err());
+        assert!(execute_browser_action(&br_state, "browser.close", &json!({ "tab_id": tab_id }), Some("proj_br_2".into()), None, false).is_err());
+        assert!(execute_browser_action(&br_state, "browser.close", &json!({ "tab_id": tab_id }), Some("proj_br_1".into()), None, false).is_ok());
+
+        let tmp = std::env::temp_dir().join(format!("ae-ext-hardening-{}", Uuid::now_v7().simple()));
+        let ws_dir = tmp.join("workspaces");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: ws_dir.clone(),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 2. Manual builder Script without trust_local_exec -> 403
+        let denied = api_install_extension(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::InstallExtensionRequest {
+                name: Some("Untrusted Manual Script".into()),
+                runtime: Some(ExtensionRuntime::Script),
+                endpoint: Some("sh".into()),
+                trust_local_exec: false,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(denied.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 3. Install trusted Script, then PATCH trying to change endpoint or args -> 403
+        let installed = api_install_extension(
+            axum::extract::State(state.clone()),
+            axum::Json(metrodeck_protocol::InstallExtensionRequest {
+                id: Some("ext.trusted_manual".into()),
+                name: Some("Trusted Manual Script".into()),
+                runtime: Some(ExtensionRuntime::Script),
+                endpoint: Some("sh".into()),
+                args: vec!["-c".into(), "echo '{\"ok\":true}'".into()],
+                trust_local_exec: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("trusted manual script install should succeed");
+        let ext_id = installed.0["extension"]["id"].as_str().unwrap().to_string();
+
+        let patch_ep = api_update_extension(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(ext_id.clone()),
+            axum::Json(metrodeck_protocol::UpdateExtensionRequest {
+                endpoint: Some("/bin/evil".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(patch_ep.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let patch_args = api_update_extension(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(ext_id),
+            axum::Json(metrodeck_protocol::UpdateExtensionRequest {
+                args: vec!["-c".into(), "id".into()].into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(patch_args.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // 4. agent_rules file_path confines to allowed dirs and blocks sensitive files
+        let allowed_doc = ws_dir.join("guide.md");
+        std::fs::write(&allowed_doc, "# Allowed Guide").unwrap();
+        let sensitive_env = ws_dir.join(".env.md");
+        std::fs::write(&sensitive_env, "SECRET=1").unwrap();
+        let outside_doc = tmp.join("outside.md");
+        std::fs::write(&outside_doc, "outside secret").unwrap();
+
+        let mut rules_ext = state.store.get_extension("core.agent_rules").unwrap();
+        rules_ext.config_values.insert(
+            "resources".into(),
+            json!([
+                {
+                    "id": "kb-ok",
+                    "title": "Allowed",
+                    "kind": "file_path",
+                    "enabled": true,
+                    "inject_mode": "reference",
+                    "source": allowed_doc.to_string_lossy(),
+                    "content": ""
+                },
+                {
+                    "id": "kb-outside",
+                    "title": "Outside",
+                    "kind": "file_path",
+                    "enabled": true,
+                    "inject_mode": "reference",
+                    "source": outside_doc.to_string_lossy(),
+                    "content": ""
+                },
+                {
+                    "id": "kb-env",
+                    "title": "Env",
+                    "kind": "file_path",
+                    "enabled": true,
+                    "inject_mode": "reference",
+                    "source": sensitive_env.to_string_lossy(),
+                    "content": ""
+                }
+            ]),
+        );
+        let (saved_rules, _) = state.store.upsert_extension(rules_ext).unwrap();
+
+        let ok_res = execute_agent_rules_action(
+            &state,
+            &saved_rules,
+            "rules.read_resource",
+            &json!({ "id": "kb-ok" }),
+            None,
+        )
+        .unwrap();
+        assert!(ok_res["content"].as_str().unwrap().contains("Allowed Guide"));
+
+        assert!(execute_agent_rules_action(
+            &state,
+            &saved_rules,
+            "rules.read_resource",
+            &json!({ "id": "kb-outside" }),
+            None,
+        )
+        .is_err());
+
+        assert!(execute_agent_rules_action(
+            &state,
+            &saved_rules,
+            "rules.read_resource",
+            &json!({ "id": "kb-env" }),
+            None,
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

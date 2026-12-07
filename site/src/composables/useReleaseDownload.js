@@ -2,8 +2,63 @@ import { ref, onMounted } from "vue";
 
 const REPO = "AlwaysOverScope/metrodeck";
 const RELEASES_FALLBACK_PAGE = `https://github.com/${REPO}/releases/latest`;
+const RELEASES_DOWNLOAD_PATH_RE = /^\/AlwaysOverScope\/metrodeck\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const RELEASES_PAGE_PATH_RE = /^\/AlwaysOverScope\/metrodeck\/releases\/(?:latest|tag\/[A-Za-z0-9._-]+)$/;
 const RELEASES_LIST_API = `https://api.github.com/repos/${REPO}/releases?per_page=25`;
 const RELEASES_LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+
+function hasUnsafeEncodedPath(pathname) {
+  if (/\\|%2e|%2f|%5c/i.test(pathname)) return true;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return true;
+  }
+  return decoded !== pathname || decoded.includes("..") || decoded.includes("\\");
+}
+
+export function isValidDownloadUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return false;
+  if (url.includes("\\") || /%2e|%2f|%5c/i.test(url)) return false;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" || u.hostname !== "github.com") return false;
+    if (u.username || u.password || u.port || u.search || u.hash) return false;
+    if (hasUnsafeEncodedPath(u.pathname)) return false;
+    return RELEASES_DOWNLOAD_PATH_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidReleasePageUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return false;
+  if (url.includes("\\") || /%2e|%2f|%5c/i.test(url)) return false;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" || u.hostname !== "github.com") return false;
+    if (u.username || u.password || u.port || u.search || u.hash) return false;
+    if (hasUnsafeEncodedPath(u.pathname)) return false;
+    return RELEASES_PAGE_PATH_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function pickChecksumsUrl(assets) {
+  if (!Array.isArray(assets)) return "";
+  const sums = assets.find(
+    (a) =>
+      a &&
+      a.name === "SHA256SUMS.txt" &&
+      isValidDownloadUrl(a.browser_download_url)
+  );
+  return sums ? sums.browser_download_url : "";
+}
+
+export const isTrustedReleaseDownloadUrl = isValidDownloadUrl;
+export const isTrustedReleasePageUrl = isValidReleasePageUrl;
 
 let cachedReleasesPromise = null;
 
@@ -104,7 +159,7 @@ export function pickInstallerAsset(assets, { os, arch }) {
     (a) =>
       a &&
       typeof a.name === "string" &&
-      a.browser_download_url &&
+      isTrustedReleaseDownloadUrl(a.browser_download_url) &&
       !a.name.endsWith(".sha256") &&
       a.name !== "SHA256SUMS.txt"
   );
@@ -170,6 +225,7 @@ export function useReleaseDownload() {
   const label = ref("Download MetroDeck");
   const href = ref(RELEASES_FALLBACK_PAGE);
   const releasesPage = ref(RELEASES_FALLBACK_PAGE);
+  const checksumsUrl = ref("");
   const assetName = ref("");
   const releaseTag = ref("");
   const rawTag = ref("");
@@ -197,15 +253,16 @@ export function useReleaseDownload() {
     const latestCoreRelease = pickLatestByPredicate(releases, (r) => /^v\d/i.test(r.tag_name || ""));
 
     const primaryRelease = latestAppRelease || latestCoreRelease || releases[0];
-    if (primaryRelease?.html_url) {
+    if (isTrustedReleasePageUrl(primaryRelease?.html_url)) {
       releasesPage.value = primaryRelease.html_url;
     }
 
     const candidates = [latestAppRelease, latestCoreRelease].filter(Boolean);
     for (const rel of candidates) {
       const asset = pickInstallerAsset(rel.assets || [], detected);
-      if (asset) {
+      if (asset && isTrustedReleaseDownloadUrl(asset.browser_download_url)) {
         href.value = asset.browser_download_url;
+        checksumsUrl.value = pickChecksumsUrl(rel.assets || []);
         assetName.value = asset.name;
         rawTag.value = rel.tag_name || "";
         releaseTag.value = normalizeDisplayTag(rel.tag_name || "");
@@ -217,7 +274,8 @@ export function useReleaseDownload() {
     if (primaryRelease) {
       rawTag.value = primaryRelease.tag_name || "";
       releaseTag.value = normalizeDisplayTag(primaryRelease.tag_name || "");
-      if (primaryRelease.html_url) {
+      checksumsUrl.value = pickChecksumsUrl(primaryRelease.assets || []);
+      if (isTrustedReleasePageUrl(primaryRelease.html_url)) {
         href.value = primaryRelease.html_url;
       }
     }
@@ -227,6 +285,7 @@ export function useReleaseDownload() {
     os,
     label,
     href,
+    checksumsUrl,
     assetName,
     releaseTag,
     rawTag,
@@ -238,6 +297,7 @@ export function useReleaseDownload() {
 export function usePlatformDownloads() {
   const defaultEntry = () => ({
     href: RELEASES_FALLBACK_PAGE,
+    checksumsUrl: "",
     assetName: "",
     releaseTag: "",
     isDirect: false,
@@ -263,13 +323,17 @@ export function usePlatformDownloads() {
     const latestCoreRelease = pickLatestByPredicate(releases, (r) => /^v\d/i.test(r.tag_name || ""));
     const primaryRelease = latestAppRelease || latestCoreRelease || releases[0];
     const candidates = [latestAppRelease, latestCoreRelease].filter(Boolean);
-    const fallbackUrl = primaryRelease?.html_url || RELEASES_FALLBACK_PAGE;
+    const fallbackUrl = isTrustedReleasePageUrl(primaryRelease?.html_url)
+      ? primaryRelease.html_url
+      : RELEASES_FALLBACK_PAGE;
+    const fallbackChecksumsUrl = pickChecksumsUrl(primaryRelease?.assets || []);
     const fallbackTag = primaryRelease ? normalizeDisplayTag(primaryRelease.tag_name || "") : "";
 
     const next = {};
     for (const platId of ["win", "mac", "linux", "android"]) {
       let resolved = {
         href: fallbackUrl,
+        checksumsUrl: fallbackChecksumsUrl,
         assetName: "",
         releaseTag: fallbackTag,
         isDirect: false,
@@ -280,9 +344,10 @@ export function usePlatformDownloads() {
           os: platId,
           arch: platId === "mac" || platId === "android" ? "aarch64" : "x86_64",
         });
-        if (asset?.browser_download_url) {
+        if (asset && isTrustedReleaseDownloadUrl(asset.browser_download_url)) {
           resolved = {
             href: asset.browser_download_url,
+            checksumsUrl: pickChecksumsUrl(rel.assets || []),
             assetName: asset.name,
             releaseTag: normalizeDisplayTag(rel.tag_name || ""),
             isDirect: true,

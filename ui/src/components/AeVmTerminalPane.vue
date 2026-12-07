@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
-import { isLocalhostUrl } from '@/services/endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { getFreshCloudSession } from '@/services/driveSync';
+import {
+  resolveActiveTerminalTheme,
+  terminalContrastRatioForMode,
+} from '@/utils/terminalTheme';
+import { stripAnsiControlSequences } from '@/utils/urlSafety';
 import {
   listenNativeSshData,
   listenNativeSshExit,
@@ -43,7 +48,13 @@ const hostEl = ref<HTMLElement | null>(null);
 const connState = ref<'connecting' | 'connected' | 'disconnected' | 'exited'>('connecting');
 const copiedSelection = ref(false);
 const ctrlArmed = ref(false);
+const defaultFontSize = computed(() => (isMobile.value ? 13 : 15));
 const fontSize = ref<number>(isMobile.value ? 13 : 15);
+const canvasCtxMenu = ref<{
+  x: number;
+  y: number;
+  selection: string;
+} | null>(null);
 
 let term: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
@@ -68,29 +79,20 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-const TERM_THEME = {
-  background: '#111318',
-  foreground: '#F0F2F7',
-  cursor: '#8B7DFF',
-  cursorAccent: '#111318',
-  selectionBackground: 'rgba(139, 125, 255, 0.32)',
-  black: '#3A4152',
-  red: '#FF756B',
-  green: '#34D399',
-  yellow: '#F7C24E',
-  blue: '#5BAEFF',
-  magenta: '#B09EFF',
-  cyan: '#4CC9F0',
-  white: '#E6EAF2',
-  brightBlack: '#8A94A8',
-  brightRed: '#FFA8B0',
-  brightGreen: '#6EE7B7',
-  brightYellow: '#FDE047',
-  brightBlue: '#8CC4FF',
-  brightMagenta: '#CFC3FF',
-  brightCyan: '#8CE0FF',
-  brightWhite: '#FFFFFF',
-};
+function currentVmTerminalTheme() {
+  return resolveActiveTerminalTheme(settings.theme, settings.themePreset);
+}
+
+function applyVmTerminalTheme() {
+  if (disposed || !term) return;
+  term.options.theme = currentVmTerminalTheme();
+  term.options.minimumContrastRatio = terminalContrastRatioForMode(settings.theme);
+  try {
+    term.refresh(0, Math.max(0, term.rows - 1));
+  } catch {
+    // ignore refresh errors when hidden
+  }
+}
 
 const transportBadge = computed(() => {
   switch (props.terminal.transport) {
@@ -112,7 +114,8 @@ const transportBadge = computed(() => {
 function buildWsUrl(id: string, cols: number, rows: number): string {
   const base = settings.serverUrl.replace(/\/+$/, '');
   const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-  const tokenParam = settings.authToken ? `&token=${encodeURIComponent(settings.authToken)}` : '';
+  const tok = settings.authToken?.trim() ?? '';
+  const tokenParam = tok && isSafeBearerEndpoint(base) ? `&token=${encodeURIComponent(tok)}` : '';
   return `${wsBase}/api/v1/terminals/${encodeURIComponent(id)}/ws?cols=${cols}&rows=${rows}${tokenParam}`;
 }
 
@@ -156,7 +159,7 @@ function pasteClipboard() {
   void navigator.clipboard
     .readText()
     .then((txt) => {
-      if (txt) sendRawInput(txt);
+      if (txt && term) term.paste(txt);
     })
     .catch(() => {});
   term?.focus();
@@ -170,6 +173,80 @@ function adjustFontSize(delta: number) {
   if (term) {
     term.options.fontSize = next;
     requestAnimationFrame(() => fitIfNeeded(true));
+  }
+}
+
+function resetFontSize() {
+  const target = defaultFontSize.value;
+  if (fontSize.value === target) return;
+  fontSize.value = target;
+  triggerHaptic('tick');
+  if (term) {
+    term.options.fontSize = target;
+    requestAnimationFrame(() => fitIfNeeded(true));
+  }
+}
+
+function openCanvasContextMenu(ev: MouseEvent) {
+  const menuW = 216;
+  const menuH = 296;
+  const x = Math.min(ev.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(ev.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  const selection = term?.getSelection() ?? '';
+  canvasCtxMenu.value = { x, y, selection };
+}
+
+function closeCanvasContextMenu() {
+  canvasCtxMenu.value = null;
+}
+
+function ctxCopySelection() {
+  const sel = canvasCtxMenu.value?.selection || term?.getSelection() || '';
+  closeCanvasContextMenu();
+  if (!sel) return;
+  void navigator.clipboard
+    .writeText(sel)
+    .then(() => {
+      copiedSelection.value = true;
+      setTimeout(() => {
+        copiedSelection.value = false;
+      }, 1200);
+    })
+    .catch(() => {});
+  term?.focus();
+}
+
+function ctxPasteClipboard() {
+  closeCanvasContextMenu();
+  pasteClipboard();
+}
+
+function ctxSelectAll() {
+  closeCanvasContextMenu();
+  term?.selectAll();
+  term?.focus();
+}
+
+function ctxClearTerminal() {
+  closeCanvasContextMenu();
+  term?.clear();
+  term?.focus();
+}
+
+function ctxReconnectTerminal() {
+  closeCanvasContextMenu();
+  connect(true);
+}
+
+function ctxCloseTerminal() {
+  closeCanvasContextMenu();
+  emit('close', props.terminal.id);
+}
+
+function handlePaneKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && canvasCtxMenu.value) {
+    ev.preventDefault();
+    closeCanvasContextMenu();
   }
 }
 
@@ -272,7 +349,8 @@ async function connectNativeSsh(resetTerm: boolean) {
       if (disposed || payload.id !== id) return;
       connState.value = 'exited';
       emit('status', id, 'exited');
-      term?.write(`\r\n\x1b[90m[SSH session closed: ${payload.reason}]\x1b[0m\r\n`);
+      const safeReason = stripAnsiControlSequences(String(payload.reason ?? 'closed'));
+      term?.write(`\r\n\x1b[90m[SSH session closed: ${safeReason}]\x1b[0m\r\n`);
     });
 
     const scrollB64 = await sshNativeScrollback(id);
@@ -404,6 +482,12 @@ function focusTerminal() {
   if (Date.now() - lastVmTouchScrollEndedAt < 350) return;
   emit('focus', props.terminal.id);
   term?.focus();
+}
+
+function onPaneMouseDown(ev: MouseEvent) {
+  // Preserve xterm text selection on right-click so Copy Selection works cleanly
+  if (ev.button === 2) return;
+  focusTerminal();
 }
 
 function attachVmTouchScroll(container: HTMLElement) {
@@ -560,13 +644,13 @@ onMounted(() => {
   if (!hostEl.value) return;
 
   term = new Terminal({
-    theme: TERM_THEME,
+    theme: currentVmTerminalTheme(),
     fontFamily: settings.resolvedMonoFontStack,
     fontSize: fontSize.value,
     lineHeight: isMobile.value ? 1.26 : 1.3,
     fontWeight: '500',
     fontWeightBold: '700',
-    minimumContrastRatio: 7,
+    minimumContrastRatio: terminalContrastRatioForMode(settings.theme),
     cursorBlink: true,
     cursorStyle: 'block',
     scrollback: 5000,
@@ -587,8 +671,8 @@ onMounted(() => {
     }
     if (mod && ev.shiftKey && ev.code === 'KeyV') {
       void navigator.clipboard.readText().then((txt) => {
-        if (txt) {
-          sendRawInput(txt);
+        if (txt && term) {
+          term.paste(txt);
         }
       });
       return false;
@@ -609,6 +693,7 @@ onMounted(() => {
   });
   resizeObs.observe(hostEl.value);
   window.addEventListener('resize', handleViewportResize);
+  window.addEventListener('keydown', handlePaneKeydown);
   window.visualViewport?.addEventListener('resize', handleViewportResize);
 
   connect(false);
@@ -623,6 +708,17 @@ watch(
         term?.focus();
       });
     }
+  }
+);
+
+watch(
+  () => [settings.theme, settings.themePreset] as const,
+  () => {
+    void nextTick(() => {
+      requestAnimationFrame(() => {
+        applyVmTerminalTheme();
+      });
+    });
   }
 );
 
@@ -655,6 +751,7 @@ onUnmounted(() => {
   if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
   resizeObs?.disconnect();
   window.removeEventListener('resize', handleViewportResize);
+  window.removeEventListener('keydown', handlePaneKeydown);
   window.visualViewport?.removeEventListener('resize', handleViewportResize);
   closeSocket();
   try {
@@ -674,7 +771,7 @@ onUnmounted(() => {
       'vm-term-pane--active': active,
       'vm-term-pane--mobile': isMobile,
     }"
-    @mousedown="focusTerminal"
+    @mousedown="onPaneMouseDown"
   >
     <div v-if="showHeader" class="vm-term-bar">
       <div class="vm-term-bar__left">
@@ -758,7 +855,122 @@ onUnmounted(() => {
         </template>
       </div>
     </div>
-    <div ref="hostEl" class="vm-term-canvas" @click="focusTerminal" />
+    <div
+      ref="hostEl"
+      class="vm-term-canvas"
+      @click="focusTerminal"
+      @contextmenu.prevent.stop="openCanvasContextMenu"
+    />
+
+    <!-- Right-Click Terminal Context Menu -->
+    <Teleport to="body">
+      <div
+        v-if="canvasCtxMenu"
+        class="vm-ctx-backdrop"
+        @click="closeCanvasContextMenu"
+        @contextmenu.prevent="closeCanvasContextMenu"
+      >
+        <div
+          class="vm-ctx-menu"
+          role="menu"
+          aria-label="VM terminal actions"
+          :style="{ left: `${canvasCtxMenu.x}px`, top: `${canvasCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="vm-ctx-menu__header">
+            <span class="vm-ctx-menu__title">{{ terminal.label }}</span>
+            <span class="vm-ctx-menu__sub mono">{{ terminal.target_summary }}</span>
+          </div>
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            :disabled="!canvasCtxMenu.selection"
+            @click="ctxCopySelection"
+          >
+            <span>Copy Selection</span>
+            <span class="vm-ctx-kbd mono">Ctrl+Shift+C</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxPasteClipboard"
+          >
+            <span>Paste</span>
+            <span class="vm-ctx-kbd mono">Ctrl+Shift+V</span>
+          </button>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxSelectAll"
+          >
+            <span>Select All</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxClearTerminal"
+          >
+            <span>Clear Scrollback</span>
+          </button>
+          <div class="vm-ctx-zoom-row">
+            <span class="vm-ctx-zoom-label">Font Size</span>
+            <div class="vm-ctx-zoom-controls">
+              <button
+                type="button"
+                class="vm-ctx-zoom-btn mono"
+                title="Decrease font size"
+                @click="adjustFontSize(-1)"
+              >
+                A-
+              </button>
+              <button
+                type="button"
+                class="vm-ctx-zoom-btn mono"
+                title="Reset font size"
+                @click="resetFontSize"
+              >
+                {{ fontSize }}px
+              </button>
+              <button
+                type="button"
+                class="vm-ctx-zoom-btn mono"
+                title="Increase font size"
+                @click="adjustFontSize(1)"
+              >
+                A+
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="vm-ctx-item"
+            role="menuitem"
+            @click="ctxReconnectTerminal"
+          >
+            <span>Reconnect Stream</span>
+          </button>
+
+          <div class="vm-ctx-sep" />
+
+          <button
+            type="button"
+            class="vm-ctx-item vm-ctx-item--danger"
+            role="menuitem"
+            @click="ctxCloseTerminal"
+          >
+            <span>Close Terminal</span>
+          </button>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- Touch / Mobile SSH Extra-Keys Bar -->
     <div v-if="isMobile" class="vm-term-keys" role="toolbar" aria-label="Terminal extra keys">
@@ -797,14 +1009,15 @@ onUnmounted(() => {
   min-height: 0;
   width: 100%;
   height: 100%;
-  background: #111318;
+  background: var(--ae-term-bg);
+  color: var(--ae-term-fg);
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
   overflow: hidden;
 }
 
 .vm-term-pane--active {
-  border-color: rgba(0, 111, 255, 0.55);
+  border-color: var(--ae-accent-border);
 }
 
 .vm-term-bar {
@@ -813,8 +1026,8 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 10px;
-  background: #101319;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--ae-bg-rail);
+  border-bottom: 1px solid var(--ae-border-subtle);
   flex-shrink: 0;
 }
 
@@ -883,12 +1096,18 @@ onUnmounted(() => {
   flex: 1 1 auto;
   min-height: 0;
   padding: 6px 8px;
-  background: #111318;
+  background: var(--ae-term-bg);
   overflow: hidden;
 }
 
 .vm-term-canvas :deep(.xterm) {
   height: 100%;
+  background-color: transparent !important;
+}
+
+.vm-term-canvas :deep(.xterm-viewport),
+.vm-term-canvas :deep(.xterm-screen) {
+  background-color: transparent !important;
 }
 
 .vm-term-canvas :deep(.xterm-viewport) {
@@ -933,21 +1152,21 @@ onUnmounted(() => {
   height: 28px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.05);
-  color: #cbd5e1;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-secondary);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .vm-term-mini-btn:active {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--ae-bg-active);
 }
 
 .vm-term-mini-btn--close {
   font-size: 16px;
-  color: #f87171;
+  color: var(--ae-rose-fg);
 }
 
 .vm-term-keys {
@@ -955,8 +1174,8 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   padding: 6px 8px;
-  background: #10131a;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--ae-bg-rail);
+  border-top: 1px solid var(--ae-border-subtle);
   overflow-x: auto;
   flex-shrink: 0;
   -webkit-overflow-scrolling: touch;
@@ -973,10 +1192,10 @@ onUnmounted(() => {
   height: 34px;
   padding: 0 10px;
   border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #191e2a;
-  color: #e2e8f0;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-primary);
+  font-family: var(--ae-font-mono);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -987,7 +1206,7 @@ onUnmounted(() => {
 }
 
 .vm-key:active {
-  background: #283145;
+  background: var(--ae-bg-elevated);
   transform: scale(0.96);
 }
 
@@ -1001,5 +1220,133 @@ onUnmounted(() => {
   background: var(--ae-accent-primary, #006fff);
   border-color: var(--ae-accent-primary, #006fff);
   color: #fff;
+}
+
+.vm-ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+}
+
+.vm-ctx-menu {
+  position: fixed;
+  width: 216px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+  box-shadow: var(--ae-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vm-ctx-menu__header {
+  padding: 5px 8px 7px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  margin-bottom: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vm-ctx-menu__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-ctx-menu__sub {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-ctx-item {
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.vm-ctx-item:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.vm-ctx-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.vm-ctx-item--danger {
+  color: var(--ae-rose-fg);
+}
+
+.vm-ctx-item--danger:hover:not(:disabled) {
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.vm-ctx-kbd {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.vm-ctx-sep {
+  height: 1px;
+  background: var(--ae-border-subtle);
+  margin: 4px 2px;
+}
+
+.vm-ctx-zoom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 9px;
+}
+
+.vm-ctx-zoom-label {
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.vm-ctx-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.vm-ctx-zoom-btn {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.vm-ctx-zoom-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border-default);
 }
 </style>

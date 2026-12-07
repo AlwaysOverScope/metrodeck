@@ -9,7 +9,7 @@ import type {
 } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from './api';
 import { isAndroidNativeApp } from './androidBridge';
-import { isLocalhostUrl } from './endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from './endpointRace';
 import { durableStorage } from './storage';
 import { generateUuidV7 } from './uuid7';
 import {
@@ -17,6 +17,7 @@ import {
   resolveInitialCursor,
   switchServerCursor,
 } from '@/utils/syncCursor';
+import { filterFreshSyncEvents } from '@/utils/syncReconcile';
 
 export interface SyncStateMeta {
   authExpired: boolean;
@@ -49,10 +50,23 @@ export interface SyncEngineCallbacks {
   }) => void;
   onEvents: (events: ServerEvent[], fromLiveSse: boolean) => void;
   onAcks: (acks: CommandAck[]) => void;
+  onCursorReset?: () => void;
 }
 
 const BACKOFF_SCHEDULE_SEC = [1, 2, 3, 5, 8, 10];
 const AUTH_BACKOFF_SCHEDULE_SEC = [12, 20, 30];
+
+function formatUnauthorizedError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const clean = raw
+    .replace(/^HTTP\s+401\s*:?\s*/i, '')
+    .replace(/^SSE\s+HTTP\s+401\s*:?\s*/i, '')
+    .trim();
+  if (!clean || /^unauthorized$/i.test(clean)) {
+    return 'Authentication required (HTTP 401)';
+  }
+  return `Authentication required (HTTP 401): ${clean}`;
+}
 
 function isUnauthorizedError(err: unknown): boolean {
   if (err instanceof ApiHttpError && err.status === 401) {
@@ -123,6 +137,9 @@ export class DurableSyncEngine {
   private syncPendingAfterCurrent = false;
   private needsReconnectOnVisible = false;
   private started = false;
+  private pendingSseEventsToPersist: ServerEvent[] = [];
+  private ssePersistTimer: ReturnType<typeof setTimeout> | null = null;
+  private sseMetaDirty = false;
 
   constructor(private cb: SyncEngineCallbacks) {
     this.api = new AeApiClient(() => ({
@@ -245,6 +262,7 @@ export class DurableSyncEngine {
     this.syncPendingAfterCurrent = false;
     this.needsReconnectOnVisible = false;
     this.stopLivenessWatchdog();
+    this.flushSsePersistenceNow();
     this.stopSse();
     this.clearTimers();
     if (typeof window !== 'undefined') {
@@ -322,12 +340,17 @@ export class DurableSyncEngine {
   private handleVisibilityChange = () => {
     if (typeof document === 'undefined') return;
     if (document.visibilityState === 'visible') {
+      if (this.started && !this.livenessTimer) {
+        this.startLivenessWatchdog();
+      }
       this.handleResume(this.needsReconnectOnVisible);
     } else {
-      // Suspend SSE stream, idle watchdog, and reconnect timers while backgrounded/minimized
-      // so mobile radios and desktop CPUs can enter deep sleep with zero periodic wakeups.
+      // Suspend SSE stream, idle watchdog, liveness timer, and reconnect timers while
+      // backgrounded/minimized so mobile radios and CPUs enter deep sleep with zero periodic wakeups.
       this.stopSse();
+      this.flushSsePersistenceNow();
       this.clearTimers();
+      this.stopLivenessWatchdog();
       this.needsReconnectOnVisible = true;
     }
   };
@@ -399,6 +422,7 @@ export class DurableSyncEngine {
     }
     if (this.isOfflineNow()) {
       this.stopSse();
+      this.flushSsePersistenceNow();
       this.clearTimers();
       this.setState('offline');
       return;
@@ -439,6 +463,7 @@ export class DurableSyncEngine {
   handleSimulatedOfflineChange(simulated: boolean): void {
     if (simulated) {
       this.stopSse();
+      this.flushSsePersistenceNow();
       this.clearTimers();
       this.setState('offline');
     } else {
@@ -527,6 +552,8 @@ export class DurableSyncEngine {
     );
 
     const nowIso = new Date().toISOString();
+    const collectedEvents: ServerEvent[] = [];
+    const collectedAcks: CommandAck[] = [];
     try {
       for (const item of deliverable) {
         item.status = 'in_flight';
@@ -580,14 +607,17 @@ export class DurableSyncEngine {
 
           this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
           await durableStorage.saveRecentAcks(this.recentAcks).catch(() => {});
-          this.cb.onAcks(resp.acks);
+          collectedAcks.push(...resp.acks);
         }
 
         const maxEvSeq =
           resp.events.length > 0 ? resp.events[resp.events.length - 1].seq : null;
-        if (resp.events.length > 0) {
-          await durableStorage.appendCachedEvents(resp.events).catch(() => {});
-          this.cb.onEvents(resp.events, false);
+        // Drop events that live SSE already delivered while `/api/v1/sync` was in flight
+        // so stale `agent.queue_updated` replays can never resurrect an already-sent prompt.
+        const freshEvents = filterFreshSyncEvents(resp.events, this.lastSeenSeq, didResetCursor);
+        if (freshEvents.length > 0) {
+          await durableStorage.appendCachedEvents(freshEvents).catch(() => {});
+          collectedEvents.push(...freshEvents);
         }
 
         const reconciled = reconcileCursorWithServerLatest(
@@ -612,6 +642,8 @@ export class DurableSyncEngine {
 
         if (reconciled.resetDetected) {
           didResetCursor = true;
+          collectedEvents.length = 0;
+          this.cb.onCursorReset?.();
           // Immediately replay from seq 0 on the same sync pass so we catch up to the
           // daemon's real latest_seq and open SSE from the exact right cursor.
           hasMore = true;
@@ -622,6 +654,16 @@ export class DurableSyncEngine {
       }
 
       if (myEpoch !== this.syncEpoch) return false;
+
+      // Deliver full catch-up event batch BEFORE acks in one synchronous tick so Vue never
+      // paints an intermediate historical queued prompt from an earlier catch-up page or
+      // lets an older ack overwrite a newer `agent.queue_updated` event from the same sync.
+      if (collectedEvents.length > 0) {
+        this.cb.onEvents(collectedEvents, false);
+      }
+      if (collectedAcks.length > 0) {
+        this.cb.onAcks(collectedAcks);
+      }
 
       this.backoffIndex = 0;
       this.consecutiveFailures = 0;
@@ -647,11 +689,17 @@ export class DurableSyncEngine {
       if (myEpoch !== this.syncEpoch) {
         return false;
       }
+      if (collectedEvents.length > 0) {
+        this.cb.onEvents(collectedEvents, false);
+      }
+      if (collectedAcks.length > 0) {
+        this.cb.onAcks(collectedAcks);
+      }
       const isAuth = isUnauthorizedError(err);
       this.authExpired = isAuth;
       this.consecutiveFailures += 1;
       this.lastError = isAuth
-        ? 'Authentication required (HTTP 401)'
+        ? formatUnauthorizedError(err)
         : err instanceof Error
           ? err.message
           : String(err);
@@ -757,6 +805,41 @@ export class DurableSyncEngine {
     }, delaySec * 1000);
   }
 
+  private flushSsePersistenceNow() {
+    if (this.ssePersistTimer) {
+      clearTimeout(this.ssePersistTimer);
+      this.ssePersistTimer = null;
+    }
+    if (this.sseMetaDirty) {
+      this.sseMetaDirty = false;
+      void durableStorage
+        .setSyncMeta({
+          lastSeenSeq: this.lastSeenSeq,
+          lastSyncedAt: this.lastSyncedAt,
+          seqByServer: { ...this.seqByServer },
+        })
+        .catch(() => {});
+    }
+    if (this.pendingSseEventsToPersist.length > 0) {
+      const batch = this.pendingSseEventsToPersist.splice(0, this.pendingSseEventsToPersist.length);
+      void durableStorage.appendCachedEvents(batch).catch(() => {});
+    }
+  }
+
+  private scheduleSsePersistence(ev: ServerEvent, metaUpdated: boolean) {
+    if (metaUpdated) this.sseMetaDirty = true;
+    this.pendingSseEventsToPersist.push(ev);
+    if (this.pendingSseEventsToPersist.length >= 25) {
+      this.flushSsePersistenceNow();
+      return;
+    }
+    if (this.ssePersistTimer === null) {
+      this.ssePersistTimer = setTimeout(() => {
+        this.flushSsePersistenceNow();
+      }, 350);
+    }
+  }
+
   private stopSse() {
     if (this.sseConnectTimer) {
       clearTimeout(this.sseConnectTimer);
@@ -808,7 +891,7 @@ export class DurableSyncEngine {
       Accept: 'text/event-stream',
       'Last-Event-ID': String(this.lastSeenSeq),
     };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token && isSafeBearerEndpoint(baseUrl)) headers.Authorization = `Bearer ${token}`;
 
     // Handshake guard: 25s (safely above 12s-15s server keepalives even on older nodes)
     this.sseConnectTimer = setTimeout(() => {
@@ -907,21 +990,17 @@ export class DurableSyncEngine {
             try {
               const ev = JSON.parse(raw) as ServerEvent;
               if (typeof ev.seq === 'number') {
+                let metaUpdated = false;
                 if (ev.seq > this.lastSeenSeq) {
                   this.lastSeenSeq = ev.seq;
                   if (this.activeServerKey) {
                     this.seqByServer[this.activeServerKey] = this.lastSeenSeq;
                   }
                   this.lastSyncedAt = new Date().toISOString();
-                  await durableStorage
-                    .setSyncMeta({
-                      lastSeenSeq: this.lastSeenSeq,
-                      lastSyncedAt: this.lastSyncedAt,
-                      seqByServer: { ...this.seqByServer },
-                    })
-                    .catch(() => {});
+                  metaUpdated = true;
                 }
-                await durableStorage.appendCachedEvents([ev]).catch(() => {});
+                // Batch IndexedDB writes (350ms) so high-frequency SSE bursts never stall Android main thread
+                this.scheduleSsePersistence(ev, metaUpdated);
                 this.emitSnapshot();
                 this.cb.onEvents([ev], true);
               }
@@ -951,7 +1030,7 @@ export class DurableSyncEngine {
           if (!wasAborted) {
             this.authExpired = isAuth;
             this.lastError = isAuth
-              ? 'Authentication required (HTTP 401)'
+              ? formatUnauthorizedError(err)
               : err instanceof Error
                 ? err.message
                 : String(err);

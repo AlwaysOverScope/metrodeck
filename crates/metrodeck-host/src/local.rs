@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tokio::process::Command;
 
+use crate::validate::validate_local_systemd_unit;
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
 
 /// Local single-node homelab provider (systemd service or direct `lockai` binary, zero Docker required).
@@ -35,9 +36,10 @@ impl HostProvider for LocalProvider {
     }
 
     async fn spin_up(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        if let Some(unit) = spec.config.get("systemd_unit").and_then(|v| v.as_str()) {
+        if let Some(raw_unit) = spec.config.get("systemd_unit").and_then(|v| v.as_str()) {
+            let unit = validate_local_systemd_unit(raw_unit)?;
             let out = Command::new("systemctl")
-                .args(["start", unit])
+                .args(["start", "--", unit])
                 .output()
                 .await
                 .map_err(|e| HostError::Command(format!("systemctl start {unit}: {e}")))?;
@@ -51,9 +53,15 @@ impl HostProvider for LocalProvider {
     }
 
     async fn spin_down(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
-        if let Some(unit) = spec.config.get("systemd_unit").and_then(|v| v.as_str()) {
+        if let Some(raw_unit) = spec.config.get("systemd_unit").and_then(|v| v.as_str()) {
+            let unit = validate_local_systemd_unit(raw_unit)?;
+            if matches!(unit, "ae-daemon.service" | "metrodeck-daemon.service") {
+                return Err(HostError::Config(format!(
+                    "refusing to stop control-plane service '{unit}' via LocalProvider::spin_down"
+                )));
+            }
             let out = Command::new("systemctl")
-                .args(["stop", unit])
+                .args(["stop", "--", unit])
                 .output()
                 .await
                 .map_err(|e| HostError::Command(format!("systemctl stop {unit}: {e}")))?;
@@ -84,5 +92,37 @@ impl HostProvider for LocalProvider {
             }),
             checked_at: Utc::now(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_local_spec(unit: &str) -> HostSpec {
+        HostSpec {
+            id: "local-1".into(),
+            name: "Local".into(),
+            provider: HostProviderKind::Local,
+            lockai_endpoint: "http://127.0.0.1:7700".into(),
+            api_token: None,
+            default_driver: "bwrap".into(),
+            multi_tenant_vm: false,
+            config: json!({ "systemd_unit": unit }),
+        }
+    }
+
+    #[tokio::test]
+    async fn spin_down_refuses_to_stop_control_plane_daemons() {
+        let prov = LocalProvider::new();
+        let err1 = prov.spin_down(&make_local_spec("ae-daemon.service")).await;
+        assert!(matches!(err1, Err(HostError::Config(_))));
+        let err2 = prov
+            .spin_down(&make_local_spec("metrodeck-daemon.service"))
+            .await;
+        assert!(matches!(err2, Err(HostError::Config(_))));
+        let err3 = prov.spin_down(&make_local_spec("sshd.service")).await;
+        assert!(matches!(err3, Err(HostError::Config(_))));
     }
 }

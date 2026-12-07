@@ -1,11 +1,11 @@
 use metrodeck_protocol::{
     AgentRuntime, ApprovalStatus, ClientCommand, CommandAction, CreateProjectRequest,
     CreateTaskRequest, DashboardOverview, DecideApprovalRequest, DeclaredToolPermissions,
-    HealthState, InfraKind, InfraTelemetryIngest, LinkProjectResourceRequest, LockAiAgentRequest,
-    LockAiInvokeRequest, LockAiInvokeResponse, LockAiPluginRequestDecision,
-    LockAiPluginRequestEvent, PermissionRule, PolicyEffect, ProjectResourceKind,
-    PromptAgentRequest, ReviewWorkflowSpec, SpawnAgentRequest, SyncRequest, SyncResponse,
-    TaskPriority, ToolDefinition, ToolTransport, UpsTelemetry,
+    EntityKind, EntityStatus, HealthState, InfraKind, InfraTelemetryIngest,
+    LinkProjectResourceRequest, LockAiAgentRequest, LockAiInvokeRequest, LockAiInvokeResponse,
+    LockAiPluginRequestDecision, LockAiPluginRequestEvent, PermissionRule, PolicyEffect,
+    ProjectResourceKind, PromptAgentRequest, ReviewWorkflowSpec, SpawnAgentRequest, SyncRequest,
+    SyncResponse, TaskPriority, ToolDefinition, ToolTransport, UpsertEntityRequest, UpsTelemetry,
 };
 use metrodeck_server::{build_router, AppConfig, AppState};
 use metrodeck_store::Store;
@@ -21,7 +21,20 @@ async fn json_req(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    json_req_with_bearer(app, method, uri, None, body).await
+}
+
+async fn json_req_with_bearer(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
     let body = if let Some(v) = body {
         builder = builder.header("content-type", "application/json");
         Body::from(serde_json::to_vec(&v).unwrap())
@@ -37,12 +50,141 @@ async fn json_req(
     (status, parsed)
 }
 
+/// Serve a local bare Git repository over loopback Smart HTTP (`http://127.0.0.1:<port>/repo.git`)
+/// so E2E tests exercise real HTTP git transport while production `protocol.file.allow=never` stays enforced.
+async fn spawn_test_git_http_server(bare_repo: std::path::PathBuf) -> String {
+    use axum::{
+        body::Bytes,
+        extract::Query,
+        http::header,
+        response::Response,
+        routing::{get, post},
+        Router,
+    };
+    use std::collections::HashMap;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let repo_refs = bare_repo.clone();
+    let repo_upload = bare_repo.clone();
+    let repo_receive = bare_repo;
+
+    let router = Router::new()
+        .route(
+            "/repo.git/info/refs",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let repo = repo_refs.clone();
+                async move {
+                    let svc = q.get("service").map(|s| s.as_str()).unwrap_or("");
+                    let (subcmd, pkt_hdr) = match svc {
+                        "git-upload-pack" => ("upload-pack", "001e# service=git-upload-pack\n0000"),
+                        "git-receive-pack" => ("receive-pack", "001f# service=git-receive-pack\n0000"),
+                        _ => {
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                    };
+                    let out = tokio::process::Command::new("git")
+                        .arg(subcmd)
+                        .arg("--stateless-rpc")
+                        .arg("--advertise-refs")
+                        .arg(&repo)
+                        .output()
+                        .await
+                        .unwrap();
+                    let mut payload = pkt_hdr.as_bytes().to_vec();
+                    payload.extend_from_slice(&out.stdout);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(
+                            header::CONTENT_TYPE,
+                            format!("application/x-{svc}-advertisement"),
+                        )
+                        .body(Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/repo.git/git-upload-pack",
+            post(move |body: Bytes| {
+                let repo = repo_upload.clone();
+                async move {
+                    let mut child = tokio::process::Command::new("git")
+                        .args(["upload-pack", "--stateless-rpc"])
+                        .arg(&repo)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&body).await;
+                    }
+                    let out = child.wait_with_output().await.unwrap();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
+                        .body(Body::from(out.stdout))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/repo.git/git-receive-pack",
+            post(move |body: Bytes| {
+                let repo = repo_receive.clone();
+                async move {
+                    let mut child = tokio::process::Command::new("git")
+                        .args(["receive-pack", "--stateless-rpc"])
+                        .arg(&repo)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(&body).await;
+                    }
+                    let out = child.wait_with_output().await.unwrap();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/x-git-receive-pack-result")
+                        .body(Body::from(out.stdout))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}/repo.git")
+}
+
 #[tokio::test]
 async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Step 1: Client queues CreateProject offline on the NYC subway
     let sync_batch_1 = SyncRequest {
@@ -150,8 +292,9 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
                     permission_mode: None,
                     execution_target: Default::default(),
                     execution_distro: None,
-                model: None,
-                effort: None,
+                    model: None,
+                    effort: None,
+                    transport: Default::default(),
                 }),
             },
         ],
@@ -205,6 +348,7 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
     assert_eq!(sessions[0]["status"], "working");
 
     // Spawning a second agent with the EXACT same display name must yield a distinct unique ID
+    // and monotonically increment the display name instead of clashing.
     let (st6, dup_resp) = json_req(
         &app,
         "POST",
@@ -227,6 +371,7 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
                 execution_distro: None,
                 model: None,
                 effort: None,
+                transport: Default::default(),
             })
             .unwrap(),
         ),
@@ -236,7 +381,7 @@ async fn subway_durable_sync_deduplicates_ambiguous_signal_retries() {
     let second_id = dup_resp["agent"]["entity_id"].as_str().unwrap();
     assert!(second_id.starts_with("contract-a-agy-"), "got {second_id}");
     assert_ne!(second_id, agent_id, "duplicate display names must never share an ID");
-    assert_eq!(dup_resp["agent"]["name"], "contract-a-agy");
+    assert_eq!(dup_resp["agent"]["name"], "contract-a-agy-2");
 }
 
 #[tokio::test]
@@ -244,7 +389,23 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    cfg.spi_auth_token = "test-spi-token".into();
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Register invoice.create_draft (2-phase review workflow) and invoice.send (host-only)
     let draft_tool = ToolDefinition {
@@ -305,28 +466,8 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
         registered_at: Utc::now(),
     };
 
-    assert_eq!(
-        json_req(
-            &app,
-            "POST",
-            "/api/v1/tools",
-            Some(serde_json::to_value(&draft_tool).unwrap())
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        json_req(
-            &app,
-            "POST",
-            "/api/v1/tools",
-            Some(serde_json::to_value(&send_tool).unwrap())
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    state.tools.register_builtin_tool(draft_tool).unwrap();
+    state.tools.register_builtin_tool(send_tool).unwrap();
 
     // 1. Before granting permission, calling invoice.create_draft MUST fail closed (Deny)
     let spi_req = LockAiInvokeRequest {
@@ -337,13 +478,25 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
         args: json!({"client": "Acme Corp", "amount": 2500.0, "currency": "USD", "memo": "Sprint 4"}),
         metadata: Default::default(),
     };
-    let (_, denied_v) = json_req(
+    // 0. Unauthenticated SPI invoke MUST fail closed with 401
+    let (st_unauth, _) = json_req(
         &app,
         "POST",
         "/spi/lockai/invoke",
         Some(serde_json::to_value(&spi_req).unwrap()),
     )
     .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_denied, denied_v) = json_req_with_bearer(
+        &app,
+        "POST",
+        "/spi/lockai/invoke",
+        Some("test-spi-token"),
+        Some(serde_json::to_value(&spi_req).unwrap()),
+    )
+    .await;
+    assert_eq!(st_denied, StatusCode::OK);
     let denied: LockAiInvokeResponse = serde_json::from_value(denied_v).unwrap();
     assert!(!denied.ok, "least-permissible default must deny unapproved tool");
 
@@ -369,10 +522,11 @@ async fn least_permissible_invoice_draft_phone_review_and_send_workflow() {
     );
 
     // 3. Agent invokes invoice.create_draft via lock-ai SPI -> draft created + phone pinged!
-    let (st_inv, inv_v) = json_req(
+    let (st_inv, inv_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_req).unwrap()),
     )
     .await;
@@ -444,7 +598,23 @@ async fn lockai_permission_request_and_infra_ups_dashboard_overview() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    cfg.spi_auth_token = "test-spi-token".into();
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Sandboxed agent submits a permission request via lock-ai SPI -> deferred to human phone
     let req_ev = LockAiPluginRequestEvent {
@@ -466,10 +636,11 @@ async fn lockai_permission_request_and_infra_ups_dashboard_overview() {
             created_at: Some(Utc::now()),
         },
     };
-    let (st_r, dec_v) = json_req(
+    let (st_r, dec_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/request",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&req_ev).unwrap()),
     )
     .await;
@@ -519,7 +690,22 @@ async fn project_linked_resources_roundtrip_via_durable_sync() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Create project
     let (st, pv) = json_req(
@@ -658,7 +844,22 @@ async fn isolated_provider_integrations_wire_credentials_to_lockai_sessions() {
     cfg.credentials_dir = tmp_creds.clone();
 
     let store = Store::open_in_memory().unwrap();
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Default catalog starts strictly Disconnected & isolated from host user creds.
     let (st_list, lv) = json_req(&app, "GET", "/api/v1/integrations", None).await;
@@ -768,7 +969,22 @@ async fn per_session_and_bulk_account_sync_across_multiple_accounts() {
     cfg.credentials_dir = tmp_creds.clone();
 
     let store = Store::open_in_memory().unwrap();
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Connect two Anthropic (Claude Code) accounts + one Gemini account.
     assert_eq!(
@@ -926,7 +1142,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         .output()
         .unwrap();
     assert!(init_bare.status.success());
-    let bare_gh_url = format!("file://{}", bare_gh_repo.display());
+    let bare_gh_url = spawn_test_git_http_server(bare_gh_repo.clone()).await;
 
     // Mock GitHub & GitLab REST APIs + mock lock-ai server
     let gh_clone_url = bare_gh_url.clone();
@@ -1073,6 +1289,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
 
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
+    cfg.spi_auth_token = "test-spi-token".into();
     cfg.credentials_dir = tmp_creds.clone();
     cfg.workspaces_dir = tmp_ws.clone();
     let app = build_router(AppState::new(cfg, Store::open_in_memory().unwrap()));
@@ -1391,6 +1608,27 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         StatusCode::OK
     );
 
+    // Register git-coder entity so fail-closed ToolsBridge requester policy checks recognize it
+    assert_eq!(
+        json_req(
+            &app,
+            "POST",
+            "/api/v1/entities",
+            Some(serde_json::to_value(&UpsertEntityRequest {
+                id: Some("git-coder".into()),
+                kind: EntityKind::Agent,
+                name: "Git Coder".into(),
+                status: EntityStatus::Idle,
+                parent_id: Some(mirror_id.clone()),
+                labels: Default::default(),
+                attributes: Default::default(),
+            }).unwrap()),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
     let spi_fetch = LockAiInvokeRequest {
         tool: "git.fetch".into(),
         sandbox_id: "sbx-git-1".into(),
@@ -1399,10 +1637,11 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         args: json!({ "project_id": mirror_id }),
         metadata: Default::default(),
     };
-    let (st_sf, sf_v) = json_req(
+    let (st_sf, sf_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_fetch).unwrap()),
     )
     .await;
@@ -1417,10 +1656,11 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         args: json!({ "project_id": mirror_id }),
         metadata: Default::default(),
     };
-    let (st_spull, spull_v) = json_req(
+    let (st_spull, spull_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_pull).unwrap()),
     )
     .await;
@@ -1440,6 +1680,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
         .status()
         .unwrap()
         .success());
+    let empty_bare_url = spawn_test_git_http_server(empty_bare_repo.clone()).await;
     let (st_empty_clone, empty_pv) = json_req(
         &app,
         "POST",
@@ -1449,7 +1690,7 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
             "category": "side_project",
             "git": {
                 "mode": "clone",
-                "remote_url": format!("file://{}", empty_bare_repo.display())
+                "remote_url": empty_bare_url
             }
         })),
     )
@@ -1984,22 +2225,24 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         .status()
         .unwrap()
         .success());
-    let bare_extra_url = format!("file://{}", bare_extra.display());
+    let bare_extra_url = spawn_test_git_http_server(bare_extra.clone()).await;
     assert!(std::process::Command::new("git")
         .args(["remote", "add", "origin", &bare_extra_url])
         .current_dir(&seed_repo)
         .status()
         .unwrap()
         .success());
-    assert!(std::process::Command::new("git")
+    assert!(tokio::process::Command::new("git")
         .args(["push", "-u", "origin", "main"])
         .current_dir(&seed_repo)
         .status()
+        .await
         .unwrap()
         .success());
 
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
+    cfg.spi_auth_token = "test-spi-token".into();
     cfg.credentials_dir = tmp_creds;
     cfg.workspaces_dir = tmp_ws;
     let app = build_router(AppState::new(cfg, Store::open_in_memory().unwrap()));
@@ -2057,6 +2300,27 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         .unwrap()
         .to_string();
 
+    // Register coder entity so fail-closed ToolsBridge requester policy checks recognize it
+    assert_eq!(
+        json_req(
+            &app,
+            "POST",
+            "/api/v1/entities",
+            Some(serde_json::to_value(&UpsertEntityRequest {
+                id: Some("coder".into()),
+                kind: EntityKind::Agent,
+                name: "Coder".into(),
+                status: EntityStatus::Idle,
+                parent_id: Some(project_id.clone()),
+                labels: Default::default(),
+                attributes: Default::default(),
+            }).unwrap()),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
     // 3. Sandboxed agent calls `git.add_repo` via lock-ai SPI with mode="clone" ->
     //    clones into a Clawtree `.bare` worktree and links it on the project!
     let spi_add = LockAiInvokeRequest {
@@ -2072,10 +2336,11 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         }),
         metadata: Default::default(),
     };
-    let (st_add, add_v) = json_req(
+    let (st_add, add_v) = json_req_with_bearer(
         &app,
         "POST",
         "/spi/lockai/invoke",
+        Some("test-spi-token"),
         Some(serde_json::to_value(&spi_add).unwrap()),
     )
     .await;
@@ -2167,7 +2432,7 @@ async fn agent_tools_can_link_add_clone_and_unlink_git_resources() {
         .status()
         .unwrap()
         .success());
-    let bare_second_url = format!("file://{}", bare_second.display());
+    let bare_second_url = spawn_test_git_http_server(bare_second.clone()).await;
     let (st_multi, multi_v) = json_req(
         &app,
         "POST",
@@ -2203,7 +2468,22 @@ async fn cross_boundary_wsl_windows_environments_and_targets() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. Probe environment capabilities
     let (st_env, env_v) = json_req(&app, "GET", "/api/v1/system/environments", None).await;
@@ -2395,6 +2675,7 @@ async fn remote_infra_environments_reuse_local_pc_override_and_target_aware_work
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: vec![],
         metadata: BTreeMap::new(),
         created_at: now,
@@ -2661,6 +2942,7 @@ async fn list_project_vms_links_managed_infras_via_bindings_and_lock_ai_host_res
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             tags: vec![],
             metadata,
             created_at: now,
@@ -2765,7 +3047,22 @@ async fn list_project_vms_links_managed_infras_via_bindings_and_lock_ai_host_res
 
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     let (st, v) = json_req(&app, "GET", "/api/v1/projects/proj_vm_links/vms", None).await;
     assert_eq!(st, StatusCode::OK, "list_project_vms failed: {v}");
@@ -3100,7 +3397,22 @@ async fn extension_and_tool_compatibility_endpoints_simulate_self_test_and_gate_
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // 1. GET /api/v1/extensions includes declared uses_apis, compatibility_report, and daemon_supported_apis
     let (st_list, list_body) = json_req(&app, "GET", "/api/v1/extensions", None).await;
@@ -3210,7 +3522,22 @@ async fn rename_agent_session_persists_across_agents_entities_and_clawtree() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     // Spawn an agent session
     let (st_spawn, spawn_v) = json_req(
@@ -3292,7 +3619,22 @@ async fn tmux_recovery_status_reports_pane_health_and_auto_recover_telemetry() {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.enable_local_agent_exec = false;
-    let app = build_router(AppState::new(cfg, store));
+    let state = AppState::new(cfg, store);
+    let app = build_router(state.clone());
+
+    // Register the billing-agent entity so fail-closed requester entity policy checks recognize it
+    state
+        .store
+        .upsert_entity(UpsertEntityRequest {
+            id: Some("billing-agent".into()),
+            kind: EntityKind::Agent,
+            name: "Billing Agent".into(),
+            status: EntityStatus::Idle,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: Default::default(),
+        })
+        .unwrap();
 
     let (st_spawn, spawn_v) = json_req(
         &app,

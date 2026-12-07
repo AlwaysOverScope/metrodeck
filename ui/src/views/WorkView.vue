@@ -9,8 +9,40 @@ import {
   formatExactClock,
   formatRelativeAgeShort,
 } from '@/utils/sessionTiming';
+import {
+  NEAR_BOTTOM_PX,
+  REPIN_BOTTOM_PX,
+  sessionScrollStore,
+  shouldAutoScrollOnUpdate,
+  shouldIgnoreProgrammaticScrollEvent,
+} from '@/utils/chatScroll';
+import {
+  deduplicateSessionName,
+  nextIncrementedSessionName,
+} from '@/utils/sessionNaming';
+import {
+  buildQueuedPromptNormSet,
+  isDuplicateQueuedTranscriptMessage,
+  isLocalPendingRepresentedInQueue,
+  shouldOptimisticallyQueuePrompt,
+} from '@/utils/chatQueueDedup';
+import {
+  interruptTagLabel,
+  parseUserInterruptMarker,
+  type InterruptKind,
+} from '@/utils/chatInterrupted';
+import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import {
+  resolveConnectedRemoteInfra,
+  resolveFallbackVmFolderId,
+} from '@/utils/sessionGrouping';
+import {
+  mergeTailTranscriptPage,
+  prependOlderTranscriptPage,
+} from '@/utils/transcriptPagination';
+import { shouldShowOutboxEntryInQueueTray } from '@/utils/syncReconcile';
 import {
   eventToHotkeyString,
   formatHotkeyLabel,
@@ -40,6 +72,7 @@ import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
 import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 import AeProjectGitFields, {
   buildProjectGitSetup,
   createDefaultGitFormState,
@@ -103,12 +136,23 @@ function isCompleted(s: UnifiedSession): boolean {
   return s.status === 'idle' && completedKeys.value.has(s.key);
 }
 
-// Custom Right-Click Context Menu for Sessions
+// Custom Right-Click Context Menu for Sessions, VM Terminals, and VM Folders
 const sessionCtxMenu = ref<{
   x: number;
   y: number;
   session: UnifiedSession;
 } | null>(null);
+const vmTermCtxMenu = ref<{
+  x: number;
+  y: number;
+  terminal: VmTerminalSession;
+} | null>(null);
+const vmFolderCtxMenu = ref<{
+  x: number;
+  y: number;
+  folder: SessionVmFolder;
+} | null>(null);
+const activeVmPaneRef = ref<InstanceType<typeof AeVmTerminalPane> | null>(null);
 const ctxBusyShutdown = ref(false);
 const ctxBusyFork = ref(false);
 const showRenameModal = ref(false);
@@ -188,6 +232,8 @@ async function ctxForkSession() {
 }
 
 function openSessionContextMenu(e: MouseEvent, session: UnifiedSession) {
+  closeVmTermContextMenu();
+  closeVmFolderContextMenu();
   const menuW = 220;
   const menuH = 240;
   const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
@@ -197,6 +243,83 @@ function openSessionContextMenu(e: MouseEvent, session: UnifiedSession) {
 
 function closeSessionContextMenu() {
   sessionCtxMenu.value = null;
+}
+
+function openVmTermContextMenu(e: MouseEvent, terminal: VmTerminalSession) {
+  closeSessionContextMenu();
+  closeVmFolderContextMenu();
+  const menuW = 224;
+  const menuH = 270;
+  const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  vmTermCtxMenu.value = { x, y, terminal };
+}
+
+function closeVmTermContextMenu() {
+  vmTermCtxMenu.value = null;
+}
+
+function openVmFolderContextMenu(e: MouseEvent, folder: SessionVmFolder) {
+  closeSessionContextMenu();
+  closeVmTermContextMenu();
+  const menuW = 220;
+  const menuH = 210;
+  const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+  const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+  vmFolderCtxMenu.value = { x, y, folder };
+}
+
+function closeVmFolderContextMenu() {
+  vmFolderCtxMenu.value = null;
+}
+
+function ctxOpenVmTerminal() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  selectWorkspaceTerminal(t);
+}
+
+function ctxReconnectVmTerminal() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  const wasActive = activeVmTerminal.value?.id === t.id;
+  selectWorkspaceTerminal(t);
+  if (wasActive) {
+    activeVmPaneRef.value?.reconnect();
+  } else {
+    void nextTick(() => {
+      activeVmPaneRef.value?.reconnect();
+    });
+  }
+}
+
+function ctxNewShellOnVmTermHost() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  void openWorkspaceTerminalForHostId(t.host_id, t.host_name);
+}
+
+function ctxNewAgentOnVmTermHost() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  openSpawnModal(undefined, resolveTargetKeyForHostId(t.host_id));
+}
+
+function ctxCloseVmTerminal() {
+  const t = vmTermCtxMenu.value?.terminal;
+  closeVmTermContextMenu();
+  if (!t) return;
+  void closeWorkspaceVmTerminal(t.id);
+}
+
+function ctxOpenProjectVmsPage() {
+  closeVmTermContextMenu();
+  closeVmFolderContextMenu();
+  void router.push('/vms');
 }
 
 function ctxOpenMode(mode: 'chat' | 'tmux') {
@@ -209,6 +332,8 @@ function ctxOpenMode(mode: 'chat' | 'tmux') {
 
 async function ctxCopyText(label: string, text: string) {
   closeSessionContextMenu();
+  closeVmTermContextMenu();
+  closeVmFolderContextMenu();
   try {
     await navigator.clipboard.writeText(text);
     app.addToast('success', `Copied ${label}`, text);
@@ -279,14 +404,21 @@ async function submitRenameSession() {
 }
 
 function selectSession(key: string) {
+  const prevKey = selectedKey.value;
+  const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
+  const switchingSession = prevKey !== key;
+  if (prevKey && !wasViewingAuxPane) {
+    saveCurrentSessionScroll(prevKey);
+  }
   selectedTerminalId.value = null;
   selectedBrowserTabId.value = null;
-  if (selectedKey.value && selectedKey.value !== key) {
-    flushDraftSync(selectedKey.value, promptText.value);
+  if (prevKey && prevKey !== key) {
+    flushDraftSync(prevKey, promptText.value);
   }
   selectedKey.value = key;
-  isUserNearBottom.value = true;
-  unseenMessagesCount.value = 0;
+  if (switchingSession || wasViewingAuxPane) {
+    requestSessionScrollRestore(key);
+  }
   if (completedKeys.value.has(key)) {
     const next = new Set(completedKeys.value);
     next.delete(key);
@@ -316,7 +448,11 @@ const sessions = computed<UnifiedSession[]>(() => {
     seenEntityIds.add(a.entity_id);
     if (ct) seenClawtreeKeys.add(ct.name);
     if (a.clawtree_session) seenClawtreeKeys.add(a.clawtree_session);
-    const rawStatus = ct?.status ?? mapEntityStatusToClawtree(a.status);
+    const agentStatus = mapEntityStatusToClawtree(a.status);
+    // Prefer authoritative agent status (kept live by SSE `agent.status_changed` + `/transcript`)
+    // over potentially stale `clawtreeSessions` snapshots so `needs_input` permission cards never hide.
+    const rawStatus =
+      agentStatus === 'needs_input' ? 'needs_input' : (agentStatus || ct?.status || 'idle');
     const knownBg = bgActivityByAgent[a.entity_id];
     const effectiveStatus: ClawtreeStatus =
       rawStatus === 'waiting_on_subagents' && knownBg && knownBg.active_count === 0
@@ -508,6 +644,12 @@ function handleStageMoreKeydown(ev: KeyboardEvent) {
   }
 }
 
+watch(railOpen, (open) => {
+  if (open && stageMoreOpen.value && typeof window !== 'undefined' && window.innerWidth <= 820) {
+    stageMoreOpen.value = false;
+  }
+});
+
 watch(stageMoreOpen, (open) => {
   if (typeof window === 'undefined') return;
   if (open) {
@@ -523,6 +665,8 @@ const nowClockMs = ref(Date.now());
 let nowClockTimer: number | null = null;
 if (typeof window !== 'undefined') {
   nowClockTimer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!isWorkViewActive.value) return;
     nowClockMs.value = Date.now();
   }, 30000);
 }
@@ -552,9 +696,18 @@ function autoResizeComposer() {
 }
 
 function onComposerFocus() {
-  if (!isUserNearBottom.value) return;
+  if (!isUserNearBottom.value || isStreamTouching) return;
+  const focusedAt = Date.now();
   setTimeout(() => {
-    scrollChatToBottom(true);
+    if (
+      !isUserNearBottom.value ||
+      isStreamTouching ||
+      userScrolledUpAt >= focusedAt ||
+      lastStreamTouchEndAt >= focusedAt
+    ) {
+      return;
+    }
+    scrollChatToBottom(false);
   }, 120);
 }
 
@@ -820,6 +973,149 @@ async function copyMessageText(id: string, text: string) {
     // ignore clipboard errors
   }
 }
+
+function openBrowserTabContextMenu(ev: MouseEvent, tab: BrowserPreviewTab) {
+  const isDocked = showSideDock.value && activeSidePane.value?.browserTabId === tab.id;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'open-tab',
+      label: 'Open Preview',
+      icon: 'open',
+      action: () => selectBrowserTab(tab),
+    },
+    {
+      id: 'dock-tab',
+      label: isDocked ? 'Undock Split Pane' : 'Dock Side-by-Side',
+      icon: 'split',
+      action: () => dockBrowserTab(tab),
+    },
+    {
+      id: 'copy-url',
+      label: 'Copy URL',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(tab.url, 'URL', app.addToast),
+    },
+    {
+      id: 'open-external',
+      label: 'Open in External Browser',
+      icon: 'external',
+      action: () => {
+        if (/^https?:\/\//i.test(tab.url)) {
+          window.open(tab.url, '_blank', 'noopener,noreferrer');
+        }
+      },
+    },
+    {
+      id: 'close-tab',
+      label: 'Close Browser Tab',
+      icon: 'close',
+      danger: true,
+      separatorBefore: true,
+      action: () => void handleCloseBrowserTab(tab.id),
+    },
+  ];
+  openContextMenu(ev, {
+    title: tab.title || 'Browser Preview',
+    subtitle: tab.url,
+    items,
+  });
+}
+
+function openFeedTurnContextMenu(
+  ev: MouseEvent,
+  item: {
+    id: string;
+    role: string;
+    text: string;
+    queued?: boolean;
+    images?: string[];
+    calls?: unknown[];
+    thoughts?: unknown[];
+  }
+) {
+  const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+  if (sel) return;
+  const cleanText =
+    item.role === 'user' ? parseUserMessageParts(item.text, item.images).text : item.text;
+  const items: ContextMenuItem[] = [];
+
+  if (cleanText) {
+    items.push({
+      id: 'copy-msg',
+      label: item.role === 'user' ? 'Copy Message' : 'Copy Response',
+      icon: 'copy',
+      action: () =>
+        void copyTextWithToast(cleanText, item.role === 'user' ? 'Message' : 'Response', app.addToast),
+    });
+    if (item.role === 'user') {
+      items.push({
+        id: 'reuse-prompt',
+        label: 'Reuse in Composer',
+        icon: 'edit',
+        action: () => {
+          promptText.value = promptText.value
+            ? `${promptText.value.trimEnd()}\n${cleanText}`
+            : cleanText;
+        },
+      });
+    } else {
+      items.push({
+        id: 'quote-reply',
+        label: 'Quote in Composer',
+        icon: 'quote',
+        action: () => {
+          const excerpt = cleanText
+            .split('\n')
+            .slice(0, 6)
+            .map((line) => `> ${line}`)
+            .join('\n');
+          promptText.value = promptText.value
+            ? `${promptText.value.trimEnd()}\n\n${excerpt}\n\n`
+            : `${excerpt}\n\n`;
+        },
+      });
+    }
+  }
+
+  if (item.role !== 'user' && ((item.calls?.length ?? 0) > 0 || (item.thoughts?.length ?? 0) > 0)) {
+    items.push({
+      id: 'toggle-worklog',
+      label: expandedActivityIds.value.has(item.id) ? 'Collapse Work Log' : 'Expand Work Log',
+      icon: 'info',
+      separatorBefore: items.length > 0,
+      action: () => toggleActivityGroup(item.id),
+    });
+  }
+
+  if (item.role === 'user' && item.queued) {
+    const matched = findMatchingServerQueueItem(item.text);
+    if (matched) {
+      items.push(
+        {
+          id: 'edit-queued',
+          label: 'Edit Queued Prompt',
+          icon: 'edit',
+          separatorBefore: items.length > 0,
+          action: () => startEditQueuedPrompt(matched),
+        },
+        {
+          id: 'revoke-queued',
+          label: 'Revoke Queued Prompt',
+          icon: 'trash',
+          danger: true,
+          action: () => void removeQueuedPrompt(matched),
+        }
+      );
+    }
+  }
+
+  if (items.length === 0) return;
+  openContextMenu(ev, {
+    title: item.role === 'user' ? 'Message' : activeSession.value?.runtime || 'Assistant',
+    items,
+  });
+}
 const recordingVoice = ref(false);
 const voiceProcessing = ref(false);
 const voiceInterim = ref('');
@@ -1000,6 +1296,52 @@ const activeSession = computed(
   () => sessions.value.find((s) => s.key === selectedKey.value) ?? null
 );
 
+const activeSessionSpec = computed(() => {
+  const aid = activeSession.value?.entityId;
+  if (!aid) return null;
+  return app.agents.find((a) => a.entity_id === aid) ?? null;
+});
+
+const activeSessionTransport = computed<'acp' | 'tmux'>(() =>
+  activeSessionSpec.value?.transport === 'acp' ? 'acp' : 'tmux'
+);
+
+const activeSessionSupportsAcp = computed(() => Boolean(activeSessionSpec.value));
+
+const switchingTransport = ref(false);
+
+async function toggleActiveSessionTransport() {
+  const spec = activeSessionSpec.value;
+  if (!spec || switchingTransport.value || !activeSessionSupportsAcp.value) return;
+  const next: 'acp' | 'tmux' = spec.transport === 'acp' ? 'tmux' : 'acp';
+  switchingTransport.value = true;
+  try {
+    await app.setAgentTransport(spec.entity_id, next);
+    if (next === 'acp') {
+      workMode.value = 'chat';
+    }
+    void fetchLiveTranscript(spec.entity_id, false);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Transport switch failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    switchingTransport.value = false;
+  }
+}
+
+watch(
+  () => [activeSession.value?.entityId, activeSessionTransport.value] as const,
+  ([, transport]) => {
+    if (transport === 'acp' && workMode.value === 'tmux') {
+      workMode.value = 'chat';
+    }
+  },
+  { immediate: true }
+);
+
 const activeSessionNeedsAuth = computed(() => {
   const s = activeSession.value;
   if (!s) return false;
@@ -1118,15 +1460,66 @@ interface CachedTranscript {
   source: 'agy_jsonl' | 'claude_jsonl' | 'codex_jsonl' | 'events' | string | null;
   messages: TranscriptMessage[];
   fingerprint: string;
+  totalCount: number;
+  startIndex: number;
+  hasMore: boolean;
 }
 
 const transcriptCache = reactive<Record<string, CachedTranscript>>({});
+const loadingOlderByAgent = reactive<Record<string, boolean>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
 const transcriptFetchedIds = ref<Set<string>>(new Set());
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>({});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
 const dismissedInteractivePromptKey = ref<string | null>(null);
+const interactivePromptMisses = new Map<string, number>();
+const interactivePromptSeenAt = new Map<string, number>();
+
+function interactivePromptKey(p: InteractivePromptInfo): string {
+  return `${p.kind}:${p.tool_name ?? ''}:${p.prompt_text}:${(p.options ?? []).join('|')}`;
+}
+
+function updateLiveInteractivePrompt(
+  agentId: string,
+  next: InteractivePromptInfo | null,
+  opts?: { immediateClear?: boolean }
+) {
+  if (next) {
+    interactivePromptMisses.set(agentId, 0);
+    interactivePromptSeenAt.set(agentId, Date.now());
+    app.markLivePromptSighted(agentId, true);
+    const cur = liveInteractivePrompts[agentId];
+    if (cur && interactivePromptKey(cur) === interactivePromptKey(next)) {
+      return;
+    }
+    liveInteractivePrompts[agentId] = next;
+    return;
+  }
+  if (!liveInteractivePrompts[agentId]) {
+    interactivePromptMisses.delete(agentId);
+    app.markLivePromptSighted(agentId, false);
+    return;
+  }
+  if (opts?.immediateClear) {
+    interactivePromptMisses.delete(agentId);
+    interactivePromptSeenAt.delete(agentId);
+    app.markLivePromptSighted(agentId, false);
+    liveInteractivePrompts[agentId] = null;
+    return;
+  }
+  // Hysteresis against single-frame tmux redraw flickers: require 3 consecutive misses
+  // AND >= 3.5s since last positive sighting before clearing an active permission popup.
+  const misses = (interactivePromptMisses.get(agentId) ?? 0) + 1;
+  interactivePromptMisses.set(agentId, misses);
+  const ageMs = Date.now() - (interactivePromptSeenAt.get(agentId) ?? 0);
+  if (misses >= 3 && ageMs >= 3500) {
+    interactivePromptMisses.delete(agentId);
+    interactivePromptSeenAt.delete(agentId);
+    app.markLivePromptSighted(agentId, false);
+    liveInteractivePrompts[agentId] = null;
+  }
+}
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
 const locallySettledIdleFp = reactive<Record<string, string>>({});
@@ -1179,6 +1572,9 @@ function hydratePrefetchedTranscript(agentId: string | undefined) {
     source: src,
     messages: msgs,
     fingerprint: fingerprintTranscript(src, msgs),
+    totalCount: pre.totalCount ?? msgs.length,
+    startIndex: pre.startIndex ?? 0,
+    hasMore: Boolean(pre.hasMore),
   };
   const prevBlock = extractLastBlockPreview(msgs);
   if (prevBlock) {
@@ -1208,20 +1604,47 @@ function normalizePromptText(s: string): string {
     .join('\n');
 }
 
+function stripAttachedImageMarkersForMatch(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim();
+      return !(t.startsWith('[Attached image:') && t.endsWith(']'));
+    })
+    .join('\n');
+}
+
+function isPendingPromptReflected(pendingText: string, transcriptUserText: string): boolean {
+  const norm = normalizePromptText(stripAttachedImageMarkersForMatch(pendingText));
+  const uNorm = normalizePromptText(stripAttachedImageMarkersForMatch(transcriptUserText));
+  if (!norm || !uNorm) return false;
+  if (uNorm === norm || uNorm.split('\n').includes(norm)) return true;
+  // For multi-paragraph / mega prompts, allow minor whitespace/wrapper differences between the
+  // optimistic bubble and the persisted JSONL entry so a single mega prompt never renders twice.
+  if (norm.length >= 120 && uNorm.length >= 120) {
+    const head = norm.slice(0, 100);
+    const tail = norm.slice(-60);
+    if (uNorm.includes(head) && uNorm.includes(tail)) return true;
+    const uHead = uNorm.slice(0, 100);
+    const uTail = uNorm.slice(-60);
+    if (norm.includes(uHead) && norm.includes(uTail)) return true;
+  }
+  return false;
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
   const now = Date.now();
   const userMsgs = messages.filter((m) => m.role === 'user');
+  const queuedNorms = buildQueuedPromptNormSet(app.agentQueues[agentId] ?? []);
   const remaining: LocalPendingPrompt[] = [];
   for (const item of list) {
     if (now - item.sentAt > 15000) continue;
-    const norm = normalizePromptText(item.text);
+    if (isLocalPendingRepresentedInQueue(item.text, queuedNorms)) continue;
     const tailUsers = userMsgs.slice(Math.max(0, item.baseUserCount));
-    const reflected = tailUsers.some((u) => {
-      const uNorm = normalizePromptText(u.text);
-      return uNorm === norm || uNorm.split('\n').includes(norm);
-    });
+    const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
     if (!reflected) {
       remaining.push(item);
     }
@@ -1448,6 +1871,7 @@ async function fetchLiveTranscript(
   prefetchOnly = false
 ) {
   if (!agentId) return;
+  const fetchStartedAt = Date.now();
   if (isClientOffline()) {
     if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
@@ -1470,60 +1894,99 @@ async function fetchLiveTranscript(
     activeTranscriptAbort = new AbortController();
   }
   const signal = prefetchOnly ? undefined : activeTranscriptAbort?.signal;
+  const startQueueSeq = app.getQueueMutationSeq(agentId);
+  const pageLimit = prefetchOnly ? 10 : isAndroidMobile.value ? 45 : 75;
   try {
-    const base = settings.serverUrl.replace(/\/+$/, '');
-    const headers: Record<string, string> = {};
-    if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-    const resp = await fetch(
-      `${base}/api/v1/agents/${encodeURIComponent(agentId)}/transcript`,
-      { headers, signal }
-    );
-    if (!resp.ok) {
-      if (!prefetchOnly) markTranscriptFetched(agentId);
-      return;
-    }
-    const data = (await resp.json()) as {
-      source?: 'agy_jsonl' | 'claude_jsonl' | 'codex_jsonl' | 'events' | string;
-      messages?: TranscriptMessage[];
-      queued_prompts?: QueuedPromptItem[];
-      status?: (typeof app.agents)[number]['status'];
-      active_goal?: AgentGoalState | null;
-      interactive_prompt?: InteractivePromptInfo | null;
-    };
-    const nextMsgs = data.messages ?? [];
+    const data = await app.getAgentTranscript(agentId, {
+      limit: pageLimit,
+      signal,
+    });
+    const tailMsgs = (data.messages ?? []) as TranscriptMessage[];
     if (data.active_goal !== undefined) {
       activeGoalByAgent[agentId] = data.active_goal ?? null;
     }
     if (data.interactive_prompt !== undefined) {
-      liveInteractivePrompts[agentId] = data.interactive_prompt ?? null;
+      updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
+      if (data.interactive_prompt) {
+        const liveAgPrompt = app.agents.find((a) => a.entity_id === agentId);
+        if (liveAgPrompt && liveAgPrompt.status !== 'needs_input') {
+          liveAgPrompt.status = 'needs_input';
+        }
+        const liveCtPrompt = app.clawtreeSessions.find((c) => c.entity_id === agentId);
+        if (liveCtPrompt && liveCtPrompt.status !== 'needs_input') {
+          liveCtPrompt.status = 'needs_input';
+        }
+      }
     } else if (data.status && data.status !== 'needs_input') {
-      liveInteractivePrompts[agentId] = null;
+      updateLiveInteractivePrompt(agentId, null);
     }
-    if (Array.isArray(data.queued_prompts)) {
+    // Only apply `/transcript` queue snapshot if no newer SSE `agent.queue_updated`, ack, or
+    // local edit/send mutated this agent's queue while this GET was in flight (prevents flicker).
+    if (Array.isArray(data.queued_prompts) && app.getQueueMutationSeq(agentId) === startQueueSeq) {
       const serverItems = data.queued_prompts;
       const nowMs = Date.now();
       const serverNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
       const tailUserNorms = new Set(
-        nextMsgs
+        tailMsgs
           .slice(-6)
           .filter((m) => m.role === 'user')
           .map((m) => normalizePromptText(m.text))
+      );
+      const pendingOutboxNorms = new Set(
+        app.outbox
+          .filter(
+            (e) =>
+              e.command.action.type === 'prompt_agent' &&
+              e.command.action.agent_id === agentId &&
+              (e.status === 'queued' || e.status === 'in_flight' || e.status === 'ambiguous_retry')
+          )
+          .map((e) =>
+            normalizePromptText(
+              e.command.action.type === 'prompt_agent' ? e.command.action.request.prompt : ''
+            )
+          )
       );
       const retainedOptimistic = (app.agentQueues[agentId] ?? []).filter((q) => {
         if (!q.id.startsWith('opt-q-')) return false;
         const ageMs = nowMs - Date.parse(q.created_at);
         if (Number.isNaN(ageMs) || ageMs > 4000) return false;
         const n = normalizePromptText(q.prompt);
-        return !serverNorms.has(n) && !tailUserNorms.has(n);
+        if (serverNorms.has(n) || tailUserNorms.has(n)) return false;
+        // Only retain an optimistic queue item while its outbox command is still in flight;
+        // once acked by the server it is either in `serverItems` or already dispatched.
+        return pendingOutboxNorms.has(n);
       });
-      app.setAgentQueue(agentId, [...serverItems, ...retainedOptimistic]);
+      app.setAgentQueue(agentId, [...serverItems, ...retainedOptimistic], {
+        serverSeq: data.queue_seq,
+      });
     }
     const nextSource = data.source ?? null;
-    const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     const prev = transcriptCache[agentId];
+    // For prefetchOnly (limit=10), never shrink a richer already-loaded session cache
+    const mergedWindow =
+      prefetchOnly && prev && prev.messages.length > tailMsgs.length
+        ? mergeTailTranscriptPage(prev, {
+            messages: tailMsgs,
+            totalCount: data.total_count,
+            startIndex: data.start_index,
+            hasMore: data.has_more,
+          })
+        : mergeTailTranscriptPage(prev, {
+            messages: tailMsgs,
+            totalCount: data.total_count,
+            startIndex: data.start_index,
+            hasMore: data.has_more,
+          });
+    const nextMsgs = mergedWindow.messages;
+    const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
-    const changed = shouldApply && (!prev || prev.fingerprint !== nextFp);
+    const changed =
+      shouldApply &&
+      (!prev ||
+        prev.fingerprint !== nextFp ||
+        prev.hasMore !== mergedWindow.hasMore ||
+        prev.totalCount !== mergedWindow.totalCount);
 
     if (changed) {
       delete locallySettledIdleFp[agentId];
@@ -1531,6 +1994,9 @@ async function fetchLiveTranscript(
         source: nextSource,
         messages: nextMsgs,
         fingerprint: nextFp,
+        totalCount: mergedWindow.totalCount,
+        startIndex: mergedWindow.startIndex,
+        hasMore: mergedWindow.hasMore,
       };
       transcriptStablePolls.set(agentId, 0);
       const prevBlock = extractLastBlockPreview(nextMsgs);
@@ -1538,13 +2004,19 @@ async function fetchLiveTranscript(
         sessionPreviews[agentId] = prevBlock;
       }
       const persistSrc =
-        nextSource === 'agy_jsonl' || nextSource === 'claude_jsonl' || nextSource === 'events'
+        nextSource === 'agy_jsonl' ||
+        nextSource === 'claude_jsonl' ||
+        nextSource === 'codex_jsonl' ||
+        nextSource === 'events'
           ? nextSource
           : 'events';
       void durableStorage.saveTranscriptSnapshot(agentId, {
         source: persistSrc,
         messages: nextMsgs,
         fingerprint: nextFp,
+        totalCount: mergedWindow.totalCount,
+        startIndex: mergedWindow.startIndex,
+        hasMore: mergedWindow.hasMore,
       });
     } else {
       transcriptStablePolls.set(agentId, (transcriptStablePolls.get(agentId) ?? 0) + 1);
@@ -1552,47 +2024,57 @@ async function fetchLiveTranscript(
     markTranscriptFetched(agentId);
     pruneLocalPendingForAgent(agentId, nextMsgs);
 
-    // Keep live agent status in sync so Chat never gets stuck showing "working…" after tmux finishes
+    // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
+    // stuck showing "working…" after tmux finishes or hides live `needs_input` permission cards.
     const liveAg = app.agents.find((a) => a.entity_id === agentId);
+    const liveCt = app.clawtreeSessions.find((c) => c.entity_id === agentId);
     if (liveAg) {
       const lastMsg = nextMsgs[nextMsgs.length - 1];
       const hasQueued = (app.agentQueues[agentId]?.length ?? 0) > 0;
       const stableCount = transcriptStablePolls.get(agentId) ?? 0;
-      const transcriptLooksFinished = Boolean(
-        lastMsg &&
-          lastMsg.role === 'assistant' &&
-          lastMsg.text?.trim() &&
-          !hasQueued &&
-          stableCount >= 2
-      );
+      const statusPlan = reconcileChatAgentStatus({
+        serverStatus: data.status ?? null,
+        currentStatus: liveAg.status,
+        lastMessage: lastMsg ?? null,
+        hasQueued,
+        hasInteractivePrompt: Boolean(data.interactive_prompt),
+        stablePolls: stableCount,
+        settledFingerprintMatches: locallySettledIdleFp[agentId] === nextFp,
+      });
 
-      if (data.status && data.status !== 'working' && liveAg.status !== data.status) {
-        if (transcriptLooksFinished) {
-          locallySettledIdleFp[agentId] = nextFp;
-          suppressNextFinalizingByAgent.add(agentId);
-        }
-        liveAg.status = data.status;
-      } else if (transcriptLooksFinished && liveAg.status === 'working') {
+      if (statusPlan.clearSettledIdle) {
+        delete locallySettledIdleFp[agentId];
+        suppressNextFinalizingByAgent.delete(agentId);
+      } else if (statusPlan.markSettledIdle) {
         locallySettledIdleFp[agentId] = nextFp;
         suppressNextFinalizingByAgent.add(agentId);
-        liveAg.status = 'idle';
-      } else if (
-        data.status &&
-        !transcriptLooksFinished &&
-        liveAg.status !== data.status &&
-        !(data.status === 'working' && locallySettledIdleFp[agentId] === nextFp && !hasQueued)
-      ) {
-        liveAg.status = data.status;
+      }
+      if (statusPlan.nextStatus && liveAg.status !== statusPlan.nextStatus) {
+        liveAg.status = statusPlan.nextStatus as (typeof app.agents)[number]['status'];
+      }
+      if (liveCt) {
+        const mapped = mapEntityStatusToClawtree(liveAg.status);
+        if (liveCt.status !== mapped) {
+          liveCt.status = mapped;
+        }
       }
     }
 
     if (
       !prefetchOnly &&
       activeSession.value?.entityId === agentId &&
-      workMode.value === 'chat' &&
-      (forceScroll || changed)
+      workMode.value === 'chat'
     ) {
-      scrollChatToBottom(forceScroll);
+      if (selectedKey.value && pendingScrollRestoreKey === selectedKey.value) {
+        void applyPendingSessionScrollRestore();
+      } else if (forceScroll || changed) {
+        const effectiveForce =
+          forceScroll &&
+          !isStreamTouching &&
+          userScrolledUpAt < fetchStartedAt &&
+          lastStreamTouchEndAt < fetchStartedAt;
+        scrollChatToBottom(effectiveForce);
+      }
     }
   } catch {
     // Aborted or offline/unreachable: keep warm cache / fall back to local durable eventLog
@@ -1612,6 +2094,81 @@ async function fetchLiveTranscript(
         }
       }
     }
+  }
+}
+
+const activeTranscriptPagination = computed(() => {
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) {
+    return { hasMore: false, remainingCount: 0, loading: false };
+  }
+  const cached = transcriptCache[entityId];
+  if (!cached || !cached.hasMore || cached.startIndex <= 0) {
+    return { hasMore: false, remainingCount: 0, loading: Boolean(loadingOlderByAgent[entityId]) };
+  }
+  return {
+    hasMore: true,
+    remainingCount: cached.startIndex,
+    loading: Boolean(loadingOlderByAgent[entityId]),
+  };
+});
+
+async function loadOlderTranscriptMessages(agentId = activeSession.value?.entityId) {
+  if (!agentId || isClientOffline()) return;
+  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+  const cached = transcriptCache[agentId];
+  if (!cached || !cached.hasMore || cached.startIndex <= 0 || loadingOlderByAgent[agentId]) {
+    return;
+  }
+  loadingOlderByAgent[agentId] = true;
+  const el = activeSession.value?.entityId === agentId ? streamEl.value : null;
+  const prevScrollHeight = el?.scrollHeight ?? 0;
+  const prevScrollTop = el?.scrollTop ?? 0;
+  const pageSize = isAndroidMobile.value ? 45 : 75;
+  try {
+    const data = await app.getAgentTranscript(agentId, {
+      limit: pageSize,
+      beforeIndex: cached.startIndex,
+    });
+    const latestCached = transcriptCache[agentId];
+    if (!latestCached) return;
+    const prepended = prependOlderTranscriptPage(latestCached, {
+      messages: (data.messages ?? []) as TranscriptMessage[],
+      totalCount: data.total_count,
+      startIndex: data.start_index,
+      hasMore: data.has_more,
+    });
+    const nextFp = fingerprintTranscript(latestCached.source, prepended.messages);
+    transcriptCache[agentId] = {
+      source: latestCached.source,
+      messages: prepended.messages,
+      fingerprint: nextFp,
+      totalCount: prepended.totalCount,
+      startIndex: prepended.startIndex,
+      hasMore: prepended.hasMore,
+    };
+    void durableStorage.saveTranscriptSnapshot(agentId, {
+      source: latestCached.source,
+      messages: prepended.messages,
+      fingerprint: nextFp,
+      totalCount: prepended.totalCount,
+      startIndex: prepended.startIndex,
+      hasMore: prepended.hasMore,
+    });
+    // Preserve exact viewport scroll position when prepending older history above the user
+    if (el && activeSession.value?.entityId === agentId && workMode.value === 'chat') {
+      await nextTick();
+      const delta = el.scrollHeight - prevScrollHeight;
+      if (delta > 0) {
+        ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
+        el.scrollTop = prevScrollTop + delta;
+        lastStreamScrollTop = el.scrollTop;
+      }
+    }
+  } catch {
+    // Keep existing loaded messages intact on transient network failure
+  } finally {
+    loadingOlderByAgent[agentId] = false;
   }
 }
 
@@ -1663,6 +2220,7 @@ interface CorrelatedTurnItem {
   created_at?: string;
   queued?: boolean;
   images?: string[];
+  interruptedKind?: InterruptKind;
 }
 
 function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false): string {
@@ -1685,11 +2243,44 @@ function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false
 const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const items: CorrelatedTurnItem[] = [];
   let pending: CorrelatedTurnItem | null = null;
+  let pendingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null = null;
 
   const flushPending = () => {
     if (pending) {
       items.push(pending);
       pending = null;
+    }
+  };
+
+  const curEntityId = activeSession.value?.entityId;
+  const activeQueueNorms = buildQueuedPromptNormSet(
+    curEntityId ? app.agentQueues[curEntityId] ?? [] : []
+  );
+  for (const e of app.outbox) {
+    if (e.status === 'failed') continue;
+    if (
+      curEntityId &&
+      e.command.action.type === 'prompt_agent' &&
+      e.command.action.agent_id === curEntityId
+    ) {
+      const n = normalizePromptText(e.command.action.request.prompt);
+      if (n) activeQueueNorms.add(n);
+    }
+  }
+
+  const flushPendingInterruptAsDivider = () => {
+    if (pendingInterrupt) {
+      items.push({
+        id: pendingInterrupt.id,
+        role: 'system',
+        text: interruptTagLabel(pendingInterrupt.kind, false),
+        calls: [],
+        thoughts: [],
+        notes: [],
+        created_at: pendingInterrupt.created_at,
+        interruptedKind: pendingInterrupt.kind,
+      });
+      pendingInterrupt = null;
     }
   };
 
@@ -1706,7 +2297,49 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       ) {
         continue;
       }
+      // Keep queued prompts exclusively in the docked Queued Prompts tray (never duplicate in chat)
+      if (
+        isDuplicateQueuedTranscriptMessage(msg, activeQueueNorms) ||
+        (msg.role === 'user' &&
+          msg.id.startsWith('pending-ev-') &&
+          activeQueueNorms.has(normalizePromptText(msg.text || '')))
+      ) {
+        continue;
+      }
       flushPending();
+      if (msg.role === 'user') {
+        const parsedInt = parseUserInterruptMarker(msg.text || '');
+        if (parsedInt.isStandalone && parsedInt.kind) {
+          // Hold the interrupt marker: if a user message follows immediately, attach it
+          // as a compact tag inside that user bubble; otherwise render as a subtle divider.
+          if (pendingInterrupt) {
+            flushPendingInterruptAsDivider();
+          }
+          pendingInterrupt = {
+            id: msg.id,
+            kind: parsedInt.kind,
+            created_at: msg.created_at,
+          };
+          continue;
+        }
+        const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
+        pendingInterrupt = null;
+        items.push({
+          id: msg.id,
+          role: 'user',
+          text: parsedInt.cleanText,
+          calls: [],
+          thoughts: [],
+          notes: [],
+          model: msg.model,
+          created_at: msg.created_at,
+          queued: Boolean(msg.queued),
+          images: msg.images,
+          interruptedKind: attachedInterrupt,
+        });
+        continue;
+      }
+      flushPendingInterruptAsDivider();
       items.push({
         id: msg.id,
         role: msg.role,
@@ -1721,6 +2354,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       });
       continue;
     }
+
+    flushPendingInterruptAsDivider();
 
     const hasTools = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
     const hasThought = Boolean(msg.thinking && msg.thinking.trim());
@@ -1772,13 +2407,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   if (localList.length > 0) {
     const userMsgs = displayMessages.value.filter((m) => m.role === 'user');
     for (const lp of localList) {
-      const norm = normalizePromptText(lp.text);
+      if (isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms)) {
+        continue;
+      }
       const tailUsers = userMsgs.slice(Math.max(0, lp.baseUserCount));
-      const reflected = tailUsers.some((u) => {
-        const uNorm = normalizePromptText(u.text);
-        return uNorm === norm || uNorm.split('\n').includes(norm);
-      });
+      const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
       if (!reflected) {
+        const attachedInterrupt = pendingInterrupt?.kind;
+        pendingInterrupt = null;
         items.push({
           id: lp.id,
           role: 'user',
@@ -1788,22 +2424,264 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           notes: [],
           created_at: lp.createdAt,
           queued: false,
+          interruptedKind: attachedInterrupt,
         });
       }
     }
   }
 
+  flushPendingInterruptAsDivider();
+
   return items;
 });
 
+let lastStreamScrollTop = 0;
+let streamPeakScrollTop = 0;
+let programmaticScrollTargetTop: number | null = null;
+let userScrolledUpAt = 0;
+let ignoreProgrammaticScrollUntil = 0;
+let isStreamTouching = false;
+let streamTouchStartX = 0;
+let streamTouchStartY = 0;
+let streamTouchLastX = 0;
+let streamTouchLastY = 0;
+let streamTouchDraggedUp = false;
+let lastStreamTouchEndAt = 0;
+let pendingScrollRestoreKey: string | null = null;
+let scrollRestoreRafId: number | null = null;
+let scrollRestoreSeq = 0;
+
+function nowMonotonicMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function cancelPendingRestoreRaf() {
+  scrollRestoreSeq += 1;
+  if (scrollRestoreRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollRestoreRafId);
+    scrollRestoreRafId = null;
+  }
+}
+
+function isStreamDomLive(el: HTMLElement | null): el is HTMLElement {
+  return Boolean(el && el.isConnected && el.clientHeight > 0);
+}
+
+function saveCurrentSessionScroll(key = selectedKey.value) {
+  if (!key || !isWorkViewActive.value || workMode.value !== 'chat') return;
+  if (activeVmTerminal.value || activeBrowserTab.value) return;
+  if (pendingScrollRestoreKey === key) return;
+  if (isSessionTranscriptLoading.value) return;
+  if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return;
+  const el = streamEl.value;
+  if (!isStreamDomLive(el)) return;
+  sessionScrollStore.capture(key, {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  });
+}
+
+function applyProgrammaticScroll(
+  el: HTMLElement,
+  targetTop: number,
+  atBottom: boolean,
+  key: string | null,
+  persistSnapshot = false
+) {
+  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 120;
+  el.scrollTop = targetTop;
+  programmaticScrollTargetTop = el.scrollTop;
+  lastStreamScrollTop = el.scrollTop;
+  streamPeakScrollTop = el.scrollTop;
+  isUserNearBottom.value = atBottom;
+  if (atBottom) {
+    unseenMessagesCount.value = 0;
+  }
+  if (
+    persistSnapshot &&
+    key &&
+    !isSessionTranscriptLoading.value &&
+    (feedItems.value.length > 0 || pendingPrompts.value.length > 0)
+  ) {
+    if (atBottom) {
+      sessionScrollStore.markPinnedToBottom(key, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+    } else {
+      sessionScrollStore.capture(key, {
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+    }
+  }
+}
+
+function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
+  cancelPendingRestoreRaf();
+  ignoreProgrammaticScrollUntil = 0;
+  programmaticScrollTargetTop = null;
+  const hasVisibleContent =
+    !isSessionTranscriptLoading.value &&
+    (feedItems.value.length > 0 || pendingPrompts.value.length > 0);
+  if (scrolledUp || hasVisibleContent) {
+    pendingScrollRestoreKey = null;
+  }
+  if (scrolledUp) {
+    isUserNearBottom.value = false;
+    userScrolledUpAt = Date.now();
+  }
+}
+
+function onStreamPointerDown() {
+  cancelAutoRestoreOnUserInteraction(false);
+}
+
+function onStreamTouchStart(e: TouchEvent) {
+  isStreamTouching = true;
+  streamTouchDraggedUp = false;
+  if (e.touches.length > 0) {
+    streamTouchStartX = e.touches[0].clientX;
+    streamTouchStartY = e.touches[0].clientY;
+    streamTouchLastX = streamTouchStartX;
+    streamTouchLastY = streamTouchStartY;
+  }
+  cancelAutoRestoreOnUserInteraction(false);
+  onSessionSwipeStart(e, true);
+}
+
+function onStreamTouchMove(e: TouchEvent) {
+  if (e.touches.length === 1) {
+    const x = e.touches[0].clientX;
+    const y = e.touches[0].clientY;
+    const dxFromStart = x - streamTouchStartX;
+    const dyFromStart = y - streamTouchStartY;
+    const dxStep = x - streamTouchLastX;
+    const dyStep = y - streamTouchLastY;
+    streamTouchLastX = x;
+    streamTouchLastY = y;
+    // Finger dragging downward (positive dy) scrolls chat UP toward older messages.
+    // Unpin immediately so background polls/SSE updates can never fight an upward drag.
+    if (
+      (dyFromStart > 6 && dyFromStart >= Math.abs(dxFromStart) * 0.75) ||
+      (dyStep > 3 && dyStep >= Math.abs(dxStep))
+    ) {
+      streamTouchDraggedUp = true;
+      cancelAutoRestoreOnUserInteraction(true);
+    } else if (dyFromStart < -6 && Math.abs(dyFromStart) >= Math.abs(dxFromStart) * 0.75) {
+      streamTouchDraggedUp = false;
+      cancelAutoRestoreOnUserInteraction(false);
+    }
+  }
+  onSessionSwipeMove(e);
+}
+
+function onStreamTouchEnd(e: TouchEvent) {
+  if (e.touches.length === 0) {
+    isStreamTouching = false;
+    lastStreamTouchEndAt = Date.now();
+    if (streamTouchDraggedUp) {
+      userScrolledUpAt = Math.max(userScrolledUpAt, lastStreamTouchEndAt);
+      isUserNearBottom.value = false;
+    }
+    streamTouchDraggedUp = false;
+  }
+  onSessionSwipeEnd(e);
+}
+
+function onStreamTouchCancel() {
+  isStreamTouching = false;
+  lastStreamTouchEndAt = Date.now();
+  streamTouchDraggedUp = false;
+  onSessionSwipeCancel();
+}
+
+function onStreamWheel(ev: WheelEvent) {
+  if (ev.deltaY < 0) {
+    cancelAutoRestoreOnUserInteraction(true);
+  } else if (ev.deltaY > 0) {
+    cancelAutoRestoreOnUserInteraction(false);
+  }
+}
+
 function onStreamScroll() {
   const el = streamEl.value;
-  if (!el) return;
-  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-  const near = dist < 90;
+  if (!isStreamDomLive(el)) return;
+  const key = selectedKey.value;
+  const top = el.scrollTop;
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+  const dist = Math.max(0, maxScroll - top);
+
+  // Ignore synthetic browser scroll echoes from programmatic restores/session swaps,
+  // but NEVER ignore real user touches or upward motion away from the programmatic target.
+  if (
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: nowMonotonicMs(),
+      ignoreUntilMonoMs: ignoreProgrammaticScrollUntil,
+      hasPendingRestore: Boolean(key && pendingScrollRestoreKey === key),
+      isTouching: isStreamTouching,
+      currentScrollTop: top,
+      lastScrollTop: lastStreamScrollTop,
+      programmaticTargetTop: programmaticScrollTargetTop,
+    })
+  ) {
+    lastStreamScrollTop = top;
+    streamPeakScrollTop = top;
+    return;
+  }
+
+  const movedDown = top > lastStreamScrollTop + 0.5;
+  if (top > streamPeakScrollTop) {
+    streamPeakScrollTop = top;
+  }
+  const movedUp =
+    top < streamPeakScrollTop - 2 || (isStreamTouching && streamTouchDraggedUp);
+  lastStreamScrollTop = top;
+
+  if (movedUp && dist > 2) {
+    isUserNearBottom.value = false;
+    userScrolledUpAt = Date.now();
+    if (key) {
+      saveCurrentSessionScroll(key);
+    }
+    return;
+  }
+
+  const recentlyScrolledUp = Date.now() - userScrolledUpAt < 400;
+  let near: boolean;
+  if (isUserNearBottom.value) {
+    near = !recentlyScrolledUp && !streamTouchDraggedUp && dist <= NEAR_BOTTOM_PX;
+  } else {
+    // Once unpinned, require intentionally returning all the way to the bottom edge before re-pinning
+    near =
+      !streamTouchDraggedUp &&
+      ((movedDown && dist <= 8) || (!recentlyScrolledUp && dist <= REPIN_BOTTOM_PX));
+  }
   isUserNearBottom.value = near;
-  if (near && unseenMessagesCount.value > 0) {
-    unseenMessagesCount.value = 0;
+  if (near) {
+    streamPeakScrollTop = top;
+    if (movedDown && dist <= 8) {
+      userScrolledUpAt = 0;
+    }
+    if (unseenMessagesCount.value > 0) {
+      unseenMessagesCount.value = 0;
+    }
+  }
+  if (key) {
+    saveCurrentSessionScroll(key);
+  }
+  // Auto-load older paginated history smoothly as the user scrolls near the top
+  if (
+    top < 110 &&
+    !near &&
+    activeTranscriptPagination.value.hasMore &&
+    !activeTranscriptPagination.value.loading &&
+    !isSessionTranscriptLoading.value
+  ) {
+    void loadOlderTranscriptMessages();
   }
 }
 
@@ -1813,29 +2691,140 @@ function hasActiveDomSelection(): boolean {
   return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
 }
 
+function requestSessionScrollRestore(key: string | null) {
+  cancelPendingRestoreRaf();
+  if (!key) {
+    pendingScrollRestoreKey = null;
+    return;
+  }
+  pendingScrollRestoreKey = key;
+  const saved = sessionScrollStore.get(key);
+  isUserNearBottom.value = saved ? saved.atBottom : true;
+  userScrolledUpAt = 0;
+  unseenMessagesCount.value = 0;
+  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 300;
+  void applyPendingSessionScrollRestore();
+}
+
+async function applyPendingSessionScrollRestore() {
+  const key = pendingScrollRestoreKey;
+  if (!key || selectedKey.value !== key) return;
+  if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+
+  const seq = ++scrollRestoreSeq;
+  await nextTick();
+  if (seq !== scrollRestoreSeq || pendingScrollRestoreKey !== key || selectedKey.value !== key) {
+    return;
+  }
+  if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+  if (activeVmTerminal.value || activeBrowserTab.value) return;
+
+  const el = streamEl.value;
+  if (!isStreamDomLive(el) || isStreamTouching) return;
+
+  const hasContent = feedItems.value.length > 0 || pendingPrompts.value.length > 0;
+  if (isSessionTranscriptLoading.value || !hasContent) {
+    const entityId = activeSession.value?.entityId;
+    const confirmedEmpty =
+      !isSessionTranscriptLoading.value && (!entityId || transcriptFetchedIds.value.has(entityId));
+    if (confirmedEmpty) {
+      pendingScrollRestoreKey = null;
+      isUserNearBottom.value = true;
+    }
+    return;
+  }
+
+  const target = sessionScrollStore.computeRestoreTarget(key, {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  });
+  // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes
+  applyProgrammaticScroll(el, target.scrollTop, target.atBottom, key, target.atBottom);
+  pendingScrollRestoreKey = null;
+
+  if (typeof requestAnimationFrame === 'function') {
+    scrollRestoreRafId = requestAnimationFrame(() => {
+      scrollRestoreRafId = null;
+      if (seq !== scrollRestoreSeq || selectedKey.value !== key) return;
+      if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+      if (activeVmTerminal.value || activeBrowserTab.value) return;
+      const liveEl = streamEl.value;
+      if (!isStreamDomLive(liveEl) || isStreamTouching) return;
+      const refined = sessionScrollStore.computeRestoreTarget(key, {
+        scrollTop: liveEl.scrollTop,
+        scrollHeight: liveEl.scrollHeight,
+        clientHeight: liveEl.clientHeight,
+      });
+      applyProgrammaticScroll(liveEl, refined.scrollTop, refined.atBottom, key, refined.atBottom);
+    });
+  }
+}
+
 function scrollChatToBottom(force = false) {
-  if (!force && (!isUserNearBottom.value || hasActiveDomSelection())) return;
+  if (
+    !shouldAutoScrollOnUpdate({
+      force,
+      isUserNearBottom: isUserNearBottom.value,
+      hasActiveSelection: hasActiveDomSelection(),
+      nowMs: Date.now(),
+      userScrolledUpAtMs: userScrolledUpAt,
+      isTouching: isStreamTouching,
+      lastTouchEndAtMs: lastStreamTouchEndAt,
+    })
+  ) {
+    return;
+  }
+  if (force) {
+    cancelPendingRestoreRaf();
+    pendingScrollRestoreKey = null;
+    userScrolledUpAt = 0;
+    streamTouchDraggedUp = false;
+  }
   void nextTick(() => {
     const el = streamEl.value;
-    if (!el) return;
-    if (!force) {
-      if (hasActiveDomSelection()) return;
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (!isUserNearBottom.value && dist >= 90) return;
+    if (!isStreamDomLive(el)) return;
+    if (
+      !shouldAutoScrollOnUpdate({
+        force,
+        isUserNearBottom: isUserNearBottom.value,
+        hasActiveSelection: hasActiveDomSelection(),
+        nowMs: Date.now(),
+        userScrolledUpAtMs: userScrolledUpAt,
+        isTouching: isStreamTouching,
+        lastTouchEndAtMs: lastStreamTouchEndAt,
+      })
+    ) {
+      return;
     }
-    el.scrollTop = el.scrollHeight;
-    isUserNearBottom.value = true;
-    unseenMessagesCount.value = 0;
+    applyProgrammaticScroll(el, el.scrollHeight, true, selectedKey.value, true);
   });
 }
 
 function jumpToBottomSmooth() {
+  cancelPendingRestoreRaf();
+  pendingScrollRestoreKey = null;
+  userScrolledUpAt = 0;
+  lastStreamTouchEndAt = 0;
+  streamTouchDraggedUp = false;
   unseenMessagesCount.value = 0;
   isUserNearBottom.value = true;
   void nextTick(() => {
     const el = streamEl.value;
-    if (!el) return;
+    if (!isStreamDomLive(el)) return;
+    ignoreProgrammaticScrollUntil = nowMonotonicMs() + 350;
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    const bottomTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    programmaticScrollTargetTop = bottomTop;
+    lastStreamScrollTop = bottomTop;
+    streamPeakScrollTop = bottomTop;
+    if (selectedKey.value) {
+      sessionScrollStore.markPinnedToBottom(selectedKey.value, {
+        scrollTop: el.scrollHeight,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      });
+    }
   });
 }
 
@@ -1852,6 +2841,8 @@ async function ensureProjectTmuxSessions(agentIds: string[]) {
   if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
 
   for (const agentId of agentIds) {
+    const spec = app.agents.find((a) => a.entity_id === agentId);
+    if (spec?.transport === 'acp') continue;
     const prev = ensuredTmuxAt.get(agentId) ?? 0;
     if (now - prev < 15000) continue;
     ensuredTmuxAt.set(agentId, now);
@@ -1890,23 +2881,23 @@ watch(
 watch(
   () => [workMode.value, activeSession.value?.entityId] as const,
   ([mode, entityId], prev) => {
+    const prevMode = prev?.[0];
     const prevEntityId = prev?.[1];
+    const switchedTarget = entityId !== prevEntityId || mode !== prevMode;
     if (entityId !== prevEntityId) {
       isFinalizingResponse.value = false;
       if (finalizingResetTimer) {
         clearTimeout(finalizingResetTimer);
         finalizingResetTimer = null;
       }
-      isUserNearBottom.value = true;
-      unseenMessagesCount.value = 0;
+      qaFreeAnswer.value = '';
     }
     if (mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
-      const cached = transcriptCache[entityId];
-      if (cached) {
-        scrollChatToBottom(true);
+      if (switchedTarget && selectedKey.value) {
+        requestSessionScrollRestore(selectedKey.value);
       }
-      void fetchLiveTranscript(entityId, true);
+      void fetchLiveTranscript(entityId, false);
     }
   },
   { immediate: true }
@@ -1967,19 +2958,66 @@ watch(
   }
 );
 
+// Save previous session scroll BEFORE Vue patches the DOM on session or mode switches
+watch(
+  selectedKey,
+  (nextKey, prevKey) => {
+    if (prevKey && prevKey !== nextKey) {
+      saveCurrentSessionScroll(prevKey);
+    }
+    if (nextKey && nextKey !== prevKey && workMode.value === 'chat') {
+      requestSessionScrollRestore(nextKey);
+    }
+  },
+  { flush: 'pre' }
+);
+
+watch(
+  workMode,
+  (nextMode, prevMode) => {
+    if (prevMode === 'chat' && nextMode !== 'chat') {
+      saveCurrentSessionScroll(selectedKey.value);
+    } else if (nextMode === 'chat' && prevMode !== 'chat' && selectedKey.value) {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+  },
+  { flush: 'pre' }
+);
+
+// Restore scroll whenever streamEl freshly mounts (initial mount, mobile route return,
+// or returning from a VM terminal / browser preview tab).
+watch(
+  streamEl,
+  (el, prevEl) => {
+    if (!el || prevEl) return;
+    if (!selectedKey.value || workMode.value !== 'chat') return;
+    if (pendingScrollRestoreKey === selectedKey.value) {
+      void applyPendingSessionScrollRestore();
+    } else {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+  },
+  { flush: 'post' }
+);
+
 watch(
   () => [
     workMode.value,
     selectedKey.value,
     feedItems.value.length,
+    isSessionTranscriptLoading.value,
     activeSession.value?.status,
   ] as const,
   ([mode, key, nextFeedLen], prev) => {
     const prevKey = prev?.[1];
     const prevFeedLen = typeof prev?.[2] === 'number' ? prev[2] : nextFeedLen;
     if (mode !== 'chat') return;
-    if (key !== prevKey) {
-      scrollChatToBottom(true);
+    if (key && pendingScrollRestoreKey === key) {
+      void applyPendingSessionScrollRestore();
+      return;
+    }
+    if (key && key !== prevKey) {
+      requestSessionScrollRestore(key);
       return;
     }
     if (nextFeedLen > prevFeedLen && !isUserNearBottom.value) {
@@ -1991,7 +3029,16 @@ watch(
   { flush: 'post', immediate: true }
 );
 
-// Detect working -> idle transition on active session to show "Syncing final response…" while fetching
+// Detect working -> idle transition on active session to keep fast-syncing until the final reply lands
+const showFinalizingSkeleton = computed(() => {
+  if (!isFinalizingResponse.value) return false;
+  const last = feedItems.value[feedItems.value.length - 1];
+  if (last && last.role === 'assistant' && Boolean(last.text?.trim())) {
+    return false;
+  }
+  return true;
+});
+
 watch(
   () => [activeSession.value?.entityId, activeSession.value?.status] as const,
   ([entityId, nextStatus], prev) => {
@@ -2035,36 +3082,52 @@ watch(
 );
 
 // React to SSE events for live transcript refresh, interactive prompts, and /goal updates
+let lastProcessedEventSeq = 0;
 watch(
-  () => [app.eventLog.length, activeSession.value?.status] as const,
+  () => [app.eventLog.length, app.eventLog[0]?.seq ?? 0, activeSession.value?.status] as const,
   () => {
     const entityId = activeSession.value?.entityId;
     if (entityId && app.eventLog.length > 0) {
-      const latest = app.eventLog[0];
-      if (latest && latest.entity_id === entityId && latest.payload && typeof latest.payload === 'object') {
+      // Scan recent newest-first events in chronological order so multi-event bursts
+      // (e.g. `agent.interactive_prompt` followed immediately by `agent.status_changed`) never drop the prompt!
+      const recentBatch = app.eventLog
+        .slice(0, 12)
+        .filter((ev) => ev.seq > lastProcessedEventSeq)
+        .reverse();
+      for (const latest of recentBatch) {
+        if (latest.seq > lastProcessedEventSeq) {
+          lastProcessedEventSeq = latest.seq;
+        }
+        if (latest.entity_id !== entityId || !latest.payload || typeof latest.payload !== 'object') {
+          continue;
+        }
         const p = latest.payload as Record<string, unknown>;
         if (latest.event_type === 'agent.goal_updated' && 'goal' in p) {
           activeGoalByAgent[entityId] = (p.goal as AgentGoalState | null) ?? null;
         } else if (latest.event_type === 'agent.interactive_prompt') {
-          liveInteractivePrompts[entityId] = {
+          updateLiveInteractivePrompt(entityId, {
             kind: String(p.kind ?? 'permission'),
             prompt_text: String(p.prompt_text ?? p.prompt ?? p.message ?? 'Agent is waiting for approval'),
             options: Array.isArray(p.options) ? p.options.map(String) : undefined,
             tool_name: typeof p.tool_name === 'string' ? p.tool_name : null,
-          };
+          });
           dismissedInteractivePromptKey.value = null;
+          const liveAg = app.agents.find((a) => a.entity_id === entityId);
+          if (liveAg && liveAg.status !== 'needs_input') liveAg.status = 'needs_input';
+          const liveCt = app.clawtreeSessions.find((c) => c.entity_id === entityId);
+          if (liveCt && liveCt.status !== 'needs_input') liveCt.status = 'needs_input';
+        } else if (
+          latest.event_type === 'agent.prompted' ||
+          latest.event_type === 'agent.approval_responded'
+        ) {
+          updateLiveInteractivePrompt(entityId, null, { immediateClear: true });
         } else if (
           latest.event_type === 'agent.interactive_prompt_cleared' ||
-          latest.event_type === 'agent.output' ||
-          latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded' ||
           (latest.event_type === 'agent.status_changed' &&
             typeof p.status === 'string' &&
             p.status !== 'needs_input')
         ) {
-          if (liveInteractivePrompts[entityId]) {
-            liveInteractivePrompts[entityId] = null;
-          }
+          updateLiveInteractivePrompt(entityId, null);
         }
       }
     }
@@ -2087,6 +3150,7 @@ const pendingPrompts = computed(() => {
   const localTexts = new Set(
     (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
   );
+  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
   const recentDeliveredTexts = new Set(
     displayMessages.value
       .slice(-6)
@@ -2099,7 +3163,7 @@ const pendingPrompts = computed(() => {
       if (e.command.action.type === 'prompt_agent' && s.entityId) {
         if (e.command.action.agent_id !== s.entityId) return false;
         const norm = normalizePromptText(e.command.action.request.prompt);
-        return !localTexts.has(norm) && !recentDeliveredTexts.has(norm);
+        return !localTexts.has(norm) && !queuedNorms.has(norm) && !recentDeliveredTexts.has(norm);
       }
       if (e.command.action.type === 'clawtree_send' && s.clawtreeName) {
         return e.command.action.to === s.clawtreeName;
@@ -2544,9 +3608,11 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if (e.key === 'Escape' && sessionCtxMenu.value) {
+  if (e.key === 'Escape' && (sessionCtxMenu.value || vmTermCtxMenu.value || vmFolderCtxMenu.value)) {
     e.preventDefault();
     closeSessionContextMenu();
+    closeVmTermContextMenu();
+    closeVmFolderContextMenu();
     return;
   }
 
@@ -2722,19 +3788,31 @@ async function controlActiveGoal(action: 'pause' | 'resume' | 'stop') {
   }
 }
 
-// --- Adaptive Fast Polling + Resume Refresh ---
+// --- Adaptive SSE-Aware Polling + Resume Refresh ---
+// When live SSE is connected, push events (`agent.transcript_updated`, `agent.status_changed`,
+// `agent.queue_updated`, `agent.interactive_prompt`) drive real-time updates, so fallback
+// HTTP polling stays gentle to let mobile cellular/Wi-Fi radios drop to low-power sleep.
+let lastBgPollAt = 0;
+
 function desiredPollIntervalMs(): number {
   const st = activeSession.value?.status;
   const hasActiveGoal = activeSessionGoal.value?.status === 'active';
+  const liveSse = app.syncState === 'live_sse';
+  const mobile = isAndroidMobile.value;
   if (
     st === 'working' ||
     st === 'waiting_on_subagents' ||
     hasActiveGoal ||
     isFinalizingResponse.value
   ) {
-    return 750;
+    if (liveSse) return mobile ? 2500 : 1500;
+    return 1500;
   }
-  return 4500;
+  if (st === 'needs_input') {
+    return liveSse ? 6000 : 3500;
+  }
+  if (liveSse) return mobile ? 25000 : 15000;
+  return 8000;
 }
 
 function clearTranscriptPoll() {
@@ -2747,23 +3825,29 @@ function clearTranscriptPoll() {
 function scheduleTranscriptPoll() {
   clearTranscriptPoll();
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (!isWorkViewActive.value) return;
   if (isClientOffline()) return;
   const delay = desiredPollIntervalMs();
   transcriptTimer = setTimeout(async () => {
     transcriptTimer = null;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!isWorkViewActive.value) return;
     if (isClientOffline()) return;
     const entityId = activeSession.value?.entityId;
     if (workMode.value === 'chat' && entityId) {
       await fetchLiveTranscript(entityId, false);
     }
+    const now = Date.now();
+    const bgDue = showBgPanel.value || now - lastBgPollAt >= 8000;
     if (
       entityId &&
+      bgDue &&
       (showBgPanel.value ||
         activeSession.value?.status === 'working' ||
         activeSession.value?.status === 'waiting_on_subagents' ||
         (bgActivityByAgent[entityId]?.active_count ?? 0) > 0)
     ) {
+      lastBgPollAt = now;
       void fetchBackgroundActivity(entityId);
     }
     scheduleTranscriptPoll();
@@ -2778,6 +3862,7 @@ watch(
     workMode.value,
     settings.simulatedOffline,
     isFinalizingResponse.value,
+    app.syncState,
   ],
   () => {
     scheduleTranscriptPoll();
@@ -2841,9 +3926,21 @@ onActivated(() => {
   isWorkViewActive.value = true;
   void refreshWorkspaceTerminals();
   scheduleTranscriptPoll();
+  if (
+    selectedKey.value &&
+    workMode.value === 'chat' &&
+    !activeVmTerminal.value &&
+    !activeBrowserTab.value
+  ) {
+    requestSessionScrollRestore(selectedKey.value);
+  }
 });
 
 onDeactivated(() => {
+  saveCurrentSessionScroll(selectedKey.value);
+  cancelPendingRestoreRaf();
+  isStreamTouching = false;
+  streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
   if (hotkeyHeld.value || recordingVoice.value) {
     stopVoice(true);
@@ -2854,6 +3951,10 @@ onDeactivated(() => {
 });
 
 onUnmounted(() => {
+  saveCurrentSessionScroll(selectedKey.value);
+  cancelPendingRestoreRaf();
+  isStreamTouching = false;
+  streamTouchDraggedUp = false;
   stopRailResize();
   if (selectedKey.value) {
     flushDraftSync(selectedKey.value, promptText.value);
@@ -2995,6 +4096,8 @@ watch(promptText, (val) => {
 
 // --- Unified Subway-Tunnel Offline Banner ---
 const reconnectingNow = ref(false);
+const reconnectFeedback = ref<{ tone: 'ok' | 'fail'; text: string } | null>(null);
+let reconnectFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 const showOfflineBanner = computed(
   () =>
     settings.simulatedOffline ||
@@ -3043,29 +4146,72 @@ const offlineQueuedCount = computed(() =>
 async function handleReconnectNow() {
   if (reconnectingNow.value) return;
   reconnectingNow.value = true;
+  reconnectFeedback.value = null;
+  if (reconnectFeedbackTimer) {
+    clearTimeout(reconnectFeedbackTimer);
+    reconnectFeedbackTimer = null;
+  }
+  const startedAt = Date.now();
+  let connected = false;
   try {
-    const maybeForce = (app as unknown as { forceReconnect?: () => Promise<void> | void })
+    const maybeForce = (app as unknown as { forceReconnect?: () => Promise<boolean> | boolean })
       .forceReconnect;
     if (typeof maybeForce === 'function') {
-      await maybeForce();
+      connected = Boolean(await maybeForce());
     } else {
       app.handleForegroundResume?.();
-      await app.refreshAll(true);
+      connected = await app.refreshAll(true);
     }
-    if (activeSession.value?.entityId && !isClientOffline()) {
-      void fetchLiveTranscript(activeSession.value.entityId, false);
+    const elapsed = Date.now() - startedAt;
+    if (elapsed < 380) {
+      await new Promise((r) => setTimeout(r, 380 - elapsed));
     }
+    connected = connected || app.syncState === 'live_sse';
+    if (connected) {
+      reconnectFeedback.value = { tone: 'ok', text: 'Reconnected' };
+      if (activeSession.value?.entityId && !isClientOffline()) {
+        void fetchLiveTranscript(activeSession.value.entityId, false);
+      }
+    } else {
+      const reason =
+        typeof navigator !== 'undefined' && navigator.onLine === false
+          ? 'Device is offline'
+          : app.syncAuthExpired
+            ? 'Sign-in required'
+            : 'Still unreachable';
+      reconnectFeedback.value = { tone: 'fail', text: reason };
+    }
+    reconnectFeedbackTimer = setTimeout(() => {
+      reconnectFeedback.value = null;
+      reconnectFeedbackTimer = null;
+    }, 3500);
   } finally {
     reconnectingNow.value = false;
   }
 }
 
 // --- Inline Interactive Prompt & ask_user Q&A Bar ---
+const pendingOutboxApprovalIds = computed<Set<string>>(() => {
+  const ids = new Set<string>();
+  for (const entry of app.outbox) {
+    if (entry.command.action.type === 'decide_approval') {
+      ids.add(entry.command.action.approval_id);
+    }
+  }
+  return ids;
+});
+
 const activeSessionInteractiveApproval = computed(() => {
   const aid = activeSession.value?.entityId;
   if (!aid) return null;
+  const queuedIds = pendingOutboxApprovalIds.value;
   const candidates = app.approvals
-    .filter((a) => a.status === 'pending' && a.requester_entity_id === aid)
+    .filter(
+      (a) =>
+        a.status === 'pending' &&
+        a.requester_entity_id === aid &&
+        !queuedIds.has(a.id)
+    )
     .filter((a) => formatKind(a.kind) !== 'code_review');
   if (candidates.length === 0) return null;
   const priority = (k: string) =>
@@ -3075,16 +4221,37 @@ const activeSessionInteractiveApproval = computed(() => {
   )[0];
 });
 
+function approvalQuestionFullText(item: { title: string; summary: string; preview: unknown }): string {
+  const p = approvalPreviewObj(item);
+  return String(p.question || item.summary || item.title || '').trim();
+}
+
+function approvalQuestionContext(item: { title: string; summary: string; preview: unknown }): string {
+  const p = approvalPreviewObj(item);
+  const ctx = String(p.context || p.details || p.background || '').trim();
+  const q = approvalQuestionFullText(item);
+  if (!ctx || ctx === q) return '';
+  return ctx;
+}
+
+function approvalAllowsFreeText(item: { preview: unknown }): boolean {
+  const p = approvalPreviewObj(item);
+  return p.allow_free_text !== false;
+}
+
 const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() => {
   const s = activeSession.value;
   const aid = s?.entityId;
   if (!aid || !s) return null;
-  // Never keep displaying a stale interactive prompt card once the session has left needs_input.
-  if (s.status && s.status !== 'needs_input') return null;
   const p = liveInteractivePrompts[aid];
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
   if (dismissedInteractivePromptKey.value === key) return null;
+  // Keep displaying a freshly-sighted live prompt even if a background `refreshAll` briefly
+  // flashes stale `working` status; `updateLiveInteractivePrompt` clears it immediately on
+  // `agent.approval_responded` / `agent.interactive_prompt_cleared` or after hysteresis.
+  const recentlySighted = Date.now() - (interactivePromptSeenAt.get(aid) ?? 0) < 6000;
+  if (s.status && s.status !== 'needs_input' && !recentlySighted) return null;
   return p;
 });
 
@@ -3283,8 +4450,11 @@ async function submitUserQuestionAnswer(approvalId: string, answerText?: string)
     if (aid) {
       setTimeout(() => void fetchLiveTranscript(aid, false), 350);
       setTimeout(() => void fetchLiveTranscript(aid, false), 1100);
+      setTimeout(() => void fetchLiveTranscript(aid, false), 2200);
     }
-    void app.refreshAll(true);
+    if (!pendingOutboxApprovalIds.value.has(approvalId)) {
+      void app.refreshAll(true);
+    }
   } catch (err) {
     recentlyAnsweredBanner.value = null;
     app.addToast('danger', 'Failed to send answer', err instanceof Error ? err.message : String(err));
@@ -3325,13 +4495,14 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
           choice,
           always_allow: choice === 'allow_always',
           tool_pattern: promptInfo.tool_name || undefined,
+          expected_prompt_text: promptInfo.prompt_text || undefined,
         }),
       }
     );
     if (!resp.ok) {
       throw new Error(`Approval response failed (${resp.status})`);
     }
-    liveInteractivePrompts[aid] = null;
+    updateLiveInteractivePrompt(aid, null, { immediateClear: true });
     dismissedInteractivePromptKey.value = `${aid}:${promptInfo.kind}:${promptInfo.prompt_text}`;
     void fetchLiveTranscript(aid, false);
   } catch (err) {
@@ -3715,6 +4886,9 @@ function scheduleSwipeDomFrame(x: number, opacity: number) {
 }
 
 function onSessionSwipeStart(e: TouchEvent, checkScrollableChild = false) {
+  if (checkScrollableChild) {
+    cancelAutoRestoreOnUserInteraction(false);
+  }
   if (e.touches.length !== 1 || sessions.value.length <= 1 || hasActiveDomSelection()) {
     swipeOrigin.active = false;
     return;
@@ -3916,8 +5090,15 @@ function onSessionSwipeEnd(e: TouchEvent) {
   }, 95);
 }
 
-// --- Queued Prompts (Server Queue + Offline Pending Bubbles) Inline Edit & Revoke ---
-const sendingQueueId = ref<string | null>(null);
+// --- Queued Prompts (Unified Server Queue + Offline Outbox Tray) Inline Edit, Send Now & Revoke ---
+interface UnifiedQueuedPrompt extends QueuedPromptItem {
+  origin?: 'server' | 'offline_outbox';
+  outboxCommandId?: string;
+  outboxStatus?: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+}
+
+const sendingQueueIds = ref<Set<string>>(new Set());
+const queueSendChainByAgent = new Map<string, Promise<void>>();
 const editingQueueId = ref<string | null>(null);
 const editingQueueDraft = ref('');
 const savingQueueEdit = ref(false);
@@ -3925,57 +5106,181 @@ const savingQueueEdit = ref(false);
 const editingPendingId = ref<string | null>(null);
 const editingPendingDraft = ref('');
 
-const activeQueuedPrompts = computed<QueuedPromptItem[]>(() => {
-  const entityId = activeSession.value?.entityId;
-  if (!entityId) return [];
-  return app.agentQueues[entityId] ?? [];
-});
-
-async function quickSendQueuedPrompt(item: QueuedPromptItem) {
-  const entityId = activeSession.value?.entityId;
-  if (!entityId || sendingQueueId.value) return;
-  sendingQueueId.value = item.id;
-  try {
-    const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
-    if (!localPendingPrompts[entityId]) {
-      localPendingPrompts[entityId] = [];
-    }
-    localPendingPrompts[entityId].push({
-      id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      text: item.prompt,
-      createdAt: new Date().toISOString(),
-      sentAt: Date.now(),
-      baseUserCount: existingUsers,
-    });
-    scrollChatToBottom(true);
-
-    if (item.id.startsWith('opt-q-')) {
-      app.setAgentQueue(
-        entityId,
-        (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
-      );
-      await app.promptAgent(entityId, {
-        prompt: item.prompt,
-        source: 'workspace',
-        metadata: { immediate: 'true' },
-      });
-    } else {
-      await app.sendQueuedPromptNow(entityId, item.id);
-    }
-    void fetchLiveTranscript(entityId, true);
-    setTimeout(() => {
-      if (activeSession.value?.entityId === entityId && workMode.value === 'chat') {
-        void fetchLiveTranscript(entityId, false);
-      }
-    }, 450);
-  } catch (err) {
-    app.addToast('danger', 'Quick send failed', err instanceof Error ? err.message : String(err));
-  } finally {
-    sendingQueueId.value = null;
-  }
+function setQueueItemSending(id: string, active: boolean) {
+  const next = new Set(sendingQueueIds.value);
+  if (active) next.add(id);
+  else next.delete(id);
+  sendingQueueIds.value = next;
 }
 
-function startEditQueuedPrompt(item: QueuedPromptItem) {
+const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
+  const s = activeSession.value;
+  if (!s) return [];
+  const entityId = s.entityId;
+  const serverItems: UnifiedQueuedPrompt[] = entityId
+    ? (app.agentQueues[entityId] ?? []).map((q) => ({ ...q, origin: 'server' as const }))
+    : [];
+
+  const isDisconnected =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
+  const isSyncing = app.syncState === 'syncing';
+  const nowMs = Date.now();
+
+  const seenNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
+  if (entityId) {
+    for (const lp of localPendingPrompts[entityId] ?? []) {
+      const n = normalizePromptText(lp.text);
+      if (n) seenNorms.add(n);
+    }
+  }
+  const recentDeliveredTexts = new Set(
+    displayMessages.value
+      .slice(-6)
+      .filter((m) => m.role === 'user')
+      .map((m) => normalizePromptText(m.text))
+  );
+
+  const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
+  for (const entry of app.outbox) {
+    if (
+      !shouldShowOutboxEntryInQueueTray({
+        status: entry.status,
+        attempts: entry.attempts,
+        queuedAtMs: Date.parse(entry.command.queued_at),
+        isDisconnected,
+        isSyncing,
+        nowMs,
+      })
+    ) {
+      continue;
+    }
+    let promptText = '';
+    if (entry.command.action.type === 'prompt_agent' && entityId) {
+      if (entry.command.action.agent_id !== entityId) continue;
+      promptText = entry.command.action.request.prompt;
+    } else if (entry.command.action.type === 'clawtree_send' && s.clawtreeName) {
+      if (entry.command.action.to !== s.clawtreeName) continue;
+      promptText = entry.command.action.message;
+    } else {
+      continue;
+    }
+    const norm = normalizePromptText(promptText);
+    if (!norm || seenNorms.has(norm) || recentDeliveredTexts.has(norm)) continue;
+    seenNorms.add(norm);
+    offlineOutboxItems.push({
+      id: `outbox:${entry.command.command_id}`,
+      agent_id: entityId ?? s.key,
+      prompt: promptText,
+      source: 'offline_outbox',
+      created_at: entry.command.queued_at,
+      origin: 'offline_outbox',
+      outboxCommandId: entry.command.command_id,
+      outboxStatus: entry.status,
+    });
+  }
+
+  return [...serverItems, ...offlineOutboxItems];
+});
+
+async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) return;
+  if (item.origin === 'offline_outbox') {
+    if (item.outboxStatus === 'failed' && item.outboxCommandId) {
+      setQueueItemSending(item.id, true);
+      try {
+        await app.retryFailedWithNewId(item.outboxCommandId);
+      } finally {
+        setQueueItemSending(item.id, false);
+      }
+      return;
+    }
+    void handleReconnectNow();
+    return;
+  }
+  if (sendingQueueIds.value.has(item.id)) return;
+  // Immediately mark this item as sending so spamming Send Now across multiple items reacts
+  // visibly on EVERY clicked item while serializing delivery in click order per agent.
+  setQueueItemSending(item.id, true);
+
+  const prevChain = queueSendChainByAgent.get(entityId) ?? Promise.resolve();
+  const nextChain = prevChain
+    .catch(() => {})
+    .then(async () => {
+      const previousQueue = [...(app.agentQueues[entityId] ?? [])];
+      const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        // Move atomically out of the Queue Tray before rendering the optimistic user bubble
+        // so the message never appears in both Queued (N) and the chat stream simultaneously.
+        app.setAgentQueue(
+          entityId,
+          previousQueue.filter((q) => q.id !== item.id)
+        );
+        const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+        if (!localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = [];
+        }
+        localPendingPrompts[entityId].push({
+          id: localId,
+          text: item.prompt,
+          createdAt: new Date().toISOString(),
+          sentAt: Date.now(),
+          baseUserCount: existingUsers,
+        });
+        scrollChatToBottom(true);
+
+        if (item.id.startsWith('opt-q-')) {
+          const targetNorm = normalizePromptText(item.prompt);
+          const matchingQueuedOutbox = app.outbox.find(
+            (e) =>
+              e.status === 'queued' &&
+              e.command.action.type === 'prompt_agent' &&
+              e.command.action.agent_id === entityId &&
+              normalizePromptText(e.command.action.request.prompt) === targetNorm
+          );
+          if (matchingQueuedOutbox) {
+            await app.cancelQueuedCommand(matchingQueuedOutbox.command.command_id);
+          }
+          await app.promptAgent(entityId, {
+            prompt: item.prompt,
+            source: 'workspace',
+            metadata: { immediate: 'true' },
+          });
+        } else {
+          await app.sendQueuedPromptNow(entityId, item.id);
+        }
+        void fetchLiveTranscript(entityId, false);
+        setTimeout(() => {
+          if (activeSession.value?.entityId === entityId && workMode.value === 'chat') {
+            void fetchLiveTranscript(entityId, false);
+          }
+        }, 450);
+      } catch (err) {
+        app.setAgentQueue(entityId, previousQueue);
+        if (localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+            (lp) => lp.id !== localId
+          );
+        }
+        app.addToast(
+          'danger',
+          'Quick send failed',
+          err instanceof Error ? err.message : String(err)
+        );
+      } finally {
+        setQueueItemSending(item.id, false);
+      }
+    });
+
+  queueSendChainByAgent.set(entityId, nextChain);
+  await nextChain;
+}
+
+function startEditQueuedPrompt(item: UnifiedQueuedPrompt) {
+  if (sendingQueueIds.value.has(item.id)) return;
   editingQueueId.value = item.id;
   editingQueueDraft.value = item.prompt;
 }
@@ -3985,12 +5290,26 @@ function cancelEditQueuedPrompt() {
   editingQueueDraft.value = '';
 }
 
-async function saveEditQueuedPrompt(item: QueuedPromptItem) {
+async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
   const entityId = activeSession.value?.entityId;
   const nextPrompt = editingQueueDraft.value.trim();
-  if (!entityId || !nextPrompt || savingQueueEdit.value) return;
+  if (!nextPrompt || savingQueueEdit.value) return;
   savingQueueEdit.value = true;
   try {
+    if (item.origin === 'offline_outbox' && item.outboxCommandId) {
+      const entry = app.outbox.find((e) => e.command.command_id === item.outboxCommandId);
+      if (entry) {
+        if (entry.command.action.type === 'prompt_agent') {
+          entry.command.action.request.prompt = nextPrompt;
+        } else if (entry.command.action.type === 'clawtree_send') {
+          entry.command.action.message = nextPrompt;
+        }
+        await durableStorage.upsertOutboxEntry(entry);
+      }
+      cancelEditQueuedPrompt();
+      return;
+    }
+    if (!entityId) return;
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
         entityId,
@@ -4034,12 +5353,21 @@ async function saveEditQueuedPrompt(item: QueuedPromptItem) {
   }
 }
 
-async function removeQueuedPrompt(item: QueuedPromptItem) {
-  const entityId = activeSession.value?.entityId;
-  if (!entityId) return;
+async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
+  if (sendingQueueIds.value.has(item.id)) return;
   if (editingQueueId.value === item.id) {
     cancelEditQueuedPrompt();
   }
+  if (item.origin === 'offline_outbox' && item.outboxCommandId) {
+    if (item.outboxStatus === 'failed') {
+      await app.dismissFailedCommand(item.outboxCommandId);
+    } else {
+      await app.cancelQueuedCommand(item.outboxCommandId);
+    }
+    return;
+  }
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) return;
   try {
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
@@ -4104,11 +5432,17 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
   return activeQueuedPrompts.value.find((q) => normalizePromptText(q.prompt) === norm) ?? null;
 }
 
+let sendingPrompt = false;
+
 async function sendPrompt(immediate = false) {
   const s = activeSession.value;
   const rawText = promptText.value.trim();
   const imagesToUpload = [...pastedImages.value];
-  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value) return;
+  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt) {
+    return;
+  }
+  sendingPrompt = true;
+  try {
 
   let text = rawText;
   if (imagesToUpload.length > 0 && s.entityId) {
@@ -4151,34 +5485,64 @@ async function sendPrompt(immediate = false) {
     transcriptStablePolls.set(targetId, 0);
     const isWorking = isSessionActivelyWorking.value;
     const isGoalCmd = /^\s*\/goal(?:\s|$)/i.test(text);
+    const isClientDisconnected =
+      isClientOffline() ||
+      app.syncState === 'offline' ||
+      app.syncState === 'reconnecting' ||
+      app.syncState === 'ambiguous_retry';
+    const isOfflineInfraTarget = Boolean(activeSessionOfflineInfra.value);
+    const liveAgentStatus = app.agents.find((a) => a.entity_id === targetId)?.status ?? null;
+    const willQueue = shouldOptimisticallyQueuePrompt({
+      isActivelyWorking: isWorking,
+      isOfflineInfra: isOfflineInfraTarget,
+      agentStatus: liveAgentStatus,
+      immediate,
+      isGoalCmd,
+    });
 
-    if (isWorking && !immediate && !isGoalCmd) {
+    // Route ALL queued prompts (client offline, machine offline, provisioning, or agent busy) strictly
+    // into the docked Queued Prompts tray — never posting them prematurely into the chat message stream.
+    if (isClientDisconnected) {
+      await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
+    } else if (willQueue) {
       // Optimistically add directly into the docked Queue Tray above the composer (0ms feedback)
       const currentQueue = app.agentQueues[targetId] ?? [];
-      app.setAgentQueue(targetId, [
-        ...currentQueue,
-        {
-          id: `opt-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          agent_id: targetId,
-          prompt: text,
-          source: 'workspace',
-          created_at: new Date().toISOString(),
-        },
-      ]);
+      const normText = normalizePromptText(text);
+      const nowMs = Date.now();
+      const alreadyQueuedRecently = currentQueue.some(
+        (q) =>
+          normalizePromptText(q.prompt) === normText &&
+          Math.abs(nowMs - Date.parse(q.created_at)) < 4000
+      );
+      if (!alreadyQueuedRecently) {
+        app.setAgentQueue(targetId, [
+          ...currentQueue,
+          {
+            id: `opt-q-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+            agent_id: targetId,
+            prompt: text,
+            source: 'workspace',
+            waiting_for_infra: isOfflineInfraTarget ? activeSessionOfflineInfra.value?.id : undefined,
+            created_at: new Date(nowMs).toISOString(),
+          },
+        ]);
+      }
       await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
-      void fetchLiveTranscript(targetId, false);
+      // Let `/api/v1/sync` ack + SSE `agent.queue_updated` update the queue cleanly instead of
+      // racing an immediate `GET /transcript` before the command has even reached the server.
       setTimeout(() => {
         if (activeSession.value?.entityId === targetId && workMode.value === 'chat') {
           void fetchLiveTranscript(targetId, false);
         }
-      }, 350);
+      }, 450);
     } else {
       const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+      const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!localPendingPrompts[targetId]) {
         localPendingPrompts[targetId] = [];
       }
       localPendingPrompts[targetId].push({
-        id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: localId,
         text,
         createdAt: new Date().toISOString(),
         sentAt: Date.now(),
@@ -4186,15 +5550,28 @@ async function sendPrompt(immediate = false) {
       });
       scrollChatToBottom(true);
 
-      await app.promptAgent(targetId, {
+      const promptRes = await app.promptAgent(targetId, {
         prompt: text,
         source: 'workspace',
         metadata: immediate ? { immediate: 'true' } : undefined,
       });
+      // If the daemon queued this prompt (e.g., turn started right before send arrived),
+      // drop the optimistic chat bubble immediately so it only lives in Queued (N).
+      const serverResult = (promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined)?.result;
+      if (serverResult?.queued) {
+        if (localPendingPrompts[targetId]) {
+          localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
+            (lp) => lp.id !== localId
+          );
+        }
+        if (Array.isArray(serverResult.items)) {
+          app.setAgentQueue(targetId, serverResult.items);
+        }
+      }
       if (isGoalCmd) {
         void app.refreshAll(true);
       }
-      void fetchLiveTranscript(targetId, true);
+      void fetchLiveTranscript(targetId, false);
       setTimeout(() => {
         if (activeSession.value?.entityId === targetId && workMode.value === 'chat') {
           void fetchLiveTranscript(targetId, false);
@@ -4203,6 +5580,9 @@ async function sendPrompt(immediate = false) {
     }
   } else if (s.clawtreeName) {
     await app.clawtreeSend({ to: s.clawtreeName, message: text });
+  }
+  } finally {
+    sendingPrompt = false;
   }
 }
 
@@ -4860,6 +6240,19 @@ const activeBrowserTab = computed<BrowserPreviewTab | null>(() => {
   );
 });
 
+// Preserve & restore chat scroll when switching to/from VM Terminals or Browser Preview tabs
+watch(
+  () => Boolean(activeVmTerminal.value || activeBrowserTab.value),
+  (viewingAux, wasViewingAux) => {
+    if (viewingAux && !wasViewingAux) {
+      saveCurrentSessionScroll(selectedKey.value);
+    } else if (!viewingAux && wasViewingAux && selectedKey.value && workMode.value === 'chat') {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+  },
+  { flush: 'pre' }
+);
+
 function formatBrowserHostTag(url: string): string {
   try {
     const parsed = new URL(url);
@@ -5259,52 +6652,67 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     }
   }
 
-  // Detect when the UI is connected directly to a remote managed machine (e.g. homelab at
-  // http://homelab.local:8420). Sessions native to that daemon have infraId = null / hostId =
-  // 'local-default', so they belong under that remote machine's folder rather than "Local"!
-  const serverUrlNorm = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
-  const isRemoteServer = Boolean(serverUrlNorm) && !isLocalhostUrl(serverUrlNorm);
+  // Detect when the UI is connected to (or showing offline cached state from) a remote managed
+  // machine (e.g. homelab). Sessions native to that daemon have infraId = null / hostId =
+  // 'local-default', so they MUST stay under that VM/machine's folder both online AND offline!
+  const effectiveServerUrl = (
+    (!isLocalhostUrl(settings.serverUrl) && settings.serverUrl) ||
+    app.lastConnectedServerUrl ||
+    settings.serverUrl
+  )
+    .trim()
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const isRemoteServer = Boolean(effectiveServerUrl) && !isLocalhostUrl(effectiveServerUrl);
   let serverHostname = '';
   if (isRemoteServer) {
     try {
-      serverHostname = new URL(serverUrlNorm).hostname.toLowerCase();
+      serverHostname = new URL(effectiveServerUrl).hostname.toLowerCase();
     } catch {
       serverHostname = '';
     }
   }
-  const connectedRemoteInfra = isRemoteServer
-    ? app.managedInfras.find((m) => {
-        if (m.mode === 'local_hosted' || m.id === 'local-pc') return false;
-        const candidateUrls = [
-          m.endpoint,
-          ...(m.endpoints ?? []).map((e) => e.url),
-          app.infraLiveEndpoints[m.id]?.url ?? '',
-        ]
-          .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
-          .filter(Boolean);
-        if (candidateUrls.includes(serverUrlNorm)) return true;
-        if (serverHostname) {
-          return candidateUrls.some((u) => {
-            try {
-              return new URL(u).hostname.toLowerCase() === serverHostname;
-            } catch {
-              return false;
-            }
-          });
-        }
-        return false;
-      }) ?? null
-    : null;
+  const connectedRemoteInfra = resolveConnectedRemoteInfra({
+    serverUrl: settings.serverUrl,
+    lastConnectedServerUrl: app.lastConnectedServerUrl,
+    lastConnectedInfraId: app.lastConnectedInfraId,
+    localInfraNodeName: app.localInfra?.tailscale?.dns_name?.split('.')[0] ?? null,
+    managedInfras: app.managedInfras,
+    infraLiveEndpoints: app.infraLiveEndpoints,
+    isLocalhost: isLocalhostUrl,
+  });
+
+  const seededVmFolderIds = folders.filter((f) => f.kind === 'vm').map((f) => f.hostId);
+  const isOfflineNow =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
 
   const ensureNativeDaemonFolder = () => {
-    if (connectedRemoteInfra) {
-      return ensureFolder(
-        connectedRemoteInfra.id,
-        connectedRemoteInfra.name,
-        `infra:${connectedRemoteInfra.id}`,
-        'vm',
-        false
-      );
+    const fallbackVmId = resolveFallbackVmFolderId({
+      connectedRemoteInfraId: connectedRemoteInfra?.id ?? null,
+      seededVmFolderIds,
+      projectDefaultInfraId: proj?.default_infra_id ?? null,
+      isOfflineOrRemote: isOfflineNow || isRemoteServer,
+      isAndroidMobile: isAndroidMobile.value,
+    });
+    if (fallbackVmId) {
+      const existingSeeded = byHostId.get(fallbackVmId);
+      if (existingSeeded) return existingSeeded;
+      const inf =
+        (connectedRemoteInfra && connectedRemoteInfra.id === fallbackVmId
+          ? connectedRemoteInfra
+          : app.managedInfras.find((m) => m.id === fallbackVmId)) ?? null;
+      if (inf) {
+        return ensureFolder(
+          inf.id,
+          inf.name,
+          `infra:${inf.id}`,
+          'vm',
+          !app.isInfraReachableLocally(inf) && inf.health === 'offline'
+        );
+      }
     }
     if (isRemoteServer && serverHostname) {
       return ensureFolder('local-workspace', serverHostname, 'local', 'vm');
@@ -6007,15 +7415,25 @@ const allAiConnectedIntegrations = computed(() =>
   })
 );
 
+function existingProjectSessionNames(): string[] {
+  const pid = activeProject.value?.id ?? null;
+  const names: string[] = [];
+  for (const s of sessions.value) {
+    if (s.label) names.push(s.label);
+  }
+  for (const a of app.agents) {
+    if (pid && a.project_id !== pid) continue;
+    if (a.name) names.push(a.name);
+  }
+  return names;
+}
+
 function nextDefaultSessionName(): string {
-  const baseRaw = activeProject.value?.name?.trim() || 'session';
-  const slug = baseRaw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 20) || 'session';
-  const count = sessions.value.length + 1;
-  return `${slug}-${count}`;
+  return nextIncrementedSessionName(
+    activeProject.value?.name,
+    existingProjectSessionNames(),
+    'session'
+  );
 }
 
 function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
@@ -6120,7 +7538,10 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
         ? { custom: spawnForm.customRuntime.trim() || 'shell' }
         : rt;
 
-    const chosenName = spawnForm.name.trim() || `${rt}-${sessions.value.length + 1}`;
+    const existingNames = existingProjectSessionNames();
+    const chosenName = spawnForm.name.trim()
+      ? deduplicateSessionName(spawnForm.name, existingNames)
+      : nextIncrementedSessionName(rt, existingNames, 'session');
     // Only apply an explicit account override if it's compatible with the chosen agent runtime
     const compatIds = new Set(integrationsForRuntime(rt).map((i) => i.id));
     const chosenIntegration =
@@ -6214,6 +7635,7 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
           : null,
       model: chosenModel,
       effort: chosenEffort,
+      transport: (settings.useAcpMode ? 'acp' : 'tmux') as 'acp' | 'tmux',
     };
     await app.spawnAgent(spawnPayload as Parameters<typeof app.spawnAgent>[0]);
 
@@ -6251,13 +7673,23 @@ async function submitProject() {
   createProjectError.value = null;
   try {
     const git = buildProjectGitSetup(projectGitForm.value);
-    await app.createProject({
+    const created = await app.createProject({
       name: projectForm.name.trim(),
       description: projectForm.description.trim(),
       workspace_seed: null,
       resources: [],
       git,
     });
+    const createdId = created && 'project' in created ? created.project?.id : null;
+    if (createdId) {
+      if (
+        settings.favoriteProjectIds.length > 0 &&
+        !settings.favoriteProjectIds.includes(createdId)
+      ) {
+        settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+      }
+      app.setActiveProject(createdId);
+    }
     projectForm.name = '';
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
@@ -6435,6 +7867,14 @@ const activeSessionPendingReviews = computed(() => {
     });
 });
 
+const totalProjectQueuedCount = computed(() => {
+  let total = 0;
+  for (const s of sessions.value) {
+    total += app.queuedCountForAgent(s.entityId);
+  }
+  return total;
+});
+
 function sessionPendingReviewCount(entityId?: string): number {
   if (!entityId) return 0;
   return app.approvals.filter(
@@ -6545,7 +7985,16 @@ async function quickApproveSessionReview(approvalId: string) {
         <!-- 1. Project Sessions (lock-ai + Clawtree) -->
         <div class="rail-section">
           <div class="rail-section__head">
-            <span class="rail-heading">Sessions</span>
+            <div class="rail-heading-group">
+              <span class="rail-heading">Sessions</span>
+              <span
+                v-if="totalProjectQueuedCount > 0"
+                class="rail-queue-badge mono"
+                :title="`${totalProjectQueuedCount} queued message(s) across project sessions`"
+              >
+                {{ totalProjectQueuedCount }} queued
+              </span>
+            </div>
             <div style="display: flex; align-items: center; gap: 3px">
               <button
                 v-if="!isAndroidMobile && isBrowserExtensionEnabled"
@@ -6590,6 +8039,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 :class="{ 'ws-vm-folder__row--offline': folder.isOffline }"
                 :title="folder.isOffline ? `${folder.name} (offline)` : folder.name"
                 @click="toggleSessionFolder(folder.id)"
+                @contextmenu.prevent="openVmFolderContextMenu($event, folder)"
               >
                 <svg
                   class="ws-vm-folder__chev"
@@ -6703,6 +8153,22 @@ async function quickApproveSessionReview(approvalId: string) {
                       {{ sessionEnvBadge(s)?.label }}
                     </span>
                     <span
+                      v-if="app.queuedCountForAgent(s.entityId) > 0"
+                      class="queue-pill-mini mono"
+                      :title="`${app.queuedCountForAgent(s.entityId)} queued message(s)`"
+                      :aria-label="`${app.queuedCountForAgent(s.entityId)} queued messages`"
+                    >
+                      <svg viewBox="0 0 12 12" width="9" height="9" fill="none" aria-hidden="true">
+                        <path
+                          d="M2 3.2h8M2 6h6.5M2 8.8h4.5"
+                          stroke="currentColor"
+                          stroke-width="1.35"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                      <span>{{ app.queuedCountForAgent(s.entityId) }}</span>
+                    </span>
+                    <span
                       v-if="sessionPendingReviewCount(s.entityId) > 0"
                       class="review-pill-mini mono"
                       :title="`${sessionPendingReviewCount(s.entityId)} pending code review(s)`"
@@ -6756,8 +8222,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   :class="{ 'ws-term-row--active': activeVmTerminal?.id === term.id }"
                   role="treeitem"
                   :aria-selected="activeVmTerminal?.id === term.id"
-                  :title="term.target_summary"
+                  :title="`${term.target_summary} — right-click for actions`"
                   @click="selectWorkspaceTerminal(term)"
+                  @contextmenu.prevent="openVmTermContextMenu($event, term)"
                 >
                   <span
                     class="ws-term-row__dot"
@@ -6813,6 +8280,7 @@ async function quickApproveSessionReview(approvalId: string) {
               role="listitem"
               :title="tab.url"
               @click="selectBrowserTab(tab)"
+              @contextmenu="openBrowserTabContextMenu($event, tab)"
             >
               <svg class="ws-browser-row__icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
@@ -6868,7 +8336,10 @@ async function quickApproveSessionReview(approvalId: string) {
 
       <!-- Live VM SSH Terminal Pane (when an SSH terminal is selected from a VM folder) -->
       <div v-else-if="activeVmTerminal" class="ws-term-stage">
-        <div class="stage-bar">
+        <div
+          class="stage-bar"
+          @contextmenu.prevent="openVmTermContextMenu($event, activeVmTerminal)"
+        >
           <div class="stage-bar__left">
             <button
               type="button"
@@ -6908,6 +8379,7 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
         <div class="ws-term-stage__body">
           <AeVmTerminalPane
+            ref="activeVmPaneRef"
             :key="activeVmTerminal.id"
             :terminal="activeVmTerminal"
             :active="true"
@@ -7068,9 +8540,17 @@ async function quickApproveSessionReview(approvalId: string) {
             </span>
           </button>
 
-          <!-- Desktop: 2-button Chat | Tmux switch -->
+          <!-- Desktop: ACP badge (for ACP sessions) OR 2-button Chat | Tmux switch -->
           <div
-            v-if="activeSession?.entityId"
+            v-if="activeSession?.entityId && activeSessionTransport === 'acp'"
+            class="stage-acp-pill mono"
+            title="Running over native Agent Client Protocol (JSON-RPC streaming, no tmux)"
+          >
+            <span class="stage-acp-pill__dot" aria-hidden="true" />
+            <span>ACP</span>
+          </div>
+          <div
+            v-else-if="activeSession?.entityId"
             class="ae-segmented stage-desktop-only"
             role="tablist"
             aria-label="Session Mode"
@@ -7095,9 +8575,9 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
 
-          <!-- Mobile: compact single-word Chat / Tmux mode swap button -->
+          <!-- Mobile: compact single-word Chat / Tmux mode swap button (hidden for ACP sessions) -->
           <button
-            v-if="activeSession?.entityId"
+            v-if="activeSession?.entityId && activeSessionTransport !== 'acp'"
             type="button"
             class="stage-mode-swap-btn stage-mobile-only"
             :class="{ 'stage-mode-swap-btn--tmux': workMode === 'tmux' }"
@@ -7114,6 +8594,9 @@ async function quickApproveSessionReview(approvalId: string) {
             v-if="activeSession || activeProject"
             ref="stageMoreRef"
             class="stage-more-wrap"
+            @touchstart.stop
+            @touchmove.stop
+            @touchend.stop
           >
             <button
               type="button"
@@ -7134,7 +8617,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   activeBgActivity.active_count > 0 ||
                   showDetails ||
                   showNotesDrawer ||
-                  activeProjectPipelineMode === 'branch_approval'
+                  activeProjectPipelineMode === 'direct'
                 "
                 class="stage-more-dot"
                 aria-hidden="true"
@@ -7175,6 +8658,32 @@ async function quickApproveSessionReview(approvalId: string) {
                   </option>
                 </select>
               </div>
+
+              <button
+                v-if="activeSession?.entityId && activeSessionSupportsAcp"
+                type="button"
+                class="stage-more-item"
+                :class="{ 'stage-more-item--active': activeSessionTransport === 'acp' }"
+                :disabled="switchingTransport"
+                role="menuitemcheckbox"
+                :aria-checked="activeSessionTransport === 'acp'"
+                :title="
+                  activeSessionTransport === 'acp'
+                    ? 'ACP Mode active: click to hand off this conversation to tmux'
+                    : 'Tmux Mode active: click to hand off this conversation to native ACP'
+                "
+                @click="toggleActiveSessionTransport"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M2.5 5.5h7.5M10 5.5 7.8 3.3M10 5.5 7.8 7.7M13.5 10.5H6M6 10.5l2.2-2.2M6 10.5l2.2 2.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">
+                  {{ switchingTransport ? 'Switching…' : 'ACP Mode' }}
+                </span>
+                <span class="stage-more-badge mono">
+                  {{ activeSessionTransport === 'acp' ? 'ON' : 'OFF' }}
+                </span>
+              </button>
 
               <button
                 v-if="activeProject"
@@ -7631,25 +9140,27 @@ async function quickApproveSessionReview(approvalId: string) {
         >
         <AeTmuxTerminal
           class="stage-layer"
-          :class="{ 'stage-layer--active': Boolean(activeSession?.entityId && workMode === 'tmux') }"
-          :agent-id="activeSession?.entityId ?? ''"
+          :class="{ 'stage-layer--active': Boolean(activeSession?.entityId && activeSessionTransport !== 'acp' && workMode === 'tmux') }"
+          :agent-id="activeSessionTransport === 'acp' ? '' : (activeSession?.entityId ?? '')"
           :session-label="activeSession?.label"
-          :visible="Boolean(activeSession?.entityId && workMode === 'tmux')"
+          :visible="Boolean(activeSession?.entityId && activeSessionTransport !== 'acp' && workMode === 'tmux')"
         />
 
         <div
           v-if="activeSession"
           class="chat-pane stage-layer"
-          :class="{ 'stage-layer--active': workMode !== 'tmux' || !activeSession.entityId }"
+          :class="{ 'stage-layer--active': activeSessionTransport === 'acp' || workMode !== 'tmux' || !activeSession.entityId }"
         >
         <div
           ref="streamEl"
           class="stage-stream"
           @scroll="onStreamScroll"
-          @touchstart.passive="onSessionSwipeStart($event, true)"
-          @touchmove.passive="onSessionSwipeMove"
-          @touchend.passive="onSessionSwipeEnd"
-          @touchcancel="onSessionSwipeCancel"
+          @wheel.passive="onStreamWheel"
+          @pointerdown.passive="onStreamPointerDown"
+          @touchstart.passive="onStreamTouchStart"
+          @touchmove.passive="onStreamTouchMove"
+          @touchend.passive="onStreamTouchEnd"
+          @touchcancel="onStreamTouchCancel"
         >
             <div
               v-if="isSessionTranscriptLoading"
@@ -7696,15 +9207,63 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
 
           <div v-else class="stream-feed">
+            <div v-if="activeTranscriptPagination.hasMore" class="t3-load-older-bar">
+              <button
+                type="button"
+                class="t3-load-older-btn"
+                :disabled="activeTranscriptPagination.loading"
+                @click="loadOlderTranscriptMessages()"
+              >
+                <span
+                  v-if="activeTranscriptPagination.loading"
+                  class="t3-inline-spinner"
+                  aria-hidden="true"
+                />
+                <span>
+                  {{
+                    activeTranscriptPagination.loading
+                      ? 'Loading older messages…'
+                      : `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                  }}
+                </span>
+              </button>
+            </div>
             <div
               v-for="(item, itemIdx) in feedItems"
               :key="item.id"
               class="t3-turn"
               :class="`t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`"
+              @contextmenu="openFeedTurnContextMenu($event, item)"
             >
+              <!-- Standalone Interrupted Event: compact non-bubble divider -->
+              <template v-if="item.role === 'system' && item.interruptedKind">
+                <div class="t3-interrupt-event" role="status">
+                  <span class="t3-interrupt-event__line" aria-hidden="true" />
+                  <span class="t3-interrupt-event__pill mono">
+                    <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                      <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.2" />
+                      <rect x="4.25" y="4.25" width="3.5" height="3.5" rx="0.6" fill="currentColor" />
+                    </svg>
+                    <span>{{ item.text }}</span>
+                  </span>
+                  <span class="t3-interrupt-event__line" aria-hidden="true" />
+                </div>
+              </template>
+
               <!-- User Message: Clean right-aligned T3 Code pill -->
-              <template v-if="item.role === 'user'">
+              <template v-else-if="item.role === 'user'">
                 <div class="t3-user-bubble" :class="{ 't3-user-bubble--queued': item.queued }">
+                  <div
+                    v-if="item.interruptedKind"
+                    class="t3-bubble-interrupt-tag mono"
+                    title="This message interrupted the previous in-flight turn"
+                  >
+                    <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                      <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.25" />
+                      <rect x="4.3" y="4.3" width="3.4" height="3.4" rx="0.55" fill="currentColor" />
+                    </svg>
+                    <span>{{ interruptTagLabel(item.interruptedKind, true) }}</span>
+                  </div>
                   <div
                     v-if="parseUserMessageParts(item.text, item.images).images.length > 0"
                     class="t3-bubble-img-chips"
@@ -7892,79 +9451,6 @@ async function quickApproveSessionReview(approvalId: string) {
               </template>
             </div>
 
-            <div
-              v-for="pq in pendingPrompts"
-              :key="pq.id"
-              class="t3-turn t3-turn--user"
-            >
-              <div class="t3-user-bubble t3-user-bubble--queued">
-                <form
-                  v-if="editingPendingId === pq.id"
-                  class="t3-queued-edit-form"
-                  @submit.prevent="saveEditPendingBubble(pq.id)"
-                >
-                  <textarea
-                    v-model="editingPendingDraft"
-                    rows="2"
-                    class="ae-textarea t3-queued-edit-input"
-                    @keydown.escape.prevent="cancelEditPendingBubble"
-                  />
-                  <div class="t3-queued-edit-actions">
-                    <button
-                      type="button"
-                      class="ae-btn ae-btn--ghost ae-btn--xs"
-                      @click="cancelEditPendingBubble"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      class="ae-btn ae-btn--primary ae-btn--xs"
-                      :disabled="!editingPendingDraft.trim()"
-                    >
-                      Save
-                    </button>
-                  </div>
-                </form>
-                <template v-else>
-                  <div
-                    v-if="parseUserMessageParts(pq.text).images.length > 0"
-                    class="t3-bubble-img-chips"
-                  >
-                    <span
-                      v-for="img in parseUserMessageParts(pq.text).images"
-                      :key="`${img.path}:${img.name}`"
-                      class="t3-img-chip mono"
-                      :title="img.path"
-                    >
-                      [image: {{ img.name }}]
-                    </span>
-                  </div>
-                  <div v-if="parseUserMessageParts(pq.text).text" class="msg-line__body">
-                    {{ parseUserMessageParts(pq.text).text }}
-                  </div>
-                </template>
-              </div>
-              <div class="t3-turn-meta t3-turn-meta--right t3-turn-meta--queued mono">
-                <span>queued</span>
-                <button
-                  v-if="editingPendingId !== pq.id"
-                  type="button"
-                  class="t3-queued-inline-btn"
-                  @click="startEditPendingBubble(pq.id, pq.text)"
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="t3-queued-inline-btn t3-queued-inline-btn--danger"
-                  @click="revokePendingBubble(pq.id)"
-                >
-                  Revoke
-                </button>
-              </div>
-            </div>
-
             <div v-if="isSessionActivelyWorking" class="t3-working-row">
               <span class="sdot sdot--blue sdot--working" />
               <span>{{ activeSession.runtime }} is working…</span>
@@ -7979,9 +9465,17 @@ async function quickApproveSessionReview(approvalId: string) {
                 {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
               </button>
             </div>
-            <div v-else-if="isFinalizingResponse" class="t3-finalizing-pill" role="status" aria-live="polite">
-              <span class="stream-loading__spinner" aria-hidden="true" />
-              <span>Syncing final response…</span>
+            <div
+              v-else-if="showFinalizingSkeleton"
+              class="t3-finalizing-skeleton skel-turn skel-turn--agent"
+              role="status"
+              aria-live="polite"
+              aria-label="Loading response"
+            >
+              <span class="skel-bar skel-bar--meta" aria-hidden="true" />
+              <span class="skel-bar skel-bar--lg" aria-hidden="true" />
+              <span class="skel-bar skel-bar--md" aria-hidden="true" />
+              <span class="skel-bar skel-bar--sm" aria-hidden="true" />
             </div>
           </div>
         </div>
@@ -8030,11 +9524,24 @@ async function quickApproveSessionReview(approvalId: string) {
               <button
                 type="button"
                 class="ae-btn ae-btn--sm t3-offline-reconnect-btn"
+                :class="{ 't3-offline-reconnect-btn--busy': reconnectingNow }"
                 :disabled="reconnectingNow || settings.simulatedOffline"
                 @click="handleReconnectNow"
               >
-                {{ reconnectingNow ? 'Reconnecting…' : 'Reconnect now' }}
+                <span v-if="reconnectingNow" class="t3-inline-spinner" aria-hidden="true" />
+                <span>{{ reconnectingNow ? 'Reconnecting…' : 'Reconnect now' }}</span>
               </button>
+              <span
+                v-if="reconnectFeedback && !reconnectingNow"
+                class="t3-reconnect-feedback mono"
+                :class="
+                  reconnectFeedback.tone === 'ok'
+                    ? 't3-reconnect-feedback--ok'
+                    : 't3-reconnect-feedback--fail'
+                "
+              >
+                {{ reconnectFeedback.text }}
+              </span>
             </div>
           </div>
 
@@ -8114,20 +9621,36 @@ async function quickApproveSessionReview(approvalId: string) {
 
             <div
               v-if="
-                String(
-                  approvalPreviewObj(activeSessionInteractiveApproval).question ||
-                    activeSessionInteractiveApproval.summary ||
-                    ''
-                ).trim()
+                formatKind(activeSessionInteractiveApproval.kind) === 'user_question'
+                  ? approvalQuestionFullText(activeSessionInteractiveApproval) !==
+                    activeSessionInteractiveApproval.title.trim()
+                  : Boolean(
+                      String(
+                        approvalPreviewObj(activeSessionInteractiveApproval).question ||
+                          activeSessionInteractiveApproval.summary ||
+                          ''
+                      ).trim()
+                    )
               "
               class="t3-interactive-body"
             >
               {{
-                String(
-                  approvalPreviewObj(activeSessionInteractiveApproval).question ||
-                    activeSessionInteractiveApproval.summary
-                )
+                formatKind(activeSessionInteractiveApproval.kind) === 'user_question'
+                  ? approvalQuestionFullText(activeSessionInteractiveApproval)
+                  : String(
+                      approvalPreviewObj(activeSessionInteractiveApproval).question ||
+                        activeSessionInteractiveApproval.summary
+                    )
               }}
+            </div>
+            <div
+              v-if="
+                formatKind(activeSessionInteractiveApproval.kind) === 'user_question' &&
+                approvalQuestionContext(activeSessionInteractiveApproval)
+              "
+              class="t3-interactive-context"
+            >
+              {{ approvalQuestionContext(activeSessionInteractiveApproval) }}
             </div>
 
             <!-- Case 1: user_question Q&A options + free-text answer -->
@@ -8150,6 +9673,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
               </div>
               <form
+                v-if="
+                  approvalAllowsFreeText(activeSessionInteractiveApproval) ||
+                  approvalQuestionOptions(activeSessionInteractiveApproval).length === 0
+                "
                 class="t3-qa-form"
                 @submit.prevent="submitUserQuestionAnswer(activeSessionInteractiveApproval.id)"
               >
@@ -8176,6 +9703,16 @@ async function quickApproveSessionReview(approvalId: string) {
                   Dismiss
                 </button>
               </form>
+              <div v-else class="t3-interactive-actions">
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  :disabled="submittingInteractive"
+                  @click="decideInlineApproval(activeSessionInteractiveApproval.id, false)"
+                >
+                  Dismiss
+                </button>
+              </div>
             </template>
 
             <!-- Case 2: access_request / generic approval -->
@@ -8280,11 +9817,13 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
               <span class="t3-queue-tray__hint">
                 {{
-                  activeSessionOfflineInfra
-                    ? 'Waiting for Machine to reconnect — drains automatically'
-                    : activeSession.status === 'working'
-                      ? 'Runs automatically when turn finishes'
-                      : 'Paused — click Send now to run'
+                  showOfflineBanner
+                    ? 'Queued offline — sends automatically when reconnected'
+                    : activeSessionOfflineInfra
+                      ? 'Waiting for Machine to reconnect — drains automatically'
+                      : activeSession.status === 'working'
+                        ? 'Runs automatically when turn finishes'
+                        : 'Paused — click Send now to run'
                 }}
               </span>
             </div>
@@ -8294,7 +9833,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 v-for="(qItem, qIdx) in activeQueuedPrompts"
                 :key="qItem.id"
                 class="t3-queue-item"
-                :class="{ 't3-queue-item--editing': editingQueueId === qItem.id }"
+                :class="{
+                  't3-queue-item--editing': editingQueueId === qItem.id,
+                  't3-queue-item--sending': sendingQueueIds.has(qItem.id),
+                }"
               >
                 <span class="t3-queue-idx mono">{{ qIdx + 1 }}</span>
 
@@ -8328,7 +9870,31 @@ async function quickApproveSessionReview(approvalId: string) {
                 <template v-else>
                   <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
                   <span
-                    v-if="qItem.waiting_for_infra"
+                    v-if="qItem.origin === 'offline_outbox'"
+                    class="ae-pill"
+                    :class="
+                      qItem.outboxStatus === 'failed'
+                        ? 'ae-pill--rose'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'ae-pill--violet'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'ae-pill--blue'
+                            : 'ae-pill--amber'
+                    "
+                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                  >
+                    {{
+                      qItem.outboxStatus === 'failed'
+                        ? 'send failed'
+                        : qItem.outboxStatus === 'ambiguous_retry'
+                          ? 'verifying'
+                          : qItem.outboxStatus === 'in_flight'
+                            ? 'sending…'
+                            : 'offline'
+                    }}
+                  </span>
+                  <span
+                    v-else-if="qItem.waiting_for_infra"
                     class="ae-pill ae-pill--amber"
                     style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                   >
@@ -8336,20 +9902,41 @@ async function quickApproveSessionReview(approvalId: string) {
                   </span>
                   <div class="t3-queue-actions">
                     <button
+                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed'"
                       type="button"
                       class="t3-queue-send-btn"
-                      :disabled="sendingQueueId === qItem.id"
-                      title="Interrupt current turn & send immediately"
+                      :class="{ 't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id) }"
+                      :disabled="sendingQueueIds.has(qItem.id)"
+                      :title="
+                        qItem.outboxStatus === 'failed'
+                          ? 'Retry sending queued prompt'
+                          : 'Interrupt current turn & send immediately'
+                      "
                       @click="quickSendQueuedPrompt(qItem)"
                     >
-                      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+                      <span
+                        v-if="sendingQueueIds.has(qItem.id)"
+                        class="t3-inline-spinner"
+                        aria-hidden="true"
+                      />
+                      <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
                         <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
                       </svg>
-                      <span>{{ sendingQueueId === qItem.id ? 'Sending…' : 'Send now' }}</span>
+                      <span>
+                        {{
+                          sendingQueueIds.has(qItem.id)
+                            ? 'Sending…'
+                            : qItem.outboxStatus === 'failed'
+                              ? 'Retry'
+                              : 'Send now'
+                        }}
+                      </span>
                     </button>
                     <button
+                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'queued'"
                       type="button"
                       class="t3-queue-icon-btn"
+                      :disabled="sendingQueueIds.has(qItem.id)"
                       title="Edit queued prompt inline"
                       aria-label="Edit queued prompt"
                       @click="startEditQueuedPrompt(qItem)"
@@ -8361,6 +9948,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     <button
                       type="button"
                       class="t3-queue-icon-btn t3-queue-icon-btn--danger"
+                      :disabled="sendingQueueIds.has(qItem.id)"
                       title="Revoke from queue"
                       aria-label="Revoke queued prompt"
                       @click="removeQueuedPrompt(qItem)"
@@ -8922,6 +10510,155 @@ async function quickApproveSessionReview(approvalId: string) {
           </template>
         </div>
       </div>
+
+      <!-- Custom VM Terminal Context Menu (Right-click on VM SSH session row or header) -->
+      <div
+        v-if="vmTermCtxMenu"
+        class="ctx-backdrop"
+        @click="closeVmTermContextMenu"
+        @contextmenu.prevent="closeVmTermContextMenu"
+      >
+        <div
+          class="ctx-menu"
+          role="menu"
+          aria-label="VM session actions"
+          :style="{ left: `${vmTermCtxMenu.x}px`, top: `${vmTermCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="ctx-menu__header">
+            <span class="ctx-menu__title">{{ vmTermCtxMenu.terminal.label }}</span>
+            <span class="ctx-menu__sub mono">
+              {{ vmTermCtxMenu.terminal.target_summary }}
+            </span>
+          </div>
+
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxOpenVmTerminal">
+            <span>Open Terminal</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxReconnectVmTerminal">
+            <span>Reconnect Stream</span>
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            :disabled="spawningWsTerminalHostId === vmTermCtxMenu.terminal.host_id"
+            @click="ctxNewShellOnVmTermHost"
+          >
+            <span>New Shell on {{ vmTermCtxMenu.terminal.host_name || 'VM' }}</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxNewAgentOnVmTermHost">
+            <span>New Agent Session</span>
+          </button>
+
+          <div class="ctx-sep" />
+
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="ctxCopyText('SSH Target', vmTermCtxMenu.terminal.target_summary)"
+          >
+            <span>Copy Target</span>
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="ctxCopyText('Terminal ID', vmTermCtxMenu.terminal.id)"
+          >
+            <span>Copy Terminal ID</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxOpenProjectVmsPage">
+            <span>Manage Project VMs</span>
+          </button>
+
+          <div class="ctx-sep" />
+
+          <button
+            type="button"
+            class="ctx-item ctx-item--danger"
+            role="menuitem"
+            @click="ctxCloseVmTerminal"
+          >
+            <span>Close Terminal</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Custom VM Folder Context Menu (Right-click on VM folder row in sidebar) -->
+      <div
+        v-if="vmFolderCtxMenu"
+        class="ctx-backdrop"
+        @click="closeVmFolderContextMenu"
+        @contextmenu.prevent="closeVmFolderContextMenu"
+      >
+        <div
+          class="ctx-menu"
+          role="menu"
+          aria-label="VM folder actions"
+          :style="{ left: `${vmFolderCtxMenu.x}px`, top: `${vmFolderCtxMenu.y}px` }"
+          @click.stop
+        >
+          <div class="ctx-menu__header">
+            <span class="ctx-menu__title">{{ vmFolderCtxMenu.folder.name }}</span>
+            <span class="ctx-menu__sub mono">
+              {{ vmFolderCtxMenu.folder.hostId || vmFolderCtxMenu.folder.targetKey }}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="
+              openSpawnModal(undefined, vmFolderCtxMenu.folder.targetKey);
+              closeVmFolderContextMenu();
+            "
+          >
+            <span>New Agent Session</span>
+          </button>
+          <button
+            v-if="!isAndroidMobile"
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            :disabled="spawningWsTerminalHostId === vmFolderCtxMenu.folder.hostId"
+            @click="
+              openTerminalForSessionFolder(vmFolderCtxMenu.folder);
+              closeVmFolderContextMenu();
+            "
+          >
+            <span>Open SSH Terminal</span>
+          </button>
+          <button
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="
+              toggleSessionFolder(vmFolderCtxMenu.folder.id);
+              closeVmFolderContextMenu();
+            "
+          >
+            <span>{{ isSessionFolderExpanded(vmFolderCtxMenu.folder.id) ? 'Collapse Folder' : 'Expand Folder' }}</span>
+          </button>
+
+          <div class="ctx-sep" />
+
+          <button
+            v-if="vmFolderCtxMenu.folder.hostId"
+            type="button"
+            class="ctx-item"
+            role="menuitem"
+            @click="ctxCopyText('Host ID', vmFolderCtxMenu.folder.hostId)"
+          >
+            <span>Copy Host ID</span>
+          </button>
+          <button type="button" class="ctx-item" role="menuitem" @click="ctxOpenProjectVmsPage">
+            <span>Manage Project VMs</span>
+          </button>
+        </div>
+      </div>
     </Teleport>
 
     <!-- Resource Detail Slide-Over Drawer (Click any linked resource) -->
@@ -9257,6 +10994,31 @@ async function quickApproveSessionReview(approvalId: string) {
                 projectOrchestrator
                   ? `Project Orchestrator “${projectOrchestrator.name}” is already running — Start will create an additional orchestrator session.`
                   : 'Opt-in coordinator session — routes prompts, spawns workers, and delegates tasks across this project.'
+              }}
+            </div>
+
+            <div class="spawn-env-row spawn-acp-row">
+              <div class="spawn-acp-label-wrap">
+                <span class="spawn-env-label">ACP Mode</span>
+                <span class="spawn-acp-tag mono">AGY · Claude · Codex</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                class="ae-bool-switch"
+                :class="{ 'ae-bool-switch--on': settings.useAcpMode }"
+                :aria-checked="settings.useAcpMode"
+                aria-label="Enable ACP Mode for new sessions"
+                @click="settings.toggleUseAcpMode()"
+              >
+                <span class="ae-bool-switch__thumb" />
+              </button>
+            </div>
+            <div class="spawn-env-hint mono">
+              {{
+                settings.useAcpMode
+                  ? 'Direct structured streaming & native permissions for AGY, Claude, Codex & custom ACP (no tmux)'
+                  : 'Classic tmux PTY mode (toggle on to test ACP across AGY, Claude & Codex)'
               }}
             </div>
           </div>
@@ -11391,6 +13153,8 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .stage-bar {
+  position: relative;
+  z-index: 25;
   height: 44px;
   padding: 0 14px;
   border-bottom: 1px solid var(--ae-border-default);
@@ -11496,6 +13260,9 @@ async function quickApproveSessionReview(approvalId: string) {
   top: calc(100% + 6px);
   right: 0;
   min-width: 214px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100dvh - 140px);
+  overflow-y: auto;
   padding: 6px;
   border-radius: var(--ae-radius-md);
   border: 1px solid var(--ae-border-default);
@@ -11721,6 +13488,9 @@ async function quickApproveSessionReview(approvalId: string) {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
@@ -11909,12 +13679,47 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 /* ---- T3 Code Editorial Chat Turns ---- */
+.t3-load-older-bar {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.t3-load-older-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.t3-load-older-btn:hover:not(:disabled) {
+  background: var(--ae-bg-hover);
+  border-color: var(--ae-border-default);
+  color: var(--ae-text-primary);
+}
+
+.t3-load-older-btn:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
 .t3-turn {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
 }
 
 .t3-turn--user {
@@ -11941,6 +13746,49 @@ async function quickApproveSessionReview(approvalId: string) {
   border-color: var(--ae-amber-border);
   background: color-mix(in srgb, var(--ae-amber-bg) 48%, var(--ae-bg-elevated));
   color: var(--ae-text-primary);
+}
+
+.t3-bubble-interrupt-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  color: var(--ae-amber-text);
+  background: color-mix(in srgb, var(--ae-amber-bg) 70%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-amber-border) 75%, transparent);
+}
+
+.t3-interrupt-event {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 2px 0;
+}
+
+.t3-interrupt-event__line {
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--ae-amber-border) 42%, transparent);
+}
+
+.t3-interrupt-event__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--ae-amber-text);
+  background: color-mix(in srgb, var(--ae-amber-bg) 52%, var(--ae-bg-surface));
+  border: 1px solid color-mix(in srgb, var(--ae-amber-border) 62%, transparent);
+  white-space: nowrap;
 }
 
 .t3-turn-meta {
@@ -12366,8 +14214,35 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-queue-send-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.7;
   cursor: default;
+}
+
+.t3-queue-send-btn--sending {
+  background: var(--ae-accent-primary-soft);
+  border-color: var(--ae-accent-primary);
+  color: var(--ae-accent-primary);
+}
+
+.t3-queue-item--sending {
+  opacity: 0.85;
+}
+
+.t3-inline-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.7px solid currentColor;
+  border-top-color: transparent;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: t3-spin 0.65s linear infinite;
+}
+
+@keyframes t3-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .t3-queue-icon-btn {
@@ -12701,7 +14576,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-quick-send-btn:hover {
   background: var(--ae-accent-primary);
   border-color: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
 }
 
 .t3-send-btn {
@@ -12710,7 +14585,7 @@ async function quickApproveSessionReview(approvalId: string) {
   border-radius: 99px;
   border: none;
   background: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -13724,19 +15599,11 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 12px;
 }
 
-/* Finalizing Syncing Status Pill */
-.t3-finalizing-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  align-self: flex-start;
-  margin-left: 13px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
-  color: var(--ae-text-secondary);
-  font-size: 11.5px;
+/* Subtle Assistant Skeleton while waiting on the final reply after working -> idle */
+.t3-finalizing-skeleton {
+  width: 100%;
+  max-width: 560px;
+  padding: 6px 0 4px 13px;
 }
 
 /* Floating Bottom Jump-to-Bottom Pill */
@@ -13819,6 +15686,27 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-offline-reconnect-btn {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.t3-offline-reconnect-btn--busy {
+  opacity: 0.85;
+}
+
+.t3-reconnect-feedback {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.t3-reconnect-feedback--ok {
+  color: var(--ae-emerald-fg);
+}
+
+.t3-reconnect-feedback--fail {
+  color: var(--ae-amber-fg);
 }
 
 .t3-station-offline-banner__actions {
@@ -13918,6 +15806,15 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-secondary);
   white-space: pre-wrap;
   max-height: 120px;
+  overflow-y: auto;
+}
+
+.t3-interactive-context {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ae-text-muted);
+  white-space: pre-wrap;
+  max-height: 96px;
   overflow-y: auto;
 }
 
@@ -14321,7 +16218,23 @@ async function quickApproveSessionReview(approvalId: string) {
     height: 46px;
     padding: 0 10px;
     gap: 6px;
-    overflow: hidden;
+    overflow: visible;
+  }
+
+  .stage-more-menu {
+    min-width: min(240px, calc(100vw - 20px));
+    padding: 8px;
+  }
+
+  .stage-more-item {
+    height: 38px;
+    font-size: 13px;
+    padding: 0 10px;
+  }
+
+  .stage-more-select {
+    height: 34px;
+    font-size: 13px;
   }
 
   .stage-stream {
@@ -14344,6 +16257,23 @@ async function quickApproveSessionReview(approvalId: string) {
 
   .t3-composer-shell {
     padding: 4px 10px 10px;
+  }
+
+  .t3-interactive-card {
+    padding: 10px 12px;
+    gap: 7px;
+    max-height: 46dvh;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  .t3-interactive-actions {
+    gap: 6px;
+  }
+
+  .t3-interactive-actions .ae-btn {
+    flex: 1 1 auto;
+    justify-content: center;
   }
 
   .stage-bar__left {
@@ -14531,6 +16461,84 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.stage-acp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ae-radius-full);
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+}
+
+.stage-acp-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ae-emerald-fg);
+}
+
+.spawn-acp-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.spawn-acp-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spawn-acp-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-muted);
+}
+
+.ae-bool-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  flex-shrink: 0;
+}
+
+.ae-bool-switch--on {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+}
+
+.ae-bool-switch__thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--ae-text-primary);
+  transform: translateX(0);
+  transition: transform 150ms ease, background-color 150ms ease;
+}
+
+.ae-bool-switch--on .ae-bool-switch__thumb {
+  transform: translateX(16px);
+  background: var(--ae-text-inverse);
 }
 
 .spawn-mode-box {
@@ -15335,6 +17343,43 @@ async function quickApproveSessionReview(approvalId: string) {
   background: rgba(16, 185, 129, 0.14);
   border-color: rgba(16, 185, 129, 0.38);
   color: #34d399;
+}
+
+.rail-heading-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rail-queue-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ae-amber-bg);
+  border: 1px solid var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+}
+
+.queue-pill-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ae-amber-bg);
+  border: 1px solid var(--ae-amber-border);
+  color: var(--ae-amber-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  flex-shrink: 0;
 }
 
 .review-pill-mini {

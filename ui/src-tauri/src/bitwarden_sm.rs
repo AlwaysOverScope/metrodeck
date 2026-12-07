@@ -213,19 +213,10 @@ fn decrypt_enc_string(enc: &str, key_64: &[u8; 64]) -> Result<Vec<u8>, String> {
                 .map_err(|_| "AES-256-CBC padding decryption failed".to_string())?;
             Ok(pt.to_vec())
         }
-        "0" => {
-            if parts.len() < 2 {
-                return Err("Invalid EncString type 0 (expected iv|ct)".into());
-            }
-            let iv = decode_b64_flexible(parts[0])?;
-            let mut buf = decode_b64_flexible(parts[1])?;
-            let dec = Aes256CbcDec::new_from_slices(enc_key, &iv)
-                .map_err(|e| format!("aes init failed: {e}"))?;
-            let pt = dec
-                .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                .map_err(|_| "AES-256-CBC decryption failed".to_string())?;
-            Ok(pt.to_vec())
-        }
+        "0" => Err(
+            "Unauthenticated Bitwarden EncString type '0' (AesCbc256_B64 without HMAC) is rejected"
+                .to_string(),
+        ),
         other => Err(format!("Unsupported Bitwarden EncString type '{other}'")),
     }
 }
@@ -257,6 +248,91 @@ fn encrypt_enc_string(plaintext: &[u8], key_64: &[u8; 64]) -> Result<String, Str
     ))
 }
 
+fn validate_bws_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SERVER_URL.to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Bitwarden server_url contains invalid whitespace or control characters".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid Bitwarden server_url '{trimmed}': {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Bitwarden server_url must not contain embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Bitwarden server_url must not contain query parameters or fragments".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("Bitwarden server_url '{trimmed}' is missing a host"))?;
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_string()),
+        "http" => {
+            let is_local_test = host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]";
+            if is_local_test {
+                Ok(trimmed.to_string())
+            } else {
+                Err(format!(
+                    "Bitwarden server_url must use https:// (plaintext http:// is only allowed for localhost/127.0.0.1 testing, got '{trimmed}')"
+                ))
+            }
+        }
+        other => Err(format!(
+            "Unsupported Bitwarden server_url scheme '{other}' (expected https://)"
+        )),
+    }
+}
+
+fn resolve_bws_configure_inputs(
+    existing: Option<&StoredBwsConfig>,
+    access_token: Option<String>,
+    server_url: Option<String>,
+) -> Result<(String, String), String> {
+    let candidate_server = server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| existing.map(|c| c.server_url.clone()))
+        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+    let final_server = validate_bws_server_url(&candidate_server)?;
+
+    let server_changed = existing
+        .map(|c| {
+            !c.server_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&final_server)
+        })
+        .unwrap_or(false);
+
+    let explicit_token = access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let final_token = match explicit_token {
+        Some(tok) => tok,
+        None if server_changed => {
+            return Err(
+                "A fresh Machine Account Access Token must be explicitly provided when changing server_url"
+                    .to_string(),
+            );
+        }
+        None => existing
+            .map(|c| c.access_token.clone())
+            .ok_or_else(|| "Machine Account Access Token is required".to_string())?,
+    };
+
+    Ok((final_server, final_token))
+}
+
 fn resolve_bitwarden_endpoints(server_url: &str) -> (String, String) {
     let clean = server_url.trim().trim_end_matches('/');
     if clean.is_empty()
@@ -279,6 +355,23 @@ fn resolve_bitwarden_endpoints(server_url: &str) -> (String, String) {
     (format!("{clean}/identity"), format!("{clean}/api"))
 }
 
+fn is_canonical_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 fn extract_org_id_from_jwt(jwt: &str) -> Result<String, String> {
     let payload_b64 = jwt
         .split('.')
@@ -290,11 +383,16 @@ fn extract_org_id_from_jwt(jwt: &str) -> Result<String, String> {
         .map_err(|e| format!("Failed to decode JWT payload: {e}"))?;
     let val: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid JWT JSON: {e}"))?;
-    val.get("organization")
+    let org_id = val
+        .get("organization")
         .and_then(|v| v.as_str())
-        .map(String::from)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "JWT did not contain 'organization' claim".to_string())
+        .ok_or_else(|| "JWT did not contain 'organization' claim".to_string())?;
+    if !is_canonical_uuid(org_id) {
+        return Err("JWT 'organization' claim is not a valid canonical UUID".to_string());
+    }
+    Ok(org_id.to_string())
 }
 
 struct AuthenticatedBwsSession {
@@ -304,12 +402,29 @@ struct AuthenticatedBwsSession {
     api_url: String,
 }
 
+impl Drop for AuthenticatedBwsSession {
+    fn drop(&mut self) {
+        wipe_string(&mut self.bearer_token);
+        wipe_bytes(&mut self.org_key_64);
+    }
+}
+
+fn build_bws_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("metrodeck")
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 async fn authenticate_bws(
     client: &reqwest::Client,
     cfg: &StoredBwsConfig,
 ) -> Result<AuthenticatedBwsSession, String> {
+    let validated_server = validate_bws_server_url(&cfg.server_url)?;
     let parsed = parse_access_token(&cfg.access_token)?;
-    let (identity_url, api_url) = resolve_bitwarden_endpoints(&cfg.server_url);
+    let (identity_url, api_url) = resolve_bitwarden_endpoints(&validated_server);
 
     let resp = client
         .post(format!("{identity_url}/connect/token"))
@@ -345,16 +460,18 @@ async fn authenticate_bws(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Bitwarden token response missing encrypted_payload".to_string())?;
 
-    let payload_bytes = decrypt_enc_string(encrypted_payload, &parsed.key_64)?;
+    let mut payload_bytes = decrypt_enc_string(encrypted_payload, &parsed.key_64)?;
     let payload_val: Value = serde_json::from_slice(&payload_bytes)
         .map_err(|e| format!("Invalid decrypted Bitwarden payload JSON: {e}"))?;
+    wipe_bytes(&mut payload_bytes);
 
     let org_key_b64 = payload_val
         .get("encryptionKey")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Decrypted Bitwarden payload missing encryptionKey".to_string())?;
-    let org_key_vec = decode_b64_flexible(org_key_b64)?;
+    let mut org_key_vec = decode_b64_flexible(org_key_b64)?;
     if org_key_vec.len() != 64 {
+        wipe_bytes(&mut org_key_vec);
         return Err(format!(
             "Unexpected Bitwarden org encryptionKey length: {} (expected 64)",
             org_key_vec.len()
@@ -362,6 +479,7 @@ async fn authenticate_bws(
     }
     let mut org_key_64 = [0u8; 64];
     org_key_64.copy_from_slice(&org_key_vec);
+    wipe_bytes(&mut org_key_vec);
 
     let organization_id = extract_org_id_from_jwt(&bearer_token)?;
 
@@ -416,11 +534,7 @@ async fn fetch_decrypted_secrets(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("metrodeck")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_bws_http_client()?;
 
     let sess = authenticate_bws(&client, cfg).await?;
     let sync_url = format!(
@@ -516,23 +630,96 @@ fn device_key_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join(".bws_device_key"))
 }
 
+fn random_temp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 8];
+    if getrandom::getrandom(&mut rand_bytes).is_ok() {
+        let mut hex = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("{}.{hex}.{seq}", std::process::id())
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}.{nanos}.{seq}", std::process::id())
+    }
+}
+
+fn secure_delete_file(path: &std::path::Path) {
+    use std::io::Write;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+        let len = (meta.len() as usize).clamp(64, 1024 * 1024);
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; len];
+            let _ = f.write_all(&zeros);
+            let _ = f.sync_all();
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn write_file_0600_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bws");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", random_temp_suffix()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp file failed: {e}"))?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        f.write_all(data)
+            .map_err(|e| format!("write temp file failed: {e}"))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp file failed: {e}"))?;
+        f.write_all(data)
+            .map_err(|e| format!("write temp file failed: {e}"))?;
+        let _ = f.sync_all();
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        secure_delete_file(&tmp_path);
+        format!("atomic commit failed: {e}")
+    })?;
+    Ok(())
+}
+
 fn load_or_create_device_key(app: &AppHandle) -> Result<[u8; 64], String> {
     let key_path = device_key_file_path(app)?;
-    if let Ok(bytes) = std::fs::read(&key_path) {
+    if let Ok(mut bytes) = std::fs::read(&key_path) {
         if bytes.len() == 64 {
             let mut key = [0u8; 64];
             key.copy_from_slice(&bytes);
+            wipe_bytes(&mut bytes);
             return Ok(key);
         }
+        wipe_bytes(&mut bytes);
     }
     let mut key = [0u8; 64];
     getrandom::getrandom(&mut key).map_err(|e| format!("CSPRNG device key failed: {e}"))?;
-    std::fs::write(&key_path, &key).map_err(|e| format!("write device key failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_file_0600_atomic(&key_path, &key).map_err(|e| format!("write device key failed: {e}"))?;
     Ok(key)
 }
 
@@ -542,9 +729,11 @@ fn load_stored_config(app: &AppHandle) -> Option<StoredBwsConfig> {
     if let Ok(env) = serde_json::from_str::<EncryptedStoredBwsEnvelope>(&raw) {
         if env.v == 2 && !env.enc.is_empty() {
             let mut key = load_or_create_device_key(app).ok()?;
-            let pt = decrypt_enc_string(&env.enc, &key).ok()?;
+            let mut pt = decrypt_enc_string(&env.enc, &key).ok()?;
             wipe_bytes(&mut key);
-            let cfg: StoredBwsConfig = serde_json::from_slice(&pt).ok()?;
+            let cfg_res = serde_json::from_slice::<StoredBwsConfig>(&pt).ok();
+            wipe_bytes(&mut pt);
+            let cfg = cfg_res?;
             if cfg.access_token.trim().is_empty() {
                 return None;
             }
@@ -570,19 +759,18 @@ fn save_stored_config(app: &AppHandle, cfg: &StoredBwsConfig) -> Result<(), Stri
     wipe_bytes(&mut key);
     let envelope = EncryptedStoredBwsEnvelope { v: 2, enc };
     let serialized = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serialized).map_err(|e| format!("write bitwarden config failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_file_0600_atomic(&path, serialized.as_bytes())
+        .map_err(|e| format!("write bitwarden config failed: {e}"))?;
     Ok(())
 }
 
 fn delete_stored_config(app: &AppHandle) {
     invalidate_secrets_cache();
     if let Ok(path) = config_file_path(app) {
-        let _ = std::fs::remove_file(path);
+        secure_delete_file(&path);
+    }
+    if let Ok(key_path) = device_key_file_path(app) {
+        secure_delete_file(&key_path);
     }
 }
 
@@ -653,20 +841,8 @@ pub async fn bws_native_configure(
     server_url: Option<String>,
 ) -> Result<BwsNativeStatus, String> {
     let existing = load_stored_config(&app);
-    let final_token = access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| existing.as_ref().map(|c| c.access_token.clone()))
-        .ok_or_else(|| "Machine Account Access Token is required".to_string())?;
-    let final_server = server_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .or_else(|| existing.as_ref().map(|c| c.server_url.clone()))
-        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
+    let (final_server, final_token) =
+        resolve_bws_configure_inputs(existing.as_ref(), access_token, server_url)?;
 
     let candidate = StoredBwsConfig {
         server_url: final_server.clone(),
@@ -794,11 +970,7 @@ pub(crate) async fn bws_native_resolve_secret(
 pub async fn bws_native_list_projects(app: AppHandle) -> Result<Vec<BwsProjectMeta>, String> {
     let cfg = load_stored_config(&app)
         .ok_or_else(|| "Bitwarden Secrets Manager is not configured on this device".to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("metrodeck")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_bws_http_client()?;
     let sess = authenticate_bws(&client, &cfg).await?;
     let url = format!(
         "{}/organizations/{}/projects",
@@ -855,11 +1027,7 @@ pub async fn bws_native_create_secret(
     }
     let cfg = load_stored_config(&app)
         .ok_or_else(|| "Bitwarden Secrets Manager is not configured on this device".to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("metrodeck")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_bws_http_client()?;
     let sess = authenticate_bws(&client, &cfg).await?;
 
     let enc_key = encrypt_enc_string(key_clean.as_bytes(), &sess.org_key_64)?;
@@ -920,11 +1088,7 @@ pub async fn bws_native_delete_secret(app: AppHandle, secret_id: String) -> Resu
     }
     let cfg = load_stored_config(&app)
         .ok_or_else(|| "Bitwarden Secrets Manager is not configured on this device".to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("metrodeck")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_bws_http_client()?;
     let sess = authenticate_bws(&client, &cfg).await?;
 
     let url = format!("{}/secrets/delete", sess.api_url);
@@ -986,5 +1150,111 @@ mod tests {
         assert!(cipher.starts_with("2."));
         let plain = String::from_utf8(decrypt_enc_string(&cipher, &org_key_64).unwrap()).unwrap();
         assert_eq!(plain, ssh_sample);
+    }
+
+    #[test]
+    fn rejects_unauthenticated_enc_string_type_zero() {
+        let key_64 = [0x42u8; 64];
+        let err = decrypt_enc_string("0.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==", &key_64)
+            .expect_err("type 0 unauthenticated EncString must be rejected");
+        assert!(err.contains("rejected"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn validates_server_url_and_prevents_token_reuse_on_server_change() {
+        assert_eq!(
+            validate_bws_server_url("https://vault.bitwarden.com/").unwrap(),
+            "https://vault.bitwarden.com"
+        );
+        assert_eq!(
+            validate_bws_server_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_bws_server_url("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert!(validate_bws_server_url("http://evil.example.com").is_err());
+        assert!(validate_bws_server_url("http://192.168.1.50:8080").is_err());
+        assert!(validate_bws_server_url("file:///etc/passwd").is_err());
+        assert!(validate_bws_server_url("https://user:pass@vault.bitwarden.com").is_err());
+
+        let existing = StoredBwsConfig {
+            server_url: "https://vault.bitwarden.com".to_string(),
+            access_token: "0.id.secret:AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+        };
+        // Changing server_url without supplying a fresh access_token must fail closed.
+        let err = resolve_bws_configure_inputs(
+            Some(&existing),
+            None,
+            Some("https://attacker.example.com".to_string()),
+        )
+        .expect_err("reusing stored token across server_url change must fail");
+        assert!(err.contains("server_url"));
+
+        // Keeping the same server_url can reuse the stored token.
+        let (srv, tok) = resolve_bws_configure_inputs(
+            Some(&existing),
+            None,
+            Some("https://vault.bitwarden.com/".to_string()),
+        )
+        .expect("same server_url should allow token reuse");
+        assert_eq!(srv, "https://vault.bitwarden.com");
+        assert_eq!(tok, existing.access_token);
+
+        // Changing server_url with an explicit fresh token succeeds.
+        let (srv2, tok2) = resolve_bws_configure_inputs(
+            Some(&existing),
+            Some("0.new.secret:BBBBBBBBBBBBBBBBBBBBBB==".to_string()),
+            Some("https://vault.bitwarden.eu".to_string()),
+        )
+        .expect("new server_url with explicit token should succeed");
+        assert_eq!(srv2, "https://vault.bitwarden.eu");
+        assert_eq!(tok2, "0.new.secret:BBBBBBBBBBBBBBBBBBBBBB==");
+    }
+
+    #[test]
+    fn extract_org_id_requires_canonical_uuid_and_atomic_write_enforces_0600() {
+        let make_jwt = |org: &str| {
+            let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+            let body = URL_SAFE_NO_PAD.encode(format!(r#"{{"organization":"{org}"}}"#).as_bytes());
+            format!("{hdr}.{body}.sig")
+        };
+
+        assert_eq!(
+            extract_org_id_from_jwt(&make_jwt("ec2c1d46-6a4b-4751-a310-af9601317f2d")).unwrap(),
+            "ec2c1d46-6a4b-4751-a310-af9601317f2d"
+        );
+        for bad in [
+            "../other",
+            "ec2c1d46-6a4b-4751-a310-af9601317f2d/../../admin",
+            "ec2c1d46-6a4b-4751-a310-af9601317f2d?foo=bar",
+            "ec2c1d46-6a4b-4751-a310-af9601317f2d#frag",
+            "not-a-uuid",
+            "",
+        ] {
+            assert!(
+                extract_org_id_from_jwt(&make_jwt(bad)).is_err(),
+                "expected rejection for org_id: {bad}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("mdt-bws-perm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(".bws_device_key");
+        write_file_0600_atomic(&f, &[0xAB; 64]).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), vec![0xAB; 64]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 mode, got {mode:o}");
+        }
+        // Round-3 M-2: unique randomized temp suffixes and secure_delete_file removes key file
+        assert_ne!(random_temp_suffix(), random_temp_suffix());
+        secure_delete_file(&f);
+        assert!(!f.exists(), "secure_delete_file must remove .bws_device_key");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

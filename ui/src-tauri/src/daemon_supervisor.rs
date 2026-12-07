@@ -174,11 +174,182 @@ mod desktop {
         PathBuf::from("metrodeck-supervisor.json")
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn windows_system_root() -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(super) fn windows_root_exe(rel: &str) -> PathBuf {
+        windows_system_root().join(rel)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn system32_exe(rel: &str) -> PathBuf {
+        windows_system_root().join("System32").join(rel)
+    }
+
+    fn allow_nonloopback_bind() -> bool {
+        std::env::var("METRODECK_ALLOW_NONLOOPBACK_BIND")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    fn reject_control_chars(label: &str, value: &str) -> Result<(), String> {
+        if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(format!("{label} must not contain CR, LF, or NUL characters"));
+        }
+        Ok(())
+    }
+
+    /// Strict allowlist for custom daemon executable filenames:
+    /// - Unix/WSL (`require_windows_exe == false`): `metrodeck-daemon`, `ae-daemon`, or
+    ///   `metrodeck-daemon-<safe_suffix>` / `ae-daemon-<safe_suffix>` with NO dots or script extensions.
+    /// - Windows (`require_windows_exe == true`): the same stems with a required `.exe` extension.
+    pub fn is_allowed_daemon_filename(file_name: &str, require_windows_exe: bool) -> bool {
+        let lower = file_name.trim().to_ascii_lowercase();
+        let stem = if require_windows_exe {
+            let Some(s) = lower.strip_suffix(".exe") else {
+                return false;
+            };
+            s
+        } else {
+            lower.as_str()
+        };
+        if stem.contains('.') {
+            return false;
+        }
+        if stem == "metrodeck-daemon" || stem == "ae-daemon" {
+            return true;
+        }
+        let suffix = stem
+            .strip_prefix("metrodeck-daemon-")
+            .or_else(|| stem.strip_prefix("ae-daemon-"));
+        match suffix {
+            Some(suf) if !suf.is_empty() && suf.len() <= 64 => suf
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+            _ => false,
+        }
+    }
+
+    fn is_reparse_or_symlink(path: &std::path::Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    fn is_world_writable(path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(path) {
+                return (meta.permissions().mode() & 0o002) != 0;
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    fn has_executable_magic_bytes(path: &std::path::Path, require_pe: bool) -> Result<(), String> {
+        let mut f = fs::File::open(path)
+            .map_err(|e| format!("Failed to open custom_binary_path for verification: {e}"))?;
+        let mut header = [0u8; 4];
+        let n = f
+            .read(&mut header)
+            .map_err(|e| format!("Failed to read custom_binary_path header: {e}"))?;
+        if n < 2 {
+            return Err("custom_binary_path is too small to be a valid executable".to_string());
+        }
+        if header[0] == b'#' && header[1] == b'!' {
+            return Err("custom_binary_path must not be a shebang (#!) script".to_string());
+        }
+        if require_pe {
+            if header[0] == b'M' && header[1] == b'Z' {
+                return Ok(());
+            }
+            return Err("custom_binary_path must be a valid Windows PE (.exe) binary".to_string());
+        }
+        if n < 4 {
+            return Err("custom_binary_path is not a valid native executable binary".to_string());
+        }
+        let is_elf = header == [0x7f, b'E', b'L', b'F'];
+        let is_macho = matches!(
+            header,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+                | [0xca, 0xfe, 0xba, 0xbf]
+                | [0xbf, 0xba, 0xfe, 0xca]
+        );
+        if is_elf || is_macho {
+            Ok(())
+        } else {
+            Err(
+                "custom_binary_path must be a native ELF or Mach-O executable (scripts and non-executables are rejected)"
+                    .to_string(),
+            )
+        }
+    }
+
+    fn path_has_allowed_daemon_filename(path_str: &str) -> bool {
+        let name = path_str.rsplit(['/', '\\']).next().unwrap_or("");
+        is_allowed_daemon_filename(name, cfg!(target_os = "windows"))
+    }
+
+    fn sanitize_loaded_config(mut cfg: DaemonSupervisorConfig) -> DaemonSupervisorConfig {
+        if validate_supervisor_bind_addr(&cfg.bind_addr).is_err() {
+            cfg.bind_addr = default_bind_addr();
+        }
+        if let Some(ref db) = cfg.db_path {
+            if reject_control_chars("db_path", db).is_err() {
+                cfg.db_path = None;
+            }
+        }
+        if let Some(ref custom) = cfg.custom_binary_path {
+            let trimmed = custom.trim();
+            if trimmed.is_empty() {
+                cfg.custom_binary_path = None;
+            } else {
+                let valid = if cfg.backend == "wsl2" && cfg!(target_os = "windows") && trimmed.starts_with('/') {
+                    validate_wsl_custom_binary_path(trimmed).ok()
+                } else {
+                    validate_custom_binary_path(trimmed).ok()
+                };
+                cfg.custom_binary_path = valid;
+            }
+        }
+        cfg
+    }
+
     pub fn load_config() -> DaemonSupervisorConfig {
         let path = config_file_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(cfg) = serde_json::from_str::<DaemonSupervisorConfig>(&raw) {
-                return cfg;
+                return sanitize_loaded_config(cfg);
             }
         }
         #[allow(unused_mut)]
@@ -229,10 +400,22 @@ mod desktop {
         addrs: &[SocketAddr],
         host_header: &str,
     ) -> (bool, Option<String>, String) {
+        if host_header.is_empty()
+            || host_header
+                .chars()
+                .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return (
+                false,
+                None,
+                "Invalid host header (control characters rejected)".to_string(),
+            );
+        }
         if addrs.is_empty() {
             return (false, None, format!("Could not resolve {host_header}"));
         }
 
+        const MAX_HEALTH_RESPONSE_BYTES: u64 = 64 * 1024;
         let mut last_err = format!("Daemon not listening on {host_header}");
         for sock in addrs {
             let Ok(mut stream) = TcpStream::connect_timeout(sock, Duration::from_millis(800)) else {
@@ -250,7 +433,9 @@ mod desktop {
             }
 
             let mut buf = Vec::new();
-            let _ = stream.read_to_end(&mut buf);
+            let _ = stream
+                .take(MAX_HEALTH_RESPONSE_BYTES)
+                .read_to_end(&mut buf);
             let text = String::from_utf8_lossy(&buf);
             let Some((headers, body)) = text.split_once("\r\n\r\n") else {
                 last_err = format!("Incomplete HTTP response from {host_header}");
@@ -310,16 +495,38 @@ mod desktop {
             .trim_start_matches("http://")
             .trim_start_matches("https://")
             .trim_end_matches('/');
+        if addr_clean.is_empty()
+            || addr_clean
+                .chars()
+                .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+        {
+            return (
+                false,
+                None,
+                "Invalid bind_addr (control characters rejected)".to_string(),
+            );
+        }
+        let allow_nonloopback = allow_nonloopback_bind();
         let addrs: Vec<SocketAddr> = addr_clean
             .to_socket_addrs()
-            .map(|iter| iter.collect())
+            .map(|iter| {
+                iter.filter(|sock| allow_nonloopback || sock.ip().is_loopback())
+                    .collect()
+            })
             .unwrap_or_default();
+        if addrs.is_empty() && !allow_nonloopback {
+            return (
+                false,
+                None,
+                format!("Refusing to probe non-loopback address {addr_clean}"),
+            );
+        }
         probe_health_addrs(&addrs, addr_clean)
     }
 
     #[cfg(target_os = "windows")]
     fn is_wsl_enabled() -> bool {
-        let mut cmd = Command::new("wsl.exe");
+        let mut cmd = Command::new(system32_exe("wsl.exe"));
         cmd.arg("--status");
         apply_no_window(&mut cmd);
         cmd.output().map(|o| o.status.success()).unwrap_or(false)
@@ -331,7 +538,7 @@ mod desktop {
             if !is_wsl_enabled() {
                 return Vec::new();
             }
-            let mut cmd = Command::new("wsl.exe");
+            let mut cmd = Command::new(system32_exe("wsl.exe"));
             cmd.args(["-l", "-q"]);
             apply_no_window(&mut cmd);
             let Ok(out) = cmd.output() else {
@@ -735,19 +942,18 @@ mod desktop {
         #[cfg(target_os = "windows")]
         {
             if let Some(pid) = pid {
-                let mut cmd = Command::new("taskkill");
+                let mut cmd = Command::new(system32_exe("taskkill.exe"));
                 cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
                 apply_no_window(&mut cmd);
                 let _ = cmd.output();
             }
             // The self-updater restarts Core under a new PID: also stop by executable path.
+            // Pass the path via environment variable to a static script (zero PowerShell interpolation).
+            const STOP_BY_EXE_SCRIPT: &str = "$t = $env:METRODECK_TARGET_EXE; if ($t) { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.Equals($t, [System.StringComparison]::OrdinalIgnoreCase) } | Invoke-CimMethod -MethodName Terminate | Out-Null }";
             for path in [installed_binary_path(), bundled_binary_path()].into_iter().flatten() {
-                let script = format!(
-                    "Get-CimInstance Win32_Process -Filter \"ExecutablePath='{}'\" | Invoke-CimMethod -MethodName Terminate | Out-Null",
-                    path.to_string_lossy().replace('\\', "\\\\").replace('\'', "''")
-                );
-                let mut cmd = Command::new("powershell");
-                cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+                let mut cmd = Command::new(system32_exe(r"WindowsPowerShell\v1.0\powershell.exe"));
+                cmd.env("METRODECK_TARGET_EXE", path.as_os_str());
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", STOP_BY_EXE_SCRIPT]);
                 apply_no_window(&mut cmd);
                 let _ = cmd.output();
             }
@@ -848,31 +1054,66 @@ mod desktop {
         )
     }
 
-    /// systemd user unit for Linux Host mode (same invariants as the LaunchAgent).
+    /// Validated systemd user unit generator for Linux Host mode (rejects CR/LF/NUL injection).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn systemd_unit(bin: &str, args: &[String], wd: &str, log: &str) -> String {
-        let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    pub fn try_systemd_unit(bin: &str, args: &[String], wd: &str, log: &str) -> Result<String, String> {
+        reject_control_chars("bin", bin)?;
+        reject_control_chars("wd", wd)?;
+        reject_control_chars("log", log)?;
+        for a in args {
+            reject_control_chars("arg", a)?;
+        }
+        let escape_systemd = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%")
+                .replace('$', "$$")
+        };
+        let quote = |s: &str| format!("\"{}\"", escape_systemd(s));
         let exec = std::iter::once(quote(bin))
             .chain(args.iter().map(|a| quote(a)))
             .collect::<Vec<_>>()
             .join(" ");
-        format!(
+        let wd_quoted = quote(wd);
+        let log_quoted = quote(log);
+        Ok(format!(
             "[Unit]\nDescription=MetroDeck Core (Host mode)\nAfter=network-online.target\n\n\
-             [Service]\nExecStart={exec}\nWorkingDirectory={wd}\nRestart=on-failure\n\
-             KillMode=process\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n\
+             [Service]\nExecStart={exec}\nWorkingDirectory={wd_quoted}\nRestart=on-failure\n\
+             KillMode=process\nStandardOutput=append:{log_quoted}\nStandardError=append:{log_quoted}\n\n\
              [Install]\nWantedBy=default.target\n"
-        )
+        ))
+    }
+
+    /// systemd user unit for Linux Host mode (same invariants as the LaunchAgent).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn systemd_unit(bin: &str, args: &[String], wd: &str, log: &str) -> String {
+        try_systemd_unit(bin, args, wd, log)
+            .expect("systemd_unit inputs must not contain CR/LF/NUL")
     }
 
     pub fn install_host_service(cfg: &DaemonSupervisorConfig) -> Result<String, String> {
+        if let Some(custom) = cfg.custom_binary_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_custom_binary_path(custom)?;
+        }
+        let bind = effective_bind(cfg);
+        reject_control_chars("bind_addr", &bind)?;
+        if let Some(db) = cfg.db_path.as_deref() {
+            reject_control_chars("db_path", db)?;
+        }
         let bin = installed_binary_path()
             .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().to_string())
             .or_else(|| detect_native_binary(cfg))
             .ok_or("No MetroDeck Core binary installed to run in Host mode")?;
-        let args = daemon_args(cfg, &effective_bind(cfg));
+        if !path_has_allowed_daemon_filename(&bin) {
+            return Err(format!("Refusing to register non-daemon binary as Host mode service: {bin}"));
+        }
+        reject_control_chars("bin", &bin)?;
+        let args = daemon_args(cfg, &bind);
         let dir = data_dir().ok_or("Cannot resolve MetroDeck data directory")?;
         let log = log_path().ok_or("Cannot resolve log path")?;
+        reject_control_chars("wd", &dir.to_string_lossy())?;
+        reject_control_chars("log", &log.to_string_lossy())?;
         if let Some(parent) = log.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -917,7 +1158,7 @@ mod desktop {
             let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
             let unit_dir = PathBuf::from(home).join(".config/systemd/user");
             fs::create_dir_all(&unit_dir).map_err(|e| format!("create systemd dir failed: {e}"))?;
-            let body = systemd_unit(&bin, &args, &dir.to_string_lossy(), &log.to_string_lossy());
+            let body = try_systemd_unit(&bin, &args, &dir.to_string_lossy(), &log.to_string_lossy())?;
             fs::write(unit_dir.join(SYSTEMD_UNIT), body)
                 .map_err(|e| format!("write systemd unit failed: {e}"))?;
             stop_app_managed(cfg);
@@ -940,7 +1181,7 @@ mod desktop {
         {
             // Per-user Task Scheduler task: starts at logon, restarts on failure, no console.
             let _ = &log; // Task Scheduler can't redirect stdout; Core keeps its own state in dir.
-            let xml = windows_task_xml(&bin, &args, &dir.to_string_lossy());
+            let xml = try_windows_task_xml(&bin, &args, &dir.to_string_lossy())?;
             let xml_path = dir.join("host-mode-task.xml");
             // schtasks /XML expects UTF-16 LE with a BOM.
             let mut bytes = vec![0xFF, 0xFE];
@@ -950,7 +1191,7 @@ mod desktop {
             fs::write(&xml_path, bytes).map_err(|e| format!("write task XML failed: {e}"))?;
             stop_app_managed(cfg);
             thread::sleep(Duration::from_millis(400));
-            let mut create = Command::new("schtasks");
+            let mut create = Command::new(system32_exe("schtasks.exe"));
             create.args(["/Create", "/TN", WINDOWS_TASK, "/XML"]).arg(&xml_path).arg("/F");
             apply_no_window(&mut create);
             let out = create.output().map_err(|e| format!("schtasks failed: {e}"))?;
@@ -961,7 +1202,7 @@ mod desktop {
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            let mut run = Command::new("schtasks");
+            let mut run = Command::new(system32_exe("schtasks.exe"));
             run.args(["/Run", "/TN", WINDOWS_TASK]);
             apply_no_window(&mut run);
             let _ = run.output();
@@ -975,18 +1216,59 @@ mod desktop {
         }
     }
 
-    /// Task Scheduler definition for Windows Host mode (pure, unit-tested).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn windows_task_xml(bin: &str, args: &[String], working_dir: &str) -> String {
+    fn quote_windows_arg(a: &str) -> String {
+        if !a.is_empty() && !a.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+            return a.to_string();
+        }
+        let mut out = String::with_capacity(a.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in a.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    /// Validated Task Scheduler definition for Windows Host mode (rejects CR/LF/NUL & escapes quotes).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn try_windows_task_xml(
+        bin: &str,
+        args: &[String],
+        working_dir: &str,
+    ) -> Result<String, String> {
+        reject_control_chars("bin", bin)?;
+        reject_control_chars("working_dir", working_dir)?;
+        for a in args {
+            reject_control_chars("arg", a)?;
+        }
         fn esc(s: &str) -> String {
             s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
         }
         let arguments = args
             .iter()
-            .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
+            .map(|a| quote_windows_arg(a))
             .collect::<Vec<_>>()
             .join(" ");
-        format!(
+        Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>MetroDeck Core (Host mode)</Description></RegistrationInfo>
@@ -1008,7 +1290,14 @@ mod desktop {
             esc(bin),
             esc(&arguments),
             esc(working_dir)
-        )
+        ))
+    }
+
+    /// Task Scheduler definition for Windows Host mode (pure, unit-tested).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn windows_task_xml(bin: &str, args: &[String], working_dir: &str) -> String {
+        try_windows_task_xml(bin, args, working_dir)
+            .expect("windows_task_xml inputs must not contain CR/LF/NUL")
     }
 
     pub fn remove_host_service() {
@@ -1033,7 +1322,7 @@ mod desktop {
         #[cfg(target_os = "windows")]
         {
             for args in [["/End", "/TN", WINDOWS_TASK, ""], ["/Delete", "/TN", WINDOWS_TASK, "/F"]] {
-                let mut cmd = Command::new("schtasks");
+                let mut cmd = Command::new(system32_exe("schtasks.exe"));
                 cmd.args(args.iter().filter(|a| !a.is_empty()));
                 apply_no_window(&mut cmd);
                 let _ = cmd.output();
@@ -1062,7 +1351,7 @@ mod desktop {
         }
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = Command::new("schtasks");
+            let mut cmd = Command::new(system32_exe("schtasks.exe"));
             cmd.args(["/Run", "/TN", WINDOWS_TASK]);
             apply_no_window(&mut cmd);
             return cmd.output().map(|o| o.status.success()).unwrap_or(false);
@@ -1115,7 +1404,7 @@ mod desktop {
             }
             #[cfg(target_os = "windows")]
             {
-                let mut cmd = Command::new("schtasks");
+                let mut cmd = Command::new(system32_exe("schtasks.exe"));
                 cmd.args(["/End", "/TN", WINDOWS_TASK]);
                 apply_no_window(&mut cmd);
                 let _ = cmd.output();
@@ -1172,8 +1461,10 @@ mod desktop {
     fn detect_native_binary(cfg: &DaemonSupervisorConfig) -> Option<String> {
         if let Some(custom) = cfg.custom_binary_path.as_deref() {
             let trimmed = custom.trim();
-            if !trimmed.is_empty() && PathBuf::from(trimmed).exists() {
-                return Some(trimmed.to_string());
+            if !trimmed.is_empty() {
+                if let Ok(validated) = validate_custom_binary_path(trimmed) {
+                    return Some(validated);
+                }
             }
         }
         // Prefer the app-managed install, then the bundled sidecar, then legacy locations.
@@ -1275,9 +1566,9 @@ mod desktop {
 
     #[cfg(target_os = "windows")]
     fn read_wsl_log_tail(cfg: &DaemonSupervisorConfig, max_lines: usize) -> Option<String> {
-        let mut cmd = Command::new("wsl.exe");
-        if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.args(["-d", distro]);
+        let mut cmd = Command::new(system32_exe("wsl.exe"));
+        if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+            cmd.args(["-d", &distro]);
         }
         let script = format!(
             r#"tail -n {max_lines} "$HOME/.local/share/metrodeck/logs/daemon.log" 2>/dev/null || true"#
@@ -1302,14 +1593,18 @@ mod desktop {
         #[cfg(target_os = "windows")]
         {
             if let Some(custom) = cfg.custom_binary_path.as_deref() {
-                if !custom.trim().is_empty() {
-                    return Some(custom.trim().to_string());
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(validated) = validate_wsl_custom_binary_path(trimmed) {
+                        return Some(validated);
+                    }
+                    return None;
                 }
             }
             let script = wsl_binary_discovery_script();
-            let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            let mut cmd = Command::new(system32_exe("wsl.exe"));
+            if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+                cmd.args(["-d", &distro]);
             }
             cmd.args(["--", "bash", "-lc", script]);
             apply_no_window(&mut cmd);
@@ -1340,9 +1635,9 @@ mod desktop {
 
     fn read_binary_version(cfg: &DaemonSupervisorConfig, bin_path: &str) -> Option<String> {
         let out = if cfg.backend == "wsl2" && cfg!(target_os = "windows") && !bin_path.contains('\\') {
-            let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            let mut cmd = Command::new(system32_exe("wsl.exe"));
+            if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+                cmd.args(["-d", &distro]);
             }
             let script = format!("{} --version 2>/dev/null || true", shell_single_quote(bin_path));
             cmd.args(["--", "bash", "-lc", &script]);
@@ -1383,9 +1678,9 @@ mod desktop {
         bin: &str,
     ) -> Result<SpawnedDaemon, String> {
         let script = build_wsl_spawn_script(bind, bin, cfg.db_path.as_deref());
-        let mut cmd = Command::new("wsl.exe");
-        if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.args(["-d", distro]);
+        let mut cmd = Command::new(system32_exe("wsl.exe"));
+        if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+            cmd.args(["-d", &distro]);
         }
         cmd.args(["--", "bash", "-lc", &script]);
         cmd.stdin(Stdio::null())
@@ -1409,6 +1704,16 @@ mod desktop {
         bind: &str,
         bin: &str,
     ) -> Result<SpawnedDaemon, String> {
+        if !path_has_allowed_daemon_filename(bin) {
+            return Err(format!("Refusing to spawn non-daemon binary as metrodeck-daemon: {bin}"));
+        }
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            validate_custom_binary_path(bin)?;
+        }
         let mut cmd = Command::new(bin);
         cmd.args(daemon_args(cfg, bind));
         if let Some(dir) = data_dir() {
@@ -1492,20 +1797,23 @@ mod desktop {
 
     fn stop_daemon(cfg: &DaemonSupervisorConfig) {
         if cfg.backend == "wsl2" && cfg!(target_os = "windows") {
-            let mut cmd = Command::new("wsl.exe");
-            if let Some(distro) = cfg.wsl_distro.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["-d", distro]);
+            let mut cmd = Command::new(system32_exe("wsl.exe"));
+            if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+                cmd.args(["-d", &distro]);
             }
             cmd.args(["--", "bash", "-lc", "pkill -f '[m]etrodeck-daemon' 2>/dev/null || true"]);
             apply_no_window(&mut cmd);
             let _ = cmd.output();
         }
-        if cfg!(target_os = "windows") {
-            let mut cmd = Command::new("taskkill");
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = Command::new(system32_exe("taskkill.exe"));
             cmd.args(["/IM", "metrodeck-daemon.exe", "/F"]);
             apply_no_window(&mut cmd);
             let _ = cmd.output();
-        } else {
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
             // Prefer stopping only the app-managed daemon; fall back to the old broad
             // match if something is still answering on the bind address (explicit restart).
             stop_app_managed(cfg);
@@ -1583,9 +1891,7 @@ mod desktop {
         if port == 0 {
             return Err("bind_addr port must be non-zero".to_string());
         }
-        let allow_non_loopback = std::env::var("METRODECK_ALLOW_NONLOOPBACK_BIND")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let allow_non_loopback = allow_nonloopback_bind();
         let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
         if !is_loopback && !allow_non_loopback {
             return Err(format!(
@@ -1595,21 +1901,168 @@ mod desktop {
         Ok(trimmed.to_string())
     }
 
-    fn validate_custom_binary_path(raw: &str) -> Result<String, String> {
+    pub fn validate_wsl_distro(raw: &str) -> Result<String, String> {
         let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err("wsl_distro must be between 1 and 64 characters".to_string());
+        }
+        let mut chars = trimmed.chars();
+        let first = chars.next().unwrap();
+        if !first.is_ascii_alphanumeric()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "Invalid wsl_distro '{trimmed}' (only A-Z, a-z, 0-9, '.', '_', '-' allowed, must start with alphanumeric)"
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let installed = list_wsl_distros();
+            if !installed.is_empty()
+                && !installed
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(trimmed))
+            {
+                return Err(format!(
+                    "Unknown WSL distro '{trimmed}' (not in installed WSL distributions)"
+                ));
+            }
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn validated_wsl_distro_from_cfg(cfg: &DaemonSupervisorConfig) -> Option<String> {
+        cfg.wsl_distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|d| validate_wsl_distro(d).ok())
+    }
+
+    fn is_untrusted_binary_dir(canonical: &std::path::Path) -> bool {
+        let norm = canonical.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let norm_stripped = norm.strip_prefix("//?/").unwrap_or(&norm);
+        for prefix in [
+            "/tmp/",
+            "/var/tmp/",
+            "/dev/shm/",
+            "/private/tmp/",
+            "/private/var/tmp/",
+        ] {
+            if norm_stripped.starts_with(prefix) || norm_stripped == prefix.trim_end_matches('/') {
+                return true;
+            }
+        }
+        if let Ok(temp_canon) = fs::canonicalize(std::env::temp_dir()) {
+            if canonical.starts_with(&temp_canon) {
+                return true;
+            }
+        }
+        for comp in canonical.components() {
+            if let std::path::Component::Normal(os) = comp {
+                let seg = os.to_string_lossy().to_ascii_lowercase();
+                if matches!(seg.as_str(), "downloads" | "temp" | "tmp") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn validate_custom_binary_path(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("custom_binary_path must not be empty".to_string());
+        }
         if trimmed.chars().any(|c| c.is_control() || c == '\0') {
             return Err("custom_binary_path contains invalid control characters".to_string());
         }
-        let file_name = std::path::Path::new(trimmed)
+        let path = std::path::Path::new(trimmed);
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("custom_binary_path is not accessible: {e}"))?;
+        if is_reparse_or_symlink(path) {
+            return Err("custom_binary_path must not be a symbolic link or reparse point".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("custom_binary_path must point to a regular file".to_string());
+        }
+        let canonical = fs::canonicalize(path)
+            .map_err(|e| format!("Failed to canonicalize custom_binary_path: {e}"))?;
+        if is_reparse_or_symlink(&canonical) {
+            return Err("custom_binary_path resolved to a symbolic link or reparse point".to_string());
+        }
+        if is_untrusted_binary_dir(&canonical) {
+            return Err(
+                "custom_binary_path cannot reside in temporary or Downloads directories".to_string(),
+            );
+        }
+        if is_world_writable(&canonical) {
+            return Err("custom_binary_path must not be world-writable".to_string());
+        }
+        if let Some(parent) = canonical.parent() {
+            if is_reparse_or_symlink(parent) {
+                return Err(
+                    "custom_binary_path parent directory must not be a symlink or reparse point"
+                        .to_string(),
+                );
+            }
+            if is_world_writable(parent) {
+                return Err(
+                    "custom_binary_path cannot reside in a world-writable directory".to_string(),
+                );
+            }
+        }
+        let file_name = canonical
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let allowed_name = file_name.starts_with("metrodeck-daemon")
-            || file_name.starts_with("ae-daemon");
-        if !allowed_name {
+            .unwrap_or("");
+        if !is_allowed_daemon_filename(file_name, cfg!(target_os = "windows")) {
             return Err(format!(
-                "custom_binary_path must point to a metrodeck-daemon or ae-daemon executable (got '{file_name}')"
+                "custom_binary_path must point to an allowlisted metrodeck-daemon or ae-daemon executable (got '{file_name}')"
+            ));
+        }
+        has_executable_magic_bytes(&canonical, cfg!(target_os = "windows"))?;
+        Ok(canonical.to_string_lossy().into_owned())
+    }
+
+    pub fn validate_wsl_custom_binary_path(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("custom_binary_path must not be empty".to_string());
+        }
+        if trimmed.chars().any(|c| c.is_control() || c == '\0') {
+            return Err("custom_binary_path contains invalid control characters".to_string());
+        }
+        if !trimmed.starts_with('/') {
+            return Err("WSL custom_binary_path must be an absolute Linux path".to_string());
+        }
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() || segments.iter().any(|s| *s == "." || *s == "..") {
+            return Err("WSL custom_binary_path must not contain traversal segments".to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in ["/tmp/", "/var/tmp/", "/dev/shm/"] {
+            if lower.starts_with(prefix) {
+                return Err(
+                    "WSL custom_binary_path cannot reside in temporary directories".to_string(),
+                );
+            }
+        }
+        if segments.iter().any(|s| {
+            let l = s.to_ascii_lowercase();
+            matches!(l.as_str(), "downloads" | "temp" | "tmp")
+        }) {
+            return Err(
+                "WSL custom_binary_path cannot reside in temporary or Downloads directories"
+                    .to_string(),
+            );
+        }
+        let file_name = segments.last().copied().unwrap_or("");
+        if !is_allowed_daemon_filename(file_name, false) {
+            return Err(format!(
+                "WSL custom_binary_path must point to an allowlisted metrodeck-daemon or ae-daemon executable (got '{file_name}')"
             ));
         }
         Ok(trimmed.to_string())
@@ -1626,8 +2079,12 @@ mod desktop {
             }
         }
         if let Some(d) = args.wsl_distro {
-            let trimmed = d.trim().to_string();
-            cfg.wsl_distro = if trimmed.is_empty() { None } else { Some(trimmed) };
+            let trimmed = d.trim();
+            cfg.wsl_distro = if trimmed.is_empty() {
+                None
+            } else {
+                Some(validate_wsl_distro(trimmed)?)
+            };
         }
         if let Some(addr) = args.bind_addr {
             let trimmed = addr.trim();
@@ -1645,12 +2102,17 @@ mod desktop {
             let trimmed = p.trim();
             cfg.custom_binary_path = if trimmed.is_empty() {
                 None
+            } else if cfg.backend == "wsl2" && cfg!(target_os = "windows") && trimmed.starts_with('/') {
+                Some(validate_wsl_custom_binary_path(trimmed)?)
             } else {
                 Some(validate_custom_binary_path(trimmed)?)
             };
         }
         if let Some(db) = args.db_path {
             let trimmed = db.trim().to_string();
+            if !trimmed.is_empty() {
+                reject_control_chars("db_path", &trimmed)?;
+            }
             cfg.db_path = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
         save_config(&cfg)?;
@@ -1988,12 +2450,12 @@ pub fn open_daemon_logs() -> Result<(), String> {
         if !path.exists() {
             let _ = std::fs::write(&path, "");
         }
-        let opener = if cfg!(target_os = "macos") {
-            "open"
+        let opener: std::path::PathBuf = if cfg!(target_os = "macos") {
+            std::path::PathBuf::from("open")
         } else if cfg!(target_os = "windows") {
-            "explorer"
+            desktop::windows_root_exe("explorer.exe")
         } else {
-            "xdg-open"
+            std::path::PathBuf::from("xdg-open")
         };
         std::process::Command::new(opener)
             .arg(&path)
@@ -2322,5 +2784,180 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_wsl_distro_rejects_flags_and_shell_metachars() {
+        use super::desktop::validate_wsl_distro;
+        assert_eq!(validate_wsl_distro("Ubuntu-24.04").unwrap(), "Ubuntu-24.04");
+        assert_eq!(validate_wsl_distro("Debian_12").unwrap(), "Debian_12");
+        assert!(validate_wsl_distro("").is_err());
+        assert!(validate_wsl_distro("-e").is_err());
+        assert!(validate_wsl_distro("--exec").is_err());
+        assert!(validate_wsl_distro("Ubuntu; rm -rf /").is_err());
+        assert!(validate_wsl_distro("Ubuntu\nEvil").is_err());
+        assert!(validate_wsl_distro(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn validate_custom_binary_path_rejects_temp_downloads_and_symlinks() {
+        use super::desktop::validate_custom_binary_path;
+        let tmp_dir = std::env::temp_dir().join(format!("mdt-sec-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_bin = tmp_dir.join("metrodeck-daemon");
+        std::fs::write(&tmp_bin, b"#!/bin/sh\n").unwrap();
+
+        // Regular file in temp dir must be rejected
+        assert!(validate_custom_binary_path(&tmp_bin.to_string_lossy()).is_err());
+
+        // Directory (non-regular file) must be rejected
+        assert!(validate_custom_binary_path(&tmp_dir.to_string_lossy()).is_err());
+
+        // Symlink must be rejected
+        #[cfg(unix)]
+        {
+            let link_path = tmp_dir.join("metrodeck-daemon-link");
+            std::os::unix::fs::symlink(&tmp_bin, &link_path).unwrap();
+            assert!(validate_custom_binary_path(&link_path.to_string_lossy()).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn probe_health_rejects_crlf_and_caps_response_size() {
+        use super::desktop::probe_health_addrs;
+        use std::net::SocketAddr;
+
+        let sock: SocketAddr = "127.0.0.1:8420".parse().unwrap();
+        let (ok, _, detail) = probe_health_addrs(&[sock], "localhost:8420\r\nX-Injected: 1");
+        assert!(!ok);
+        assert!(detail.contains("control characters"), "got: {detail}");
+
+        // Server sending > 64 KiB must be capped and not OOM or hang
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+                let _ = stream.write_all(header);
+                let junk = vec![b' '; 128 * 1024];
+                let _ = stream.write_all(&junk);
+                let _ = stream.write_all(b"{\"ok\":true}");
+                let _ = stream.flush();
+            }
+        });
+        let (ok_big, _, _) = probe_health_addrs(&[addr], "127.0.0.1:8420");
+        assert!(!ok_big, "oversized response past 64 KiB cap must not parse trailing JSON");
+    }
+
+    #[test]
+    fn round2_rejects_script_extensions_control_chars_and_nonloopback_probes() {
+        use super::desktop::{
+            probe_health, try_systemd_unit, try_windows_task_xml, validate_wsl_custom_binary_path,
+        };
+
+        // WSL custom binary path rejects script extensions, traversal, and temp dirs
+        assert_eq!(
+            validate_wsl_custom_binary_path("/home/alice/.local/bin/metrodeck-daemon").unwrap(),
+            "/home/alice/.local/bin/metrodeck-daemon"
+        );
+        for bad in [
+            "/home/alice/.local/bin/metrodeck-daemon.sh",
+            "/home/alice/.local/bin/metrodeck-daemon.py",
+            "/home/alice/.local/bin/metrodeck-daemon.cmd",
+            "/home/alice/.local/bin/metrodeck-daemon.bat",
+            "/home/alice/.local/bin/metrodeck-daemon.ps1",
+            "/home/alice/.local/bin/metrodeck-daemon.vbs",
+            "/home/alice/.local/bin/metrodeck-daemon.js",
+            "/tmp/metrodeck-daemon",
+            "/home/alice/../bin/metrodeck-daemon",
+            "relative/metrodeck-daemon",
+            "/usr/bin/bash",
+        ] {
+            assert!(
+                validate_wsl_custom_binary_path(bad).is_err(),
+                "expected rejection for WSL binary path: {bad}"
+            );
+        }
+
+        // systemd unit and Windows task XML reject CR/LF/NUL injection
+        assert!(try_systemd_unit("/bin/metrodeck-daemon\nExecStart=/bin/sh", &[], "/w", "/l.log").is_err());
+        assert!(try_systemd_unit("/bin/metrodeck-daemon", &["--db".into(), "/a\rb".into()], "/w", "/l.log").is_err());
+        assert!(try_systemd_unit("/bin/metrodeck-daemon", &[], "/w\0x", "/l.log").is_err());
+        assert!(try_windows_task_xml(r"C:\MetroDeck\metrodeck-daemon.exe", &["--db".into(), "a\nb".into()], r"C:\MetroDeck").is_err());
+
+        // Windows task XML properly escapes embedded quotes in arguments
+        let xml = try_windows_task_xml(
+            r"C:\MetroDeck\metrodeck-daemon.exe",
+            &["--db".into(), r#"C:\a"b\db"#.into()],
+            r"C:\MetroDeck",
+        )
+        .unwrap();
+        assert!(
+            xml.contains(r"&quot;C:\a\&quot;b\db&quot;"),
+            "expected escaped embedded quote in task XML, got: {xml}"
+        );
+
+        // Non-loopback health probe is refused unless METRODECK_ALLOW_NONLOOPBACK_BIND is set
+        let (ok_remote, _, detail) = probe_health("192.0.2.1:8420");
+        assert!(!ok_remote);
+        assert!(
+            detail.contains("non-loopback"),
+            "expected non-loopback refusal detail, got: {detail}"
+        );
+
+        // Round-3: strict allowlist rejects arbitrary extensions (.rb, .pl, .zsh, .php, etc.)
+        use super::desktop::is_allowed_daemon_filename;
+        assert!(is_allowed_daemon_filename("metrodeck-daemon", false));
+        assert!(is_allowed_daemon_filename("ae-daemon", false));
+        assert!(is_allowed_daemon_filename("metrodeck-daemon-x86_64-unknown-linux-gnu", false));
+        assert!(is_allowed_daemon_filename("metrodeck-daemon.exe", true));
+        assert!(is_allowed_daemon_filename("metrodeck-daemon-x86_64-pc-windows-msvc.exe", true));
+        for bad_unix in [
+            "metrodeck-daemon.rb",
+            "metrodeck-daemon.pl",
+            "metrodeck-daemon.zsh",
+            "metrodeck-daemon.php",
+            "metrodeck-daemon.awk",
+            "metrodeck-daemon.mjs",
+            "metrodeck-daemon.exe",
+            "metrodeck-daemon-bad.sh",
+            "metrodeck-daemon-",
+            "bash",
+        ] {
+            assert!(
+                !is_allowed_daemon_filename(bad_unix, false),
+                "expected unix allowlist rejection for {bad_unix}"
+            );
+        }
+        for bad_win in [
+            "metrodeck-daemon",
+            "metrodeck-daemon.ps1",
+            "metrodeck-daemon.ps1.exe",
+            "metrodeck-daemon.cmd",
+            "evil.exe",
+        ] {
+            assert!(
+                !is_allowed_daemon_filename(bad_win, true),
+                "expected windows allowlist rejection for {bad_win}"
+            );
+        }
+
+        // Round-3: try_systemd_unit escapes % -> %% and $ -> $$ and double-quotes paths
+        let escaped_unit = try_systemd_unit(
+            "/home/u%20/$USER/metrodeck-daemon",
+            &["--db".into(), "/data/%h/$HOME/db".into()],
+            "/work/%u/$DIR",
+            "/logs/%t/$LOG.log",
+        )
+        .unwrap();
+        assert!(escaped_unit.contains("ExecStart=\"/home/u%%20/$$USER/metrodeck-daemon\" \"--db\" \"/data/%%h/$$HOME/db\""));
+        assert!(escaped_unit.contains("WorkingDirectory=\"/work/%%u/$$DIR\""));
+        assert!(escaped_unit.contains("StandardOutput=append:\"/logs/%%t/$$LOG.log\""));
+        assert!(escaped_unit.contains("StandardError=append:\"/logs/%%t/$$LOG.log\""));
     }
 }

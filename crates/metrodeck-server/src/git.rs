@@ -138,6 +138,7 @@ pub async fn setup_project_git(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let default_branch = requested_branch.unwrap_or("main").to_string();
+    validate_git_ref_or_remote(&default_branch, "branch")?;
 
     let local_dir = resolve_target_workspace_dir(state, project_name, setup.local_path.as_deref())?;
     let local_path_str = local_dir.to_string_lossy().into_owned();
@@ -340,9 +341,10 @@ pub async fn setup_project_git(
             )
             .await?;
 
+            validate_git_remote_url(&created_repo.clone_url)?;
             let add_remote = run_git_cmd(
                 Some(&local_dir),
-                &["remote", "add", "origin", &created_repo.clone_url],
+                &["remote", "add", "--", "origin", &created_repo.clone_url],
                 bundle.as_ref(),
             )
             .await?;
@@ -358,7 +360,7 @@ pub async fn setup_project_git(
             if setup.push_initial_commit && has_any_commit(&local_dir).await {
                 let push_out = run_git_cmd(
                     Some(&local_dir),
-                    &["push", "-u", "origin", &default_branch],
+                    &["push", "-u", "--", "origin", &default_branch],
                     bundle.as_ref(),
                 )
                 .await?;
@@ -411,12 +413,15 @@ pub async fn setup_project_git(
         }
 
         ProjectGitMode::InitLocal => {
-            let remote_url = setup
+            let remote_url = match setup
                 .remote_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(String::from);
+            {
+                Some(raw_url) => Some(validate_git_remote_url(raw_url)?.to_string()),
+                None => None,
+            };
 
             let preferred_int = resolve_preferred_git_integration(
                 state,
@@ -452,7 +457,7 @@ pub async fn setup_project_git(
                 let _ = run_git_cmd(Some(&local_dir), &["remote", "remove", "origin"], None).await;
                 let add_remote = run_git_cmd(
                     Some(&local_dir),
-                    &["remote", "add", "origin", &url],
+                    &["remote", "add", "--", "origin", &url],
                     bundle.as_ref(),
                 )
                 .await?;
@@ -676,6 +681,21 @@ pub async fn project_link_git_resource(
     let target = req.target.trim().to_string();
     if target.is_empty() {
         return Err("target (or url) is required to link a git resource".into());
+    }
+    crate::routes::api::validate_workspace_seed(state, &target)?;
+    if let Some(ref lp) = req.local_path {
+        let trimmed = lp.trim();
+        if !trimmed.is_empty() {
+            crate::routes::api::validate_workspace_seed(state, trimmed)?;
+        }
+    }
+    for key in ["local_path", "bare_root", "bare_dir"] {
+        if let Some(val) = req.metadata.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            crate::routes::api::validate_workspace_seed(state, val)?;
+        }
+    }
+    if let Some(b) = req.default_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_ref_or_remote(b, "branch")?;
     }
 
     let project = state
@@ -929,6 +949,7 @@ pub async fn project_add_git_repo(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("main")
                 .to_string();
+            validate_git_ref_or_remote(&default_branch, "branch")?;
             let bundle = state
                 .integrations
                 .resolve_git_credentials(Some(&integration.id), false)?;
@@ -970,7 +991,7 @@ pub async fn project_add_git_repo(
                 if req.push_initial_commit && has_any_commit(wt).await {
                     let push = run_git_cmd(
                         Some(wt),
-                        &["push", "-u", "origin", &default_branch],
+                        &["push", "-u", "--", "origin", &default_branch],
                         bundle.as_ref(),
                     )
                     .await?;
@@ -1591,8 +1612,12 @@ pub async fn project_git_fetch(
     if req.prune {
         args.push("--prune");
     }
-    let remote = req.remote.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let remote = match req.remote.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_git_ref_or_remote(r, "remote")?),
+        None => None,
+    };
     if let Some(r) = remote {
+        args.push("--");
         args.push(r);
     } else {
         args.push("--all");
@@ -1645,14 +1670,22 @@ pub async fn project_git_pull(
     if req.rebase {
         args.push("--rebase");
     }
-    let remote = req.remote.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let branch = req.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let remote = match req.remote.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_git_ref_or_remote(r, "remote")?),
+        None => None,
+    };
+    let branch = match req.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(validate_git_ref_or_remote(b, "branch")?),
+        None => None,
+    };
     if let Some(r) = remote {
+        args.push("--");
         args.push(r);
         if let Some(b) = branch {
             args.push(b);
         }
     } else if let Some(b) = branch {
+        args.push("--");
         args.push("origin");
         args.push(b);
     }
@@ -1700,20 +1733,15 @@ pub async fn project_git_push(
     )
     .await?;
 
-    let remote = req
-        .remote
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("origin");
+    let remote = match req.remote.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => validate_git_ref_or_remote(r, "remote")?,
+        None => "origin",
+    };
     let detected_branch = current_branch(&repo_dir).await;
-    let branch = req
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or(detected_branch);
+    let branch = match req.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => Some(validate_git_ref_or_remote(b, "branch")?.to_string()),
+        None => detected_branch,
+    };
 
     let mut args = vec!["push"];
     if req.set_upstream {
@@ -1722,6 +1750,7 @@ pub async fn project_git_push(
     if req.force_with_lease {
         args.push("--force-with-lease");
     }
+    args.push("--");
     args.push(remote);
     if let Some(ref b) = branch {
         args.push(b.as_str());
@@ -2020,10 +2049,13 @@ async fn list_github_repos_cli(
     state: &AppState,
     integration: &ProviderIntegration,
 ) -> Result<Vec<GitRepoSummary>, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("gh");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("gh"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args([
             "api",
             "--hostname",
@@ -2059,7 +2091,8 @@ async fn create_github_repo_http(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("{api_base}/orgs/{org}/repos")
+        let valid_org = crate::net_security::validate_url_path_segment("namespace", org)?;
+        format!("{api_base}/orgs/{valid_org}/repos")
     } else {
         format!("{api_base}/user/repos")
     };
@@ -2099,7 +2132,10 @@ async fn create_github_repo_cli(
     integration: &ProviderIntegration,
     req: &CreateRemoteRepoRequest,
 ) -> Result<GitRepoSummary, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("gh");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("gh"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
     let endpoint = if let Some(org) = req
@@ -2108,7 +2144,8 @@ async fn create_github_repo_cli(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("orgs/{org}/repos")
+        let valid_org = crate::net_security::validate_url_path_segment("namespace", org)?;
+        format!("orgs/{valid_org}/repos")
     } else {
         "user/repos".to_string()
     };
@@ -2130,7 +2167,7 @@ async fn create_github_repo_cli(
         args.push("-f".to_string());
         args.push(format!("description={}", req.description.trim()));
     }
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args(&args)
         .env_clear()
         .envs(&iso_env)
@@ -2183,10 +2220,13 @@ async fn list_gitlab_repos_cli(
     state: &AppState,
     integration: &ProviderIntegration,
 ) -> Result<Vec<GitRepoSummary>, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("glab");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("glab"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args([
             "api",
             "--hostname",
@@ -2232,32 +2272,36 @@ async fn create_gitlab_repo_http(
     {
         if let Ok(ns_id) = ns.parse::<u64>() {
             payload["namespace_id"] = json!(ns_id);
-        } else if let Ok(ns_resp) = client
-            .get(format!("{api_base}/namespaces?search={ns}"))
-            .header("PRIVATE-TOKEN", token)
-            .header("User-Agent", "metrodeck")
-            .send()
-            .await
-        {
-            if let Ok(arr) = ns_resp.json::<Value>().await {
-                if let Some(id) = arr
-                    .as_array()
-                    .and_then(|list| {
-                        list.iter().find(|n| {
-                            n.get("full_path")
-                                .and_then(|v| v.as_str())
-                                .map(|p| p.eq_ignore_ascii_case(ns))
-                                .unwrap_or(false)
-                                || n.get("path")
+        } else {
+            let valid_ns = crate::net_security::validate_url_subpath("namespace", ns)?;
+            if let Ok(ns_resp) = client
+                .get(format!("{api_base}/namespaces"))
+                .query(&[("search", valid_ns)])
+                .header("PRIVATE-TOKEN", token)
+                .header("User-Agent", "metrodeck")
+                .send()
+                .await
+            {
+                if let Ok(arr) = ns_resp.json::<Value>().await {
+                    if let Some(id) = arr
+                        .as_array()
+                        .and_then(|list| {
+                            list.iter().find(|n| {
+                                n.get("full_path")
                                     .and_then(|v| v.as_str())
-                                    .map(|p| p.eq_ignore_ascii_case(ns))
+                                    .map(|p| p.eq_ignore_ascii_case(valid_ns))
                                     .unwrap_or(false)
+                                    || n.get("path")
+                                        .and_then(|v| v.as_str())
+                                        .map(|p| p.eq_ignore_ascii_case(valid_ns))
+                                        .unwrap_or(false)
+                            })
                         })
-                    })
-                    .and_then(|n| n.get("id"))
-                    .and_then(|v| v.as_u64())
-                {
-                    payload["namespace_id"] = json!(id);
+                        .and_then(|n| n.get("id"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        payload["namespace_id"] = json!(id);
+                    }
                 }
             }
         }
@@ -2294,7 +2338,10 @@ async fn create_gitlab_repo_cli(
     integration: &ProviderIntegration,
     req: &CreateRemoteRepoRequest,
 ) -> Result<GitRepoSummary, String> {
-    let bin = integration.cli_binary.as_deref().unwrap_or("glab");
+    let bin = crate::integrations::validate_provider_cli_binary(
+        &integration.provider,
+        integration.cli_binary.as_deref().unwrap_or("glab"),
+    )?;
     let host = integration_hostname(integration);
     let iso_env = state.integrations.isolated_cli_env_for(&integration.id)?;
     let slug = metrodeck_protocol::slugify_name(&req.name, "project");
@@ -2321,7 +2368,7 @@ async fn create_gitlab_repo_cli(
         args.push("-f".to_string());
         args.push(format!("description={}", req.description.trim()));
     }
-    let out = Command::new(bin)
+    let out = Command::new(&bin)
         .args(&args)
         .env_clear()
         .envs(&iso_env)
@@ -2441,10 +2488,88 @@ fn parse_gitlab_repo_item(v: &Value) -> Option<GitRepoSummary> {
 // -----------------------------------------------------------------------------
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
+    crate::net_security::build_lan_http_client(std::time::Duration::from_secs(15), false)
         .map_err(|e| format!("build http client: {e}"))
+}
+
+pub(crate) fn validate_git_ref_or_remote<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("git {label} cannot be empty"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("invalid git {label} '{trimmed}': leading '-' is not allowed"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "invalid git {label}: control characters and whitespace are not allowed"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::")
+        || lower.starts_with("fd::")
+        || lower.starts_with("file://")
+        || lower.contains("::ext::")
+    {
+        return Err(format!("disallowed git protocol in {label}"));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_git_remote_url(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("git remote URL cannot be empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err("invalid git remote URL: leading '-' is not allowed".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("invalid git remote URL: control characters are not allowed".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::")
+        || lower.starts_with("fd::")
+        || lower.starts_with("file://")
+        || lower.contains("::ext::")
+    {
+        return Err(format!("disallowed git remote protocol in '{trimmed}'"));
+    }
+    Ok(trimmed)
+}
+
+/// Resolve a candidate path without allowing `..` traversal or symlink escapes,
+/// canonicalizing the deepest existing ancestor when the leaf does not exist yet.
+fn canonicalize_candidate_path(path: &Path) -> Result<PathBuf, String> {
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("path traversal ('..') is not allowed in explicit_local_path".into());
+        }
+    }
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .map_err(|e| format!("canonicalize path {}: {e}", path.display()));
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            let mut base = std::fs::canonicalize(cur)
+                .map_err(|e| format!("canonicalize ancestor {}: {e}", cur.display()))?;
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            return Ok(base);
+        }
+        let Some(name) = cur.file_name() else {
+            return Err(format!("cannot resolve workspace path '{}'", path.display()));
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Err(format!("cannot resolve workspace path '{}'", path.display()));
+        };
+        cur = parent;
+    }
 }
 
 fn resolve_target_workspace_dir(
@@ -2452,18 +2577,6 @@ fn resolve_target_workspace_dir(
     project_name: &str,
     explicit_local_path: Option<&str>,
 ) -> Result<PathBuf, String> {
-    if let Some(raw) = explicit_local_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        let abs = if p.is_absolute() {
-            p
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(&p))
-                .unwrap_or(p)
-        };
-        return Ok(abs);
-    }
-
     let base = if state.config.workspaces_dir.is_absolute() {
         state.config.workspaces_dir.clone()
     } else {
@@ -2473,6 +2586,39 @@ fn resolve_target_workspace_dir(
     };
     std::fs::create_dir_all(&base)
         .map_err(|e| format!("create workspaces dir {}: {e}", base.display()))?;
+    let canonical_base = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+
+    if let Some(raw) = explicit_local_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.chars().any(|c| c.is_control()) {
+            return Err("explicit local_path contains invalid control characters".into());
+        }
+        let p = PathBuf::from(raw);
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            canonical_base.join(&p)
+        };
+        let resolved = canonicalize_candidate_path(&abs)?;
+        let mut allowed_roots = vec![canonical_base.clone()];
+        if let Ok(projects) = state.store.list_projects() {
+            for prj in projects {
+                let (_, root_opt) = crate::project_fs::resolve_project_local_root(&prj);
+                if let Some(root) = root_opt {
+                    if let Ok(canon_root) = std::fs::canonicalize(&root) {
+                        allowed_roots.push(canon_root);
+                    }
+                }
+            }
+        }
+        if !allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+            return Err(format!(
+                "explicit local_path '{}' must reside within configured workspaces_dir ({}) or a registered project root",
+                resolved.display(),
+                canonical_base.display()
+            ));
+        }
+        return Ok(resolved);
+    }
 
     let slug = metrodeck_protocol::slugify_name(project_name, "project");
     let candidate = base.join(&slug);
@@ -2666,7 +2812,7 @@ pub async fn ensure_project_repo_cloned_for_host(
 
 /// If `dir` is a Clawtree-style `.bare` worktree parent (`<root>/.bare` + `<root>/.git`),
 /// resolve it to the primary checked-out worktree directory (e.g., `<root>/main`).
-fn resolve_bare_root_to_worktree(dir: &Path, default_branch: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_bare_root_to_worktree(dir: &Path, default_branch: Option<&str>) -> PathBuf {
     if !(dir.join(".bare").is_dir() && dir.join(".git").is_file()) {
         return dir.to_path_buf();
     }
@@ -2728,6 +2874,11 @@ async fn clone_into_bare_worktree(
     fallback_branch: &str,
     bundle: Option<&GitCredentialBundle>,
 ) -> Result<BareWorktreeCloneResult, String> {
+    let remote_url = validate_git_remote_url(remote_url)?;
+    if let Some(req_b) = requested_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_ref_or_remote(req_b, "branch")?;
+    }
+
     let bare_dir = repo_root.join(".bare");
     if bare_dir.exists() {
         return Err(format!(
@@ -2748,7 +2899,7 @@ async fn clone_into_bare_worktree(
     let bare_dir_str = bare_dir.to_string_lossy().into_owned();
     let clone_out = run_git_cmd(
         None,
-        &["clone", "--bare", remote_url, &bare_dir_str],
+        &["clone", "--bare", "--", remote_url, &bare_dir_str],
         bundle,
     )
     .await?;
@@ -2831,6 +2982,8 @@ async fn clone_into_bare_worktree(
         }
     };
 
+    validate_git_ref_or_remote(&branch, "branch")?;
+
     let worktree_folder = sanitize_worktree_folder_name(&branch);
     let worktree_dir = repo_root.join(&worktree_folder);
     let worktree_str = worktree_dir.to_string_lossy().into_owned();
@@ -2841,7 +2994,7 @@ async fn clone_into_bare_worktree(
     if has_local_ref {
         let wt = run_git_cmd(
             Some(repo_root),
-            &["worktree", "add", &worktree_str, &branch],
+            &["worktree", "add", "--", &worktree_str, &branch],
             bundle,
         )
         .await?;
@@ -2856,7 +3009,7 @@ async fn clone_into_bare_worktree(
             let upstream = format!("origin/{branch}");
             let _ = run_git_cmd(
                 Some(&worktree_dir),
-                &["branch", "--set-upstream-to", &upstream, &branch],
+                &["branch", "--set-upstream-to", &upstream, "--", &branch],
                 None,
             )
             .await;
@@ -2871,6 +3024,7 @@ async fn clone_into_bare_worktree(
                 "--track",
                 "-b",
                 &branch,
+                "--",
                 &worktree_str,
                 &upstream,
             ],
@@ -2890,7 +3044,7 @@ async fn clone_into_bare_worktree(
         // Prefer `git worktree add --orphan` (Git >= 2.42) with a clean fallback for Git < 2.42.
         let orphan = run_git_cmd(
             Some(repo_root),
-            &["worktree", "add", "--orphan", "-b", &branch, &worktree_str],
+            &["worktree", "add", "--orphan", "-b", &branch, "--", &worktree_str],
             bundle,
         )
         .await?;
@@ -3043,6 +3197,7 @@ async fn init_local_repo_dir(
     create_readme: bool,
     bundle: Option<&GitCredentialBundle>,
 ) -> Result<(), String> {
+    let default_branch = validate_git_ref_or_remote(default_branch, "branch")?;
     let init_res = run_git_cmd(Some(local_dir), &["init", "-b", default_branch], bundle).await?;
     if !init_res.ok {
         // Fallback for older git versions without `init -b`.
@@ -3140,6 +3295,16 @@ pub(crate) async fn run_git_cmd(
     bundle: Option<&GitCredentialBundle>,
 ) -> Result<GitOperationResponse, String> {
     let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -3395,6 +3560,38 @@ mod tests {
             extract_project_remote_url(&project).as_deref(),
             Some("https://github.com/Sorrer/ClawTree.git")
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn git_validators_and_workspace_dir_confinement_block_injection_and_escape() {
+        assert!(validate_git_ref_or_remote("origin", "remote").is_ok());
+        assert!(validate_git_ref_or_remote("feature/sec-1", "branch").is_ok());
+        assert!(validate_git_ref_or_remote("--upload-pack=id", "remote").is_err());
+        assert!(validate_git_ref_or_remote("ext::sh -c id", "remote").is_err());
+        assert!(validate_git_ref_or_remote("file:///etc/passwd", "remote").is_err());
+        assert!(validate_git_ref_or_remote("main\nid", "branch").is_err());
+
+        assert!(validate_git_remote_url("https://github.com/AlwaysOverScope/metrodeck.git").is_ok());
+        assert!(validate_git_remote_url("git@github.com:AlwaysOverScope/metrodeck.git").is_ok());
+        assert!(validate_git_remote_url("-oProxyCommand=id").is_err());
+        assert!(validate_git_remote_url("ext::sh -c touch /tmp/pwn").is_err());
+        assert!(validate_git_remote_url("file:///tmp/repo").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("ae-git-ws-sec-{}", Uuid::now_v7()));
+        let ws_dir = tmp.join("workspaces");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.workspaces_dir = ws_dir.clone();
+        cfg.db_path = tmp.join("test.db");
+        let store = Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        assert!(resolve_target_workspace_dir(&state, "demo", Some("/etc/shadow")).is_err());
+        assert!(resolve_target_workspace_dir(&state, "demo", Some("../outside")).is_err());
+        let inside = ws_dir.join("demo-repo");
+        assert!(resolve_target_workspace_dir(&state, "demo", Some(&inside.to_string_lossy())).is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

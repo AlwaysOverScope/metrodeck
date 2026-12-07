@@ -22,11 +22,65 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+fn in_flight_command_watchers() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Receiver<bool>>,
+> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>> =
+        OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Execute a single `ClientCommand` with transactional idempotency deduplication.
 ///
-/// Guarantees that NYC subway retries (ambiguous signal mid-flight) never duplicate
-/// agent prompts, tasks, projects, approvals, or invoice sends.
+/// Guarantees that NYC subway retries (ambiguous signal mid-flight, including concurrent
+/// retries arriving while the first attempt is still executing) never duplicate agent
+/// prompts, tasks, projects, approvals, or invoice sends.
 pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) -> CommandAck {
+    let tx_finish = loop {
+        if let Ok(Some(existing)) = state.store.get_idempotent_ack(&cmd.command_id) {
+            return existing;
+        }
+        let wait_rx = {
+            let mut guard = in_flight_command_watchers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rx) = guard.get(&cmd.command_id) {
+                Some(rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                guard.insert(cmd.command_id.clone(), rx);
+                break tx;
+            }
+        };
+        if let Some(mut rx) = wait_rx {
+            let _ = rx.wait_for(|done| *done).await;
+        }
+    };
+
+    struct InFlightCommandGuard {
+        command_id: String,
+        tx: Option<tokio::sync::watch::Sender<bool>>,
+    }
+    impl Drop for InFlightCommandGuard {
+        fn drop(&mut self) {
+            {
+                let mut guard = in_flight_command_watchers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(&self.command_id);
+            }
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    let _in_flight_guard = InFlightCommandGuard {
+        command_id: cmd.command_id.clone(),
+        tx: Some(tx_finish),
+    };
+
     if let Ok(Some(existing)) = state.store.get_idempotent_ack(&cmd.command_id) {
         return existing;
     }
@@ -158,11 +212,66 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
     ack
 }
 
+fn validate_project_resource_paths(
+    state: &AppState,
+    kind: &metrodeck_protocol::ProjectResourceKind,
+    target: &str,
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let is_path_or_repo_kind = match kind {
+        metrodeck_protocol::ProjectResourceKind::GithubRepo
+        | metrodeck_protocol::ProjectResourceKind::GitlabRepo
+        | metrodeck_protocol::ProjectResourceKind::GitRepo => true,
+        metrodeck_protocol::ProjectResourceKind::Custom(k) => matches!(
+            k.to_ascii_lowercase().as_str(),
+            "local_path" | "folder" | "repo" | "bitbucket_repo" | "git_worktree"
+        ),
+        _ => false,
+    };
+    let trimmed_target = target.trim();
+    let lower_target = trimmed_target.to_ascii_lowercase();
+    let looks_like_path_or_proto = trimmed_target.starts_with('/')
+        || trimmed_target == "~"
+        || trimmed_target.starts_with("~/")
+        || lower_target.starts_with("file://")
+        || lower_target.starts_with("ext::")
+        || lower_target.starts_with("fd::");
+    if !trimmed_target.is_empty() && (is_path_or_repo_kind || looks_like_path_or_proto) {
+        crate::routes::api::validate_workspace_seed(state, trimmed_target)?;
+    }
+    for key in ["local_path", "bare_root", "bare_dir"] {
+        if let Some(val) = metadata.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            crate::routes::api::validate_workspace_seed(state, val)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_project(
     state: &AppState,
     mut req: CreateProjectRequest,
 ) -> Result<(Project, i64), String> {
     let now = Utc::now();
+
+    // Validate caller-supplied local paths / remote URLs before persisting or bootstrapping.
+    if let Some(ref seed) = req.workspace_seed {
+        let trimmed = seed.trim();
+        if !trimmed.is_empty() {
+            let validated = crate::routes::api::validate_workspace_seed(state, trimmed)?;
+            req.workspace_seed = Some(validated);
+        }
+    }
+    if let Some(lp) = req
+        .metadata
+        .get("git_local_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        crate::routes::api::validate_workspace_seed(state, &lp)?;
+    }
+    for res in &req.resources {
+        validate_project_resource_paths(state, &res.kind, &res.target, &res.metadata)?;
+    }
 
     // If the caller requested Git bootstrap (clone existing repo, create new GitHub/GitLab remote,
     // or initialize local git repo), execute it now so the project starts already hooked up to Git!
@@ -212,6 +321,7 @@ pub fn link_project_resource(
     project_id: &str,
     req: LinkProjectResourceRequest,
 ) -> Result<(Project, i64), String> {
+    validate_project_resource_paths(state, &req.kind, &req.target, &req.metadata)?;
     let resource = ProjectResource {
         id: metrodeck_protocol::unique_id(&req.label, "resource"),
         kind: req.kind,
@@ -247,11 +357,176 @@ pub fn create_task(state: &AppState, req: CreateTaskRequest) -> Result<(TaskItem
 /// (either reusing an existing shared sandbox pod or provisioning a new isolated one).
 ///
 /// Injects ONLY isolated credentials from an authenticated `metrodeck` AI Provider
+/// Resolve a non-clashing session display name against `existing_names` (case-insensitive).
+///
+/// - Unique names are returned trimmed as-is.
+/// - Colliding names increment monotonically past the highest existing number for the same base
+///   rather than colliding when earlier sessions are deleted (e.g. `proj-1`, `proj-3` -> `proj-4`;
+///   `foo (fork)` -> `foo (fork 2)`; `MetroDeck Orchestrator` -> `MetroDeck Orchestrator 2`).
+pub fn deduplicate_session_name(requested: &str, existing_names: &[String]) -> String {
+    let trimmed = requested.trim();
+    let candidate = if trimmed.is_empty() {
+        "session-1"
+    } else {
+        trimmed
+    };
+
+    let taken: std::collections::HashSet<String> = existing_names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+
+    if !taken.contains(&candidate.to_ascii_lowercase()) {
+        return candidate.to_string();
+    }
+
+    // Case A: Fork suffix — `<base> (fork)` or `<base> (fork <N>)`
+    if let Some((base, parsed_n)) = parse_fork_suffix(candidate) {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_fork_suffix(existing.trim()) {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1).max(2);
+        loop {
+            let attempt = format!("{base} (fork {next})");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case B: Dash-number suffix — `<base>-<N>` (e.g., `metrodeck-2`, `claude-1`)
+    if let Some((base, parsed_n)) = parse_numeric_suffix(candidate, '-') {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), '-') {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1);
+        loop {
+            let attempt = format!("{base}-{next}");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case C: Space-number suffix — `<base> <N>` (e.g., `Local Workspace 2`, `Worker 3`)
+    if let Some((base, parsed_n)) = parse_numeric_suffix(candidate, ' ') {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), ' ') {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1);
+        loop {
+            let attempt = format!("{base} {next}");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case D: Plain base name with no numeric suffix — preserve separator style.
+    let sep = if candidate.contains(' ') { ' ' } else { '-' };
+    let base_lower = candidate.to_ascii_lowercase();
+    let mut max_n: u64 = 1;
+    for existing in existing_names {
+        if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), sep) {
+            if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                max_n = ex_n;
+            }
+        }
+    }
+    let mut next = max_n.saturating_add(1);
+    loop {
+        let attempt = format!("{candidate}{sep}{next}");
+        if !taken.contains(&attempt.to_ascii_lowercase()) {
+            return attempt;
+        }
+        next = next.saturating_add(1);
+    }
+}
+
+fn parse_numeric_suffix(s: &str, sep: char) -> Option<(&str, u64)> {
+    let idx = s.rfind(sep)?;
+    let prefix = s[..idx].trim_end();
+    let suffix = &s[idx + sep.len_utf8()..];
+    if prefix.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = suffix.parse::<u64>().ok()?;
+    Some((prefix, num))
+}
+
+fn parse_fork_suffix(s: &str) -> Option<(&str, u64)> {
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(" (fork)") {
+        let base = s[..s.len() - " (fork)".len()].trim_end();
+        if !base.is_empty() {
+            return Some((base, 1));
+        }
+    }
+    if lower.ends_with(')') {
+        if let Some(open_idx) = lower.rfind(" (fork ") {
+            let base = s[..open_idx].trim_end();
+            let num_part = &s[open_idx + " (fork ".len()..s.len() - 1];
+            if !base.is_empty()
+                && !num_part.is_empty()
+                && num_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(num) = num_part.parse::<u64>() {
+                    return Some((base, num));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deduplicate a session display name against all existing sessions in the same project scope.
+pub fn unique_session_name_for_project(
+    state: &AppState,
+    project_id: Option<&str>,
+    requested: &str,
+) -> String {
+    let existing: Vec<String> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| match project_id {
+            Some(pid) => s.project_id.as_deref() == Some(pid),
+            None => s.project_id.is_none(),
+        })
+        .map(|s| s.name)
+        .collect();
+    deduplicate_session_name(requested, &existing)
+}
+
 /// Integration (never the host OS user's personal `~/.claude`, `~/.gemini`, or shell env).
 pub async fn spawn_agent(
     state: &AppState,
-    req: SpawnAgentRequest,
+    mut req: SpawnAgentRequest,
 ) -> Result<(AgentSessionSpec, i64), String> {
+    req.name = unique_session_name_for_project(state, req.project_id.as_deref(), &req.name);
     let entity_id = metrodeck_protocol::unique_id(&req.name, "agent");
 
     // Resolve optional project record for default workspace_seed and preferred Git integration.
@@ -369,6 +644,11 @@ pub async fn spawn_agent(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .or_else(|| linked_project.as_ref().and_then(|p| p.workspace_seed.clone()));
+        if let Some(ref raw_seed) = candidate {
+            if !looks_like_remote_repo_url(raw_seed) {
+                crate::routes::api::validate_workspace_seed(state, raw_seed)?;
+            }
+        }
         let exists_locally = candidate
             .as_deref()
             .map(|p| std::path::Path::new(p).is_dir())
@@ -626,10 +906,19 @@ pub async fn spawn_agent(
 
     let resolved_infra_id = target_infra_id.clone();
 
+    let effective_transport = if req.transport == metrodeck_protocol::AgentTransport::Acp
+        && crate::acp::AcpManager::supports_runtime(&req.runtime)
+    {
+        metrodeck_protocol::AgentTransport::Acp
+    } else {
+        metrodeck_protocol::AgentTransport::Tmux
+    };
+
     let spec = AgentSessionSpec {
         entity_id: entity_id.clone(),
         name: req.name.clone(),
         runtime: req.runtime,
+        transport: effective_transport,
         role: req.role,
         host_id,
         infra_id: resolved_infra_id,
@@ -826,6 +1115,79 @@ pub fn clear_prompt_queue(agent_id: &str) {
     }
 }
 
+fn normalize_prompt_for_dedup(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn recent_dispatched_prompts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, chrono::DateTime<Utc>)>>
+{
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static RECENT: OnceLock<Mutex<HashMap<String, (String, chrono::DateTime<Utc>)>>> =
+        OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_recent_dispatched_prompt(agent_id: &str, prompt: &str) {
+    let norm = normalize_prompt_for_dedup(prompt);
+    if norm.is_empty() {
+        return;
+    }
+    let mut guard = recent_dispatched_prompts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(agent_id.to_string(), (norm, Utc::now()));
+}
+
+fn was_recently_dispatched_prompt(agent_id: &str, prompt: &str, window_secs: i64) -> bool {
+    let norm = normalize_prompt_for_dedup(prompt);
+    if norm.is_empty() {
+        return false;
+    }
+    let guard = recent_dispatched_prompts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(agent_id)
+        .map(|(last_norm, at)| {
+            *last_norm == norm && (Utc::now() - *at).num_seconds().abs() <= window_secs
+        })
+        .unwrap_or(false)
+}
+
+fn remove_matching_recent_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+    prompt: &str,
+    window_secs: i64,
+) -> Option<Vec<QueuedPromptItem>> {
+    let norm = normalize_prompt_for_dedup(prompt);
+    if norm.is_empty() {
+        return None;
+    }
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let now = Utc::now();
+    let (removed_id, remaining) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(agent_id)?;
+        let pos = list.iter().rposition(|it| {
+            normalize_prompt_for_dedup(&it.prompt) == norm
+                && (now - it.created_at).num_seconds().abs() <= window_secs
+        })?;
+        let removed = list.remove(pos);
+        let remaining = list.clone();
+        if remaining.is_empty() {
+            guard.remove(agent_id);
+        }
+        (removed.id, remaining)
+    };
+    let _ = state.store.delete_agent_prompt_queue_item(&removed_id);
+    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
+    Some(remaining)
+}
+
 fn push_queued_prompt(
     state: &AppState,
     agent_id: &str,
@@ -835,13 +1197,29 @@ fn push_queued_prompt(
 ) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
     bind_prompt_queue_store(&state.store);
     hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let norm = normalize_prompt_for_dedup(&prompt);
+    let now = Utc::now();
+    {
+        let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        if !norm.is_empty() {
+            if let Some(list) = guard.get(agent_id) {
+                if let Some(existing) = list.iter().rev().find(|it| {
+                    normalize_prompt_for_dedup(&it.prompt) == norm
+                        && it.waiting_for_infra == waiting_for_infra
+                        && (now - it.created_at).num_seconds().abs() <= 15
+                }) {
+                    return (existing.clone(), list.clone());
+                }
+            }
+        }
+    }
     let item = QueuedPromptItem {
         id: format!("q_{}", uuid::Uuid::now_v7().simple()),
         agent_id: agent_id.to_string(),
         prompt,
         source,
         waiting_for_infra,
-        created_at: Utc::now(),
+        created_at: now,
     };
     let (position, snapshot) = {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -908,6 +1286,28 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
         }
     }
     drained
+}
+
+fn pop_next_runnable_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<(QueuedPromptItem, Vec<QueuedPromptItem>)> {
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let (next, remaining) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(agent_id)?;
+        let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
+        let next = list.remove(pos);
+        let remaining = list.clone();
+        if remaining.is_empty() {
+            guard.remove(agent_id);
+        }
+        (next, remaining)
+    };
+    let _ = state.store.delete_agent_prompt_queue_item(&next.id);
+    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
+    Some((next, remaining))
 }
 
 fn pop_next_queued_prompt(
@@ -1437,11 +1837,53 @@ pub async fn prompt_agent(
         }
     }
 
-    let is_busy = matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning);
+    let mut is_busy = matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning);
+    if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
+        let trimmed = req.prompt.trim();
+        // If this exact prompt was JUST dispatched to this agent within the last 8s
+        // (e.g. concurrent retry or double-tap right as status flipped Idle -> Working),
+        // deduplicate instead of stranding a duplicate copy in the queue!
+        if was_recently_dispatched_prompt(agent_id, trimmed, 8) {
+            let items = list_queued_prompts(agent_id);
+            let seq = state.store.latest_seq().unwrap_or(0);
+            return Ok((
+                json!({
+                    "agent_id": agent_id,
+                    "queued": false,
+                    "deduplicated": true,
+                    "prompt": trimmed,
+                    "items": items,
+                    "count": items.len(),
+                }),
+                seq,
+            ));
+        }
+        // If no live turn watcher is running (e.g. after daemon restart or tmux status promotion),
+        // verify whether the live tmux pane is actually idle so prompts never deadlock in the queue.
+        if !is_turn_watcher_active(agent_id) {
+            let sess_name =
+                crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+            if let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                &sess_name,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await
+            {
+                if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                    is_busy = false;
+                }
+            }
+        }
+    }
     if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
         let trimmed = req.prompt.trim();
         let (item, items) = push_queued_prompt(state, agent_id, trimmed.to_string(), source, None);
         let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
+        // Ensure a watcher exists to auto-drain this queue once the live tmux turn finishes.
+        if !is_turn_watcher_active(agent_id) {
+            spawn_orphan_queue_drain_watcher(state.clone(), agent_id.to_string());
+        }
         return Ok((
             json!({
                 "agent_id": agent_id,
@@ -1454,11 +1896,28 @@ pub async fn prompt_agent(
         ));
     }
 
+    // If sending immediately (e.g. "Send now" on an optimistic queue item before SSE replaced its ID),
+    // strip any matching recently-queued copy so the same prompt isn't sent now AND left in the queue.
+    if immediate {
+        if let Some(remaining) =
+            remove_matching_recent_queued_prompt(state, agent_id, req.prompt.trim(), 30)
+        {
+            let _ = emit_queue_updated(state, agent_id, spec.project_id.clone(), &remaining);
+        }
+    }
+
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     if interrupt_first {
         cancel_watcher(agent_id);
-        let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+        clear_acp_inflight_checkpoint(state, agent_id);
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            let _ = state.acp.cancel_turn(agent_id).await;
+        } else {
+            let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
+        }
     }
+
+    record_recent_dispatched_prompt(agent_id, &req.prompt);
 
     spec.status = EntityStatus::Working;
     spec.updated_at = Utc::now();
@@ -1475,11 +1934,15 @@ pub async fn prompt_agent(
     );
 
     let prompt_text = req.prompt.clone();
+    let remaining_queue = list_queued_prompts(agent_id);
     let payload = json!({
         "agent_id": agent_id,
         "sandbox_id": spec.sandbox_id,
         "prompt": req.prompt,
         "source": source,
+        "queued": false,
+        "items": remaining_queue,
+        "count": remaining_queue.len(),
         "forwarded_to_lockai": forwarded,
         "local_exec_spawned": !forwarded && state.config.enable_local_agent_exec,
         "immediate": immediate,
@@ -1694,6 +2157,51 @@ fn watcher_gen_map() -> &'static std::sync::Mutex<std::collections::HashMap<Stri
     GENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn active_watcher_counts() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static ACTIVE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_turn_watcher_active(agent_id: &str) -> bool {
+    let guard = active_watcher_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(agent_id).copied().unwrap_or(0) > 0
+}
+
+struct ActiveWatcherGuard {
+    agent_id: String,
+}
+
+impl ActiveWatcherGuard {
+    fn enter(agent_id: &str) -> Self {
+        let mut guard = active_watcher_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(agent_id.to_string()).or_insert(0) += 1;
+        Self {
+            agent_id: agent_id.to_string(),
+        }
+    }
+}
+
+impl Drop for ActiveWatcherGuard {
+    fn drop(&mut self) {
+        let mut guard = active_watcher_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(&self.agent_id) {
+            if *cnt <= 1 {
+                guard.remove(&self.agent_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
 fn current_watcher_gen(agent_id: &str) -> u64 {
     let guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.get(agent_id).copied().unwrap_or(0)
@@ -1803,25 +2311,92 @@ fn line_looks_busy_chrome(line: &str) -> bool {
         || line_has_busy_spinner_verb(line, &lower)
 }
 
+fn is_checklist_step_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("steps (")
+        || lower.starts_with("steps:")
+        || lower.starts_with("tasks (")
+        || lower.starts_with("plan (")
+        || lower.contains("ctrl+t")
+    {
+        return true;
+    }
+    t.starts_with("✓ ")
+        || t.starts_with("✔ ")
+        || t.starts_with("☑ ")
+        || t.starts_with("○ ")
+        || t.starts_with("☐ ")
+        || t.starts_with("● ")
+        || t.starts_with("◐ ")
+        || t.starts_with("◑ ")
+        || t.starts_with("◒ ")
+        || t.starts_with("◓ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("▶ ")
+        || t.starts_with("✗ ")
+        || t.starts_with("✕ ")
+        || t.starts_with("⊘ ")
+        || t.starts_with("– ")
+        || t.starts_with("- [x] ")
+        || t.starts_with("- [X] ")
+        || t.starts_with("- [ ] ")
+        || t.starts_with("- [-] ")
+        || t.chars()
+            .next()
+            .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+}
+
+fn is_active_checklist_step_line(line: &str, has_sibling_checklist_steps: bool) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)) {
+        return true;
+    }
+    if t.starts_with("◐ ")
+        || t.starts_with("◑ ")
+        || t.starts_with("◒ ")
+        || t.starts_with("◓ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("▶ ")
+    {
+        return true;
+    }
+    if has_sibling_checklist_steps && (t.starts_with("● ") || t.starts_with("- [-] ")) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    has_sibling_checklist_steps && (lower.contains("(in progress)") || lower.ends_with("…"))
+}
+
 pub(crate) fn pane_looks_busy(pane: &str) -> bool {
     let bottom_up: Vec<&str> = pane
         .lines()
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .take(16)
+        .take(32)
         .collect();
     if bottom_up.is_empty() {
         return false;
     }
 
-    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, restrict busy-chrome
-    // detection to the footer below it and at most 2 non-divider lines immediately above it.
-    // This prevents completed assistant output higher up the pane (which may mention words like
-    // "working...", "Esc to interrupt", or "ctrl+b") from keeping the session stuck in Working.
+    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, inspect:
+    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.).
+    //   2. Any live AGY steps checklist block immediately above the prompt (up to 16 lines),
+    //      detecting active/in-progress steps AND walking past the checklist so spinners/tool
+    //      chrome sitting above a multi-step checklist are never hidden.
+    //   3. At most 2 non-divider lines immediately above the prompt (or above the checklist).
+    // This keeps AGY live steps accurately detected while preventing completed assistant prose
+    // higher up the pane from keeping the session stuck in Working.
     if let Some(prompt_idx) = bottom_up
         .iter()
-        .take(10)
+        .take(12)
         .position(|l| is_tui_prompt_line(l))
     {
         if bottom_up[..=prompt_idx]
@@ -1830,17 +2405,59 @@ pub(crate) fn pane_looks_busy(pane: &str) -> bool {
         {
             return true;
         }
-        let above_prompt = bottom_up[(prompt_idx + 1)..]
+        let non_dividers_above: Vec<&str> = bottom_up[(prompt_idx + 1)..]
             .iter()
             .copied()
             .filter(|l| !is_box_divider_line(l))
-            .take(2);
-        return above_prompt.into_iter().any(line_looks_busy_chrome);
+            .collect();
+
+        // Detect an AGY live steps checklist block sitting immediately above the prompt.
+        let mut checklist_len = 0usize;
+        for line in non_dividers_above.iter().take(16) {
+            if is_checklist_step_line(line) {
+                checklist_len += 1;
+            } else {
+                break;
+            }
+        }
+
+        if checklist_len >= 2 {
+            let checklist_slice = &non_dividers_above[..checklist_len];
+            let has_step_siblings = checklist_slice.iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("✓ ")
+                    || t.starts_with("✔ ")
+                    || t.starts_with("☑ ")
+                    || t.starts_with("○ ")
+                    || t.starts_with("☐ ")
+                    || t.starts_with("- [x] ")
+                    || t.starts_with("- [ ] ")
+            });
+            if checklist_slice
+                .iter()
+                .any(|l| is_active_checklist_step_line(l, has_step_siblings))
+            {
+                return true;
+            }
+            // Also inspect the 2 non-divider lines right above the checklist for spinners / busy chrome.
+            if non_dividers_above[checklist_len..]
+                .iter()
+                .take(2)
+                .any(|l| line_looks_busy_chrome(l))
+            {
+                return true;
+            }
+        }
+
+        return non_dividers_above
+            .iter()
+            .take(2)
+            .any(|l| line_looks_busy_chrome(l));
     }
 
     bottom_up
         .iter()
-        .take(6)
+        .take(8)
         .any(|line| line_looks_busy_chrome(line))
 }
 
@@ -1935,6 +2552,28 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
             );
             return (EntityStatus::Working, None);
+        }
+
+        // Also check structured AGY/Claude JSONL turn state: if the session is actively awaiting
+        // a tool result or streaming a step written within the last 25s, promote back to Working
+        // even if tmux was mid-redraw or showing a tall steps checklist.
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(state, spec) {
+            if ct.awaiting_tool_result && ct.mtime_age_ms < 25_000 {
+                let mut updated = spec.clone();
+                updated.status = EntityStatus::Working;
+                updated.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::Working, "reconciled_from_jsonl": true }),
+                );
+                return (EntityStatus::Working, None);
+            }
         }
 
         if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
@@ -2162,9 +2801,14 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         return (EntityStatus::NeedsInput, Some(prompt_info));
     }
 
-    // Grace window right after a prompt is submitted (or while follow-ups are queued) so tmux
-    // has time to render busy chrome before we ever downgrade `Working` back to `Idle`.
-    if age_secs < 4 || !list_queued_prompts(&spec.entity_id).is_empty() {
+    // Grace window right after a prompt is submitted (or while an active turn watcher is
+    // draining queued follow-ups) so tmux has time to render busy chrome before we ever
+    // downgrade `Working` back to `Idle`.
+    let has_runnable_queued = list_queued_prompts(&spec.entity_id)
+        .iter()
+        .any(|q| q.waiting_for_infra.is_none());
+    let watcher_active = is_turn_watcher_active(&spec.entity_id);
+    if age_secs < 4 || (has_runnable_queued && watcher_active) {
         return (EntityStatus::Working, None);
     }
 
@@ -2172,9 +2816,57 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
         let jsonl_quiet = match runtime_turn {
             None => true,
-            Some(ref ct) => (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500) || ct.mtime_age_ms >= 5000,
+            Some(ref ct) => {
+                if ct.awaiting_tool_result {
+                    // Long-running tool calls / steps can stay quiet in JSONL for >5s; only
+                    // treat an unanswered tool_use as abandoned after 30s of silence + idle pane.
+                    ct.mtime_age_ms >= 30_000
+                } else {
+                    ct.mtime_age_ms >= 1500
+                }
+            }
         };
         if jsonl_quiet {
+            // If runnable queued prompts were stranded without an active watcher (e.g. after a
+            // daemon restart or tmux-promoted Working state), pop and dispatch the next one now!
+            if has_runnable_queued && !watcher_active && state.config.enable_local_agent_exec {
+                if let Some((next_item, remaining)) =
+                    pop_next_runnable_queued_prompt(state, &spec.entity_id)
+                {
+                    let _ = emit_queue_updated(
+                        state,
+                        &spec.entity_id,
+                        spec.project_id.clone(),
+                        &remaining,
+                    );
+                    record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
+                    let mut updated = spec.clone();
+                    updated.status = EntityStatus::Working;
+                    updated.updated_at = Utc::now();
+                    let _ = state.store.upsert_agent_session(updated);
+                    let _ = state.store.append_event(
+                        "agent.prompted",
+                        Some(spec.entity_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": spec.entity_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    );
+                    let state_bg = state.clone();
+                    let aid_bg = spec.entity_id.clone();
+                    let next_prompt = next_item.prompt;
+                    tokio::spawn(async move {
+                        run_unified_agent_turn(state_bg, aid_bg, next_prompt).await;
+                    });
+                    return (EntityStatus::Working, None);
+                }
+            }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
                 && crate::tmux::parse_tui_background_dock(&pane).2 > 0;
             let next_status = if has_dock_bg {
@@ -2252,14 +2944,488 @@ fn normalize_pane_for_stability(pane: &str) -> String {
     out
 }
 
+/// Watch an already-running live tmux turn that has no turn watcher attached (e.g. after
+/// daemon restart or direct terminal input) and automatically drain queued prompts as soon
+/// as the pane returns to its idle prompt.
+fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
+    tokio::spawn(async move {
+        if is_turn_watcher_active(&agent_id) {
+            return;
+        }
+        let _guard = ActiveWatcherGuard::enter(&agent_id);
+        let gen_id = {
+            let mut guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(agent_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+        let mut idle_ticks = 0u32;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            if current_watcher_gen(&agent_id) != gen_id {
+                return;
+            }
+            if !list_queued_prompts(&agent_id)
+                .iter()
+                .any(|q| q.waiting_for_infra.is_none())
+            {
+                return;
+            }
+            let Ok(spec) = state.store.get_agent_session(&agent_id) else {
+                return;
+            };
+            let sess_name =
+                crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+            let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                &sess_name,
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .await
+            else {
+                return;
+            };
+            if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some()
+                || has_pending_agent_question_or_access(&state, &agent_id)
+            {
+                return;
+            }
+            if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                let runtime_turn = crate::transcript::runtime_jsonl_turn_state(&state, &spec);
+                let jsonl_quiet = match runtime_turn {
+                    None => true,
+                    Some(ref ct) => {
+                        (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500)
+                            || ct.mtime_age_ms >= 5000
+                    }
+                };
+                if jsonl_quiet {
+                    idle_ticks += 1;
+                    if idle_ticks >= 2 {
+                        if let Some((next_item, remaining)) =
+                            pop_next_runnable_queued_prompt(&state, &agent_id)
+                        {
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &remaining,
+                            );
+                            record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                            let mut updated = spec.clone();
+                            updated.status = EntityStatus::Working;
+                            updated.updated_at = Utc::now();
+                            let _ = state.store.upsert_agent_session(updated);
+                            let _ = state.store.append_event(
+                                "agent.prompted",
+                                Some(agent_id.clone()),
+                                spec.project_id.clone(),
+                                json!({
+                                    "agent_id": agent_id,
+                                    "sandbox_id": spec.sandbox_id,
+                                    "prompt": next_item.prompt,
+                                    "source": next_item.source,
+                                    "forwarded_to_lockai": false,
+                                    "local_exec_spawned": true,
+                                    "dequeued_id": next_item.id,
+                                }),
+                            );
+                            drop(_guard);
+                            run_unified_agent_turn(state, agent_id, next_item.prompt).await;
+                        }
+                        return;
+                    }
+                } else {
+                    idle_ticks = 0;
+                }
+            } else {
+                idle_ticks = 0;
+            }
+        }
+    });
+}
+
+const ACP_INFLIGHT_MAX_RESUME_ATTEMPTS: u32 = 2;
+const ACP_INFLIGHT_MAX_AGE_SECS: i64 = 30 * 60;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AcpInflightCheckpoint {
+    agent_id: String,
+    prompt: String,
+    started_at: chrono::DateTime<Utc>,
+    #[serde(default)]
+    resume_attempts: u32,
+}
+
+fn acp_inflight_dir(state: &AppState) -> std::path::PathBuf {
+    state.config.credentials_dir.join("_acp_inflight")
+}
+
+fn acp_inflight_path(state: &AppState, agent_id: &str) -> std::path::PathBuf {
+    let safe_id: String = agent_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    acp_inflight_dir(state).join(format!("{safe_id}.json"))
+}
+
+fn save_acp_inflight_checkpoint(
+    state: &AppState,
+    agent_id: &str,
+    original_prompt: &str,
+    resume_attempts: u32,
+) {
+    let dir = acp_inflight_dir(state);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let cp = AcpInflightCheckpoint {
+        agent_id: agent_id.to_string(),
+        prompt: original_prompt.to_string(),
+        started_at: Utc::now(),
+        resume_attempts,
+    };
+    let path = acp_inflight_path(state, agent_id);
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_string_pretty(&cp) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Remove any persisted in-flight ACP turn checkpoint (called on turn completion,
+/// explicit user interrupt/cancel, transport switch, or session teardown).
+pub fn clear_acp_inflight_checkpoint(state: &AppState, agent_id: &str) {
+    let path = acp_inflight_path(state, agent_id);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_acp_resume_prompt(original_prompt: &str, has_conversation: bool) -> String {
+    if has_conversation {
+        format!(
+            "[System: MetroDeck daemon restarted while you were working on the previous request. \
+Inspect your current workspace/git status and continue finishing the task without redoing completed work.\n\
+Original request:\n{original_prompt}]"
+        )
+    } else {
+        original_prompt.to_string()
+    }
+}
+
+/// On daemon startup, automatically resume any ACP turns that were actively mid-flight when the
+/// daemon restarted (as well as any queued follow-up prompts waiting on an ACP session).
+/// Bounded by `ACP_INFLIGHT_MAX_RESUME_ATTEMPTS` and `ACP_INFLIGHT_MAX_AGE_SECS` to avoid crash loops.
+pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
+    if !state.config.enable_local_agent_exec {
+        return 0;
+    }
+
+    let mut resumed_agents = std::collections::HashSet::<String>::new();
+    let dir = acp_inflight_dir(&state);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let now = Utc::now();
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let Ok(cp) = serde_json::from_str::<AcpInflightCheckpoint>(&raw) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+
+            let age_secs = now.signed_duration_since(cp.started_at).num_seconds();
+            if cp.resume_attempts >= ACP_INFLIGHT_MAX_RESUME_ATTEMPTS
+                || age_secs > ACP_INFLIGHT_MAX_AGE_SECS
+                || cp.prompt.trim().is_empty()
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+
+            let Ok(mut spec) = state.store.get_agent_session(&cp.agent_id) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if spec.transport != metrodeck_protocol::AgentTransport::Acp
+                || spec.status == EntityStatus::Stopped
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+
+            let next_attempts = cp.resume_attempts + 1;
+            let has_conv = spec
+                .conversation_id
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let resume_prompt = build_acp_resume_prompt(&cp.prompt, has_conv);
+
+            save_acp_inflight_checkpoint(&state, &cp.agent_id, &cp.prompt, next_attempts);
+            spec.status = EntityStatus::Working;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec.clone());
+            let _ = state
+                .store
+                .update_entity_status(&cp.agent_id, EntityStatus::Working);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(cp.agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": cp.agent_id,
+                    "status": EntityStatus::Working,
+                    "transport": "acp",
+                    "resumed_after_restart": true,
+                    "resume_attempt": next_attempts,
+                }),
+            );
+            let _ = state.store.append_event(
+                "agent.output",
+                Some(cp.agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": cp.agent_id,
+                    "output": "Daemon restarted mid-turn — automatically resuming interrupted ACP task…",
+                    "ok": true,
+                    "mode": "acp",
+                    "resumed_after_restart": true,
+                }),
+            );
+
+            tracing::info!(
+                agent_id = %cp.agent_id,
+                attempt = next_attempts,
+                has_conversation = has_conv,
+                "Resuming interrupted ACP turn after daemon restart"
+            );
+
+            resumed_agents.insert(cp.agent_id.clone());
+            let bg_state = state.clone();
+            let aid = cp.agent_id.clone();
+            let orig = cp.prompt.clone();
+            tokio::spawn(async move {
+                let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
+                run_acp_agent_turn_inner(bg_state, aid, resume_prompt, orig, next_attempts).await;
+            });
+        }
+    }
+
+    // Also kick off any ACP sessions that have queued follow-up prompts waiting after restart
+    if let Ok(all_specs) = state.store.list_agent_sessions() {
+        for mut spec in all_specs {
+            if spec.transport != metrodeck_protocol::AgentTransport::Acp
+                || spec.status == EntityStatus::Stopped
+                || resumed_agents.contains(&spec.entity_id)
+            {
+                continue;
+            }
+            if let Some((next_item, remaining)) =
+                pop_next_runnable_queued_prompt(&state, &spec.entity_id)
+            {
+                let _ = emit_queue_updated(
+                    &state,
+                    &spec.entity_id,
+                    spec.project_id.clone(),
+                    &remaining,
+                );
+                spec.status = EntityStatus::Working;
+                spec.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(spec.clone());
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                resumed_agents.insert(spec.entity_id.clone());
+                let bg_state = state.clone();
+                let aid = spec.entity_id.clone();
+                let p = next_item.prompt;
+                tokio::spawn(async move {
+                    let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
+                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0).await;
+                });
+            }
+        }
+    }
+
+    resumed_agents.len()
+}
+
+async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    run_acp_agent_turn_inner(state, agent_id, initial_prompt.clone(), initial_prompt, 0).await;
+}
+
+async fn run_acp_agent_turn_inner(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_original_prompt: String,
+    initial_resume_attempts: u32,
+) {
+    let mut prompt = initial_prompt;
+    let mut original_prompt = initial_original_prompt;
+    let mut resume_attempts = initial_resume_attempts;
+
+    loop {
+        let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
+            clear_acp_inflight_checkpoint(&state, &agent_id);
+            return;
+        };
+        let gen_id = {
+            let mut guard = watcher_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(agent_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+
+        save_acp_inflight_checkpoint(&state, &agent_id, &original_prompt, resume_attempts);
+
+        let started = std::time::Instant::now();
+        let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
+        let duration_seconds = started.elapsed().as_secs_f64();
+
+        if current_watcher_gen(&agent_id) != gen_id {
+            return;
+        }
+        clear_acp_inflight_checkpoint(&state, &agent_id);
+
+        let (reply_text, ok, stop_reason) = match acp_res {
+            Ok((text, reason)) => (text, true, reason),
+            Err(err_msg) => {
+                tracing::error!(
+                    agent_id = %agent_id,
+                    error = %err_msg,
+                    "ACP turn execution failed"
+                );
+                let _ = state.store.append_event(
+                    "agent.output",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "output": format!("ACP execution error: {err_msg}"),
+                        "ok": false,
+                        "mode": "acp",
+                    }),
+                );
+                (err_msg, false, "error".into())
+            }
+        };
+
+        if ok {
+            if let Some(int_id) = spec.integration_id.clone().or_else(|| {
+                state
+                    .store
+                    .resolve_default_integration_for_runtime(&spec.runtime)
+                    .ok()
+                    .flatten()
+                    .map(|i| i.id)
+            }) {
+                let (_, in_tok, out_tok, _, _, _) =
+                    crate::usage::extract_usage_from_turn_output(None, &prompt, &reply_text);
+                let _ = crate::usage::record_usage(
+                    &state,
+                    metrodeck_protocol::RecordUsageRequest {
+                        integration_id: int_id,
+                        agent_id: Some(agent_id.clone()),
+                        project_id: spec.project_id.clone(),
+                        model: spec.model.clone(),
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        cost_usd: None,
+                        source: Some("acp_turn".into()),
+                    },
+                );
+            }
+        }
+
+        if let Ok(fresh) = state.store.get_agent_session(&agent_id) {
+            spec = fresh;
+        }
+        let next_status = if ok {
+            EntityStatus::Idle
+        } else {
+            EntityStatus::NeedsInput
+        };
+        spec.status = next_status;
+        spec.updated_at = Utc::now();
+        let _ = state.store.upsert_agent_session(spec.clone());
+        let _ = state.store.update_entity_status(&agent_id, next_status);
+
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "status": next_status,
+                "transport": "acp",
+                "stop_reason": stop_reason,
+            }),
+        );
+        let _ = state.store.append_event(
+            "agent.transcript_updated",
+            Some(agent_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": agent_id,
+                "streaming": false,
+                "transport": "acp",
+                "duration_seconds": duration_seconds,
+            }),
+        );
+
+        if ok && stop_reason != "cancelled" {
+            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                let _ = state.store.append_event(
+                    "agent.prompted",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "sandbox_id": spec.sandbox_id,
+                        "prompt": next_item.prompt,
+                        "source": next_item.source,
+                        "forwarded_to_lockai": false,
+                        "local_exec_spawned": true,
+                        "dequeued_id": next_item.id,
+                    }),
+                );
+                prompt = next_item.prompt.clone();
+                original_prompt = next_item.prompt;
+                resume_attempts = 0;
+                continue;
+            }
+        }
+        return;
+    }
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
 async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
-    let (init_target, init_distro) = state
-        .store
-        .get_agent_session(&agent_id)
+    let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
+    let init_spec = state.store.get_agent_session(&agent_id).ok();
+    if init_spec
+        .as_ref()
+        .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
+        .unwrap_or(false)
+    {
+        run_acp_agent_turn(state, agent_id, initial_prompt).await;
+        return;
+    }
+    let (init_target, init_distro) = init_spec
         .map(|s| (s.execution_target, s.execution_distro))
         .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
     if !crate::tmux::tmux_available_for(init_target, init_distro.as_deref()).await {
@@ -2405,9 +3571,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 let jsonl_active =
                     ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use");
                 if jsonl_active {
-                    if idle_prompt_now && ct.mtime_age_ms >= 3500 {
+                    if idle_prompt_now && ct.mtime_age_ms >= 15_000 {
                         stable_ticks += 1;
-                        if stable_ticks >= 4 {
+                        if stable_ticks >= 6 {
                             break;
                         }
                         continue;
@@ -2562,8 +3728,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         // If the turn completed cleanly (not awaiting permission), automatically pop and run
         // the next user-queued prompt in FIFO order!
         if !needs_input {
-            if let Some((next_item, remaining)) = pop_next_queued_prompt(&state, &agent_id) {
+            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
                 let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
                 let _ = state.store.append_event(
                     "agent.prompted",
                     Some(agent_id.clone()),
@@ -2637,7 +3804,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                 return;
                             }
                             if let Some((next_item, remaining)) =
-                                pop_next_queued_prompt(&state, &agent_id)
+                                pop_next_runnable_queued_prompt(&state, &agent_id)
                             {
                                 let _ = emit_queue_updated(
                                     &state,
@@ -2645,6 +3812,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                     spec.project_id.clone(),
                                     &remaining,
                                 );
+                                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
                                 dequeued_user_prompt = Some(next_item.prompt);
                                 break;
                             }
@@ -3152,18 +4320,37 @@ pub async fn decide_approval(
         .map_err(|e| e.to_string())?;
 
     if item.status.is_terminal() {
-        return Err(format!(
-            "approval '{}' is already in terminal state {:?}",
-            approval_id, item.status
-        ));
+        let seq = state.store.latest_seq().unwrap_or(0);
+        return Ok((item, seq));
     }
 
     item.decision_note = req.note.clone();
     item.decided_by = req.decided_by.clone().or_else(|| Some("operator".into()));
     item.updated_at = Utc::now();
+    item.status = if req.approve {
+        ApprovalStatus::Approved
+    } else {
+        ApprovalStatus::Denied
+    };
+
+    // Atomically claim the `Pending -> Approved/Denied` transition via SQLite CAS BEFORE
+    // executing any side effect. If another PC/device answered first, ignore this late answer
+    // idempotently and return the canonical winning decision without re-sending to the agent!
+    let Some(_claim_seq) = state
+        .store
+        .claim_approval_decision(&item)
+        .map_err(|e| e.to_string())?
+    else {
+        let canonical = state
+            .store
+            .get_approval(approval_id)
+            .map_err(|e| e.to_string())?;
+        let seq = state.store.latest_seq().unwrap_or(0);
+        return Ok((canonical, seq));
+    };
 
     if !req.approve {
-        item.status = ApprovalStatus::Denied;
+        let mut deferred_denied_question: Option<(String, String)> = None;
         match &item.on_approve_action {
             Some(ApprovalContinuation::ApproveLockAiRequest {
                 host_id,
@@ -3219,19 +4406,13 @@ pub async fn decide_approval(
                         item.title
                     ),
                 };
-                let delivered = deliver_approval_message_to_agent(
-                    state,
-                    &target_agent,
-                    &declined_msg,
-                    "approval_user_question_denied",
-                )
-                .await;
                 item.execution_result = Some(json!({
                     "ok": true,
                     "agent_id": target_agent,
                     "answer": "[User declined to answer]",
-                    "delivered": delivered,
+                    "delivered": true,
                 }));
+                deferred_denied_question = Some((target_agent, declined_msg));
             }
             _ => {}
         }
@@ -3239,6 +4420,15 @@ pub async fn decide_approval(
             .store
             .update_approval(&item)
             .map_err(|e| e.to_string())?;
+        if let Some((target_agent, declined_msg)) = deferred_denied_question {
+            let _ = deliver_approval_message_to_agent(
+                state,
+                &target_agent,
+                &declined_msg,
+                "approval_user_question_denied",
+            )
+            .await;
+        }
         if item.kind == ApprovalKind::CodeReview {
             crate::code_review::notify_session_review_feedback(
                 state,
@@ -3254,6 +4444,7 @@ pub async fn decide_approval(
     item.status = ApprovalStatus::Approved;
 
     // Execute trusted host continuation upon approval.
+    let mut deferred_user_question: Option<(String, String)> = None;
     if let Some(action) = item.on_approve_action.clone() {
         match action {
             ApprovalContinuation::InvokeTool { tool_name, args } => {
@@ -3357,6 +4548,16 @@ pub async fn decide_approval(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(action.as_str());
+                let expected_head_sha = item
+                    .preview
+                    .get("head_sha")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let expected_remote_url = item
+                    .preview
+                    .get("remote_url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 match crate::code_review::execute_approved_code_review(
                     state,
                     &project_id,
@@ -3367,6 +4568,8 @@ pub async fn decide_approval(
                     &title,
                     &summary,
                     req.note.as_deref(),
+                    expected_head_sha.as_deref(),
+                    expected_remote_url.as_deref(),
                 )
                 .await
                 {
@@ -3393,26 +4596,10 @@ pub async fn decide_approval(
                     "[User answered your question \"{}\"]: {}",
                     item.title, answer
                 );
-                // Mark the target agent Working immediately and deliver the answer asynchronously
-                // so the UI receives HTTP 200 in milliseconds rather than blocking on tmux I/O.
-                if let Ok(mut spec) = state.store.get_agent_session(&agent_id) {
-                    spec.status = EntityStatus::Working;
-                    spec.updated_at = Utc::now();
-                    let _ = state.store.upsert_agent_session(spec);
-                    let _ = state.store.update_entity_status(&agent_id, EntityStatus::Working);
-                }
-                let bg_state = state.clone();
-                let bg_agent = agent_id.clone();
-                let bg_msg = formatted.clone();
-                tokio::spawn(async move {
-                    let _ = deliver_approval_message_to_agent(
-                        &bg_state,
-                        &bg_agent,
-                        &bg_msg,
-                        "approval_user_question",
-                    )
-                    .await;
-                });
+                // Defer delivery until right after `update_approval(&item)` persists `Fulfilled`
+                // so `prompt_agent` sees the agent's real status (never self-queueing by
+                // pre-flipping `Working`!) and spawns tmux I/O asynchronously in milliseconds.
+                deferred_user_question = Some((agent_id.clone(), formatted));
                 item.status = ApprovalStatus::Fulfilled;
                 item.execution_result = Some(json!({
                     "ok": true,
@@ -3565,6 +4752,7 @@ pub async fn decide_approval(
                     catalog_id.as_deref(),
                     manifest_url.as_deref(),
                     name.as_deref(),
+                    req.override_args.as_ref(),
                 )
                 .await
                 {
@@ -3577,6 +4765,173 @@ pub async fn decide_approval(
                     }
                 }
             }
+            ApprovalContinuation::GrantComputeAccess {
+                access_tier,
+                infra_id,
+                isolation,
+                ttl_seconds,
+            } => {
+                let target_id = infra_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // Enforce host-level opt-in & TTL ceiling for elevated Direct SSH
+                let mut host_policy_opt: Option<metrodeck_protocol::ComputeHostPolicy> = None;
+                if let Some(tid) = target_id {
+                    if tid == "local-pc" {
+                        host_policy_opt = Some(
+                            crate::infra_registry::get_local_infra_config(state).compute_policy,
+                        );
+                    } else if let Ok(spec) = state.store.get_managed_infra(tid) {
+                        host_policy_opt = Some(spec.compute_policy);
+                    }
+                }
+
+                let override_ttl = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("ttl_seconds"))
+                    .and_then(|v| v.as_u64());
+                let override_enable_ssh = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("enable_direct_ssh"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
+                    if let Some(tid) = target_id {
+                        let ssh_enabled = host_policy_opt
+                            .as_ref()
+                            .map(|p| p.allow_direct_ssh)
+                            .unwrap_or(false);
+                        if !ssh_enabled {
+                            if override_enable_ssh && tid != "local-pc" {
+                                if let Ok(mut spec) = state.store.get_managed_infra(tid) {
+                                    spec.compute_policy.allow_direct_ssh = true;
+                                    spec.compute_policy.updated_at = Some(Utc::now());
+                                    spec.updated_at = Utc::now();
+                                    let _ = state.store.upsert_managed_infra(spec);
+                                }
+                            } else {
+                                item.execution_result = Some(json!({
+                                    "ok": false,
+                                    "error": format!("Host '{tid}' has allow_direct_ssh=false. Enable Direct SSH on the station or confirm enable_direct_ssh=true to grant."),
+                                }));
+                                let seq = state.store.update_approval(&item).map_err(|e| e.to_string())?;
+                                return Ok((item, seq));
+                            }
+                        }
+                    }
+                }
+
+                let max_ssh_ttl = host_policy_opt
+                    .as_ref()
+                    .map(|p| p.max_direct_ssh_ttl_secs)
+                    .unwrap_or(1800)
+                    .clamp(60, 86_400);
+                let default_iso_ttl = host_policy_opt
+                    .as_ref()
+                    .map(|p| p.default_grant_ttl_secs)
+                    .unwrap_or(3600);
+
+                // Direct SSH is ALWAYS time-bounded (never permanent).
+                let effective_ttl: Option<u64> = match access_tier {
+                    metrodeck_protocol::ComputeAccessTier::DirectSsh => {
+                        let raw = override_ttl.or(ttl_seconds).unwrap_or(max_ssh_ttl);
+                        Some(raw.clamp(60, 86_400).min(max_ssh_ttl.max(override_ttl.unwrap_or(max_ssh_ttl).min(86_400))))
+                    }
+                    metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
+                        override_ttl.or(ttl_seconds).or(Some(default_iso_ttl))
+                    }
+                    metrodeck_protocol::ComputeAccessTier::Catalog => {
+                        override_ttl.or(ttl_seconds).or(Some(3600))
+                    }
+                };
+
+                let subject = item
+                    .requester_entity_id
+                    .as_deref()
+                    .map(|eid| format!("entity:{eid}"))
+                    .or_else(|| item.project_id.as_ref().map(|p| format!("project:{p}")))
+                    .unwrap_or_else(|| "*".to_string());
+                let capability = access_tier.capability_for(target_id);
+                let expires_at =
+                    effective_ttl.map(|s| Utc::now() + Duration::seconds(s as i64));
+
+                let perm_rule = PermissionRule {
+                    id: format!("rule_cmp_{}", &Uuid::now_v7().simple().to_string()[..12]),
+                    subject: subject.clone(),
+                    capability: capability.clone(),
+                    effect: PolicyEffect::Allow,
+                    expires_at,
+                    reason: format!(
+                        "approved compute {} access via {}",
+                        access_tier.as_str(),
+                        item.id
+                    ),
+                };
+                let _ = state.store.upsert_permission_rule(perm_rule.clone());
+
+                let _ = state.store.append_event(
+                    "compute.access_granted",
+                    target_id.map(String::from),
+                    item.project_id.clone(),
+                    json!({
+                        "approval_id": item.id,
+                        "access_tier": access_tier,
+                        "infra_id": target_id,
+                        "isolation": isolation,
+                        "capability": capability,
+                        "subject": subject,
+                        "ttl_seconds": effective_ttl,
+                        "expires_at": expires_at,
+                    }),
+                );
+
+                let mut notified = false;
+                if let Some(ref req_agent_id) = item.requester_entity_id {
+                    let note_suffix = req
+                        .note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!(" Operator note: {n}"))
+                        .unwrap_or_default();
+                    let ttl_desc = effective_ttl
+                        .map(|s| format!(" for {}s", s))
+                        .unwrap_or_else(|| " (session)".into());
+                    let target_desc = target_id.unwrap_or("compute catalog");
+                    let msg = format!(
+                        "[MetroDeck Compute Access Granted] Your request for {} access to '{}' (capability: {}){} was APPROVED.{note_suffix} You may now proceed with compute_catalog / compute_run.",
+                        access_tier.as_str(),
+                        target_desc,
+                        capability,
+                        ttl_desc
+                    );
+                    notified = deliver_approval_message_to_agent(
+                        state,
+                        req_agent_id,
+                        &msg,
+                        "approval_compute_granted",
+                    )
+                    .await;
+                }
+
+                item.status = ApprovalStatus::Fulfilled;
+                item.execution_result = Some(json!({
+                    "ok": true,
+                    "access_tier": access_tier,
+                    "infra_id": target_id,
+                    "isolation": isolation,
+                    "capability": capability,
+                    "ttl_seconds": effective_ttl,
+                    "expires_at": expires_at,
+                    "permission_rule": perm_rule,
+                    "requester_notified": notified,
+                }));
+            }
         }
     }
 
@@ -3584,6 +4939,15 @@ pub async fn decide_approval(
         .store
         .update_approval(&item)
         .map_err(|e| e.to_string())?;
+    if let Some((target_agent, formatted)) = deferred_user_question {
+        let _ = deliver_approval_message_to_agent(
+            state,
+            &target_agent,
+            &formatted,
+            "approval_user_question",
+        )
+        .await;
+    }
     if item.kind == ApprovalKind::CodeReview && item.status == ApprovalStatus::Fulfilled {
         crate::code_review::notify_session_review_feedback(
             state,
@@ -3612,12 +4976,34 @@ fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> boo
         })
 }
 
+fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> bool {
+    if let Ok(mut spec) = state.store.get_agent_session(agent_id) {
+        if matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning)
+            && !is_turn_watcher_active(agent_id)
+        {
+            spec.status = EntityStatus::NeedsInput;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec);
+            let _ = state
+                .store
+                .update_entity_status(agent_id, EntityStatus::NeedsInput);
+            return true;
+        }
+    }
+    false
+}
+
 async fn deliver_approval_message_to_agent(
     state: &AppState,
     agent_id: &str,
     message: &str,
     source: &str,
 ) -> bool {
+    // If the agent is marked Working/Provisioning in SQLite but has NO active turn watcher loop
+    // running (e.g. stale status after daemon restart or manual tmux turn), clear the stale busy
+    // flag before calling `prompt_agent` so the answer is dispatched directly instead of being
+    // stranded in an orphaned prompt queue.
+    heal_stale_busy_status_before_delivery(state, agent_id);
     if prompt_agent(
         state,
         agent_id,
@@ -3677,7 +5063,20 @@ async fn run_suggestion_git(
 ) -> Result<String, String> {
     let real_git = crate::code_review::find_real_git_binary();
     let mut cmd = Command::new(&real_git);
-    cmd.arg("-C").arg(repo).args(args);
+    cmd.args([
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ])
+    .arg("-C")
+    .arg(repo)
+    .args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(env_map) = git_env {
         for (k, v) in env_map {
             cmd.env(k, v);
@@ -3694,6 +5093,65 @@ async fn run_suggestion_git(
         return Err(format!("git {} failed: {detail}", args.join(" ")));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Resolve a suggestion's target file path strictly inside `repo`:
+/// rejects empty paths, NULs, absolute paths, `..`, any `.git` component,
+/// and any symlink component along the path inside the repository.
+pub(crate) fn resolve_safe_suggestion_write_target(
+    repo: &Path,
+    raw_rel_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("invalid empty or NUL suggestion file_path".into());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || Path::new(trimmed).is_absolute() {
+        return Err("absolute paths are not permitted in suggestion file_path".into());
+    }
+    if trimmed.contains('\\') {
+        return Err("backslash path separators are not permitted in suggestion file_path".into());
+    }
+
+    let mut clean_rel = std::path::PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("writing inside '.git' is not permitted".into());
+                }
+                clean_rel.push(seg);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err("path traversal or absolute prefix is not permitted in suggestion file_path".into());
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err("suggestion file_path resolved to repository root".into());
+    }
+
+    let canon_repo = std::fs::canonicalize(repo)
+        .map_err(|e| format!("canonicalize repo root {}: {e}", repo.display()))?;
+    let mut cur = canon_repo.clone();
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to traverse or overwrite symlink '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    if !cur.starts_with(&canon_repo) || cur == canon_repo {
+        return Err("suggestion file_path escaped repository root".into());
+    }
+    Ok(cur)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3737,6 +5195,7 @@ async fn execute_suggestion_pr(
             let short = Uuid::now_v7().simple().to_string();
             format!("ae/suggestion-{}", &short[..8.min(short.len())])
         });
+    crate::git::validate_git_ref_or_remote(&eff_branch, "branch")?;
     let eff_file_path = override_args
         .and_then(|v| v.get("file_path"))
         .and_then(Value::as_str)
@@ -3814,24 +5273,21 @@ async fn execute_suggestion_pr(
                         .await
                         .map(|s| s.trim().to_string())
                         .unwrap_or_else(|_| "main".into());
+                crate::git::validate_git_ref_or_remote(&base_branch, "branch")?;
 
                 if run_suggestion_git(repo, &["checkout", "-b", &eff_branch], None)
                     .await
                     .is_ok()
                 {
                     let applied = if let Some(rel_path) = eff_file_path {
-                        let rel = Path::new(rel_path.trim_start_matches('/'));
-                        let has_parent_escape = rel
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir));
-                        if !has_parent_escape {
-                            let dest = repo.join(rel);
-                            if let Some(parent) = dest.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+                        match resolve_safe_suggestion_write_target(repo, &rel_path) {
+                            Ok(dest) => {
+                                if let Some(parent) = dest.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                std::fs::write(&dest, content).is_ok()
                             }
-                            std::fs::write(&dest, content).is_ok()
-                        } else {
-                            false
+                            Err(_) => false,
                         }
                     } else {
                         // Try applying as a unified diff via `git apply`
@@ -3840,7 +5296,7 @@ async fn execute_suggestion_pr(
                         let wrote = std::fs::write(&tmp_patch, content).is_ok();
                         let ok = if wrote {
                             let p_str = tmp_patch.to_string_lossy().into_owned();
-                            run_suggestion_git(repo, &["apply", &p_str], None)
+                            run_suggestion_git(repo, &["apply", "--", &p_str], None)
                                 .await
                                 .is_ok()
                         } else {
@@ -3863,7 +5319,7 @@ async fn execute_suggestion_pr(
                         let pushed = if committed && effective_remote_url.is_some() {
                             run_suggestion_git(
                                 repo,
-                                &["push", "-u", "origin", &eff_branch],
+                                &["push", "-u", "--", "origin", &eff_branch],
                                 git_env,
                             )
                             .await
@@ -3921,7 +5377,7 @@ async fn execute_suggestion_pr(
                         }
                     } else {
                         let _ = run_suggestion_git(repo, &["checkout", &base_branch], None).await;
-                        let _ = run_suggestion_git(repo, &["branch", "-D", &eff_branch], None).await;
+                        let _ = run_suggestion_git(repo, &["branch", "-D", "--", &eff_branch], None).await;
                     }
                 }
             }
@@ -4019,6 +5475,11 @@ async fn try_create_github_suggestion_pr_or_issue(
     pr_branches: Option<(&str, &str)>,
 ) -> Option<String> {
     let (host, owner, repo_name) = parse_github_owner_repo(remote_url)?;
+    if crate::net_security::validate_url_path_segment("owner", &owner).is_err()
+        || crate::net_security::validate_url_path_segment("repo_name", &repo_name).is_err()
+    {
+        return None;
+    }
     if !host.to_ascii_lowercase().contains("github") {
         return None;
     }
@@ -4032,10 +5493,9 @@ async fn try_create_github_suggestion_pr_or_issue(
     })?;
     let token = state.integrations.read_secret(&intg.id)?;
     let api_base = crate::integrations::git_api_base_url(&intg);
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .ok()?;
+    let http =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+            .ok()?;
 
     let (url, payload) = if let Some((head, base)) = pr_branches {
         (
@@ -4121,7 +5581,24 @@ async fn execute_approved_extension_install(
     catalog_id: Option<&str>,
     manifest_url: Option<&str>,
     name: Option<&str>,
+    override_args: Option<&Value>,
 ) -> Result<Value, String> {
+    let trust_local_exec = override_args
+        .and_then(|v| v.get("trust_local_exec"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.preview
+                .get("trust_local_exec")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    let pinned_manifest_sha256 = item
+        .preview
+        .get("manifest_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let catalog = crate::extensions::core_catalog_definitions();
     let matched_catalog = catalog_id
         .map(str::trim)
@@ -4141,23 +5618,48 @@ async fn execute_approved_extension_install(
     let pkg = if let Some(cat_item) = matched_catalog {
         extension_package_from_catalog_item(cat_item)
     } else if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let parsed_url = crate::extensions::validate_outbound_remote_http_url(url, &[])
+            .map_err(|e| format!("invalid extension manifest_url: {e}"))?;
+        let client =
+            crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
         let resp = client
-            .get(url)
+            .get(parsed_url)
             .send()
             .await
             .map_err(|e| format!("fetch extension manifest failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("extension manifest URL returned HTTP {}", resp.status()));
         }
-        let mut fetched = resp
-            .json::<ExtensionPackage>()
-            .await
+        let body_bytes = crate::extensions::read_bounded_manifest_bytes(resp).await?;
+        if let Some(expected_sha) = pinned_manifest_sha256 {
+            let expected_clean = expected_sha.to_ascii_lowercase();
+            let digest = ring::digest::digest(&ring::digest::SHA256, &body_bytes);
+            let actual_hex: String = digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !crate::auth::constant_time_eq(actual_hex.as_bytes(), expected_clean.as_bytes()) {
+                return Err(format!(
+                    "extension manifest SHA-256 mismatch: expected {expected_clean}, got {actual_hex}"
+                ));
+            }
+        }
+        let mut fetched: ExtensionPackage = serde_json::from_slice(&body_bytes)
             .map_err(|e| format!("invalid extension manifest JSON: {e}"))?;
+        crate::extensions::validate_extension_id(&fetched.id)?;
+        if matches!(
+            fetched.runtime,
+            ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+        ) && !trust_local_exec
+        {
+            return Err(
+                "Approved extension manifest registers a local Script or MCP Stdio command and requires explicit operator trust confirmation (trust_local_exec: true)."
+                    .into(),
+            );
+        }
         fetched.kind = ExtensionKind::Custom;
+        fetched.permission_mode = ExtensionPermissionMode::AskApproval;
         fetched.source_url = Some(url.to_string());
         fetched.enabled = true;
         fetched.health = HealthState::Healthy;
@@ -4179,6 +5681,17 @@ async fn execute_approved_extension_install(
             .into_iter()
             .find(|e| e.id.eq_ignore_ascii_case(&ext_name) || e.name.eq_ignore_ascii_case(&ext_name))
         {
+            if matches!(
+                existing.runtime,
+                ExtensionRuntime::Script | ExtensionRuntime::McpStdio
+            ) && !existing.enabled
+                && !trust_local_exec
+            {
+                return Err(
+                    "Enabling a disabled Script or MCP Stdio extension requires explicit operator trust confirmation (trust_local_exec: true)."
+                        .into(),
+                );
+            }
             existing.enabled = true;
             existing.health = HealthState::Healthy;
             existing.health_detail = Some("Ready".into());
@@ -4186,12 +5699,14 @@ async fn execute_approved_extension_install(
             existing
         } else {
             let now = Utc::now();
+            let ext_id = catalog_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| metrodeck_protocol::unique_id(&ext_name, "ext"));
+            crate::extensions::validate_extension_id(&ext_id)?;
             ExtensionPackage {
-                id: catalog_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| metrodeck_protocol::unique_id(&ext_name, "ext")),
+                id: ext_id,
                 name: ext_name,
                 version: "1.0.0".into(),
                 available_version: None,
@@ -4205,7 +5720,7 @@ async fn execute_approved_extension_install(
                 args: Vec::new(),
                 target_infra_id: None,
                 enabled: true,
-                permission_mode: ExtensionPermissionMode::AutoAllow,
+                permission_mode: ExtensionPermissionMode::AskApproval,
                 scope: ExtensionScope::AllProjects,
                 project_ids: Vec::new(),
                 config_schema: Vec::new(),
@@ -4321,5 +5836,750 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
 ";
         assert!(pane_looks_busy(agy_busy));
         assert!(!pane_looks_idle_prompt(agy_busy));
+    }
+
+    #[test]
+    fn pane_busy_detects_agy_live_steps_checklist_and_spinner_above_checklist() {
+        // AGY working through a multi-step checklist above `> Type your message` where the
+        // active step + Braille spinner sit > 2 lines above the prompt.
+        let agy_steps_active = "\
+● RunCommand(cargo test --workspace)
+⣻  Running unit tests... 4s
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Inspect codebase and locate bug
+  ✓ Implement backend fix
+  ● Run Rust and frontend test suites
+  ○ Push branch and open pull request
+  ○ Merge PR into main
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ctrl+t hide steps                            auto · Gemini 4 Neon · high
+";
+        assert!(pane_looks_busy(agy_steps_active));
+        assert!(!pane_looks_idle_prompt(agy_steps_active));
+
+        // Even without a visible spinner above, an in-progress step inside a live checklist
+        // (with pending/done sibling steps) must still report busy.
+        let agy_steps_only_in_progress = "\
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Fetch origin/main
+  ◐ Apply edits and run verification
+  ○ Open pull request
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              auto · Gemini 4 Neon · high
+";
+        assert!(pane_looks_busy(agy_steps_only_in_progress));
+        assert!(!pane_looks_idle_prompt(agy_steps_only_in_progress));
+
+        // Once ALL checklist steps are done and no spinner/esc-to-cancel is shown, pane is idle.
+        let agy_steps_all_done = "\
+All steps complete.
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Fetch origin/main
+  ✓ Apply edits and run verification
+  ✓ Open pull request
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              auto · Gemini 4 Neon · high
+";
+        assert!(!pane_looks_busy(agy_steps_all_done));
+        assert!(pane_looks_idle_prompt(agy_steps_all_done));
+    }
+
+    #[test]
+    fn suggestion_write_target_blocks_git_dir_absolute_traversal_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("ae-sugg-sec-{}", Uuid::now_v7()));
+        let repo = tmp.join("repo");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(resolve_safe_suggestion_write_target(&repo, ".git/config").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "sub/.git/hooks/pre-commit").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, ".GIT/config").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "/etc/passwd").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "../outside/pwn.txt").is_err());
+        assert!(resolve_safe_suggestion_write_target(&repo, "").is_err());
+
+        #[cfg(unix)]
+        {
+            let link_dir = repo.join("linked");
+            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+            assert!(resolve_safe_suggestion_write_target(&repo, "linked/pwn.txt").is_err());
+        }
+
+        let ok = resolve_safe_suggestion_write_target(&repo, "src/lib.rs").unwrap();
+        assert!(ok.ends_with("src/lib.rs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn decide_approval_answer_user_question_dispatches_instead_of_stranding_in_queue() {
+        let tmp = std::env::temp_dir().join(format!("ae-qna-test-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+
+        let now = Utc::now();
+        let agent_id = "agent-qna-1".to_string();
+        let spec = AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "QA Agent".into(),
+            project_id: None,
+            host_id: "local-pc".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            model: None,
+            effort: None,
+            role: "worker".into(),
+            status: EntityStatus::Working, // Even stale Working with no active watcher must NOT strand in queue!
+            conversation_id: None,
+            clawtree_session: None,
+            lockai_session_id: None,
+            integration_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+        state
+            .store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some(agent_id.clone()),
+                kind: EntityKind::Agent,
+                name: "QA Agent".into(),
+                status: EntityStatus::Working,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let approval = ApprovalItem {
+            id: "apr_q_test_001".into(),
+            kind: ApprovalKind::UserQuestion,
+            title: "Which database should we use?".into(),
+            summary: "Pick one".into(),
+            status: ApprovalStatus::Pending,
+            requester_entity_id: Some(agent_id.clone()),
+            project_id: None,
+            target: Some(agent_id.clone()),
+            preview: json!({
+                "question": "Which database should we use?",
+                "options": ["SQLite (recommended)", "Postgres"],
+            }),
+            on_approve_action: Some(ApprovalContinuation::AnswerUserQuestion {
+                agent_id: agent_id.clone(),
+            }),
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+        state.store.create_approval(approval).unwrap();
+
+        let (decided, _seq) = decide_approval(
+            &state,
+            "apr_q_test_001",
+            DecideApprovalRequest {
+                approve: true,
+                note: Some("SQLite (recommended)".into()),
+                decided_by: Some("operator".into()),
+                override_args: Some(json!({ "answer": "SQLite (recommended)" })),
+            },
+        )
+        .await
+        .expect("decide_approval succeeds");
+
+        assert_eq!(decided.status, ApprovalStatus::Fulfilled);
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "User answer must NOT be stranded in the prompt queue when no watcher is running"
+        );
+        let updated_agent = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(updated_agent.status, EntityStatus::Working);
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.event_type == "agent.prompted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+                    && e.payload
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.contains("SQLite (recommended)"))
+                        .unwrap_or(false)
+            }),
+            "Answer should be dispatched as an agent.prompted event"
+        );
+
+        // Verify stale Working heals when no watcher is active, but stays Working when a watcher IS active
+        assert!(heal_stale_busy_status_before_delivery(&state, &agent_id));
+        assert_eq!(
+            state.store.get_agent_session(&agent_id).unwrap().status,
+            EntityStatus::NeedsInput
+        );
+        {
+            let mut s = state.store.get_agent_session(&agent_id).unwrap();
+            s.status = EntityStatus::Working;
+            state.store.upsert_agent_session(s).unwrap();
+            let _guard = ActiveWatcherGuard::enter(&agent_id);
+            assert!(is_turn_watcher_active(&agent_id));
+            assert!(!heal_stale_busy_status_before_delivery(&state, &agent_id));
+            assert_eq!(
+                state.store.get_agent_session(&agent_id).unwrap().status,
+                EntityStatus::Working
+            );
+        }
+        assert!(!is_turn_watcher_active(&agent_id));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prompt_queue_deduplicates_retries_and_cleans_up_on_immediate_send() {
+        let tmp = std::env::temp_dir().join(format!("ae-queue-dedup-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: true,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let agent_id = format!("agt_qdedup_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "queue-dedup-test".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                clawtree_session: Some(agent_id.clone()),
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Working,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Keep an active watcher guard so prompt_agent takes the busy queue branch deterministically
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        // 1. Pushing the exact same prompt twice within 15s deduplicates to 1 queue item
+        let (first, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "check the queue please".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.get("queued").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        let (dup, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "  check   the queue please ".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dup.get("queued").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            list_queued_prompts(&agent_id).len(),
+            1,
+            "duplicate queued prompt within 15s must not create a repeated queue entry"
+        );
+
+        // 2. Immediate send removes the matching recently-queued copy so it doesn't stay stranded
+        let mut imm_meta = BTreeMap::new();
+        imm_meta.insert("immediate".into(), "true".into());
+        let _ = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "check the queue please".into(),
+                source: Some("workspace".into()),
+                metadata: imm_meta,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "immediate send must strip matching recently-queued copy"
+        );
+
+        // 3. A duplicate non-immediate prompt arriving right after dispatch is deduplicated (not queued!)
+        let (after_send, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "check the queue please".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_send.get("queued").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            after_send.get("deduplicated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "duplicate retry right after dispatch must not enqueue a second copy"
+        );
+
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn decide_approval_is_idempotent_when_answered_elsewhere() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-approval-idempotent-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let now = Utc::now();
+        let agent_id = format!("agt_idem_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "Idem Agent".into(),
+                project_id: None,
+                host_id: "local-pc".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                runtime: AgentRuntime::Claude,
+                transport: Default::default(),
+                model: None,
+                effort: None,
+                role: "worker".into(),
+                status: EntityStatus::NeedsInput,
+                conversation_id: None,
+                clawtree_session: None,
+                lockai_session_id: None,
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                updated_at: now,
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some(agent_id.clone()),
+                kind: EntityKind::Agent,
+                name: "Idem Agent".into(),
+                status: EntityStatus::NeedsInput,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let approval_id = "apr_idem_test_001";
+        state
+            .store
+            .create_approval(ApprovalItem {
+                id: approval_id.into(),
+                kind: ApprovalKind::UserQuestion,
+                title: "Deploy now?".into(),
+                summary: "Pick one".into(),
+                status: ApprovalStatus::Pending,
+                requester_entity_id: Some(agent_id.clone()),
+                project_id: None,
+                target: Some(agent_id.clone()),
+                preview: json!({ "question": "Deploy now?", "options": ["Yes", "No"] }),
+                on_approve_action: Some(ApprovalContinuation::AnswerUserQuestion {
+                    agent_id: agent_id.clone(),
+                }),
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: None,
+            })
+            .unwrap();
+
+        // PC A answers "Yes"
+        let (first, _) = decide_approval(
+            &state,
+            approval_id,
+            DecideApprovalRequest {
+                approve: true,
+                note: Some("Yes".into()),
+                decided_by: Some("pc-a".into()),
+                override_args: Some(json!({ "answer": "Yes" })),
+            },
+        )
+        .await
+        .expect("first decision succeeds");
+        assert_eq!(first.status, ApprovalStatus::Fulfilled);
+        assert_eq!(first.decided_by.as_deref(), Some("pc-a"));
+
+        // PC B later clicks "No" (or different answer) — must succeed idempotently, ignore PC B's
+        // answer, return PC A's canonical decision, and NOT send a second prompt to the agent.
+        let (second, _) = decide_approval(
+            &state,
+            approval_id,
+            DecideApprovalRequest {
+                approve: false,
+                note: Some("No".into()),
+                decided_by: Some("pc-b".into()),
+                override_args: Some(json!({ "answer": "No" })),
+            },
+        )
+        .await
+        .expect("second decision must be idempotent, not an error");
+        assert_eq!(second.status, ApprovalStatus::Fulfilled);
+        assert_eq!(second.decided_by.as_deref(), Some("pc-a"));
+        assert_eq!(second.decision_note.as_deref(), Some("Yes"));
+
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        let prompt_events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.event_type == "agent.prompted" && e.entity_id.as_deref() == Some(agent_id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            prompt_events.len(),
+            1,
+            "late answer from another PC must never dispatch a second prompt"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deduplicate_session_name_increments_without_clashing() {
+        let s = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Unique name is preserved as-is
+        assert_eq!(deduplicate_session_name("metrodeck-1", &s(&[])), "metrodeck-1");
+        assert_eq!(
+            deduplicate_session_name("metrodeck-2", &s(&["metrodeck-1"])),
+            "metrodeck-2"
+        );
+
+        // Gap from deleting an earlier session (e.g. metrodeck-2 deleted while metrodeck-3 exists)
+        // must increment past the highest number rather than clashing on metrodeck-3.
+        assert_eq!(
+            deduplicate_session_name("metrodeck-3", &s(&["metrodeck-1", "metrodeck-3"])),
+            "metrodeck-4"
+        );
+        // Case-insensitive collision
+        assert_eq!(
+            deduplicate_session_name("MetroDeck-2", &s(&["metrodeck-2"])),
+            "MetroDeck-3"
+        );
+
+        // Fork suffix increments cleanly
+        assert_eq!(
+            deduplicate_session_name("worker (fork)", &s(&["worker", "worker (fork)"])),
+            "worker (fork 2)"
+        );
+        assert_eq!(
+            deduplicate_session_name(
+                "worker (fork)",
+                &s(&["worker (fork)", "worker (fork 2)"])
+            ),
+            "worker (fork 3)"
+        );
+
+        // Plain names preserve separator style (space vs dash)
+        assert_eq!(
+            deduplicate_session_name("MetroDeck Orchestrator", &s(&["MetroDeck Orchestrator"])),
+            "MetroDeck Orchestrator 2"
+        );
+        assert_eq!(
+            deduplicate_session_name(
+                "Local Workspace",
+                &s(&["Local Workspace", "Local Workspace 2"])
+            ),
+            "Local Workspace 3"
+        );
+        assert_eq!(
+            deduplicate_session_name("frontend", &s(&["frontend", "frontend-2"])),
+            "frontend-3"
+        );
+
+        // Space-numbered suffix increments monotonically
+        assert_eq!(
+            deduplicate_session_name("Worker 2", &s(&["Worker 1", "Worker 2", "Worker 5"])),
+            "Worker 6"
+        );
+    }
+
+    #[test]
+    fn unique_session_name_for_project_scopes_dedup_per_project() {
+        let tmp = std::env::temp_dir().join(format!("ae-eng-name-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Insert `metrodeck-1` and `metrodeck-3` in proj_a (simulating metrodeck-2 deleted).
+        for (id, name) in [("a1", "metrodeck-1"), ("a3", "metrodeck-3")] {
+            state
+                .store
+                .upsert_agent_session(AgentSessionSpec {
+                    entity_id: id.into(),
+                    name: name.into(),
+                    runtime: AgentRuntime::Claude,
+                    transport: Default::default(),
+                    role: "worker".into(),
+                    host_id: "local-default".into(),
+                    infra_id: None,
+                    environment_id: None,
+                    sandbox_id: format!("{id}-sbx"),
+                    lockai_session_id: None,
+                    conversation_id: None,
+                    project_id: Some("proj_a".into()),
+                    integration_id: None,
+                    clawtree_session: None,
+                    execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    yolo: false,
+                    permission_mode: None,
+                    active_goal: None,
+                    status: EntityStatus::Active,
+                    updated_at: Utc::now(),
+                })
+                .unwrap();
+        }
+
+        // Same project requesting `metrodeck-3` increments to `metrodeck-4`
+        assert_eq!(
+            unique_session_name_for_project(&state, Some("proj_a"), "metrodeck-3"),
+            "metrodeck-4"
+        );
+        // Different project can still start at `metrodeck-1`
+        assert_eq!(
+            unique_session_name_for_project(&state, Some("proj_b"), "metrodeck-1"),
+            "metrodeck-1"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_interrupted_turn_resumes_after_restart_and_respects_attempt_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-acp-resume-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prompt_capture_file = tmp.join("captured_prompt.txt");
+
+        // Mock Standard ACP stdio server that captures the received prompt text and finishes cleanly
+        let mock_bin = tmp.join("mock-acp-resume.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+capture_path = {:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method in ("session/new", "session/load"):
+        sid = msg.get("params", {{}}).get("sessionId") or "conv-resumed-1"
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid}}}}), flush=True)
+    elif method == "session/prompt":
+        blocks = msg.get("params", {{}}).get("prompt", [])
+        text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        with open(capture_path, "w") as f:
+            f.write(text)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Resumed and finished!"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+            prompt_capture_file.to_string_lossy()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        std::fs::create_dir_all(&cfg.credentials_dir).unwrap();
+        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
+        cfg.enable_local_agent_exec = true;
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let now = Utc::now();
+        let agent_id = "acp-resume-worker-1".to_string();
+        let spec = metrodeck_protocol::AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "ACP Resume Worker".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: Some("conv-existing-42".into()),
+            project_id: None,
+            integration_id: None,
+            clawtree_session: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: true,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Working,
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+        let _ = state.store.upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+            id: Some(agent_id.clone()),
+            kind: metrodeck_protocol::EntityKind::Agent,
+            name: "ACP Resume Worker".into(),
+            parent_id: None,
+            status: EntityStatus::Working,
+            labels: Default::default(),
+            attributes: json!({}),
+        });
+
+        // Simulate an in-flight checkpoint left on disk before daemon restart
+        save_acp_inflight_checkpoint(&state, &agent_id, "Finish refactoring the widget", 0);
+        // Also write an exhausted checkpoint (resume_attempts = 2) that MUST NOT resume
+        save_acp_inflight_checkpoint(
+            &state,
+            "acp-exhausted-agent",
+            "Do not crash loop",
+            ACP_INFLIGHT_MAX_RESUME_ATTEMPTS,
+        );
+
+        let resumed_count = resume_interrupted_acp_turns(state.clone());
+        assert_eq!(resumed_count, 1, "only valid interrupted ACP turn should resume");
+        assert!(
+            !acp_inflight_path(&state, "acp-exhausted-agent").exists(),
+            "exhausted checkpoint must be purged"
+        );
+
+        // Wait for background resumed turn to finish
+        for _ in 0..80 {
+            if !acp_inflight_path(&state, &agent_id).exists()
+                && state
+                    .store
+                    .get_agent_session(&agent_id)
+                    .map(|s| s.status == EntityStatus::Idle)
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let (evts, _, _) = state.store.list_events_after(0, 50).unwrap();
+        assert!(
+            !acp_inflight_path(&state, &agent_id).exists(),
+            "checkpoint must be cleared after resumed turn finishes; events={evts:?}"
+        );
+        let final_spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(final_spec.status, EntityStatus::Idle);
+        let received = std::fs::read_to_string(&prompt_capture_file).expect("captured prompt");
+        assert!(
+            received.contains("Finish refactoring the widget"),
+            "resumed prompt should preserve original request, got: {received}"
+        );
+        assert!(
+            received.contains("continue finishing the task"),
+            "resumed prompt should include continuation guidance when conversation_id exists"
+        );
+
+        state.acp.close_session(&agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

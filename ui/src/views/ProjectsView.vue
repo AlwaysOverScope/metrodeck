@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp } from '@/services/androidBridge';
-import { isLocalhostUrl } from '@/services/endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { formatKind, type AgentRuntime, type NoteTreeEntry, type NoteVersionItem } from '@/types/protocol';
 import {
   findNearestHeading,
@@ -17,6 +17,7 @@ import {
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -521,6 +522,86 @@ async function handleDeleteEntry(entry: NoteTreeEntry) {
   } catch (err) {
     app.addToast('danger', 'Delete failed', String(err));
   }
+}
+
+function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
+  const isFolder = entry.kind === 'folder';
+  const items: ContextMenuItem[] = [];
+  if (isFolder) {
+    const collapsed = collapsedFolders.value.has(entry.rel_path);
+    items.push(
+      {
+        id: 'toggle-folder',
+        label: collapsed ? 'Expand Folder' : 'Collapse Folder',
+        icon: 'folder',
+        action: () => toggleFolder(entry.rel_path),
+      },
+      {
+        id: 'new-note-here',
+        label: 'New Note Here',
+        icon: 'plus',
+        separatorBefore: true,
+        action: () => {
+          selectedFolder.value = entry.rel_path;
+          const next = new Set(collapsedFolders.value);
+          next.delete(entry.rel_path);
+          collapsedFolders.value = next;
+          startCreate('file');
+        },
+      },
+      {
+        id: 'new-board-here',
+        label: 'New Canvas Board Here',
+        icon: 'plus',
+        action: () => {
+          selectedFolder.value = entry.rel_path;
+          const next = new Set(collapsedFolders.value);
+          next.delete(entry.rel_path);
+          collapsedFolders.value = next;
+          startCreate('board');
+        },
+      }
+    );
+  } else {
+    items.push({
+      id: 'open-note',
+      label: isBoardPath(entry.name) ? 'Open Canvas Board' : 'Open Note',
+      icon: 'open',
+      action: () => void openNote(entry.rel_path),
+    });
+  }
+
+  items.push({
+    id: 'copy-rel',
+    label: 'Copy Relative Path',
+    icon: 'copy',
+    separatorBefore: true,
+    action: () => void copyTextWithToast(entry.rel_path, 'Note Path', app.addToast),
+  });
+  if (entry.abs_path && entry.abs_path !== entry.rel_path) {
+    items.push({
+      id: 'copy-abs',
+      label: 'Copy Full Path',
+      icon: 'folder',
+      action: () => void copyTextWithToast(entry.abs_path, 'Full Path', app.addToast),
+    });
+  }
+  if (entries.value.length > 1) {
+    items.push({
+      id: 'delete-entry',
+      label: isFolder ? 'Delete Folder' : isBoardPath(entry.name) ? 'Delete Board' : 'Delete Note',
+      icon: 'trash',
+      danger: true,
+      separatorBefore: true,
+      action: () => void handleDeleteEntry(entry),
+    });
+  }
+
+  openContextMenu(ev, {
+    title: entry.name.replace(/\.(md|board\.json)$/i, ''),
+    subtitle: entry.rel_path,
+    items,
+  });
 }
 
 // ---- Vault Drag & Drop (Move Files & Folders) ----
@@ -2839,7 +2920,9 @@ function notesApiHeaders(): Record<string, string> {
     Accept: 'application/json',
   };
   const tok = settings.authToken?.trim();
-  if (tok) h.Authorization = `Bearer ${tok}`;
+  if (tok && isSafeBearerEndpoint(notesApiBase())) {
+    h.Authorization = `Bearer ${tok}`;
+  }
   return h;
 }
 
@@ -3235,6 +3318,7 @@ const selectedWordCount = computed(() =>
               ? toggleFolder(row.entry.rel_path)
               : openNote(row.entry.rel_path)
           "
+          @contextmenu="openNoteTreeContextMenu($event, row.entry)"
         >
           <!-- Folder Row -->
           <template v-if="row.entry.kind === 'folder'">

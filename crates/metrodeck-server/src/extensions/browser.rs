@@ -49,9 +49,23 @@ fn validate_browser_url(state: &AppState, raw: &str) -> Result<String, String> {
         .unwrap_or(8420);
     if let Some(host) = parsed.host_str() {
         let bare = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-        let is_loopback = bare == "localhost" || bare == "127.0.0.1" || bare == "::1";
+        let is_loopback_or_unspec = bare == "localhost"
+            || bare.ends_with(".localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_loopback()
+                            || v6.is_unspecified()
+                            || v6
+                                .to_ipv4_mapped()
+                                .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+                    }
+                })
+                .unwrap_or(false);
         let target_port = parsed.port_or_known_default().unwrap_or(80);
-        if is_loopback && target_port == daemon_port {
+        if is_loopback_or_unspec && target_port == daemon_port {
             return Err(format!(
                 "Browser Preview cannot open the MetroDeck control-plane daemon port ({daemon_port})"
             ));
@@ -66,8 +80,9 @@ fn derive_browser_title(url: &str) -> String {
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_end_matches('/');
-    if stripped.len() > 36 {
-        format!("{}…", &stripped[..35])
+    if stripped.chars().count() > 36 {
+        let prefix: String = stripped.chars().take(35).collect();
+        format!("{prefix}…")
     } else if stripped.is_empty() {
         "Browser Preview".into()
     } else {
@@ -123,9 +138,10 @@ pub fn execute_browser_action(
                 let mut tabs = browser_tabs_store()
                     .lock()
                     .map_err(|_| "browser tab store lock poisoned".to_string())?;
-                // Reuse existing tab if tab_id matches OR same project_id + exact url matches
+                // Reuse existing tab if tab_id matches (within caller's project scope) OR same project_id + exact url matches
                 let existing_idx = if let Some(ref tid) = requested_tab_id {
-                    tabs.iter().position(|t| t.id == *tid)
+                    tabs.iter()
+                        .position(|t| t.id == *tid && (project_id.is_none() || t.project_id == project_id))
                 } else {
                     tabs.iter()
                         .position(|t| t.project_id == project_id && t.url == url)
@@ -195,7 +211,9 @@ pub fn execute_browser_action(
                     .lock()
                     .map_err(|_| "browser tab store lock poisoned".to_string())?;
                 let idx = if let Some(ref tid) = requested_tab_id {
-                    tabs.iter().position(|t| t.id == *tid)
+                    tabs.iter().position(|t| {
+                        t.id == *tid && (project_id.is_none() || t.project_id == project_id)
+                    })
                 } else {
                     tabs.iter()
                         .rposition(|t| project_id.is_none() || t.project_id == project_id)
@@ -238,9 +256,14 @@ pub fn execute_browser_action(
                 let mut tabs = browser_tabs_store()
                     .lock()
                     .map_err(|_| "browser tab store lock poisoned".to_string())?;
-                if let Some(idx) = tabs.iter().position(|t| t.id == tid) {
+                if let Some(idx) = tabs.iter().position(|t| {
+                    t.id == tid && (project_id.is_none() || t.project_id == project_id)
+                }) {
                     Some(tabs.remove(idx))
                 } else {
+                    if project_id.is_some() && tabs.iter().any(|t| t.id == tid) {
+                        return Err("cross-project access denied: tab belongs to another project".into());
+                    }
                     None
                 }
             };
@@ -323,6 +346,34 @@ pub async fn api_open_browser_tab(
     let res = execute_browser_action(&state, "browser.open", &body, pid, None, true)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(res))
+}
+
+/// Close all open Browser Preview tabs belonging to `project_id` and emit SSE events.
+pub fn close_tabs_for_project(state: &AppState, project_id: &str) -> usize {
+    let removed_ids: Vec<String> = {
+        let Ok(mut tabs) = browser_tabs_store().lock() else {
+            return 0;
+        };
+        let mut ids = Vec::new();
+        tabs.retain(|t| {
+            if t.project_id.as_deref() == Some(project_id) {
+                ids.push(t.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        ids
+    };
+    for tid in &removed_ids {
+        let _ = state.store.append_event(
+            "browser.tab_closed",
+            None,
+            Some(project_id.to_string()),
+            json!({ "tab_id": tid }),
+        );
+    }
+    removed_ids.len()
 }
 
 /// `DELETE /api/v1/browser/tabs/{id}`

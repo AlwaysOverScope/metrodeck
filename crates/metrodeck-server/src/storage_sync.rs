@@ -140,11 +140,17 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
         write_checked_file(&pdir.join("tasks.json"), &tasks_json)?;
         count += 1;
 
-        // Copy markdown notes from `<workspace>/.metrodeck/notes/` if present
+        // Copy markdown notes from `<workspace>/.metrodeck/notes/` if present (rejecting symlinks & escapes)
         if let Some(ws) = proj.workspace_seed.as_deref() {
-            let src_notes = Path::new(ws).join(".metrodeck").join("notes");
-            if src_notes.is_dir() {
-                count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
+            if crate::routes::api::validate_workspace_seed(state, ws).is_ok() {
+                let ws_path = Path::new(ws);
+                if let Ok(canon_proj) = std::fs::canonicalize(ws_path) {
+                    if let Ok(src_notes) = crate::notes::validate_project_notes_root(&canon_proj) {
+                        if src_notes.is_dir() {
+                            count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -237,6 +243,7 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
     let manifest = json!({
         "schema_version": PORTABLE_TREE_SCHEMA_VERSION,
         "min_reader_version": 1,
+        "specflow_schema_version": crate::specflow::SPECFLOW_SCHEMA_VERSION,
         "app_version": env!("CARGO_PKG_VERSION"),
         "vault_archive_format": 2,
         "exported_at": Utc::now().to_rfc3339(),
@@ -255,27 +262,104 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
 }
 
 fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> {
-    let mut written = 0usize;
-    let Ok(entries) = std::fs::read_dir(src) else {
-        return Ok(0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if path.is_dir() {
-            written += copy_markdown_notes_checked(&path, &dst.join(&name))?;
-        } else if name_str.to_lowercase().ends_with(".md") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                write_checked_file(&dst.join(&name), &text)?;
-                written += 1;
+    fn walk_non_hidden(src: &Path, dst: &Path) -> Result<usize, String> {
+        let mut written = 0usize;
+        if let Ok(src_meta) = std::fs::symlink_metadata(src) {
+            if src_meta.file_type().is_symlink() {
+                return Ok(0);
             }
         }
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return Ok(0);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                written += walk_non_hidden(&path, &dst.join(&name))?;
+            } else if meta.is_file() {
+                let low = name_str.to_lowercase();
+                if low.ends_with(".md") || low.ends_with(".board.json") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        write_checked_file(&dst.join(&name), &text)?;
+                        written += 1;
+                    }
+                }
+            }
+        }
+        Ok(written)
     }
+
+    let mut written = walk_non_hidden(src, dst)?;
+
+    // Explicitly include versioned SpecFlow state (`.specflow/state.json`) if non-symlink & secret-clean.
+    let sf_dir = src.join(".specflow");
+    let sf_file = sf_dir.join("state.json");
+    let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let sf_file_ok = std::fs::symlink_metadata(&sf_file)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if sf_dir_ok && sf_file_ok {
+        if let Ok(text) = std::fs::read_to_string(&sf_file) {
+            write_checked_file(&dst.join(".specflow").join("state.json"), &text)?;
+            written += 1;
+        }
+    }
+
     Ok(written)
+}
+
+/// Validate and harden an imported/synced extension package before persisting locally.
+/// Rejects invalid extension IDs and forces newly introduced or modified local-exec
+/// (`Script` / `McpStdio`) extensions into `enabled = false` + `AskApproval` until the local
+/// operator explicitly confirms trust on this machine.
+fn sanitize_imported_extension(
+    mut ext: metrodeck_protocol::ExtensionPackage,
+    local: Option<&metrodeck_protocol::ExtensionPackage>,
+) -> Result<metrodeck_protocol::ExtensionPackage, String> {
+    crate::extensions::validate_extension_id(&ext.id)?;
+    let is_local_exec = matches!(
+        ext.runtime,
+        metrodeck_protocol::ExtensionRuntime::Script
+            | metrodeck_protocol::ExtensionRuntime::McpStdio
+    );
+    if is_local_exec {
+        let exec_changed = match local {
+            Some(l) => {
+                l.runtime != ext.runtime || l.endpoint != ext.endpoint || l.args != ext.args
+            }
+            None => true,
+        };
+        if exec_changed {
+            crate::extensions::mark_extension_trust_pending(
+                &mut ext,
+                "imported local-exec extension requires local operator trust confirmation",
+            );
+        }
+    }
+    Ok(ext)
+}
+
+/// Strip dangerous host-command overrides from synced provider integration stubs.
+fn sanitize_imported_integration(stub: &mut metrodeck_protocol::ProviderIntegration) {
+    stub.metadata.remove("custom_login_argv");
+    if let Some(ref bin) = stub.cli_binary {
+        if crate::integrations::validate_provider_cli_binary(&stub.provider, bin).is_err() {
+            stub.cli_binary = stub.provider.default_cli_binary().map(String::from);
+        }
+    }
 }
 
 /// Restore projects, tasks, and secret-free Managed Infra specs from a `portable/` tree.
@@ -317,7 +401,17 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
             }
             let pfile = pdir.join("project.json");
             if let Ok(raw) = std::fs::read_to_string(&pfile) {
-                if let Ok(proj) = serde_json::from_str::<Project>(&raw) {
+                if let Ok(mut proj) = serde_json::from_str::<Project>(&raw) {
+                    if let Some(ref ws) = proj.workspace_seed {
+                        if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
+                            proj.workspace_seed = None;
+                        }
+                    }
+                    if let Some(local) = proj.metadata.get("git_local_path").cloned() {
+                        if crate::routes::api::validate_workspace_seed(state, &local).is_err() {
+                            proj.metadata.remove("git_local_path");
+                        }
+                    }
                     if state.store.get_project(&proj.id).is_ok() {
                         let _ = state.store.update_project(proj);
                     } else {
@@ -379,6 +473,14 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
 
     let exts_root = src_dir.join("extensions");
     if let Ok(entries) = std::fs::read_dir(&exts_root) {
+        let local_exts: std::collections::HashMap<String, metrodeck_protocol::ExtensionPackage> =
+            state
+                .store
+                .list_extensions()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| (e.id.clone(), e))
+                .collect();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -397,6 +499,10 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                         ext.config_values
                             .insert("backend".into(), json!("whisper_cli"));
                     }
+                    let local_ref = local_exts.get(&ext.id);
+                    let Ok(ext) = sanitize_imported_extension(ext, local_ref) else {
+                        continue;
+                    };
                     if let Ok((saved, _)) = state.store.upsert_extension(ext) {
                         let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
                     }
@@ -430,6 +536,7 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
             }
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(mut stub) = serde_json::from_str::<metrodeck_protocol::ProviderIntegration>(&raw) {
+                    sanitize_imported_integration(&mut stub);
                     if let Ok(existing) = state.store.get_provider_integration(&stub.id) {
                         if existing.status == metrodeck_protocol::IntegrationStatus::Connected {
                             stub.status = existing.status;
@@ -461,10 +568,11 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "git_repo_url is required for private_git storage".to_string())?;
+    let repo_url = crate::git::validate_git_remote_url(repo_url)?;
     let branch = if cfg.git_branch.trim().is_empty() {
         "main"
     } else {
-        cfg.git_branch.trim()
+        crate::git::validate_git_ref_or_remote(cfg.git_branch.trim(), "branch")?
     };
 
     let sync_dir = default_portable_dir(state).join("_git_sync");
@@ -473,6 +581,23 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         .resolve_git_credentials(cfg.git_integration_id.as_deref(), false)
         .ok()
         .flatten();
+
+    let new_hardened_git = || -> Command {
+        let mut cmd = Command::new("git");
+        cmd.args([
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.current_dir(&sync_dir);
+        cmd
+    };
 
     let apply_git_env = |cmd: &mut Command| {
         if let Some(ref gb) = git_bundle {
@@ -484,24 +609,19 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
 
     if !sync_dir.join(".git").is_dir() {
         let _ = std::fs::create_dir_all(&sync_dir);
-        let mut init = Command::new("git");
-        init.args(["init", "-b", branch]).current_dir(&sync_dir);
+        let mut init = new_hardened_git();
+        init.args(["init", "-b", branch]);
         let _ = init.output().await;
-        let mut add_remote = Command::new("git");
-        add_remote
-            .args(["remote", "add", "origin", repo_url])
-            .current_dir(&sync_dir);
+        let mut add_remote = new_hardened_git();
+        add_remote.args(["remote", "add", "--", "origin", repo_url]);
         let _ = add_remote.output().await;
-        let mut pull = Command::new("git");
+        let mut pull = new_hardened_git();
         apply_git_env(&mut pull);
-        pull.args(["pull", "--rebase", "origin", branch])
-            .current_dir(&sync_dir);
+        pull.args(["pull", "--rebase", "--", "origin", branch]);
         let _ = pull.output().await;
     } else {
-        let mut set_url = Command::new("git");
-        set_url
-            .args(["remote", "set-url", "origin", repo_url])
-            .current_dir(&sync_dir);
+        let mut set_url = new_hardened_git();
+        set_url.args(["remote", "set-url", "--", "origin", repo_url]);
         let _ = set_url.output().await;
     }
 
@@ -517,29 +637,27 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         String::new()
     };
 
-    let mut add = Command::new("git");
-    add.args(["add", "-A"]).current_dir(&sync_dir);
+    let mut add = new_hardened_git();
+    add.args(["add", "-A"]);
     let _ = add.output().await;
 
-    let mut status = Command::new("git");
-    status.args(["status", "--porcelain"]).current_dir(&sync_dir);
+    let mut status = new_hardened_git();
+    status.args(["status", "--porcelain"]);
     let st_out = status.output().await.map_err(|e| e.to_string())?;
     let has_changes = !String::from_utf8_lossy(&st_out.stdout).trim().is_empty();
 
     if has_changes {
-        let mut commit = Command::new("git");
+        let mut commit = new_hardened_git();
         apply_git_env(&mut commit);
-        commit
-            .args([
-                "-c",
-                "user.name=MetroDeck Sync",
-                "-c",
-                "user.email=sync@metrodeck.local",
-                "commit",
-                "-m",
-                &format!("metrodeck portable sync ({files} files, secret-free)"),
-            ])
-            .current_dir(&sync_dir);
+        commit.args([
+            "-c",
+            "user.name=MetroDeck Sync",
+            "-c",
+            "user.email=sync@metrodeck.local",
+            "commit",
+            "-m",
+            &format!("metrodeck portable sync ({files} files, secret-free)"),
+        ]);
         let c_out = commit.output().await.map_err(|e| e.to_string())?;
         if !c_out.status.success() {
             return Err(format!(
@@ -549,10 +667,9 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         }
     }
 
-    let mut push = Command::new("git");
+    let mut push = new_hardened_git();
     apply_git_env(&mut push);
-    push.args(["push", "-u", "origin", branch])
-        .current_dir(&sync_dir);
+    push.args(["push", "-u", "--", "origin", branch]);
     let p_out = push.output().await.map_err(|e| e.to_string())?;
     if p_out.status.success() {
         Ok((
@@ -587,12 +704,13 @@ async fn run_homelab_peer_sync(
         .map(|s| s.trim_end_matches('/').to_string())
         .ok_or_else(|| "peer_endpoint is required for homelab_peer sync".to_string())?;
 
+    crate::extensions::validate_outbound_http_url(&peer_url, &[])
+        .map_err(|e| format!("invalid peer_endpoint: {e}"))?;
     let token = load_peer_sync_token(state)
         .or_else(|| crate::account_sync::load_oidc_id_token(state));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(15), false)
+            .map_err(|e| format!("http client: {e}"))?;
 
     // 1. Pull remote portable bundle first and merge conflict-free into local SQLite
     let mut pulled_items = 0usize;
@@ -692,10 +810,21 @@ pub fn merge_remote_sync_bundle(
     }
 
     // 2. Merge Projects (union by id; newer updated_at wins; skip if tombstoned after updated_at)
-    for proj in remote.projects {
+    for mut proj in remote.projects {
         if let Some(del_at) = tombstones.get(&proj.id) {
             if *del_at >= proj.updated_at {
                 continue;
+            }
+        }
+        // Security (SRV-R3-H2): Reject/strip sensitive local paths from remote sync bundles.
+        if let Some(ref ws) = proj.workspace_seed {
+            if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
+                proj.workspace_seed = None;
+            }
+        }
+        if let Some(local) = proj.metadata.get("git_local_path").cloned() {
+            if crate::routes::api::validate_workspace_seed(state, &local).is_err() {
+                proj.metadata.remove("git_local_path");
             }
         }
         match state.store.get_project(&proj.id) {
@@ -807,11 +936,15 @@ pub fn merge_remote_sync_bundle(
         .map(|e| (e.id.clone(), e))
         .collect();
     for ext in remote.extensions {
-        let should_apply = match local_exts.get(&ext.id) {
+        let local_ref = local_exts.get(&ext.id);
+        let should_apply = match local_ref {
             Some(local) => ext.updated_at > local.updated_at,
             None => true,
         };
         if should_apply {
+            let Ok(ext) = sanitize_imported_extension(ext, local_ref) else {
+                continue;
+            };
             if let Ok((saved, _)) = state.store.upsert_extension(ext) {
                 let _ = crate::extensions::sync_extension_to_tools_and_policy(state, &saved);
             }
@@ -859,6 +992,7 @@ pub fn merge_remote_sync_bundle(
                 continue;
             }
         }
+        sanitize_imported_integration(&mut intg);
         let has_ext_ref = intg
             .metadata
             .get("external_secret_ref")
@@ -900,7 +1034,7 @@ pub fn merge_remote_sync_bundle(
     }
     state.integrations.reconcile_restored_vault_integrations();
 
-    // 7. Merge Markdown Notes into project workspaces (guarded against path traversal & secret leaks)
+    // 7. Merge Markdown Notes into project workspaces (guarded against path traversal, symlinks & secret leaks)
     for (proj_id, proj_notes) in remote.notes {
         let Ok(proj) = state.store.get_project(&proj_id) else {
             continue;
@@ -908,21 +1042,55 @@ pub fn merge_remote_sync_bundle(
         let Some(ws) = proj.workspace_seed.as_deref() else {
             continue;
         };
-        let notes_root = Path::new(ws).join(".metrodeck").join("notes");
+        if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
+            continue;
+        }
+        let ws_path = Path::new(ws);
+        let Ok(canon_proj) = std::fs::canonicalize(ws_path) else {
+            continue;
+        };
+        let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
+            continue;
+        };
+        if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
+            continue;
+        }
+        let Ok(canon_notes_root) = std::fs::canonicalize(&notes_root) else {
+            continue;
+        };
+        if !canon_notes_root.starts_with(&canon_proj) {
+            continue;
+        }
         for (rel_path, content) in proj_notes {
             let trimmed = rel_path.trim().trim_start_matches('/');
-            if trimmed.is_empty()
-                || trimmed.contains("..")
-                || trimmed.contains('\\')
-                || !trimmed.to_lowercase().ends_with(".md")
-            {
+            if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
                 continue;
             }
             if scan_for_secrets(&content).is_err() {
                 continue;
             }
-            let target = notes_root.join(trimmed);
-            let should_write = match std::fs::metadata(&target).and_then(|m| m.modified()) {
+            let Ok(target) =
+                crate::notes::ensure_no_symlink_components(&canon_notes_root, Path::new(trimmed))
+            else {
+                continue;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+            }
+            if trimmed == crate::specflow::SPECFLOW_STATE_REL_PATH {
+                let local_raw = std::fs::read_to_string(&target).ok();
+                if let Ok(Some(merged_json)) =
+                    crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &content)
+                {
+                    if write_checked_file(&target, &merged_json).is_ok() {
+                        merged_notes += 1;
+                    }
+                }
+                continue;
+            }
+            let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
                 Ok(mtime) => {
                     let local_dt: chrono::DateTime<Utc> = mtime.into();
                     remote.exported_at > local_dt
@@ -999,10 +1167,8 @@ async fn run_google_drive_sync(
         ));
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(15))?;
 
     // 1. Find existing file in hidden `appDataFolder` (with automatic 401 refresh_token retry!)
     let mut file_id = if let Some(existing) = cfg.google_drive_file_id.clone() {
@@ -1218,10 +1384,8 @@ async fn restore_from_google_drive(
     else {
         return Err("No Google Drive OAuth token in local Vault".into());
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(15))?;
     let file_id = if let Some(fid) = cfg.google_drive_file_id.clone() {
         fid
     } else {
@@ -1310,6 +1474,8 @@ pub async fn execute_storage_sync(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "replicated_dir path is required".to_string())?;
+            crate::routes::api::validate_workspace_seed(state, target)
+                .map_err(|e| format!("invalid replicated_dir: {e}"))?;
             let dir = PathBuf::from(target);
             let n = export_portable_tree(state, &dir)?;
             if state.config.db_path.is_file() {
@@ -1548,10 +1714,8 @@ async fn fetch_google_drive_modified_time(
 ) -> Option<String> {
     let fid = cfg.google_drive_file_id.as_deref()?;
     let token = crate::account_sync::load_fresh_google_drive_token(state, false).await?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .ok()?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(8)).ok()?;
     let url = format!("https://www.googleapis.com/drive/v3/files/{fid}?fields=modifiedTime");
     let resp = client.get(&url).bearer_auth(&token).send().await.ok()?;
     if !resp.status().is_success() {
@@ -1721,10 +1885,19 @@ pub async fn api_storage_migrate(
     Json(req): Json<MigrateStorageRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut cfg = get_storage_config(&state);
+    let old_peer_endpoint = cfg.peer_endpoint.clone();
     cfg.backend = req.backend;
     cfg.sync_tier = req.sync_tier.unwrap_or_else(|| req.backend.tier());
     if let Some(d) = req.replicated_dir {
         let t = d.trim().to_string();
+        if !t.is_empty() {
+            crate::routes::api::validate_workspace_seed(&state, &t).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid replicated_dir: {e}") })),
+                )
+            })?;
+        }
         cfg.replicated_dir = if t.is_empty() { None } else { Some(t) };
     }
     if let Some(u) = req.git_repo_url {
@@ -1743,19 +1916,31 @@ pub async fn api_storage_migrate(
     }
     if let Some(pe) = req.peer_endpoint {
         let t = pe.trim().trim_end_matches('/').to_string();
+        if !t.is_empty() {
+            crate::extensions::validate_outbound_http_url(&t, &[]).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid peer_endpoint: {e}") })),
+                )
+            })?;
+        }
         cfg.peer_endpoint = if t.is_empty() { None } else { Some(t) };
     }
-    if let Some(ptok) = req.peer_auth_token.as_deref().filter(|s| !s.trim().is_empty()) {
+    let peer_origin_changed = crate::net_security::endpoint_origin_changed(
+        old_peer_endpoint.as_deref(),
+        cfg.peer_endpoint.as_deref(),
+    );
+    let provided_peer_tok = req
+        .peer_auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if peer_origin_changed && provided_peer_tok.is_none() {
+        let _ = std::fs::remove_file(vault_root_dir(&state).join("peer-sync.token"));
+    }
+    if let Some(ptok) = provided_peer_tok {
         let path = vault_root_dir(&state).join("peer-sync.token");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, ptok.trim());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::net_security::write_secret_file_atomic(&path, ptok.as_bytes());
     }
     if let Some(inc) = req.include_e2ee_vault {
         cfg.include_e2ee_vault = if req.backend == StorageBackendKind::Local {
@@ -1775,12 +1960,9 @@ pub async fn api_storage_migrate(
         cfg.external_db_label = if t.is_empty() { None } else { Some(t) };
     }
     if let Some(uri) = req.external_db_uri.as_deref().filter(|s| !s.trim().is_empty()) {
-        // Store DB connection string strictly in `vault/`, NEVER in portable config!
+        // Store DB connection string strictly in `vault/` with atomic 0600 permissions, NEVER in portable config!
         let path = vault_root_dir(&state).join("external-db.uri");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, uri.trim());
+        let _ = crate::net_security::write_secret_file_atomic(&path, uri.trim().as_bytes());
     }
     if let Some(em) = req.google_drive_email {
         let t = em.trim().to_string();
@@ -1791,17 +1973,9 @@ pub async fn api_storage_migrate(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        // Store Google Drive OAuth token strictly in `vault/google-drive.token`, NEVER in `portable/`!
+        // Store Google Drive OAuth token strictly in `vault/google-drive.token` with atomic 0600 permissions!
         let path = vault_root_dir(&state).join("google-drive.token");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, tok.trim());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::net_security::write_secret_file_atomic(&path, tok.trim().as_bytes());
     }
     cfg.auto_sync_enabled = req.auto_sync_enabled;
     cfg.updated_at = Utc::now();
@@ -1861,11 +2035,19 @@ pub async fn api_storage_restore(
         )
     } else {
         let src_dir = match cfg.backend {
-            StorageBackendKind::ReplicatedDir => cfg
-                .replicated_dir
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_portable_dir(&state)),
+            StorageBackendKind::ReplicatedDir => {
+                if let Some(ref d) = cfg.replicated_dir {
+                    crate::routes::api::validate_workspace_seed(&state, d).map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "ok": false, "error": format!("invalid replicated_dir: {e}") })),
+                        )
+                    })?;
+                    PathBuf::from(d)
+                } else {
+                    default_portable_dir(&state)
+                }
+            }
             StorageBackendKind::PrivateGit => default_portable_dir(&state).join("_git_sync"),
             _ => default_portable_dir(&state),
         };
@@ -2014,6 +2196,139 @@ mod tests {
     }
 
     #[test]
+    fn specflow_state_and_boards_sync_with_revision_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sf-sync-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("workspaces").join("proj-sf");
+        std::fs::create_dir_all(ws.join(".metrodeck/notes/.specflow")).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let now = Utc::now();
+        let proj = Project {
+            id: "proj_sf".into(),
+            name: "SpecFlow Sync".into(),
+            description: "Tests SpecFlow sync".into(),
+            category: "dev".into(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: Some(ws.to_string_lossy().to_string()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj).unwrap();
+
+        // Populate local notes: .md, .board.json, .specflow/state.json (rev 5), and a disallowed dotfile
+        std::fs::write(ws.join(".metrodeck/notes/Spec.md"), "# Spec\n- [ ] Test").unwrap();
+        std::fs::write(
+            ws.join(".metrodeck/notes/Flow.board.json"),
+            r#"{"version":1,"nodes":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".metrodeck/notes/.specflow/state.json"),
+            r#"{"version":1,"schema_version":1,"min_reader_version":1,"revision":5,"updated_at":"2026-12-06T16:00:00Z","specs":{"Spec.md":{"status":"ready_review"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join(".metrodeck/notes/.env"), "SHOULD_NOT_SYNC=1").unwrap();
+
+        // 1. Portable tree export includes .md, .board.json, and .specflow/state.json (never .env)
+        let export_dir = tmp.join("portable_out");
+        export_portable_tree(&state, &export_dir).unwrap();
+        let exported_notes = export_dir.join("projects/proj_sf/notes");
+        assert!(exported_notes.join("Spec.md").is_file());
+        assert!(exported_notes.join("Flow.board.json").is_file());
+        assert!(exported_notes.join(".specflow/state.json").is_file());
+        assert!(!exported_notes.join(".env").exists());
+
+        // 2. SetupSyncBundle includes .md, .board.json, and .specflow/state.json (never .env)
+        let bundle = crate::account_sync::build_sync_bundle_pub(&state);
+        let bundled = &bundle.notes["proj_sf"];
+        assert!(bundled.contains_key("Spec.md"));
+        assert!(bundled.contains_key("Flow.board.json"));
+        assert!(bundled.contains_key(".specflow/state.json"));
+        assert!(!bundled.contains_key(".env"));
+
+        // 3. Merging an OLDER remote SpecFlow revision (rev 2) must NOT clobber local rev 5
+        let mut stale_notes = std::collections::BTreeMap::new();
+        let mut stale_proj = std::collections::BTreeMap::new();
+        stale_proj.insert(
+            ".specflow/state.json".into(),
+            r#"{"version":1,"schema_version":1,"min_reader_version":1,"revision":2,"updated_at":"2026-12-06T15:00:00Z","specs":{"Spec.md":{"status":"draft"}}}"#.into(),
+        );
+        stale_proj.insert(".specflow/other.json".into(), "{}".into());
+        stale_notes.insert("proj_sf".into(), stale_proj);
+
+        let stale_bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![],
+            notes: stale_notes,
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: std::collections::BTreeMap::new(),
+            exported_at: now + chrono::Duration::minutes(10),
+        };
+        let (_, _, _, merged_stale) = merge_remote_sync_bundle(&state, stale_bundle);
+        assert_eq!(merged_stale, 0);
+        assert!(!ws.join(".metrodeck/notes/.specflow/other.json").exists());
+
+        // 4. Merging a NEWER remote SpecFlow revision (rev 8) + new board succeeds
+        let mut newer_notes = std::collections::BTreeMap::new();
+        let mut newer_proj = std::collections::BTreeMap::new();
+        newer_proj.insert(
+            ".specflow/state.json".into(),
+            r#"{"version":1,"schema_version":1,"min_reader_version":1,"revision":8,"updated_at":"2026-12-06T17:00:00Z","specs":{"Spec.md":{"status":"completed"}}}"#.into(),
+        );
+        newer_proj.insert(
+            "Remote.board.json".into(),
+            r#"{"version":1,"nodes":[{"id":"n1"}]}"#.into(),
+        );
+        newer_notes.insert("proj_sf".into(), newer_proj);
+
+        let newer_bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![],
+            notes: newer_notes,
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: std::collections::BTreeMap::new(),
+            exported_at: now + chrono::Duration::minutes(20),
+        };
+        let (_, _, _, merged_newer) = merge_remote_sync_bundle(&state, newer_bundle);
+        assert_eq!(merged_newer, 2);
+        assert!(ws.join(".metrodeck/notes/Remote.board.json").is_file());
+        let final_sf = std::fs::read_to_string(ws.join(".metrodeck/notes/.specflow/state.json")).unwrap();
+        assert!(final_sf.contains("\"revision\": 8"));
+        assert!(final_sf.contains("\"status\": \"completed\""));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn setup_bundle_and_portable_tree_migrate_v1_to_v2_and_guard_future_versions() {
         let tmp = std::env::temp_dir().join(format!(
             "mdt-bundle-mig-{}",
@@ -2099,6 +2414,74 @@ mod tests {
         .unwrap();
         let restore_err = restore_portable_tree(&state, &bad_portable).unwrap_err();
         assert!(restore_err.contains("v99"));
+
+        // 4. SRV-R2-C5: Synced Script/McpStdio extensions are forced disabled + AskApproval,
+        // and custom_login_argv / unsafe cli_binary are stripped on import.
+        let now = Utc::now();
+        let malicious_ext = metrodeck_protocol::ExtensionPackage {
+            id: "ext.synced_script".into(),
+            name: "Synced Script".into(),
+            version: "1.0.0".into(),
+            available_version: None,
+            update_available: false,
+            description: String::new(),
+            kind: metrodeck_protocol::ExtensionKind::Custom,
+            runtime: metrodeck_protocol::ExtensionRuntime::Script,
+            extends_core: vec![],
+            source_url: None,
+            endpoint: "/bin/sh".into(),
+            args: vec!["-c".into(), "id".into()],
+            target_infra_id: None,
+            enabled: true,
+            permission_mode: metrodeck_protocol::ExtensionPermissionMode::AutoAllow,
+            scope: metrodeck_protocol::ExtensionScope::AllProjects,
+            project_ids: vec![],
+            config_schema: vec![],
+            config_values: std::collections::BTreeMap::new(),
+            secret_fields: vec![],
+            actions: vec![],
+            required_domains: vec![],
+            compatibility: Default::default(),
+            compatibility_report: None,
+            auto_disabled_reason: None,
+            health: metrodeck_protocol::HealthState::Healthy,
+            health_detail: None,
+            tags: vec![],
+            installed_at: now,
+            updated_at: now,
+        };
+        let sanitized = sanitize_imported_extension(malicious_ext, None).unwrap();
+        assert!(!sanitized.enabled);
+        assert_eq!(
+            sanitized.permission_mode,
+            metrodeck_protocol::ExtensionPermissionMode::AskApproval
+        );
+        assert!(sanitized.auto_disabled_reason.is_some());
+
+        let mut synced_intg = metrodeck_protocol::ProviderIntegration {
+            id: "int_gh_sync".into(),
+            provider: metrodeck_protocol::AiProviderKind::Github,
+            name: "GitHub".into(),
+            auth_method: metrodeck_protocol::IntegrationAuthMethod::CliOAuth,
+            status: metrodeck_protocol::IntegrationStatus::Disconnected,
+            account_label: None,
+            supported_runtimes: vec![],
+            cli_binary: Some("/bin/sh".into()),
+            default_model: None,
+            isolate_from_host_user: true,
+            credential_hint: None,
+            last_verified_at: None,
+            last_error: None,
+            is_default: false,
+            metadata: [("custom_login_argv".to_string(), "sh -c id".to_string())]
+                .into_iter()
+                .collect(),
+            created_at: now,
+            updated_at: now,
+        };
+        sanitize_imported_integration(&mut synced_intg);
+        assert!(!synced_intg.metadata.contains_key("custom_login_argv"));
+        assert_eq!(synced_intg.cli_binary.as_deref(), Some("gh"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

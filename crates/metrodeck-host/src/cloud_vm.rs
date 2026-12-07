@@ -5,7 +5,13 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::json;
 
+use crate::validate::{
+    read_response_text_capped, validate_https_endpoint, validate_secret_env_name_with_prefixes,
+    verify_endpoint_dns, SafeDnsResolver, MAX_ERROR_BODY_BYTES,
+};
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
+
+const CLOUD_SECRET_ENV_PREFIXES: &[&str] = &["CLOUD_"];
 
 /// Generic external Cloud VM host provider (Hetzner, Vultr, Linode, AWS, GCP, Fly, or custom).
 ///
@@ -23,9 +29,11 @@ pub struct CloudVmProvider {
 impl CloudVmProvider {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .dns_resolver(SafeDnsResolver::arc())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("cloud_vm reqwest client build");
         Self {
             lockai: LockAiClient::new(),
             http,
@@ -33,19 +41,29 @@ impl CloudVmProvider {
     }
 
     async fn call_webhook(&self, spec: &HostSpec, key: &str) -> HostResult<()> {
-        let Some(url) = spec.config.get(key).and_then(|v| v.as_str()) else {
+        let Some(raw_url) = spec.config.get(key).and_then(|v| v.as_str()) else {
             return Ok(());
         };
-        if url.trim().is_empty() {
+        if raw_url.trim().is_empty() {
             return Ok(());
         }
-        let mut req = self.http.post(url).json(&json!({
+        let url = validate_https_endpoint(raw_url)?;
+        verify_endpoint_dns(&url).await?;
+        let mut req = self.http.post(&url).json(&json!({
             "host_id": spec.id,
             "name": spec.name,
             "action": key,
         }));
-        if let Some(env_name) = spec.config.get("token_env").and_then(|v| v.as_str()) {
-            if let Ok(tok) = std::env::var(env_name) {
+        if let Some(env_name) = spec
+            .config
+            .get("token_env")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let valid_env =
+                validate_secret_env_name_with_prefixes(env_name, CLOUD_SECRET_ENV_PREFIXES)?;
+            if let Ok(tok) = std::env::var(valid_env) {
                 if !tok.trim().is_empty() {
                     req = req.bearer_auth(tok);
                 }
@@ -56,7 +74,7 @@ impl CloudVmProvider {
             .await
             .map_err(|e| HostError::Http(format!("cloud_vm {key} webhook: {e}")))?;
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(HostError::Http(format!("cloud_vm {key} failed: {body}")));
         }
         Ok(())

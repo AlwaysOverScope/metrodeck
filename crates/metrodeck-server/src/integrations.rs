@@ -135,6 +135,74 @@ impl IntegrationManager {
         &self.git_broker_token
     }
 
+    /// Mint an HMAC-SHA256 scoped Git credential broker token restricting an agent session
+    /// to ONLY the specific `integration_ids` linked to its project/session.
+    pub fn sign_scoped_git_broker_token(&self, allowed_integration_ids: &[String]) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ids": allowed_integration_ids,
+        }))
+        .unwrap_or_default();
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.git_broker_token.as_bytes());
+        let sig = ring::hmac::sign(&key, payload_b64.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+        format!("v1.{payload_b64}.{sig_b64}")
+    }
+
+    /// Verify a Git credential broker token and check whether it authorizes `integration_id`.
+    /// Returns `Ok(())` if authorized, `Err((StatusCode, String))` otherwise.
+    pub fn verify_git_broker_token(
+        &self,
+        provided: &str,
+        requested_integration_id: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let trimmed = provided.trim();
+        if trimmed.is_empty() {
+            return Err((StatusCode::UNAUTHORIZED, "missing broker token".into()));
+        }
+        if let Some(rest) = trimmed.strip_prefix("v1.") {
+            let Some((payload_b64, sig_b64)) = rest.split_once('.') else {
+                return Err((StatusCode::UNAUTHORIZED, "invalid scoped broker token".into()));
+            };
+            let sig_bytes = URL_SAFE_NO_PAD
+                .decode(sig_b64)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker signature".into()))?;
+            let key =
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.git_broker_token.as_bytes());
+            ring::hmac::verify(&key, payload_b64.as_bytes(), &sig_bytes)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker token".into()))?;
+            let payload_bytes = URL_SAFE_NO_PAD
+                .decode(payload_b64)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker payload".into()))?;
+            let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid broker claims".into()))?;
+            let allowed = claims
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .any(|id| id == requested_integration_id)
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "broker token is not scoped to integration '{requested_integration_id}'"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if constant_time_eq(trimmed.as_bytes(), self.git_broker_token.as_bytes()) {
+            return Ok(());
+        }
+        Err((StatusCode::UNAUTHORIZED, "invalid broker token".into()))
+    }
+
     pub fn cache_memory_secret(&self, id: &str, secret: String) {
         if let Ok(mut guard) = self.memory_secrets.lock() {
             guard.insert(id.to_string(), (Instant::now(), secret));
@@ -719,6 +787,12 @@ exit 0
                 .and_then(|e| e.cli_binary.clone())
                 .or_else(|| req.provider.default_cli_binary().map(String::from))
         });
+        let cli_binary = match cli_binary {
+            Some(ref raw_bin) if !raw_bin.trim().is_empty() => {
+                Some(validate_provider_cli_binary(&req.provider, raw_bin)?)
+            }
+            other => other,
+        };
 
         let mut metadata = req.metadata;
         if let Some(default_host) = req.provider.default_hostname() {
@@ -1352,6 +1426,10 @@ exit 0
     }
 
     pub fn send_login_input(&self, id: &str, input: String) -> Result<(), String> {
+        let daemon_port = reqwest::Url::parse(&self.daemon_url)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(8420);
         let trimmed = input.trim();
         let relay_target = {
             let guard = self
@@ -1365,7 +1443,7 @@ exit 0
                 .state
                 .auth_url
                 .as_deref()
-                .and_then(extract_loopback_callback_target)
+                .and_then(|u| extract_loopback_callback_target_with_daemon_port(u, daemon_port))
                 .and_then(|(port, path)| parse_matching_loopback_callback(trimmed, port, &path))
         };
 
@@ -2150,10 +2228,12 @@ exit 0
                esac\n\
              done\n\
              HOST_LC=$(printf '%s' \"$HOST\" | tr '[:upper:]' '[:lower:]')\n\
+             HOST_JSON=$(printf '%s' \"$HOST_LC\" | sed 's/:.*$//' | tr -cd 'a-z0-9.-')\n\
              case \"$HOST_LC\" in\n",
         );
 
         for (host, intg) in &by_host {
+            validate_git_credential_host(host)?;
             let profile_root = self.ensure_profile_layout(&intg.id)?;
             let safe_id = sanitize_id(&intg.id);
             let effective_profile_root = if for_sandbox {
@@ -2218,7 +2298,7 @@ exit 0
                              \x20\x20\x20\x20\x20\x20curl -fsS -m 15 -X POST \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"Content-Type: application/json\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"X-AE-Broker-Token: $AE_GIT_BROKER_TOKEN\" \\\n\
-                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_LC\\\"}}\" \\\n\
+                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_JSON\\\"}}\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20\"$AE_DAEMON_URL/api/v1/internal/git-credential\"\n\
                              \x20\x20\x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20fi\n\
@@ -2226,10 +2306,11 @@ exit 0
                         ));
                     } else if vault_secret.is_some() {
                         let tok_file = format!("{effective_profile_root}/git/token");
+                        let tok_file_q = shell_single_quote_strict(&tok_file)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20if [ -r \"{tok_file}\" ]; then\n\
-                             \x20\x20\x20\x20\x20\x20TOK=$(cat \"{tok_file}\")\n\
+                             \x20\x20\x20\x20if [ -r {tok_file_q} ]; then\n\
+                             \x20\x20\x20\x20\x20\x20TOK=$(cat {tok_file_q})\n\
                              \x20\x20\x20\x20\x20\x20printf 'username=x-access-token\\npassword=%s\\n' \"$TOK\"\n\
                              \x20\x20\x20\x20\x20\x20exit 0\n\
                              \x20\x20\x20\x20fi\n\
@@ -2237,10 +2318,12 @@ exit 0
                         ));
                     } else {
                         let gh_dir = format!("{effective_profile_root}/gh");
-                        let gh_bin = intg.cli_binary.as_deref().unwrap_or("gh");
+                        let gh_dir_q = shell_single_quote_strict(&gh_dir)?;
+                        let gh_bin = validate_cli_binary(intg.cli_binary.as_deref().unwrap_or("gh"))?;
+                        let gh_bin_q = shell_single_quote_strict(gh_bin)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GH_CONFIG_DIR=\"{gh_dir}\" {gh_bin} auth git-credential get\n\
+                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GH_CONFIG_DIR={gh_dir_q} {gh_bin_q} auth git-credential get\n\
                              \x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20;;\n"
                         ));
@@ -2266,7 +2349,7 @@ exit 0
                              \x20\x20\x20\x20\x20\x20curl -fsS -m 15 -X POST \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"Content-Type: application/json\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20-H \"X-AE-Broker-Token: $AE_GIT_BROKER_TOKEN\" \\\n\
-                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_LC\\\"}}\" \\\n\
+                             \x20\x20\x20\x20\x20\x20\x20\x20-d \"{{\\\"integration_id\\\":\\\"{broker_intg_id}\\\",\\\"host\\\":\\\"$HOST_JSON\\\"}}\" \\\n\
                              \x20\x20\x20\x20\x20\x20\x20\x20\"$AE_DAEMON_URL/api/v1/internal/git-credential\"\n\
                              \x20\x20\x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20fi\n\
@@ -2274,10 +2357,11 @@ exit 0
                         ));
                     } else if vault_secret.is_some() {
                         let tok_file = format!("{effective_profile_root}/git/token");
+                        let tok_file_q = shell_single_quote_strict(&tok_file)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20if [ -r \"{tok_file}\" ]; then\n\
-                             \x20\x20\x20\x20\x20\x20TOK=$(cat \"{tok_file}\")\n\
+                             \x20\x20\x20\x20if [ -r {tok_file_q} ]; then\n\
+                             \x20\x20\x20\x20\x20\x20TOK=$(cat {tok_file_q})\n\
                              \x20\x20\x20\x20\x20\x20printf 'username=oauth2\\npassword=%s\\n' \"$TOK\"\n\
                              \x20\x20\x20\x20\x20\x20exit 0\n\
                              \x20\x20\x20\x20fi\n\
@@ -2285,10 +2369,12 @@ exit 0
                         ));
                     } else {
                         let glab_dir = format!("{effective_profile_root}/glab");
-                        let glab_bin = intg.cli_binary.as_deref().unwrap_or("glab");
+                        let glab_dir_q = shell_single_quote_strict(&glab_dir)?;
+                        let glab_bin = validate_cli_binary(intg.cli_binary.as_deref().unwrap_or("glab"))?;
+                        let glab_bin_q = shell_single_quote_strict(glab_bin)?;
                         script.push_str(&format!(
                             "  {host}|{host}:*)\n\
-                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GLAB_CONFIG_DIR=\"{glab_dir}\" {glab_bin} auth git-credential get\n\
+                             \x20\x20\x20\x20printf 'protocol=%s\\nhost=%s\\n\\n' \"${{PROTO:-https}}\" \"$HOST\" | GLAB_CONFIG_DIR={glab_dir_q} {glab_bin_q} auth git-credential get\n\
                              \x20\x20\x20\x20exit $?\n\
                              \x20\x20\x20\x20;;\n"
                         ));
@@ -2344,7 +2430,10 @@ exit 0
         env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         env.insert("AE_DAEMON_URL".into(), self.daemon_url.clone());
-        env.insert("AE_GIT_BROKER_TOKEN".into(), self.git_broker_token.clone());
+        env.insert(
+            "AE_GIT_BROKER_TOKEN".into(),
+            self.sign_scoped_git_broker_token(&integration_ids),
+        );
         env.insert(
             "METRODECK_GIT_INTEGRATIONS".into(),
             integration_ids.join(","),
@@ -2518,23 +2607,61 @@ fn resolve_binary_in_path(bin: &str, path_env: Option<&str>) -> Option<PathBuf> 
     None
 }
 
+pub(crate) fn validate_provider_cli_binary(
+    provider: &AiProviderKind,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = validate_cli_binary(raw)?;
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(format!(
+            "disallowed cli_binary '{trimmed}': path separators are not permitted (use bare binary name from PATH)"
+        ));
+    }
+    let base = trimmed.to_ascii_lowercase();
+    let base_stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    let allowed: &[&str] = match provider {
+        AiProviderKind::Anthropic => &["claude"],
+        AiProviderKind::OpenAi => &["codex"],
+        AiProviderKind::Gemini => &["agy", "gemini"],
+        AiProviderKind::Github => &["gh"],
+        AiProviderKind::Gitlab => &["glab"],
+        AiProviderKind::Custom(_) => &[
+            "gh",
+            "glab",
+            "claude",
+            "codex",
+            "gemini",
+            "agy",
+            "bws",
+            "op",
+            "infisical",
+            "vault",
+            "bao",
+        ],
+    };
+    if !allowed.contains(&base_stem) {
+        return Err(format!(
+            "disallowed cli_binary '{trimmed}' for provider '{}'",
+            provider.display_name()
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn build_login_command(
     integration: &ProviderIntegration,
     req: &StartProviderLoginRequest,
 ) -> Result<Vec<String>, String> {
-    if let Some(custom_cmd) = integration.metadata.get("custom_login_argv") {
-        let parts: Vec<String> = custom_cmd.split_whitespace().map(String::from).collect();
-        if !parts.is_empty() {
-            return Ok(parts);
-        }
-    }
-
     match &integration.provider {
         AiProviderKind::Anthropic => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "claude".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("claude"),
+            )?;
             let mut argv = vec![bin, "auth".into(), "login".into()];
             match req.mode.as_deref() {
                 Some("console") => argv.push("--console".into()),
@@ -2548,10 +2675,10 @@ fn build_login_command(
             Ok(argv)
         }
         AiProviderKind::OpenAi => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "codex".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("codex"),
+            )?;
             let mut argv = vec![bin, "login".into()];
             if req.mode.as_deref() != Some("browser") {
                 argv.push("--device-auth".into());
@@ -2559,21 +2686,21 @@ fn build_login_command(
             Ok(argv)
         }
         AiProviderKind::Gemini => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "agy".into());
-            if bin.ends_with("gemini") {
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("agy"),
+            )?;
+            if bin.to_ascii_lowercase().ends_with("gemini") {
                 Ok(vec![bin, "auth".into(), "login".into()])
             } else {
                 Ok(vec![bin])
             }
         }
         AiProviderKind::Github => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "gh".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("gh"),
+            )?;
             let host = req
                 .hostname
                 .as_deref()
@@ -2599,10 +2726,10 @@ fn build_login_command(
             ])
         }
         AiProviderKind::Gitlab => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "glab".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("glab"),
+            )?;
             let host = req
                 .hostname
                 .as_deref()
@@ -2632,9 +2759,10 @@ fn build_login_command(
             Ok(argv)
         }
         AiProviderKind::Custom(name) => {
-            let bin = integration.cli_binary.clone().ok_or_else(|| {
+            let raw_bin = integration.cli_binary.as_deref().ok_or_else(|| {
                 format!("custom provider '{name}' has no cli_binary; set one or use an API key")
             })?;
+            let bin = validate_provider_cli_binary(&integration.provider, raw_bin)?;
             Ok(vec![bin, "login".into()])
         }
     }
@@ -2680,6 +2808,47 @@ pub(crate) fn integration_hostname(integration: &ProviderIntegration) -> String 
         .unwrap_or_else(|| "github.com".into())
 }
 
+/// Validate a Forge `api_base_url`: requires `https://` for non-loopback hosts,
+/// permits `http://` only for loopback (`127.0.0.1` / `localhost` / `[::1]`), rejects embedded
+/// credentials, and blocks cloud metadata / link-local IP addresses.
+pub(crate) fn validate_forge_api_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("invalid forge api_base_url '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("forge api_base_url must use https:// (or http:// on loopback)".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("forge api_base_url must not contain embedded credentials".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "forge api_base_url must include a host".to_string())?;
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let is_loopback = bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .map(|ip| match ip {
+                std::net::IpAddr::V4(v4) => v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+            })
+            .unwrap_or(false);
+    if parsed.scheme() == "http" && !is_loopback {
+        return Err(format!(
+            "forge api_base_url '{trimmed}' must use https:// for non-loopback hosts"
+        ));
+    }
+    // Enforce metadata / link-local / NAT64 / unspecified IP blocks.
+    crate::extensions::validate_outbound_http_url(trimmed, &[])?;
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
     if let Some(explicit) = integration
         .metadata
@@ -2687,7 +2856,9 @@ pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
     {
-        return explicit;
+        if let Ok(validated) = validate_forge_api_base_url(&explicit) {
+            return validated;
+        }
     }
     let host = integration_hostname(integration);
     match integration.provider {
@@ -2704,13 +2875,22 @@ pub(crate) fn git_api_base_url(integration: &ProviderIntegration) -> String {
 }
 
 async fn probe_git_token(integration: &ProviderIntegration, secret: &str) -> GitTokenProbe {
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(5), false)
     else {
         return GitTokenProbe::Unreachable;
     };
 
+    if let Some(explicit) = integration
+        .metadata
+        .get("api_base_url")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if validate_forge_api_base_url(explicit).is_err() {
+            return GitTokenProbe::Unreachable;
+        }
+    }
     let api_base = git_api_base_url(integration);
     let (url, req) = match integration.provider {
         AiProviderKind::Github => {
@@ -3027,10 +3207,10 @@ async fn probe_isolated_cli_auth(
 ) -> Result<CliAuthProbe, String> {
     match &integration.provider {
         AiProviderKind::Anthropic => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "claude".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("claude"),
+            )?;
             let out = Command::new(&bin)
                 .args(["auth", "status", "--json"])
                 .env_clear()
@@ -3071,10 +3251,10 @@ async fn probe_isolated_cli_auth(
             })
         }
         AiProviderKind::OpenAi => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "codex".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("codex"),
+            )?;
             let out = Command::new(&bin)
                 .args(["login", "status"])
                 .env_clear()
@@ -3102,10 +3282,10 @@ async fn probe_isolated_cli_auth(
             })
         }
         AiProviderKind::Github => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "gh".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("gh"),
+            )?;
             let host = integration_hostname(integration);
             let out = Command::new(&bin)
                 .args(["auth", "status", "--hostname", &host])
@@ -3177,10 +3357,10 @@ async fn probe_isolated_cli_auth(
             })
         }
         AiProviderKind::Gitlab => {
-            let bin = integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "glab".into());
+            let bin = validate_provider_cli_binary(
+                &integration.provider,
+                integration.cli_binary.as_deref().unwrap_or("glab"),
+            )?;
             let host = integration_hostname(integration);
             let out = Command::new(&bin)
                 .args(["auth", "status", "--hostname", &host])
@@ -3290,41 +3470,46 @@ async fn run_isolated_cli_logout(
     iso_env: &BTreeMap<String, String>,
 ) {
     let argv: Option<Vec<String>> = match &integration.provider {
-        AiProviderKind::Anthropic => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "claude".into()),
-            "auth".into(),
-            "logout".into(),
-        ]),
-        AiProviderKind::OpenAi => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "codex".into()),
-            "logout".into(),
-        ]),
-        AiProviderKind::Github => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "gh".into()),
-            "auth".into(),
-            "logout".into(),
-            "--hostname".into(),
-            integration_hostname(integration),
-        ]),
-        AiProviderKind::Gitlab => Some(vec![
-            integration
-                .cli_binary
-                .clone()
-                .unwrap_or_else(|| "glab".into()),
-            "auth".into(),
-            "logout".into(),
-            "--hostname".into(),
-            integration_hostname(integration),
-        ]),
+        AiProviderKind::Anthropic => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("claude"),
+        )
+        .ok()
+        .map(|bin| vec![bin, "auth".into(), "logout".into()]),
+        AiProviderKind::OpenAi => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("codex"),
+        )
+        .ok()
+        .map(|bin| vec![bin, "logout".into()]),
+        AiProviderKind::Github => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("gh"),
+        )
+        .ok()
+        .map(|bin| {
+            vec![
+                bin,
+                "auth".into(),
+                "logout".into(),
+                "--hostname".into(),
+                integration_hostname(integration),
+            ]
+        }),
+        AiProviderKind::Gitlab => validate_provider_cli_binary(
+            &integration.provider,
+            integration.cli_binary.as_deref().unwrap_or("glab"),
+        )
+        .ok()
+        .map(|bin| {
+            vec![
+                bin,
+                "auth".into(),
+                "logout".into(),
+                "--hostname".into(),
+                integration_hostname(integration),
+            ]
+        }),
         _ => None,
     };
 
@@ -3615,14 +3800,9 @@ pub async fn api_internal_git_credential(
         .get("x-ae-broker-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if provided.is_empty()
-        || !constant_time_eq(
-            provided.as_bytes(),
-            state.integrations.git_broker_token().as_bytes(),
-        )
-    {
-        return Err((StatusCode::UNAUTHORIZED, "invalid broker token".into()));
-    }
+    state
+        .integrations
+        .verify_git_broker_token(provided, &req.integration_id)?;
 
     let integration = state
         .integrations
@@ -4152,9 +4332,97 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn git_credential_validators_and_loopback_callback_ssrf_and_root_path_guards() {
+        assert!(validate_git_credential_host("github.com").is_ok());
+        assert!(validate_git_credential_host("git.corp-1.example.com").is_ok());
+        assert!(validate_git_credential_host("github.com;id").is_err());
+        assert!(validate_git_credential_host("github.com$(id)").is_err());
+        assert!(validate_git_credential_host("-bad.com").is_err());
+
+        assert!(validate_cli_binary("gh").is_ok());
+        assert!(validate_cli_binary("/usr/local/bin/glab").is_ok());
+        assert!(validate_cli_binary("gh;id").is_err());
+        assert!(validate_cli_binary("gh $(id)").is_err());
+        assert!(validate_cli_binary("-bad").is_err());
+
+        // Self-SSRF against daemon port (8420 or custom) is blocked
+        assert!(extract_loopback_callback_target_with_daemon_port(
+            "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8420%2Fapi%2Fv1%2Fprojects",
+            8420
+        )
+        .is_none());
+        assert!(extract_loopback_callback_target_with_daemon_port(
+            "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8429%2Fcb",
+            8429
+        )
+        .is_none());
+        assert_eq!(
+            extract_loopback_callback_target_with_daemon_port(
+                "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2F",
+                8420
+            ),
+            Some((1455, "/".to_string()))
+        );
+
+        // Root "/" expected_path matches only "/", NOT "/api/v1/projects"
+        assert!(parse_matching_loopback_callback("http://localhost:1455/?code=abc", 1455, "/").is_some());
+        assert!(parse_matching_loopback_callback("http://localhost:1455/api/v1/projects", 1455, "/").is_none());
+    }
 }
 
+fn validate_git_credential_host(host: &str) -> Result<(), String> {
+    let h = host.trim();
+    if h.is_empty() || h.len() > 253 {
+        return Err(format!("invalid git credential host '{h}'"));
+    }
+    if h.starts_with('-') || h.ends_with('-') || h.starts_with('.') || h.ends_with('.') {
+        return Err(format!("invalid git credential host '{h}'"));
+    }
+    if !h
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(format!(
+            "invalid git credential host '{h}': contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cli_binary(bin: &str) -> Result<&str, String> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(format!("invalid cli_binary '{trimmed}'"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'))
+    {
+        return Err(format!(
+            "invalid cli_binary '{trimmed}': contains disallowed characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn shell_single_quote_strict(s: &str) -> Result<String, String> {
+    if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+        return Err("path contains disallowed control/newline characters".into());
+    }
+    Ok(format!("'{}'", s.replace('\'', "'\\''")))
+}
+
+#[cfg(test)]
 fn extract_loopback_callback_target(auth_url: &str) -> Option<(u16, String)> {
+    extract_loopback_callback_target_with_daemon_port(auth_url, 8420)
+}
+
+fn extract_loopback_callback_target_with_daemon_port(
+    auth_url: &str,
+    daemon_port: u16,
+) -> Option<(u16, String)> {
     let parsed = reqwest::Url::parse(auth_url).ok()?;
     let redirect = parsed
         .query_pairs()
@@ -4169,7 +4437,7 @@ fn extract_loopback_callback_target(auth_url: &str) -> Option<(u16, String)> {
         return None;
     }
     let port = redir_url.port()?;
-    if port < 1024 {
+    if port < 1024 || port == daemon_port || port == 8420 {
         return None;
     }
     let path = redir_url.path().to_string();
@@ -4195,7 +4463,11 @@ fn parse_matching_loopback_callback(
     let path = parsed.path();
     let norm_expected = expected_path.trim_end_matches('/');
     let norm_actual = path.trim_end_matches('/');
-    if norm_actual != norm_expected && !path.starts_with(&format!("{norm_expected}/")) {
+    if norm_expected.is_empty() {
+        if !norm_actual.is_empty() {
+            return None;
+        }
+    } else if norm_actual != norm_expected && !path.starts_with(&format!("{norm_expected}/")) {
         return None;
     }
     let mut local_url = format!("http://127.0.0.1:{expected_port}{path}");

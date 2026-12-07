@@ -63,6 +63,9 @@ struct Args {
     /// Allowed OIDC subject(s) (`sub`, repeatable or comma-separated).
     #[arg(long = "oidc-allowed-sub", env = "AE_OIDC_ALLOWED_SUB", value_delimiter = ',')]
     oidc_allowed_subs: Vec<String>,
+    /// Expected OIDC audience (`aud` / OAuth client ID, repeatable or comma-separated).
+    #[arg(long = "oidc-audience", env = "METRODECK_OIDC_AUDIENCE", value_delimiter = ',')]
+    oidc_audiences: Vec<String>,
     /// Shared pairing bearer token (used in pairing_token mode, or as machine override in oidc mode).
     #[arg(long, env = "AE_PAIRING_TOKEN")]
     pairing_token: Option<String>,
@@ -153,6 +156,22 @@ impl axum::serve::Listener for PqcTlsListener {
     }
 }
 
+fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Install MetroDeck's pure-Rust hybrid PQ TLS 1.3 provider (`X25519MLKEM768` first)
@@ -223,6 +242,14 @@ async fn main() -> anyhow::Result<()> {
             .filter(|s| !s.is_empty())
             .collect();
     }
+    if !args.oidc_audiences.is_empty() {
+        config.oidc_audiences = args
+            .oidc_audiences
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
     if let Some(tok) = args.pairing_token {
         let trimmed = tok.trim().to_string();
         if !trimmed.is_empty() {
@@ -251,6 +278,19 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("Both --tls-cert and --tls-key must be provided together to enable native PQ TLS 1.3");
     }
 
+    let allow_insecure_bind = std::env::var("METRODECK_ALLOW_INSECURE_BIND")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if config.auth_mode == metrodeck_protocol::InfraAuthMode::Disabled
+        && !is_loopback_bind_addr(&config.bind_addr)
+        && !allow_insecure_bind
+    {
+        anyhow::bail!(
+            "Refusing to bind non-loopback address '{}' with auth_mode=disabled. Configure --auth-mode pairing_token or --auth-mode oidc, bind to 127.0.0.1, or set METRODECK_ALLOW_INSECURE_BIND=1 to override.",
+            config.bind_addr
+        );
+    }
+
     let store = Store::open(&config.db_path)?;
     metrodeck_server::updater::mark_process_started();
     // Reset any stale 'working' / 'waiting_on_subagents' agent sessions from a prior daemon exit back to 'idle'.
@@ -275,7 +315,16 @@ async fn main() -> anyhow::Result<()> {
         _ => None,
     };
     let state = AppState::new(config, store);
+    if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc
+        && !metrodeck_server::auth::daemon_oidc_audience_configured(&state)
+    {
+        tracing::warn!(
+            oidc_issuer = ?state.config.oidc_issuer,
+            "OIDC auth mode is active for a custom issuer without an expected audience ('aud') — remote clients will receive HTTP 401 until --oidc-audience or METRODECK_OIDC_AUDIENCE is configured"
+        );
+    }
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());

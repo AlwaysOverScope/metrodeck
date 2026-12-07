@@ -29,7 +29,12 @@ fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
 pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
     let latest_seq = state.store.latest_seq().unwrap_or(0);
     let auth_mode = state.config.auth_mode;
-    Ok(Json(json!({
+    let oidc_audience_configured = if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc {
+        Some(crate::auth::daemon_oidc_audience_configured(&state))
+    } else {
+        None
+    };
+    let mut payload = json!({
         "ok": true,
         "service": "metrodeck",
         "instance_id": crate::peer_federation::daemon_instance_id(),
@@ -43,7 +48,11 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "protocol_version": 1,
         "latest_seq": latest_seq,
         "time": Utc::now(),
-    })))
+    });
+    if let Some(configured) = oidc_audience_configured {
+        payload["oidc_audience_configured"] = json!(configured);
+    }
+    Ok(Json(payload))
 }
 
 pub async fn dashboard_overview(State(state): State<AppState>) -> ApiResult<DashboardOverview> {
@@ -203,7 +212,9 @@ pub async fn update_project(
         project.workspace_seed = if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            let validated = validate_workspace_seed(&state, trimmed)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            Some(validated)
         };
     }
 
@@ -213,6 +224,277 @@ pub async fn update_project(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     crate::storage_sync::mark_storage_dirty("project_update");
     Ok(Json(json!({ "project": saved, "seq": seq })))
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ProjectTeardownSummary {
+    pub agents_stopped: usize,
+    pub agents_deleted: usize,
+    pub tmux_sessions_killed: usize,
+    pub remote_environments_destroyed: usize,
+    pub goals_cancelled: usize,
+    pub queues_cleared: usize,
+    pub vm_terminals_closed: usize,
+    pub browser_tabs_closed: usize,
+    pub approvals_closed: usize,
+    pub secrets_deleted: usize,
+    pub secrets_unshared: usize,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CloseProjectResourcesBody {
+    /// When true, also remove agent session rows from the project (still preserves workspace files on disk).
+    #[serde(default)]
+    pub remove_sessions: bool,
+}
+
+async fn teardown_project_resources(
+    state: &AppState,
+    project_id: &str,
+    delete_agent_records: bool,
+    cleanup_secrets: bool,
+    close_reason: &str,
+) -> ProjectTeardownSummary {
+    let mut summary = ProjectTeardownSummary::default();
+
+    // 1. Collect and tear down every agent session belonging to this project
+    let project_agents: Vec<metrodeck_protocol::AgentSessionSpec> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.project_id.as_deref() == Some(project_id))
+        .collect();
+    let agent_ids: std::collections::HashSet<String> =
+        project_agents.iter().map(|a| a.entity_id.clone()).collect();
+
+    for agent in &project_agents {
+        let aid = &agent.entity_id;
+
+        // If hosted on a federated remote peer, shut down the remote session cleanly first
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(state, aid).await {
+            let _ = crate::peer_federation::proxy_peer_delete(
+                state,
+                &peer,
+                &format!("/api/v1/agents/{aid}"),
+            )
+            .await;
+            crate::peer_federation::forget_remote_session_route(aid);
+        }
+
+        // Destroy any remote ae-infra environment provisioned for this agent
+        if let (Some(infra_id), Some(env_id)) = (&agent.infra_id, &agent.environment_id) {
+            crate::infra_registry::remote_infra_destroy_environment(state, infra_id, env_id).await;
+            summary.remote_environments_destroyed += 1;
+        }
+
+        // Cancel any active /goal loop
+        if agent
+            .active_goal
+            .as_ref()
+            .is_some_and(|g| matches!(g.status, metrodeck_protocol::AgentGoalStatus::Active | metrodeck_protocol::AgentGoalStatus::Paused))
+        {
+            if engine::stop_agent_goal(state, aid, metrodeck_protocol::AgentGoalStatus::Cancelled).is_ok() {
+                summary.goals_cancelled += 1;
+            }
+        }
+
+        // Cancel background watcher & drain/clear queued prompts (in-memory + SQLite)
+        engine::cancel_watcher(aid);
+        let had_queued = !engine::list_queued_prompts(aid).is_empty()
+            || !state
+                .store
+                .list_agent_prompt_queue(aid)
+                .unwrap_or_default()
+                .is_empty();
+        if had_queued {
+            summary.queues_cleared += 1;
+        }
+        engine::clear_prompt_queue(aid);
+        let _ = state.store.clear_agent_prompt_queue(aid);
+
+        // Close any live ACP stdio child process so zero zombie ACP processes survive
+        engine::clear_acp_inflight_checkpoint(&state, aid);
+        state.acp.close_session(aid).await;
+
+        // Kill persistent tmux session(s) so zero zombie agent CLIs survive
+        let mut tmux_targets = vec![crate::tmux::tmux_session_name(aid, None)];
+        if let Some(ref ct_name) = agent.clawtree_session {
+            let trimmed = ct_name.trim();
+            if !trimmed.is_empty() && !tmux_targets.iter().any(|t| t == trimmed) {
+                tmux_targets.push(trimmed.to_string());
+            }
+        }
+        for sess_name in tmux_targets {
+            if let Ok(out) = crate::tmux::tmux_command()
+                .args(["kill-session", "-t", &format!("={sess_name}")])
+                .output()
+                .await
+            {
+                if out.status.success() {
+                    summary.tmux_sessions_killed += 1;
+                }
+            }
+        }
+
+        crate::recovery::forget_session(state, aid);
+        summary.agents_stopped += 1;
+
+        if delete_agent_records {
+            if state.store.delete_agent_session(aid).is_ok() {
+                summary.agents_deleted += 1;
+            }
+        } else if let Ok(mut spec) = state.store.get_agent_session(aid) {
+            spec.status = EntityStatus::Idle;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec);
+        }
+    }
+
+    // 2. Kill and remove every live VM/SSH terminal session for this project
+    let closed_terms = state.vm_terminals.close_for_project(project_id);
+    summary.vm_terminals_closed = closed_terms.len();
+    for term_id in closed_terms {
+        let _ = state.store.append_event(
+            "vm_terminal.closed",
+            Some(term_id.clone()),
+            Some(project_id.to_string()),
+            json!({ "terminal_id": term_id, "project_id": project_id }),
+        );
+    }
+
+    // 3. Close every Browser Preview tab belonging to this project
+    summary.browser_tabs_closed =
+        crate::extensions::close_tabs_for_project(state, project_id);
+
+    // 4. Expire any pending approvals / questions / code reviews tied to this project or its agents
+    if let Ok(pending) = state.store.list_approvals(true) {
+        let now = Utc::now();
+        for mut item in pending {
+            let matches_project = item.project_id.as_deref() == Some(project_id);
+            let matches_agent = item
+                .requester_entity_id
+                .as_deref()
+                .is_some_and(|eid| agent_ids.contains(eid));
+            if matches_project || matches_agent {
+                item.status = metrodeck_protocol::ApprovalStatus::Expired;
+                item.decision_note = Some(close_reason.to_string());
+                item.decided_by = Some("system:project-teardown".to_string());
+                item.updated_at = now;
+                if state.store.update_approval(&item).is_ok() {
+                    summary.approvals_closed += 1;
+                }
+            }
+        }
+    }
+
+    // 5. On project deletion, clean up project-scoped secrets & cross-project grants without breaking other projects
+    if cleanup_secrets {
+        if let Ok(secrets) = state.store.list_project_secrets() {
+            for mut sec in secrets {
+                let is_owner = sec.owner_project_id.as_deref() == Some(project_id);
+                let had_share = sec.shared_with_projects.iter().any(|p| p == project_id);
+                if is_owner && sec.shared_with_projects.is_empty() {
+                    crate::secrets::delete_local_secret_value(state, &sec.id);
+                    if state.store.delete_project_secret(&sec.id).is_ok() {
+                        summary.secrets_deleted += 1;
+                    }
+                } else if is_owner || had_share {
+                    if is_owner {
+                        sec.owner_project_id = None;
+                    }
+                    sec.shared_with_projects.retain(|p| p != project_id);
+                    if state.store.upsert_project_secret(sec).is_ok() {
+                        summary.secrets_unshared += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    summary
+}
+
+/// `POST /api/v1/projects/{id}/close-resources` — Stop & close all active runtime resources
+/// (agent tmux sessions, watchers, queues, goals, remote environments, VM terminals, browser tabs,
+/// and pending approvals) for a project without deleting the project itself.
+pub async fn close_project_resources(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<CloseProjectResourcesBody>>,
+) -> ApiResult<Value> {
+    let project = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let opts = body.map(|Json(b)| b).unwrap_or_default();
+
+    let teardown = teardown_project_resources(
+        &state,
+        &id,
+        opts.remove_sessions,
+        false,
+        "Project resources closed by user",
+    )
+    .await;
+
+    let ev = state
+        .store
+        .append_event(
+            "project.resources_closed",
+            None,
+            Some(id.clone()),
+            json!({
+                "project_id": id,
+                "name": project.name,
+                "teardown": teardown,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "project_id": id,
+        "teardown": teardown,
+        "seq": ev.seq,
+    })))
+}
+
+/// `DELETE /api/v1/projects/{id}` — Tear down all active runtime resources (agents, tmux,
+/// watchers, queues, goals, remote infra environments, VM terminals, browser tabs, pending
+/// approvals, project-only secrets) so zero zombies remain, then delete the project record.
+/// Preserves workspace files on disk.
+pub async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let _project = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    let teardown = teardown_project_resources(
+        &state,
+        &id,
+        true,
+        true,
+        "Project deleted — all resources closed",
+    )
+    .await;
+
+    let (deleted_project, seq) = state
+        .store
+        .delete_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::storage_sync::mark_storage_dirty("project_delete");
+
+    Ok(Json(json!({
+        "ok": true,
+        "deleted_project_id": deleted_project.id,
+        "name": deleted_project.name,
+        "teardown": teardown,
+        "seq": seq,
+    })))
 }
 
 /// `PUT /api/v1/projects/{id}/infras` — Bind one or more Managed Infras to a project and set
@@ -234,6 +516,20 @@ pub async fn update_project_infras(
 pub struct ProjectFsQuery {
     #[serde(default)]
     pub subpath: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectCodeDiffQuery {
+    #[serde(default)]
+    pub subpath: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub sha: Option<String>,
 }
 
 pub async fn project_workspace_info(
@@ -249,6 +545,56 @@ pub async fn project_workspace_info(
     Ok(Json(serde_json::to_value(info).unwrap_or(Value::Null)))
 }
 
+pub async fn project_code_overview(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectFsQuery>,
+) -> ApiResult<Value> {
+    if let Ok(project) = state.store.get_project(&id) {
+        let _ = crate::git::ensure_project_repo_cloned_for_host(&state, &project).await;
+    }
+    let repo_owned = q.repo.clone();
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let overview = tokio::task::spawn_blocking(move || {
+        crate::project_fs::inspect_project_code(&state_bg, &id_bg, repo_owned.as_deref())
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(overview).unwrap_or(Value::Null)))
+}
+
+pub async fn project_code_diff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ProjectCodeDiffQuery>,
+) -> ApiResult<Value> {
+    let sub = q.subpath.unwrap_or_default();
+    if sub.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "subpath query parameter is required"));
+    }
+    let state_bg = state.clone();
+    let id_bg = id.clone();
+    let repo_owned = q.repo.clone();
+    let scope_owned = q.scope.clone();
+    let sha_owned = q.sha.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        crate::project_fs::read_project_code_diff(
+            &state_bg,
+            &id_bg,
+            repo_owned.as_deref(),
+            &sub,
+            scope_owned.as_deref(),
+            sha_owned.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::to_value(diff).unwrap_or(Value::Null)))
+}
+
 pub async fn project_read_file(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -258,8 +604,13 @@ pub async fn project_read_file(
     if sub.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "subpath query parameter is required"));
     }
-    let preview = crate::project_fs::read_project_file(&state, &id, sub)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let preview = crate::project_fs::read_project_file_in_repo(
+        &state,
+        &id,
+        q.repo.as_deref(),
+        sub,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::to_value(preview).unwrap_or(Value::Null)))
 }
 
@@ -620,8 +971,32 @@ pub async fn list_hosts(State(state): State<AppState>) -> ApiResult<Value> {
 
 pub async fn upsert_host(
     State(state): State<AppState>,
-    Json(spec): Json<HostSpec>,
+    Json(mut spec): Json<HostSpec>,
 ) -> ApiResult<Value> {
+    if !spec.lockai_endpoint.trim().is_empty() {
+        crate::extensions::validate_outbound_http_url(&spec.lockai_endpoint, &[])
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid lockai_endpoint: {e}")))?;
+    }
+    // Security (SRV-R3-H1): If an existing host's endpoint origin changes, never reuse
+    // previously stored credentials unless explicitly rotated in the request.
+    if !spec.id.trim().is_empty() {
+        if let Ok(existing) = state.store.get_host(&spec.id) {
+            if crate::net_security::endpoint_origin_changed(
+                Some(&existing.lockai_endpoint),
+                Some(&spec.lockai_endpoint),
+            ) {
+                let prev_tok = existing.resolved_api_token().map(String::from);
+                if prev_tok.is_some()
+                    && spec.resolved_api_token().map(String::from) == prev_tok
+                {
+                    spec.api_token = None;
+                    if let Some(obj) = spec.config.as_object_mut() {
+                        obj.remove("api_token");
+                    }
+                }
+            }
+        }
+    }
     let saved = state
         .store
         .upsert_host(spec)
@@ -695,7 +1070,12 @@ pub async fn register_lockai_plugin(
         .register_plugin_with_token(&spec.lockai_endpoint, &manifest, spec.resolved_api_token())
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({ "ok": true, "manifest": manifest, "lockai_response": resp })))
+    // Security (SRV-R3-H1): Never echo `manifest.auth_token` back to HTTP clients.
+    let mut redacted_manifest = manifest;
+    if !redacted_manifest.auth_token.is_empty() {
+        redacted_manifest.auth_token = "<redacted>".to_string();
+    }
+    Ok(Json(json!({ "ok": true, "manifest": redacted_manifest, "lockai_response": resp })))
 }
 
 // -----------------------------------------------------------------------------
@@ -819,7 +1199,9 @@ pub async fn shutdown_agent(
         }
     }
 
-    // Kill any live persistent tmux session for this agent
+    // Close any live ACP session and kill any live persistent tmux session for this agent
+    engine::clear_acp_inflight_checkpoint(&state, &id);
+    state.acp.close_session(&id).await;
     let sess_name = crate::tmux::tmux_session_name(&id, None);
     let _ = crate::tmux::tmux_command()
         .args(["kill-session", "-t", &format!("={sess_name}")])
@@ -886,7 +1268,11 @@ pub async fn fork_agent(
     } else {
         source.runtime.default_command().to_string()
     };
-    let display_name = format!("{base_name} (fork)");
+    let display_name = crate::engine::unique_session_name_for_project(
+        &state,
+        source.project_id.as_deref(),
+        &format!("{base_name} (fork)"),
+    );
     let new_entity_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork"), "agent");
     let new_sandbox_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork-sbx"), "sbx");
 
@@ -992,6 +1378,7 @@ pub async fn fork_agent(
         entity_id: new_entity_id.clone(),
         name: display_name,
         runtime: source.runtime,
+        transport: source.transport,
         role: source.role,
         host_id: source.host_id,
         infra_id: source.infra_id,
@@ -1175,17 +1562,33 @@ pub async fn send_queued_prompt_now(
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         return Ok(Json(res));
     }
-    let (item, remaining, seq) = engine::send_queued_prompt_now(&state, &id, &queue_id)
-        .await
-        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({
-        "ok": true,
-        "agent_id": id,
-        "sent_item": item,
-        "items": remaining,
-        "count": remaining.len(),
-        "seq": seq,
-    })))
+    match engine::send_queued_prompt_now(&state, &id, &queue_id).await {
+        Ok((item, remaining, seq)) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "sent_item": item,
+            "items": remaining,
+            "count": remaining.len(),
+            "seq": seq,
+        }))),
+        Err(e) => {
+            // Idempotent multi-PC handling: if another device already sent or removed this queued
+            // item while the agent itself exists, return the current server queue instead of 404.
+            if state.store.get_agent_session(&id).is_ok() {
+                let remaining = engine::list_queued_prompts(&id);
+                let seq = state.store.latest_seq().unwrap_or(0);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "already_handled": true,
+                    "items": remaining,
+                    "count": remaining.len(),
+                    "seq": seq,
+                })));
+            }
+            Err(err(StatusCode::NOT_FOUND, e))
+        }
+    }
 }
 
 /// `DELETE /api/v1/agents/{id}/queue/{queue_id}` — Cancel/remove a queued prompt.
@@ -1208,15 +1611,30 @@ pub async fn delete_queued_prompt(
             return Ok(Json(res));
         }
     }
-    let (remaining, seq) = engine::remove_queued_prompt(&state, &id, &queue_id)
-        .map_err(|e| err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({
-        "ok": true,
-        "agent_id": id,
-        "items": remaining,
-        "count": remaining.len(),
-        "seq": seq,
-    })))
+    match engine::remove_queued_prompt(&state, &id, &queue_id) {
+        Ok((remaining, seq)) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "items": remaining,
+            "count": remaining.len(),
+            "seq": seq,
+        }))),
+        Err(e) => {
+            if state.store.get_agent_session(&id).is_ok() {
+                let remaining = engine::list_queued_prompts(&id);
+                let seq = state.store.latest_seq().unwrap_or(0);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "already_handled": true,
+                    "items": remaining,
+                    "count": remaining.len(),
+                    "seq": seq,
+                })));
+            }
+            Err(err(StatusCode::NOT_FOUND, e))
+        }
+    }
 }
 
 /// `GET /api/v1/agents/{id}/goal` — Get the active `/goal` state attached to an agent session.
@@ -1384,17 +1802,65 @@ pub struct AgentApprovalResponseBody {
     pub scope: Option<String>,
     #[serde(default)]
     pub runtime: Option<String>,
+    #[serde(default)]
+    pub expected_prompt_text: Option<String>,
 }
 
 /// `POST /api/v1/agents/{id}/approval-response` — Deliver an interactive approval choice into an
 /// agent's tmux pane, optionally saving a persistent always-allow `ToolAllowRule`.
+/// Idempotent: if already answered on another PC, returns `delivered: false, already_resolved: true`
+/// without typing keys into the pane or applying side effects.
 pub async fn send_agent_approval_response(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<AgentApprovalResponseBody>,
 ) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({
+            "choice": req.choice,
+            "always_allow": req.always_allow,
+            "tool_pattern": req.tool_pattern,
+            "scope": req.scope,
+            "runtime": req.runtime,
+            "expected_prompt_text": req.expected_prompt_text,
+        });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/approval-response"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let is_acp = state
+        .store
+        .get_agent_session(&id)
+        .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
+        .unwrap_or(false)
+        || state.acp.has_pending_permission(&id).await;
+
+    let delivered = if is_acp {
+        state
+            .acp
+            .respond_permission(&state, &id, &req.choice, req.always_allow)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e))?
+    } else {
+        crate::tmux::send_approval_response_to_tmux(
+            &state,
+            &id,
+            &req.choice,
+            req.expected_prompt_text.as_deref(),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?
+    };
+
     let mut saved_rule: Option<ToolAllowRule> = None;
-    if req.always_allow {
+    if delivered && req.always_allow {
         if let Some(pattern) = req
             .tool_pattern
             .as_deref()
@@ -1450,33 +1916,13 @@ pub async fn send_agent_approval_response(
         }
     }
 
-    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
-        let payload = json!({
-            "choice": req.choice,
-            "always_allow": req.always_allow,
-            "tool_pattern": req.tool_pattern,
-            "scope": req.scope,
-            "runtime": req.runtime,
-        });
-        let res = crate::peer_federation::proxy_peer_post(
-            &state,
-            &peer,
-            &format!("/api/v1/agents/{id}/approval-response"),
-            Some(&payload),
-        )
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-        return Ok(Json(res));
-    }
-
-    let delivered = crate::tmux::send_approval_response_to_tmux(&state, &id, &req.choice)
-        .await
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({
         "ok": true,
         "agent_id": id,
         "choice": req.choice,
         "delivered": delivered,
+        "already_resolved": !delivered,
+        "transport": if is_acp { "acp" } else { "tmux" },
         "saved_rule": saved_rule,
     })))
 }
@@ -1660,14 +2106,287 @@ pub async fn upload_agent_attachment(
     })))
 }
 
+/// Validate a local path or Git remote URL against sensitive system, home, and daemon directories.
+/// When `creds_dir` / `vault_dir` are provided, daemon credential and vault directories are also blocked.
+pub(crate) fn validate_local_path_not_sensitive(
+    raw: &str,
+    creds_dir: Option<&std::path::Path>,
+    vault_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("workspace_seed contains invalid control characters".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") || lower.starts_with("file://") {
+        return Err("disallowed protocol in workspace_seed".into());
+    }
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git@")
+        || lower.starts_with("git://")
+    {
+        crate::git::validate_git_remote_url(trimmed)?;
+        return Ok(trimmed.to_string());
+    }
+
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            std::path::PathBuf::from(home).join(rest)
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    } else if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            std::path::PathBuf::from(home)
+        } else {
+            std::path::PathBuf::from(trimmed)
+        }
+    } else {
+        let p = std::path::PathBuf::from(trimmed);
+        if p.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&p))
+                .unwrap_or(p)
+        } else {
+            p
+        }
+    };
+
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("workspace_seed cannot contain '..' path traversal components".into());
+    }
+
+    let resolved = if expanded.exists() {
+        std::fs::canonicalize(&expanded)
+            .map_err(|e| format!("invalid workspace_seed path: {e}"))?
+    } else {
+        // Canonicalize the deepest existing ancestor so symlinks like `/tmp/link_to_etc/foo`
+        // cannot bypass sensitive-directory prefix checks before creation.
+        let mut missing = Vec::new();
+        let mut cur = expanded.as_path();
+        let mut base_opt = None;
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                missing.push(name.to_os_string());
+            }
+            if parent.exists() {
+                if let Ok(mut base) = std::fs::canonicalize(parent) {
+                    for seg in missing.into_iter().rev() {
+                        base.push(seg);
+                    }
+                    base_opt = Some(base);
+                }
+                break;
+            }
+            cur = parent;
+        }
+        base_opt.unwrap_or(expanded)
+    };
+
+    let blocked_exact_or_prefix = [
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/root",
+        "/run",
+        "/var/run",
+        "/sbin",
+        "/bin",
+        "/usr",
+        "/lib",
+        "/lib64",
+    ];
+    if resolved == std::path::Path::new("/") {
+        return Err("workspace_seed cannot point to filesystem root '/'".into());
+    }
+    for prefix in blocked_exact_or_prefix {
+        let bp = std::path::Path::new(prefix);
+        if resolved == bp || resolved.starts_with(bp) {
+            return Err(format!(
+                "workspace_seed cannot target sensitive system directory '{prefix}'"
+            ));
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path =
+            std::fs::canonicalize(&home).unwrap_or_else(|_| std::path::PathBuf::from(&home));
+        for sensitive in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".azure",
+            ".config/gcloud",
+        ] {
+            let sp = home_path.join(sensitive);
+            // Reject BOTH descendants of sensitive dirs AND ancestors that wrap them (e.g. `~` or `/home`).
+            if resolved == sp || resolved.starts_with(&sp) || sp.starts_with(&resolved) {
+                return Err(format!(
+                    "workspace_seed cannot target or enclose sensitive user directory '~/{sensitive}'"
+                ));
+            }
+        }
+    }
+
+    let normalize_sensitive = |p: &std::path::Path| -> std::path::PathBuf {
+        let abs = if p.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        } else {
+            p.to_path_buf()
+        };
+        std::fs::canonicalize(&abs).unwrap_or(abs)
+    };
+
+    if let Some(cd) = creds_dir {
+        let creds_canon = normalize_sensitive(cd);
+        if resolved == creds_canon
+            || resolved.starts_with(&creds_canon)
+            || creds_canon.starts_with(&resolved)
+        {
+            return Err(
+                "workspace_seed cannot target or enclose the daemon credentials directory".into(),
+            );
+        }
+    }
+    if let Some(vd) = vault_dir {
+        let vault_canon = normalize_sensitive(vd);
+        if resolved == vault_canon
+            || resolved.starts_with(&vault_canon)
+            || vault_canon.starts_with(&resolved)
+        {
+            return Err("workspace_seed cannot target or enclose the daemon vault directory".into());
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_workspace_seed(state: &AppState, raw: &str) -> Result<String, String> {
+    let vault_dir = crate::infra_registry::vault_root_dir(state);
+    let validated = validate_local_path_not_sensitive(
+        raw,
+        Some(state.integrations.credentials_dir()),
+        Some(&vault_dir),
+    )?;
+    // Also ensure the path does not target or enclose the daemon's SQLite DB path.
+    let trimmed = validated.trim();
+    if !trimmed.is_empty()
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && !trimmed.starts_with("ssh://")
+        && !trimmed.starts_with("git@")
+    {
+        let db_abs = if state.config.db_path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&state.config.db_path))
+                .unwrap_or_else(|_| state.config.db_path.clone())
+        } else {
+            state.config.db_path.clone()
+        };
+        let db_canon = std::fs::canonicalize(&db_abs).unwrap_or(db_abs);
+        let candidate = if let Some(rest) = trimmed.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(rest))
+                .unwrap_or_else(|_| std::path::PathBuf::from(trimmed))
+        } else {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .unwrap_or(p)
+            } else {
+                p
+            }
+        };
+        let cand_canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        if cand_canon == db_canon
+            || cand_canon.starts_with(&db_canon)
+            || db_canon.starts_with(&cand_canon)
+        {
+            return Err("workspace_seed cannot target or enclose the daemon database path".into());
+        }
+    }
+    Ok(validated)
+}
+
+fn build_attachment_response(
+    mime: &'static str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderValue};
+    use axum::response::IntoResponse;
+
+    if mime == "image/svg+xml" {
+        let safe_name: String = filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        let disp_name = if safe_name.is_empty() {
+            "attachment.svg"
+        } else {
+            safe_name.as_str()
+        };
+        let disp_val = HeaderValue::from_str(&format!("attachment; filename=\"{disp_name}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+        return (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+                (header::CONTENT_DISPOSITION, disp_val),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("sandbox"),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=86400"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// `GET /api/v1/attachments/{agent_id}/{filename}` — Serve a previously uploaded image preview.
 pub async fn get_agent_attachment(
     State(state): State<AppState>,
     Path((agent_id, filename)): Path<(String, String)>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
     let safe_agent = sanitize_path_segment(&agent_id);
     let safe_file = sanitize_path_segment(&filename);
     if safe_agent.is_empty()
@@ -1679,20 +2398,33 @@ pub async fn get_agent_attachment(
         return Err(err(StatusCode::BAD_REQUEST, "invalid attachment path"));
     }
 
-    let path = uploads_root_dir(&state).join(&safe_agent).join(&safe_file);
-    let bytes = tokio::fs::read(&path)
+    let uploads_root = uploads_root_dir(&state);
+    let agent_dir = uploads_root.join(&safe_agent);
+    let path = agent_dir.join(&safe_file);
+
+    // Security (SRV-R3-H7): Reject symlinks at any segment and verify canonical containment
+    // inside `uploads_root_dir` before reading.
+    for check_path in [&uploads_root, &agent_dir, &path] {
+        if let Ok(meta) = std::fs::symlink_metadata(check_path) {
+            if meta.file_type().is_symlink() {
+                return Err(err(StatusCode::FORBIDDEN, "symlinks are not permitted in attachments"));
+            }
+        }
+    }
+    let canon_root = std::fs::canonicalize(&uploads_root)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
+    let canon_path = std::fs::canonicalize(&path)
+        .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
+    if !canon_path.starts_with(&canon_root) || !canon_path.is_file() {
+        return Err(err(StatusCode::FORBIDDEN, "attachment path escaped uploads root"));
+    }
+
+    let bytes = tokio::fs::read(&canon_path)
         .await
         .map_err(|_| err(StatusCode::NOT_FOUND, "attachment not found"))?;
 
     let mime = mime_for_ext(&safe_file);
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(build_attachment_response(mime, &safe_file, bytes))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1707,9 +2439,6 @@ pub async fn get_agent_media(
     Path(_id): Path<String>,
     Query(q): Query<MediaFileQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
     let requested = std::path::PathBuf::from(q.path.trim());
     let canonical = std::fs::canonicalize(&requested)
         .map_err(|_| err(StatusCode::NOT_FOUND, "media file not found"))?;
@@ -1741,14 +2470,7 @@ pub async fn get_agent_media(
         .await
         .map_err(|_| err(StatusCode::NOT_FOUND, "failed to read media file"))?;
 
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(build_attachment_response(mime, fname, bytes))
 }
 
 /// `POST /api/v1/agents/{id}/interrupt` — Gracefully interrupt an in-flight agent turn
@@ -1774,9 +2496,14 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
 
     engine::cancel_watcher(&id);
-    let sent_to_tmux = crate::tmux::interrupt_tmux_session(&state, &id)
-        .await
-        .unwrap_or(false);
+    engine::clear_acp_inflight_checkpoint(&state, &id);
+    let sent_to_transport = if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        state.acp.cancel_turn(&id).await.unwrap_or(false)
+    } else {
+        crate::tmux::interrupt_tmux_session(&state, &id)
+            .await
+            .unwrap_or(false)
+    };
 
     spec.status = metrodeck_protocol::EntityStatus::Idle;
     spec.updated_at = chrono::Utc::now();
@@ -1803,7 +2530,113 @@ pub async fn interrupt_agent(
         "ok": true,
         "agent_id": id,
         "interrupted": true,
-        "sent_to_tmux": sent_to_tmux,
+        "sent_to_tmux": sent_to_transport,
+        "transport": spec.transport.as_str(),
+        "seq": ev.seq,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentTransportBody {
+    pub transport: metrodeck_protocol::AgentTransport,
+}
+
+/// `POST /api/v1/agents/{id}/transport` — Hand off an agent session cleanly between
+/// `acp` (`agy acp --stdio`) and `tmux` (`agy --resume <conversation_id>`), preserving
+/// the shared conversation ID on disk.
+pub async fn set_agent_transport(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAgentTransportBody>,
+) -> ApiResult<Value> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({ "transport": req.transport });
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/transport"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+
+    let mut spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    if req.transport == metrodeck_protocol::AgentTransport::Acp
+        && !crate::acp::AcpManager::supports_runtime(&spec.runtime)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "ACP mode is currently supported for AGY sessions (this session uses `{}`)",
+                spec.runtime.default_command()
+            ),
+        ));
+    }
+
+    if spec.transport != req.transport {
+        engine::cancel_watcher(&id);
+        match req.transport {
+            metrodeck_protocol::AgentTransport::Acp => {
+                // Capture canonical AGY conversation_id before parking tmux so ACP resumes seamlessly.
+                if spec.conversation_id.is_none() {
+                    if let Ok((_, env_map)) = state
+                        .integrations
+                        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                    {
+                        if let Some(cid) =
+                            crate::transcript::discover_conversation_id_for_agent(&state, &spec, &env_map)
+                        {
+                            spec.conversation_id = Some(cid);
+                        }
+                    }
+                }
+                let sess_name =
+                    crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+                let _ = crate::tmux::tmux_command()
+                    .args(["kill-session", "-t", &format!("={sess_name}")])
+                    .output()
+                    .await;
+            }
+            metrodeck_protocol::AgentTransport::Tmux => {
+                engine::clear_acp_inflight_checkpoint(&state, &id);
+                state.acp.close_session(&id).await;
+            }
+        }
+        spec.transport = req.transport;
+        spec.status = metrodeck_protocol::EntityStatus::Idle;
+        spec.updated_at = chrono::Utc::now();
+        state
+            .store
+            .upsert_agent_session(spec.clone())
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = state
+            .store
+            .update_entity_status(&id, metrodeck_protocol::EntityStatus::Idle);
+    }
+
+    let ev = state
+        .store
+        .append_event(
+            "agent.transport_updated",
+            Some(id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": id,
+                "transport": spec.transport,
+                "conversation_id": spec.conversation_id,
+            }),
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "agent": spec,
         "seq": ev.seq,
     })))
 }
@@ -2393,4 +3226,321 @@ pub async fn update_usage_config(
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use metrodeck_store::Store;
+
+    #[test]
+    fn workspace_seed_blocks_sensitive_paths_and_svg_forces_attachment_sandbox() {
+        let tmp = std::env::temp_dir().join(format!("ae-api-sec-{}", uuid::Uuid::now_v7().simple()));
+        let ws = tmp.join("workspaces");
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: ws.clone(),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        assert!(validate_workspace_seed(&state, "/").is_err());
+        assert!(validate_workspace_seed(&state, "/etc").is_err());
+        assert!(validate_workspace_seed(&state, "/proc/self").is_err());
+        assert!(validate_workspace_seed(&state, "~/.ssh").is_err());
+        assert!(validate_workspace_seed(&state, "file:///etc/passwd").is_err());
+        assert!(validate_workspace_seed(&state, "../escape").is_err());
+        assert!(validate_workspace_seed(&state, "https://github.com/AlwaysOverScope/metrodeck.git").is_ok());
+        assert!(validate_workspace_seed(&state, &ws.join("my-proj").to_string_lossy()).is_ok());
+
+        // SVG response forces attachment + sandbox CSP + nosniff
+        let resp = build_attachment_response("image/svg+xml", "icon.svg", b"<svg/>".to_vec());
+        let h = resp.headers();
+        assert_eq!(
+            h.get(axum::http::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+        assert_eq!(
+            h.get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let disp = h
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(disp.starts_with("attachment;"), "got: {disp}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn queue_actions_are_idempotent_when_already_handled_on_another_pc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-api-queue-idem-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let agent_id = format!("agt_qapi_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "Queue Idem Agent".into(),
+                project_id: None,
+                host_id: "local-pc".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: Default::default(),
+                model: None,
+                effort: None,
+                role: "worker".into(),
+                status: metrodeck_protocol::EntityStatus::Working,
+                conversation_id: None,
+                clawtree_session: None,
+                lockai_session_id: None,
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+
+        // 1. Existing agent + missing queue item (already sent/removed on PC A) -> 200 OK idempotent
+        let Json(send_res) = send_queued_prompt_now(
+            State(state.clone()),
+            Path((agent_id.clone(), "q_already_sent_elsewhere".into())),
+        )
+        .await
+        .expect("send_queued_prompt_now should be idempotent for already-handled item");
+        assert_eq!(send_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            send_res.get("already_handled").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(send_res.get("count").and_then(|v| v.as_u64()), Some(0));
+
+        let Json(del_res) = delete_queued_prompt(
+            State(state.clone()),
+            Path((agent_id.clone(), "q_already_deleted_elsewhere".into())),
+        )
+        .await
+        .expect("delete_queued_prompt should be idempotent for already-handled item");
+        assert_eq!(del_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            del_res.get("already_handled").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(del_res.get("count").and_then(|v| v.as_u64()), Some(0));
+
+        // 2. Non-existent agent still returns 404 Not Found
+        let err_send = send_queued_prompt_now(
+            State(state.clone()),
+            Path(("agt_does_not_exist".into(), "q_missing".into())),
+        )
+        .await
+        .expect_err("unknown agent should still return 404");
+        assert_eq!(err_send.0, StatusCode::NOT_FOUND);
+
+        let err_del = delete_queued_prompt(
+            State(state),
+            Path(("agt_does_not_exist".into(), "q_missing".into())),
+        )
+        .await
+        .expect_err("unknown agent should still return 404");
+        assert_eq!(err_del.0, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn delete_project_tears_down_agents_queues_tabs_approvals_secrets_and_tasks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-project-teardown-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // 1. Create a project
+        let now = Utc::now();
+        let proj_id = format!("zombie-free-{}", uuid::Uuid::now_v7().simple());
+        let (proj, _) = state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: proj_id,
+                name: "Zombie Free Project".into(),
+                description: "test teardown".into(),
+                category: "general".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 2. Attach an agent session + queued prompt + pending approval + browser tab + project-only secret
+        let aid = format!("agt-teardown-{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: aid.clone(),
+                name: "Worker".into(),
+                project_id: Some(proj.id.clone()),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: String::new(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                model: None,
+                effort: None,
+                role: "worker".into(),
+                status: EntityStatus::Working,
+                conversation_id: None,
+                clawtree_session: None,
+                lockai_session_id: None,
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                transport: Default::default(),
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                updated_at: now,
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_agent_prompt_queue_item(
+                "q-teardown-1",
+                &aid,
+                1,
+                &json!({
+                    "id": "q-teardown-1",
+                    "agent_id": aid,
+                    "prompt": "queued work",
+                    "source": "user",
+                    "created_at": now.to_rfc3339(),
+                }),
+                &now.to_rfc3339(),
+            )
+            .unwrap();
+        engine::rehydrate_prompt_queues_from_store(&state);
+
+        let (approval, _) = state
+            .store
+            .create_approval(metrodeck_protocol::ApprovalItem {
+                id: format!("apr-{}", uuid::Uuid::now_v7().simple()),
+                kind: metrodeck_protocol::ApprovalKind::ToolActionReview,
+                title: "Pending Approval".into(),
+                summary: "Should close on project delete".into(),
+                status: metrodeck_protocol::ApprovalStatus::Pending,
+                requester_entity_id: Some(aid.clone()),
+                project_id: Some(proj.id.clone()),
+                target: Some("test".into()),
+                preview: json!({}),
+                on_approve_action: None,
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: None,
+            })
+            .unwrap();
+
+        let _ = crate::extensions::execute_browser_action(
+            &state,
+            "browser.open",
+            &json!({ "url": "https://example.com", "title": "Preview" }),
+            Some(proj.id.clone()),
+            Some(aid.clone()),
+            true,
+        )
+        .unwrap();
+
+        let sec_id = format!("sec-{}", uuid::Uuid::now_v7().simple());
+        let _ = state
+            .store
+            .upsert_project_secret(metrodeck_protocol::ProjectSecretSpec {
+                id: sec_id.clone(),
+                name: "ONLY_THIS_PROJECT".into(),
+                description: String::new(),
+                kind: metrodeck_protocol::SecretKind::ApiToken,
+                source: metrodeck_protocol::SecretSource::LocalVault,
+                external_ref: None,
+                injection_mode: metrodeck_protocol::SecretInjectionMode::ScopedAgentEnv,
+                env_var_name: Some("TEST_KEY".into()),
+                owner_project_id: Some(proj.id.clone()),
+                shared_with_projects: Vec::new(),
+                target_infra_id: None,
+                ssh_host_hint: None,
+                require_approval: false,
+                org_id: None,
+                is_set: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 3. Delete project and verify zero-zombie teardown
+        let Json(res) = delete_project(State(state.clone()), Path(proj.id.clone()))
+            .await
+            .expect("delete_project should succeed");
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res["teardown"]["agents_stopped"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["agents_deleted"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["queues_cleared"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["browser_tabs_closed"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["approvals_closed"].as_u64(), Some(1));
+        assert_eq!(res["teardown"]["secrets_deleted"].as_u64(), Some(1));
+
+        // Verify store & runtime state are completely clean
+        assert!(state.store.get_project(&proj.id).is_err());
+        assert!(state.store.get_agent_session(&aid).is_err());
+        assert!(engine::list_queued_prompts(&aid).is_empty());
+        assert_eq!(
+            state.store.get_approval(&approval.id).unwrap().status,
+            metrodeck_protocol::ApprovalStatus::Expired
+        );
+        assert!(state
+            .store
+            .list_project_secrets()
+            .unwrap()
+            .into_iter()
+            .all(|s| s.id != sec_id));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

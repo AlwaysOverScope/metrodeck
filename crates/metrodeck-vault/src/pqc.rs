@@ -43,7 +43,7 @@ use rustls::{Error as TlsError, NamedGroup, PeerMisbehaved, ProtocolVersion};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroize;
 
-use crate::crypto::VaultCryptoProvider;
+use crate::crypto::{archive_aad_v3, VaultCryptoProvider, TOMBSTONE_PLAINTEXT_V3};
 use crate::envelope::{entry_id_for_rel_path, EncryptedVaultArchive, EncryptedVaultEntry};
 use crate::{VaultError, VaultResult};
 
@@ -606,13 +606,19 @@ impl HybridSigningKeypair {
 
     /// Serialize signing keypair into `mdk_hsk1:<base64>` (protect like a private key!).
     pub fn to_encoded(&self) -> VaultResult<String> {
-        let sk_bytes = self.ml_dsa_65_sk.clone().into_bytes();
-        let ed_len = u16::try_from(self.ed25519_pkcs8.len())
-            .map_err(|_| VaultError::Crypto("Ed25519 PKCS#8 length overflow".into()))?;
+        let mut sk_bytes = self.ml_dsa_65_sk.clone().into_bytes();
+        let ed_len = match u16::try_from(self.ed25519_pkcs8.len()) {
+            Ok(n) => n,
+            Err(_) => {
+                sk_bytes.zeroize();
+                return Err(VaultError::Crypto("Ed25519 PKCS#8 length overflow".into()));
+            }
+        };
         let mut raw = Vec::with_capacity(2 + self.ed25519_pkcs8.len() + sk_bytes.len());
         raw.extend_from_slice(&ed_len.to_be_bytes());
         raw.extend_from_slice(&self.ed25519_pkcs8);
         raw.extend_from_slice(&sk_bytes);
+        sk_bytes.zeroize();
         let encoded = format!("{HYBRID_SK_PREFIX}{}", B64.encode(&raw));
         raw.zeroize();
         Ok(encoded)
@@ -638,16 +644,34 @@ impl HybridSigningKeypair {
             raw.zeroize();
             return Err(VaultError::InvalidEnvelope("invalid hybrid signing key length".into()));
         }
-        let ed25519_pkcs8 = raw[2..2 + ed_len].to_vec();
+        let mut ed25519_pkcs8 = raw[2..2 + ed_len].to_vec();
         let mut pq_sk_arr = [0u8; ml_dsa_65::SK_LEN];
         pq_sk_arr.copy_from_slice(&raw[2 + ed_len..]);
         raw.zeroize();
 
-        let ed25519_kp = Ed25519KeyPair::from_pkcs8(&ed25519_pkcs8)
-            .map_err(|_| VaultError::InvalidEnvelope("invalid Ed25519 PKCS#8 in hybrid signing key".into()))?;
-        let ml_dsa_65_sk = ml_dsa_65::PrivateKey::try_from_bytes(pq_sk_arr)
-            .map_err(|e| VaultError::InvalidEnvelope(format!("invalid ML-DSA-65 private key: {e}")))?;
-        pq_sk_arr.zeroize();
+        let ed25519_kp = match Ed25519KeyPair::from_pkcs8(&ed25519_pkcs8) {
+            Ok(kp) => kp,
+            Err(_) => {
+                ed25519_pkcs8.zeroize();
+                pq_sk_arr.zeroize();
+                return Err(VaultError::InvalidEnvelope(
+                    "invalid Ed25519 PKCS#8 in hybrid signing key".into(),
+                ));
+            }
+        };
+        let ml_dsa_65_sk = match ml_dsa_65::PrivateKey::try_from_bytes(pq_sk_arr) {
+            Ok(sk) => {
+                pq_sk_arr.zeroize();
+                sk
+            }
+            Err(e) => {
+                ed25519_pkcs8.zeroize();
+                pq_sk_arr.zeroize();
+                return Err(VaultError::InvalidEnvelope(format!(
+                    "invalid ML-DSA-65 private key: {e}"
+                )));
+            }
+        };
         let ml_dsa_65_pk = ml_dsa_65_sk.get_public_key().into_bytes().to_vec();
         Ok(Self {
             ed25519_pkcs8,
@@ -824,7 +848,13 @@ impl HybridPqEnvelopeProvider {
         eph_bytes.zeroize();
         let eph_pk = X25519PublicKey::from(&eph_sk);
         let peer_x25519 = X25519PublicKey::from(self.recipient_pub.x25519_pk);
-        let mut x25519_ss = eph_sk.diffie_hellman(&peer_x25519).to_bytes();
+        let x25519_shared = eph_sk.diffie_hellman(&peer_x25519);
+        if !x25519_shared.was_contributory() {
+            return Err(VaultError::Crypto(
+                "non-contributory X25519 shared secret".into(),
+            ));
+        }
+        let mut x25519_ss = x25519_shared.to_bytes();
 
         let ek_arr: [u8; ml_kem_768::EK_LEN] = self
             .recipient_pub
@@ -888,7 +918,11 @@ impl HybridPqEnvelopeProvider {
         let mut eph_pk_bytes = [0u8; 32];
         eph_pk_bytes.copy_from_slice(&encap_blob[..32]);
         let eph_pk = X25519PublicKey::from(eph_pk_bytes);
-        let mut x25519_ss = kp.x25519_sk.diffie_hellman(&eph_pk).to_bytes();
+        let x25519_shared = kp.x25519_sk.diffie_hellman(&eph_pk);
+        if !x25519_shared.was_contributory() {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        let mut x25519_ss = x25519_shared.to_bytes();
 
         let ct_arr: [u8; ml_kem_768::CT_LEN] = encap_blob[32..]
             .try_into()
@@ -926,6 +960,32 @@ impl hkdf::KeyType for HkdfKeyLen32 {
     }
 }
 
+/// Build unambiguous length-prefixed canonical v3 AAD for Hybrid PQ vault entries,
+/// binding `(version, entry_id, rel_path, org_id, updated_at, deleted)`.
+fn pq_entry_aad_v3(
+    version: u8,
+    entry_id: &str,
+    rel_path: &str,
+    org_id: Option<&str>,
+    updated_at: DateTime<Utc>,
+    deleted: bool,
+) -> Vec<u8> {
+    let ver = version.to_string();
+    let org_present = if org_id.is_some() { "1" } else { "0" };
+    let org = org_id.unwrap_or("");
+    let ts = updated_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let del = if deleted { "1" } else { "0" };
+    let mut aad = Vec::with_capacity(
+        72 + ver.len() + entry_id.len() + rel_path.len() + org.len() + ts.len(),
+    );
+    aad.extend_from_slice(b"metrodeck-vault-pq-entry-v3");
+    for field in [ver.as_str(), entry_id, rel_path, org_present, org, ts.as_str(), del] {
+        aad.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        aad.extend_from_slice(field.as_bytes());
+    }
+    aad
+}
+
 impl VaultCryptoProvider for HybridPqEnvelopeProvider {
     fn provider_id(&self) -> &'static str {
         "hybrid_x25519_mlkem768_chacha20poly1305"
@@ -944,13 +1004,8 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
     ) -> VaultResult<EncryptedVaultEntry> {
         let normalized = rel_path.replace('\\', "/");
         let entry_id = entry_id_for_rel_path(&normalized);
-        let aad = format!(
-            "metrodeck-vault-pq-entry-v3|{}|{}|{}",
-            entry_id,
-            normalized,
-            org_id.as_deref().unwrap_or("")
-        );
-        let (encap_blob, nonce, ct) = self.encapsulate_and_seal(aad.as_bytes(), plaintext)?;
+        let aad = pq_entry_aad_v3(3, &entry_id, &normalized, org_id.as_deref(), updated_at, false);
+        let (encap_blob, nonce, ct) = self.encapsulate_and_seal(&aad, plaintext)?;
         Ok(EncryptedVaultEntry {
             version: 3,
             entry_id,
@@ -974,9 +1029,12 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
         updated_at: DateTime<Utc>,
     ) -> VaultResult<EncryptedVaultEntry> {
         let normalized = rel_path.replace('\\', "/");
+        let entry_id = entry_id_for_rel_path(&normalized);
+        let aad = pq_entry_aad_v3(3, &entry_id, &normalized, org_id.as_deref(), updated_at, true);
+        let (encap_blob, nonce, ct) = self.encapsulate_and_seal(&aad, TOMBSTONE_PLAINTEXT_V3)?;
         Ok(EncryptedVaultEntry {
             version: 3,
-            entry_id: entry_id_for_rel_path(&normalized),
+            entry_id,
             rel_path: normalized,
             org_id,
             updated_at,
@@ -984,15 +1042,18 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
             kdf: HYBRID_KEM_KDF_ID.to_string(),
             kdf_params: None,
             cipher: "chacha20-poly1305".to_string(),
-            salt_b64: String::new(),
-            nonce_b64: String::new(),
-            ciphertext_b64: String::new(),
+            salt_b64: B64.encode(encap_blob),
+            nonce_b64: B64.encode(nonce),
+            ciphertext_b64: B64.encode(ct),
         })
     }
 
     fn open_entry(&self, entry: &EncryptedVaultEntry) -> VaultResult<Vec<u8>> {
-        if entry.deleted {
-            return Ok(Vec::new());
+        if entry.version != 3 {
+            return Err(VaultError::InvalidEnvelope(format!(
+                "unsupported hybrid PQ entry version {}",
+                entry.version
+            )));
         }
         if entry.kdf != HYBRID_KEM_KDF_ID {
             return Err(VaultError::InvalidEnvelope(format!(
@@ -1006,6 +1067,18 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
                 entry.cipher
             )));
         }
+        let expected_id = entry_id_for_rel_path(&entry.rel_path);
+        if expected_id != entry.entry_id {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if entry.salt_b64.trim().is_empty()
+            || entry.nonce_b64.trim().is_empty()
+            || entry.ciphertext_b64.trim().is_empty()
+        {
+            return Err(VaultError::InvalidEnvelope(
+                "unauthenticated or empty hybrid PQ envelope rejected".into(),
+            ));
+        }
         let encap_blob = B64
             .decode(entry.salt_b64.trim())
             .map_err(|_| VaultError::InvalidEnvelope("invalid hybrid KEM encapsulation base64".into()))?;
@@ -1015,13 +1088,22 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
         let ct = B64
             .decode(entry.ciphertext_b64.trim())
             .map_err(|_| VaultError::InvalidEnvelope("invalid ciphertext base64".into()))?;
-        let aad = format!(
-            "metrodeck-vault-pq-entry-v3|{}|{}|{}",
-            entry.entry_id,
-            entry.rel_path,
-            entry.org_id.as_deref().unwrap_or("")
+        let aad = pq_entry_aad_v3(
+            entry.version,
+            &entry.entry_id,
+            &entry.rel_path,
+            entry.org_id.as_deref(),
+            entry.updated_at,
+            entry.deleted,
         );
-        self.decapsulate_and_open(&encap_blob, &nonce, aad.as_bytes(), &ct)
+        let pt = self.decapsulate_and_open(&encap_blob, &nonce, &aad, &ct)?;
+        if entry.deleted {
+            if pt.as_slice() != TOMBSTONE_PLAINTEXT_V3 {
+                return Err(VaultError::AuthenticationFailed);
+            }
+            return Ok(Vec::new());
+        }
+        Ok(pt)
     }
 
     fn seal_archive(
@@ -1030,8 +1112,15 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
         entry_count: usize,
         org_id: Option<String>,
     ) -> VaultResult<EncryptedVaultArchive> {
-        let aad = format!("metrodeck-vault-pq-archive-v3|{}", org_id.as_deref().unwrap_or(""));
-        let (encap_blob, nonce, ct) = self.encapsulate_and_seal(aad.as_bytes(), entries_json)?;
+        let created_at = Utc::now().to_rfc3339();
+        let aad = archive_aad_v3(
+            b"metrodeck-vault-pq-archive-v3",
+            3,
+            org_id.as_deref(),
+            &created_at,
+            entry_count,
+        );
+        let (encap_blob, nonce, ct) = self.encapsulate_and_seal(&aad, entries_json)?;
         Ok(EncryptedVaultArchive {
             version: 3,
             org_id,
@@ -1042,12 +1131,18 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
             salt_b64: B64.encode(encap_blob),
             nonce_b64: B64.encode(nonce),
             ciphertext_b64: B64.encode(ct),
-            created_at: Utc::now().to_rfc3339(),
+            created_at,
             entry_count,
         })
     }
 
     fn open_archive(&self, archive: &EncryptedVaultArchive) -> VaultResult<Vec<u8>> {
+        if archive.version != 3 {
+            return Err(VaultError::InvalidEnvelope(format!(
+                "unsupported hybrid PQ archive version {}",
+                archive.version
+            )));
+        }
         if archive.kdf != HYBRID_KEM_KDF_ID {
             return Err(VaultError::InvalidEnvelope(format!(
                 "expected kdf '{HYBRID_KEM_KDF_ID}', got '{}'",
@@ -1069,11 +1164,14 @@ impl VaultCryptoProvider for HybridPqEnvelopeProvider {
         let ct = B64
             .decode(archive.ciphertext_b64.trim())
             .map_err(|_| VaultError::InvalidEnvelope("invalid ciphertext base64".into()))?;
-        let aad = format!(
-            "metrodeck-vault-pq-archive-v3|{}",
-            archive.org_id.as_deref().unwrap_or("")
+        let aad = archive_aad_v3(
+            b"metrodeck-vault-pq-archive-v3",
+            archive.version,
+            archive.org_id.as_deref(),
+            &archive.created_at,
+            archive.entry_count,
         );
-        self.decapsulate_and_open(&encap_blob, &nonce, aad.as_bytes(), &ct)
+        self.decapsulate_and_open(&encap_blob, &nonce, &aad, &ct)
     }
 }
 
@@ -1253,11 +1351,50 @@ mod tests {
             Err(VaultError::AuthenticationFailed)
         ));
 
-        // Archive roundtrip
+        // Archive roundtrip & metadata AAD binding
         let archive = sealer
             .seal_archive(b"{\"k\":\"v\"}", 1, Some("org_alpha".into()))
             .expect("seal archive");
         let opened_arch = opener.open_archive(&archive).expect("open archive");
         assert_eq!(opened_arch, b"{\"k\":\"v\"}");
+
+        let mut bad_ver_arch = archive.clone();
+        bad_ver_arch.version = 2;
+        assert!(opener.open_archive(&bad_ver_arch).is_err());
+
+        let mut bad_count_arch = archive.clone();
+        bad_count_arch.entry_count = 42;
+        assert!(opener.open_archive(&bad_count_arch).is_err());
+
+        let mut bad_created_arch = archive.clone();
+        bad_created_arch.created_at = "2020-01-01T00:00:00Z".into();
+        assert!(opener.open_archive(&bad_created_arch).is_err());
+
+        // Tampering updated_at, org_id, rel_path, or deleted flag fails AEAD verification
+        let mut bad_ts = entry.clone();
+        bad_ts.updated_at = entry.updated_at + chrono::Duration::seconds(30);
+        assert!(opener.open_entry(&bad_ts).is_err());
+
+        let mut bad_del = entry.clone();
+        bad_del.deleted = true;
+        assert!(opener.open_entry(&bad_del).is_err());
+
+        let mut bad_path = entry.clone();
+        bad_path.rel_path = "project-secrets/other.secret".into();
+        assert!(opener.open_entry(&bad_path).is_err());
+
+        // Tombstones are authenticated; forged/empty tombstones are rejected
+        let tomb = sealer
+            .seal_tombstone("project-secrets/deleted.secret", Some("org_alpha".into()), Utc::now())
+            .expect("seal tombstone");
+        assert!(!tomb.ciphertext_b64.is_empty());
+        assert_eq!(opener.open_entry(&tomb).expect("open tombstone"), Vec::<u8>::new());
+        assert!(other.open_entry(&tomb).is_err());
+
+        let mut empty_tomb = tomb;
+        empty_tomb.salt_b64.clear();
+        empty_tomb.nonce_b64.clear();
+        empty_tomb.ciphertext_b64.clear();
+        assert!(opener.open_entry(&empty_tomb).is_err());
     }
 }

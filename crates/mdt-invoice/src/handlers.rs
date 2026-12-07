@@ -1,6 +1,7 @@
 use mdt_sdk::{
     CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
-    ReviewWorkflow, ToolManifest, ToolTransport, health_router, verify_bearer_token,
+    ReviewWorkflow, ToolManifest, ToolTransport, build_safe_http_client, health_router,
+    read_response_text_capped, validate_outbound_url, verify_bearer_token,
 };
 use axum::{
     Json, Router,
@@ -18,12 +19,21 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::render::{render_preview_text, render_receipt_markdown};
-use crate::store::{InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_currency};
+use crate::render::{render_preview_text, render_receipt_markdown, sanitize_plain_text};
+use crate::store::{
+    ClaimSendError, InvoiceLedger, InvoiceRecord, InvoiceStatus, LineItem, round_currency,
+};
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:7830";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:7830";
 pub const PROVIDER_ID: &str = "metrodeck-tools-invoice";
+
+const MAX_LINE_ITEMS: usize = 100;
+const MAX_CLIENT_LEN: usize = 200;
+const MAX_EMAIL_LEN: usize = 254;
+const MAX_MEMO_LEN: usize = 2000;
+const MAX_LINE_DESC_LEN: usize = 500;
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Host-side runtime configuration for `mdt-invoice`.
 ///
@@ -64,18 +74,20 @@ pub struct InvoiceAppState {
     pub ledger: InvoiceLedger,
     pub config: InvoiceServiceConfig,
     pub http: Client,
+    pub http_loopback: Client,
 }
 
 impl InvoiceAppState {
     pub fn new(ledger: InvoiceLedger, config: InvoiceServiceConfig) -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
+        let http = build_safe_http_client(Duration::from_secs(15), false)
             .expect("build invoice webhook HTTP client");
+        let http_loopback = build_safe_http_client(Duration::from_secs(15), true)
+            .expect("build invoice loopback webhook HTTP client");
         Self {
             ledger,
             config,
             http,
+            http_loopback,
         }
     }
 }
@@ -279,15 +291,19 @@ fn handle_create_draft(
     };
 
     let client = args.client.trim();
-    if client.is_empty() {
+    if client.is_empty() || client.len() > MAX_CLIENT_LEN {
         return (
             StatusCode::BAD_REQUEST,
-            Json(InvokeResponse::err("'client' must be a non-empty string")),
+            Json(InvokeResponse::err(format!(
+                "'client' must be non-empty and at most {MAX_CLIENT_LEN} bytes"
+            ))),
         );
     }
 
     let recipient_email = args.recipient_email.trim().to_string();
-    if !recipient_email.is_empty() && !is_plausible_email(&recipient_email) {
+    if !recipient_email.is_empty()
+        && (recipient_email.len() > MAX_EMAIL_LEN || !is_plausible_email(&recipient_email))
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(InvokeResponse::err(format!(
@@ -309,13 +325,30 @@ fn handle_create_draft(
     }
 
     let memo = args.memo.trim().to_string();
+    if memo.len() > MAX_MEMO_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err(format!(
+                "'memo' exceeds maximum length of {MAX_MEMO_LEN} bytes"
+            ))),
+        );
+    }
     let line_items = if !args.line_items.is_empty() {
+        if args.line_items.len() > MAX_LINE_ITEMS {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(format!(
+                    "'line_items' exceeds maximum count of {MAX_LINE_ITEMS}"
+                ))),
+            );
+        }
         for (idx, item) in args.line_items.iter().enumerate() {
-            if item.description.trim().is_empty() {
+            let desc_trimmed = item.description.trim();
+            if desc_trimmed.is_empty() || desc_trimmed.len() > MAX_LINE_DESC_LEN {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(InvokeResponse::err(format!(
-                        "line_items[{idx}].description must not be empty"
+                        "line_items[{idx}].description must be non-empty and at most {MAX_LINE_DESC_LEN} bytes"
                     ))),
                 );
             }
@@ -335,6 +368,14 @@ fn handle_create_draft(
                     ))),
                 );
             }
+            if !item.line_total().is_finite() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(InvokeResponse::err(format!(
+                        "line_items[{idx}] total overflows finite numeric range"
+                    ))),
+                );
+            }
         }
         args.line_items
     } else if let Some(amount) = args.amount {
@@ -347,7 +388,7 @@ fn handle_create_draft(
         let desc = if memo.is_empty() {
             "Professional services".to_string()
         } else {
-            memo.clone()
+            memo.chars().take(MAX_LINE_DESC_LEN).collect()
         };
         vec![LineItem {
             description: desc,
@@ -386,10 +427,18 @@ fn handle_create_draft(
         0.0
     };
     let total = round_currency(subtotal + tax);
+    if !(subtotal.is_finite() && tax.is_finite() && total.is_finite()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(InvokeResponse::err(
+                "invoice subtotal, tax, and total must all be finite numbers",
+            )),
+        );
+    }
 
     let draft_id = format!(
         "INV-{}",
-        &Uuid::now_v7().simple().to_string()[..8].to_uppercase()
+        &Uuid::new_v4().simple().to_string()[..12].to_uppercase()
     );
     let now = Utc::now();
 
@@ -416,10 +465,14 @@ fn handle_create_draft(
         );
     }
 
-    let summary = if memo.is_empty() {
-        format!("Invoice {draft_id} for {client}: {total:.2} {currency}")
+    let safe_client = sanitize_plain_text(client);
+    let safe_memo = sanitize_plain_text(&memo);
+    let safe_draft_id = sanitize_plain_text(&draft_id);
+    let safe_currency = sanitize_plain_text(&currency);
+    let summary = if safe_memo.is_empty() {
+        format!("Invoice {safe_draft_id} for {safe_client}: {total:.2} {safe_currency}")
     } else {
-        format!("Invoice {draft_id} for {client}: {total:.2} {currency} ({memo})")
+        format!("Invoice {safe_draft_id} for {safe_client}: {total:.2} {safe_currency} ({safe_memo})")
     };
     let preview_text = render_preview_text(&record);
     let preview_markdown = render_receipt_markdown(&record);
@@ -469,8 +522,6 @@ struct SendInvoiceArgs {
     recipient_email: Option<String>,
     #[serde(default)]
     memo: Option<String>,
-    #[serde(default)]
-    approved_by: Option<String>,
 }
 
 async fn handle_send(
@@ -508,10 +559,11 @@ async fn handle_send(
         );
     }
 
-    // Look up first so we don't dispatch a webhook for a missing or already-sent draft.
-    let existing = match state.ledger.get(draft_id) {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
+    // Atomically transition draft -> sending BEFORE dispatching any external webhook
+    // so concurrent requests cannot race and double-bill the client.
+    let existing = match state.ledger.claim_for_sending(draft_id) {
+        Ok(rec) => rec,
+        Err(ClaimSendError::NotFound) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(InvokeResponse::err(format!(
@@ -519,28 +571,29 @@ async fn handle_send(
                 ))),
             );
         }
-        Err(e) => {
+        Err(ClaimSendError::AlreadySentOrSending) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(InvokeResponse::err(format!(
+                    "invoice '{draft_id}' has already been sent or is currently being sent"
+                ))),
+            );
+        }
+        Err(ClaimSendError::Other(e)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(InvokeResponse::err(format!("ledger lookup error: {e}"))),
+                Json(InvokeResponse::err(format!("ledger claim error: {e}"))),
             );
         }
     };
 
-    if existing.status == InvoiceStatus::Sent {
-        return (
-            StatusCode::CONFLICT,
-            Json(InvokeResponse::err(format!(
-                "invoice '{draft_id}' has already been sent"
-            ))),
-        );
-    }
-
+    // Never fall back to untrusted caller-supplied `args.approved_by`; trust only
+    // daemon-injected approval metadata.
     let approved_by = req
         .metadata
         .get("approved_by")
-        .cloned()
-        .or(args.approved_by);
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let sent_at = Utc::now();
 
@@ -549,7 +602,25 @@ async fn handle_send(
     let mut webhook_status: Option<u16> = None;
     let mut webhook_response: Option<Value> = None;
 
-    if let Some(webhook_url) = &state.config.webhook_url {
+    if let Some(raw_webhook_url) = &state.config.webhook_url {
+        let has_api_key = state
+            .config
+            .webhook_api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty());
+        let webhook_url = match validate_outbound_url(raw_webhook_url, has_api_key, false) {
+            Ok(valid) => valid,
+            Err(e) => {
+                let _ = state.ledger.revert_sending_to_draft(draft_id);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(InvokeResponse::err(format!(
+                        "invalid or blocked INVOICE_WEBHOOK_URL: {e}"
+                    ))),
+                );
+            }
+        };
         let recipient_for_send = args
             .recipient_email
             .as_deref()
@@ -571,7 +642,12 @@ async fn handle_send(
             "sent_at": sent_at.to_rfc3339(),
         });
 
-        let mut builder = state.http.post(webhook_url).json(&payload);
+        let client = if has_api_key && webhook_url.starts_with("http://") {
+            &state.http_loopback
+        } else {
+            &state.http
+        };
+        let mut builder = client.post(&webhook_url).json(&payload);
         if let Some(api_key) = &state.config.webhook_api_key {
             builder = builder.bearer_auth(api_key);
         }
@@ -580,8 +656,11 @@ async fn handle_send(
             Ok(resp) => {
                 let code = resp.status();
                 webhook_status = Some(code.as_u16());
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text = read_response_text_capped(resp, MAX_WEBHOOK_RESPONSE_BYTES)
+                    .await
+                    .unwrap_or_default();
                 if !code.is_success() {
+                    let _ = state.ledger.revert_sending_to_draft(draft_id);
                     warn!(
                         draft_id = %draft_id,
                         status = %code,
@@ -601,6 +680,7 @@ async fn handle_send(
                 );
             }
             Err(e) => {
+                let _ = state.ledger.revert_sending_to_draft(draft_id);
                 warn!(draft_id = %draft_id, error = %e, "external invoice webhook dispatch error");
                 return (
                     StatusCode::BAD_GATEWAY,
@@ -612,7 +692,7 @@ async fn handle_send(
         }
     }
 
-    let updated = match state.ledger.mark_sent(
+    let updated = match state.ledger.finalize_sent(
         draft_id,
         approved_by.as_deref(),
         args.recipient_email.as_deref(),
@@ -783,7 +863,7 @@ fn is_plausible_email(email: &str) -> bool {
     !local.is_empty()
         && !domain.is_empty()
         && domain.contains('.')
-        && !email.chars().any(char::is_whitespace)
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[cfg(test)]
@@ -800,6 +880,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/invoke")
+                    .header("host", "127.0.0.1:7830")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                     .unwrap(),
@@ -1014,5 +1095,170 @@ mod tests {
         assert_eq!(send.default_effect, PolicyEffect::Deny);
         assert!(!send.expose_to_lockai);
         assert!(send.review_workflow.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_send_prevents_double_webhook_dispatch_and_escapes_markdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let slow_webhook = Router::new().route(
+            "/dispatch",
+            post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Json(json!({ "ok": true }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, slow_webhook).await.unwrap();
+        });
+
+        let ledger = InvoiceLedger::open_in_memory().unwrap();
+        let cfg = InvoiceServiceConfig {
+            auth_token: None,
+            webhook_url: Some(format!("http://{addr}/dispatch")),
+            webhook_api_key: None,
+        };
+        let app = build_router(InvoiceAppState::new(ledger, cfg));
+
+        let (_, draft_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": {
+                    "client": "Evil [Click](https://phish.test)\n# Fake Heading <script>",
+                    "amount": 100.0,
+                    "memo": "**bold** | pipe"
+                },
+                "metadata": {}
+            }),
+        )
+        .await;
+        let result = draft_resp.result.unwrap();
+        let md = result["preview_markdown"].as_str().unwrap();
+        assert!(!md.contains("[Click](https://phish.test)"));
+        assert!(!md.contains("<script>"));
+        assert!(!md.contains("\n# Fake Heading"));
+        let summary = result["summary"].as_str().unwrap();
+        assert!(!summary.contains('\n') && !summary.contains('\r'));
+        let preview_text = result["preview_text"].as_str().unwrap();
+        assert!(!preview_text.contains("\n# Fake Heading"));
+        let draft_id = result["draft_id"].as_str().unwrap().to_string();
+
+        let payload = json!({
+            "tool": "invoice.send",
+            "args": { "draft_id": draft_id },
+            "metadata": { "approved_by": "operator" }
+        });
+        let (r1, r2) = tokio::join!(invoke(&app, payload.clone()), invoke(&app, payload));
+        let statuses = [r1.0, r2.0];
+        assert!(statuses.contains(&StatusCode::OK));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "webhook must fire exactly once");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ignores_untrusted_args_approved_by_and_enforces_bounds_and_webhook_ssrf() {
+        let ledger = InvoiceLedger::open_in_memory().unwrap();
+        let cfg = InvoiceServiceConfig {
+            auth_token: None,
+            webhook_url: Some("http://169.254.169.254/latest/meta-data".into()),
+            webhook_api_key: Some("secret".into()),
+        };
+        let app = build_router(InvoiceAppState::new(ledger, cfg));
+
+        // Excess line items rejected
+        let many_items: Vec<Value> = (0..101)
+            .map(|i| json!({"description": format!("item {i}"), "quantity": 1, "unit_price": 1.0}))
+            .collect();
+        let (st_many, _) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": { "client": "Acme", "line_items": many_items },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_many, StatusCode::BAD_REQUEST);
+
+        // Overflowing total rejected
+        let (st_ovf, _) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": {
+                    "client": "Acme",
+                    "line_items": [{"description": "huge", "quantity": 1e308, "unit_price": 10.0}]
+                },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_ovf, StatusCode::BAD_REQUEST);
+
+        // Create valid draft and verify 12-hex suffix (INV- + 12 chars = 16 chars)
+        let (st_ok, draft_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": { "client": "Acme", "amount": 50.0 },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        let draft_id = draft_resp.result.unwrap()["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(draft_id.len(), 16, "draft_id should be INV- + 12 random hex chars");
+
+        // Blocked metadata webhook rejects send with 502 and reverts draft
+        let (st_ssrf, _) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": draft_id, "approved_by": "spoofed-caller" },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_ssrf, StatusCode::BAD_GATEWAY);
+
+        // Without webhook, send succeeds but NEVER uses caller-supplied args.approved_by
+        let ledger2 = InvoiceLedger::open_in_memory().unwrap();
+        let app2 = build_router(InvoiceAppState::new(ledger2, InvoiceServiceConfig::default()));
+        let (_, d2) = invoke(
+            &app2,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": { "client": "Acme", "amount": 25.0 },
+                "metadata": {}
+            }),
+        )
+        .await;
+        let id2 = d2.result.unwrap()["draft_id"].as_str().unwrap().to_string();
+        let (st2, send2) = invoke(
+            &app2,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": id2, "approved_by": "spoofed-caller" },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert!(send2.result.unwrap()["approved_by"].is_null());
     }
 }

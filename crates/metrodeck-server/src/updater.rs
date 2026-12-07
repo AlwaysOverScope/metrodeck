@@ -133,7 +133,7 @@ fn default_updater_config_schema() -> u32 {
 pub struct UpdateConfig {
     #[serde(default = "default_updater_config_schema")]
     pub schema_version: u32,
-    /// `"stable"` | `"beta"` | `"nightly"` | `"git"`
+    /// `"alpha"` | `"branch"` (legacy `"stable"`/`"beta"`/`"nightly"` normalize to `"alpha"`, `"git"` normalizes to `"branch"`)
     #[serde(default = "default_channel")]
     pub channel: String,
     #[serde(default = "default_true")]
@@ -158,12 +158,21 @@ pub struct UpdateConfig {
     pub require_pq_signature: bool,
 }
 
-fn default_channel() -> String {
-    if detect_source_repo_dir().is_some() {
-        "git".to_string()
-    } else {
-        "stable".to_string()
+/// Normalize channel names to MetroDeck's two active tracks: `"alpha"` (GitHub releases)
+/// and `"branch"` (isolated git branch preview/sandbox/live dev runner).
+/// Legacy values (`stable`, `beta`, `nightly`, `git`) normalize cleanly for backwards compatibility.
+pub fn normalize_update_channel(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "alpha" | "stable" | "beta" | "nightly" => Ok("alpha".to_string()),
+        "branch" | "git" => Ok("branch".to_string()),
+        other => Err(format!(
+            "unsupported channel '{other}' (expected alpha or branch)"
+        )),
     }
+}
+
+fn default_channel() -> String {
+    "alpha".to_string()
 }
 
 fn default_true() -> bool {
@@ -270,6 +279,33 @@ pub struct IncomingCommit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanionToolStatus {
+    pub name: String,
+    pub cargo_package: String,
+    pub description: String,
+    /// `"core"` (standalone CLI binary) | `"tools"` (from `metrodeck-tools-<platform>` bundle)
+    pub bundle_group: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_pq_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_result: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub checked_at: DateTime<Utc>,
     pub channel: String,
@@ -292,6 +328,8 @@ pub struct UpdateCheckResult {
     pub target_protocol_version: Option<u32>,
     #[serde(default)]
     pub removed_apis: Vec<String>,
+    #[serde(default)]
+    pub companion_tools: Vec<CompanionToolStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +419,12 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
     if let Ok(raw) = std::fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<UpdateConfig>(&raw) {
             let mut migrated = false;
+            if let Ok(normalized) = normalize_update_channel(&cfg.channel) {
+                if normalized != cfg.channel {
+                    cfg.channel = normalized;
+                    migrated = true;
+                }
+            }
             if cfg.release_repo.trim().is_empty() {
                 cfg.release_repo = default_release_repo();
                 migrated = true;
@@ -391,7 +435,7 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
             }
             if cfg.source_repo_dir.is_none() {
                 cfg.source_repo_dir =
-                    detect_source_repo_dir().map(|p| p.to_string_lossy().into_owned());
+                    resolve_source_repo_dir(state, &cfg).map(|p| p.to_string_lossy().into_owned());
             }
             if cfg.dashboard_repo_dir.is_none() {
                 cfg.dashboard_repo_dir =
@@ -403,7 +447,12 @@ pub fn load_update_config(state: &AppState) -> UpdateConfig {
             return cfg;
         }
     }
-    UpdateConfig::default()
+    let mut cfg = UpdateConfig::default();
+    if cfg.source_repo_dir.is_none() {
+        cfg.source_repo_dir =
+            resolve_source_repo_dir(state, &cfg).map(|p| p.to_string_lossy().into_owned());
+    }
+    cfg
 }
 
 pub fn save_update_config(state: &AppState, cfg: &UpdateConfig) -> Result<(), String> {
@@ -416,6 +465,33 @@ pub fn save_update_config(state: &AppState, cfg: &UpdateConfig) -> Result<(), St
         .map_err(|e| format!("serialize update config: {e}"))?;
     std::fs::write(&path, body)
         .map_err(|e| format!("write updater config {}: {e}", path.display()))
+}
+
+/// Resolve the MetroDeck monorepo checkout path on this host (explicit config, env var,
+/// executable/cwd ancestors, or standard `workspaces_dir/metrodeck[/main]` layout).
+pub fn resolve_source_repo_dir(state: &AppState, cfg: &UpdateConfig) -> Option<PathBuf> {
+    if let Some(ref explicit) = cfg.source_repo_dir {
+        let p = PathBuf::from(explicit.trim());
+        if p.join("Cargo.toml").is_file() && p.join("crates").join("metrodeck-server").is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(detected) = detect_source_repo_dir() {
+        return Some(detected);
+    }
+    let ws = &state.config.workspaces_dir;
+    for candidate in [
+        ws.join("metrodeck").join("main"),
+        ws.join("metrodeck"),
+        ws.join("auto-entity").join("main"),
+    ] {
+        if candidate.join("Cargo.toml").is_file()
+            && candidate.join("crates").join("metrodeck-server").is_dir()
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn detect_source_repo_dir() -> Option<PathBuf> {
@@ -701,7 +777,7 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
 // Update Checkers (Custom Manifest, GitHub Releases, Git Source)
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CustomManifestAsset {
     url: String,
     #[serde(default)]
@@ -727,6 +803,263 @@ struct CustomManifest {
     removed_apis: Vec<String>,
     #[serde(default)]
     assets: HashMap<String, CustomManifestAsset>,
+    #[serde(default)]
+    components: HashMap<String, HashMap<String, CustomManifestAsset>>,
+}
+
+struct SuppliedToolSpec {
+    name: &'static str,
+    cargo_package: &'static str,
+    description: &'static str,
+    bundle_group: &'static str,
+}
+
+const SUPPLIED_COMPANION_TOOLS: &[SuppliedToolSpec] = &[
+    SuppliedToolSpec {
+        name: "metrodeck",
+        cargo_package: "metrodeck-cli",
+        description: "MetroDeck control-plane CLI",
+        bundle_group: "core",
+    },
+    SuppliedToolSpec {
+        name: "mdt",
+        cargo_package: "mdt-cli",
+        description: "MetroDeck tools & manifest CLI",
+        bundle_group: "tools",
+    },
+    SuppliedToolSpec {
+        name: "mdt-invoice",
+        cargo_package: "mdt-invoice",
+        description: "2-phase human-approved invoicing tool",
+        bundle_group: "tools",
+    },
+    SuppliedToolSpec {
+        name: "mdt-stt",
+        cargo_package: "mdt-stt",
+        description: "Local & OpenAI-compatible speech-to-text provider",
+        bundle_group: "tools",
+    },
+    SuppliedToolSpec {
+        name: "mdt-ups-collector",
+        cargo_package: "mdt-ups-collector",
+        description: "Linux host & NUT UPS telemetry collector",
+        bundle_group: "tools",
+    },
+];
+
+fn platform_release_suffix() -> &'static str {
+    let target = DAEMON_TARGET_TRIPLE;
+    if target.contains("windows") {
+        "windows-x86_64"
+    } else if target.contains("apple") || target.contains("darwin") {
+        "darwin-aarch64"
+    } else if target.contains("aarch64") || target.contains("arm64") {
+        "linux-aarch64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+fn companion_binary_filename(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+fn companion_cli_asset_name() -> String {
+    let suffix = platform_release_suffix();
+    if suffix.starts_with("windows-") {
+        format!("metrodeck-{suffix}.exe")
+    } else {
+        format!("metrodeck-{suffix}")
+    }
+}
+
+fn companion_tools_archive_name() -> String {
+    let suffix = platform_release_suffix();
+    if suffix.starts_with("windows-") {
+        format!("metrodeck-tools-{suffix}.zip")
+    } else {
+        format!("metrodeck-tools-{suffix}.tar.gz")
+    }
+}
+
+/// Extract the first SemVer token from `<bin> --version` stdout/stderr (e.g. `"mdt-stt 0.2.3"` -> `"0.2.3"`).
+pub fn parse_version_from_cli_output(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        if let Some(sv) = SemVer::parse(cleaned) {
+            let formatted = match sv.pre {
+                Some(pre) => format!("{}.{}.{}-{pre}", sv.major, sv.minor, sv.patch),
+                None => format!("{}.{}.{}", sv.major, sv.minor, sv.patch),
+            };
+            return Some(formatted);
+        }
+    }
+    None
+}
+
+fn locate_companion_binary(bin_name: &str, sibling_dir: Option<&Path>) -> Option<PathBuf> {
+    let fname = companion_binary_filename(bin_name);
+    if let Some(dir) = sibling_dir {
+        let candidate = dir.join(&fname);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(&fname);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn probe_binary_version(path: &Path) -> Option<String> {
+    let fut = Command::new(path).arg("--version").output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+        .await
+        .ok()?
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_version_from_cli_output(&combined)
+}
+
+async fn discover_companion_tools(
+    sibling_dir: Option<&Path>,
+    latest_version: Option<&str>,
+    cli_asset: Option<&CustomManifestAsset>,
+    tools_archive: Option<&CustomManifestAsset>,
+) -> Vec<CompanionToolStatus> {
+    let latest_clean = latest_version
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|v| !v.is_empty());
+    let latest_sv = latest_clean.as_deref().and_then(SemVer::parse);
+
+    let mut out = Vec::with_capacity(SUPPLIED_COMPANION_TOOLS.len());
+    for spec in SUPPLIED_COMPANION_TOOLS {
+        let installed_path = locate_companion_binary(spec.name, sibling_dir);
+        let installed = installed_path.is_some();
+        let installed_version = match installed_path.as_deref() {
+            Some(p) => probe_binary_version(p).await,
+            None => None,
+        };
+        let update_available = if installed {
+            match (
+                installed_version.as_deref().and_then(SemVer::parse),
+                &latest_sv,
+            ) {
+                (Some(cur), Some(lat)) => lat > &cur,
+                (None, Some(_)) => true,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let asset = if spec.bundle_group == "core" {
+            cli_asset
+        } else {
+            tools_archive
+        };
+        let default_asset_name = if spec.bundle_group == "core" {
+            companion_cli_asset_name()
+        } else {
+            companion_tools_archive_name()
+        };
+
+        out.push(CompanionToolStatus {
+            name: spec.name.to_string(),
+            cargo_package: spec.cargo_package.to_string(),
+            description: spec.description.to_string(),
+            bundle_group: spec.bundle_group.to_string(),
+            installed,
+            installed_path: installed_path.map(|p| p.to_string_lossy().into_owned()),
+            installed_version,
+            latest_version: latest_clean.clone(),
+            update_available,
+            asset_name: asset
+                .and_then(|a| a.name.clone())
+                .or(Some(default_asset_name)),
+            download_url: asset.map(|a| a.url.clone()),
+            asset_sha256: asset.and_then(|a| a.sha256.clone()),
+            asset_pq_signature: asset.and_then(|a| a.pq_signature.clone()),
+            last_update_result: None,
+        });
+    }
+    out
+}
+
+fn daemon_bin_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn companion_assets_from_components(
+    components: &HashMap<String, HashMap<String, CustomManifestAsset>>,
+) -> (Option<CustomManifestAsset>, Option<CustomManifestAsset>) {
+    let cli_name = companion_cli_asset_name();
+    let tools_name = companion_tools_archive_name();
+    let cli = components
+        .get("core")
+        .and_then(|m| m.get(&cli_name))
+        .cloned()
+        .map(|mut a| {
+            if a.name.is_none() {
+                a.name = Some(cli_name.clone());
+            }
+            a
+        });
+    let tools = components
+        .get("tools")
+        .and_then(|m| m.get(&tools_name))
+        .cloned()
+        .map(|mut a| {
+            if a.name.is_none() {
+                a.name = Some(tools_name.clone());
+            }
+            a
+        });
+    (cli, tools)
+}
+
+/// Fetches the release's `releases.json` asset (if published) to inspect unified component URLs & SHA-256s.
+async fn fetch_release_manifest_json(
+    client: &reqwest::Client,
+    assets: &[Value],
+) -> Option<CustomManifest> {
+    let manifest_url = assets.iter().find_map(|a| {
+        if a.get("name")?.as_str()? == "releases.json" {
+            a.get("browser_download_url")?.as_str().map(String::from)
+        } else {
+            None
+        }
+    })?;
+    if !manifest_url.trim().starts_with("https://") {
+        return None;
+    }
+    let resp = client
+        .get(&manifest_url)
+        .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 4 * 1024 * 1024)
+        .await
+        .ok()?;
+    serde_json::from_slice::<CustomManifest>(&bytes).ok()
 }
 
 /// Lowercase hex SHA-256 of `bytes` (in-process; no reliance on `sha256sum`, which macOS lacks).
@@ -813,13 +1146,169 @@ fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
+fn validate_github_repo_slug(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "invalid GitHub repo '{trimmed}': expected 'owner/repo'"
+        ));
+    };
+    if name.contains('/') {
+        return Err(format!(
+            "invalid GitHub repo '{trimmed}': expected exactly one '/'"
+        ));
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_part(owner) || !valid_part(name) {
+        return Err(format!(
+            "invalid GitHub repo '{trimmed}': only [A-Za-z0-9._-]+/[A-Za-z0-9._-]+ is permitted"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn is_disallowed_manifest_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat
+}
+
+fn is_disallowed_manifest_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_ll = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_nat64_well_known = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_v4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0];
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_ula
+        || is_ll
+        || is_site_local
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_6to4
+        || is_v4_compat
+        || v6.to_ipv4_mapped().is_some_and(is_disallowed_manifest_ipv4)
+}
+
+fn validate_custom_manifest_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("invalid custom_manifest_url: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("custom_manifest_url must use https://".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("custom_manifest_url must not contain embedded credentials".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "custom_manifest_url must include a host".to_string())?;
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".internal")
+        || bare == "metadata.google.internal"
+        || bare == "metadata.goog"
+    {
+        return Err(format!(
+            "custom_manifest_url host '{bare}' is not permitted"
+        ));
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => is_disallowed_manifest_ipv4(v4),
+            std::net::IpAddr::V6(v6) => is_disallowed_manifest_ipv6(v6),
+        };
+        if blocked {
+            return Err(format!(
+                "custom_manifest_url IP '{bare}' is a private, loopback, or metadata address"
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Build an HTTPS-only release download client whose redirect policy refuses HTTP downgrades
+/// and any redirect to loopback, private, or cloud-metadata IP ranges.
+fn build_safe_release_download_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects while downloading release asset");
+        }
+        if let Err(reason) = validate_custom_manifest_url(attempt.url().as_str()) {
+            return attempt.error(format!("blocked unsafe redirect: {reason}"));
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(policy)
+        .dns_resolver(std::sync::Arc::new(
+            crate::net_security::SsrfBlockingResolver::remote(),
+        ))
         .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+        .map_err(|e| format!("http client error: {e}"))
+}
+
+/// Write staged executable bytes to a brand-new unique file (`create_new(true)`) so pre-existing
+/// symlinks or predictable `.new` paths can never be hijacked.
+fn write_unique_staged_file(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let staged_path = dir.join(format!("{prefix}.{}", uuid::Uuid::now_v7().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let mut f = opts
+        .open(&staged_path)
+        .map_err(|e| format!("failed creating unique staged file {}: {e}", staged_path.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("failed writing staged binary {}: {e}", staged_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod +x staged binary failed: {e}"))?;
+    }
+    Ok(staged_path)
+}
+
+async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
+    let validated_url = validate_custom_manifest_url(url)?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
     let resp = client
-        .get(url)
+        .get(validated_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
@@ -827,9 +1316,8 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
     if !resp.status().is_success() {
         return Err(format!("manifest returned HTTP {}", resp.status()));
     }
-    let manifest: CustomManifest = resp
-        .json()
-        .await
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 4 * 1024 * 1024).await?;
+    let manifest: CustomManifest = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid manifest JSON: {e}"))?;
 
     let cur = SemVer::parse(DAEMON_VERSION);
@@ -839,14 +1327,28 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         _ => manifest.version.trim_start_matches('v') != DAEMON_VERSION,
     };
     let asset = manifest.assets.get(DAEMON_TARGET_TRIPLE);
+    if let Some(a) = asset {
+        validate_custom_manifest_url(&a.url)
+            .map_err(|e| format!("invalid release asset.url in custom manifest: {e}"))?;
+    }
     let drift = detect_binary_drift();
+    let avail_str = manifest.version.trim_start_matches(['v', 'V']).to_string();
+    let (cli_asset, tools_archive) = companion_assets_from_components(&manifest.components);
+    let bin_dir = daemon_bin_dir();
+    let companion_tools = discover_companion_tools(
+        bin_dir.as_deref(),
+        Some(&avail_str),
+        cli_asset.as_ref(),
+        tools_archive.as_ref(),
+    )
+    .await;
 
     Ok(UpdateCheckResult {
         checked_at: Utc::now(),
         channel: channel.to_string(),
         source: "custom_manifest".to_string(),
         current_version: DAEMON_VERSION.to_string(),
-        available_version: Some(manifest.version.trim_start_matches('v').to_string()),
+        available_version: Some(avail_str.clone()),
         update_available,
         restart_required: drift,
         release_url: manifest.release_url,
@@ -858,7 +1360,7 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         asset_pq_signature: asset.and_then(|a| a.pq_signature.clone()),
         incoming_commits: Vec::new(),
         status_message: if update_available {
-            format!("Update v{} available from custom manifest.", manifest.version.trim_start_matches('v'))
+            format!("Update v{avail_str} available from custom manifest.")
         } else if drift {
             "On-disk binary is newer than the running daemon — restart to activate.".into()
         } else {
@@ -866,6 +1368,7 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         },
         target_protocol_version: manifest.protocol_version,
         removed_apis: manifest.removed_apis,
+        companion_tools,
     })
 }
 
@@ -882,15 +1385,16 @@ async fn fetch_release_sha256(
             None
         }
     })?;
-    let body = client
+    let resp = client
         .get(&sums_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
-        .ok()?
-        .text()
+        .ok()?;
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, 1024 * 1024)
         .await
         .ok()?;
+    let body = String::from_utf8_lossy(&bytes);
     sha256_from_sums(&body, asset_name)
 }
 
@@ -899,10 +1403,9 @@ async fn check_github_releases(
     repo: &str,
     channel: &str,
 ) -> Result<UpdateCheckResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+    let repo = validate_github_repo_slug(repo)?;
+    let client =
+        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
     let mut req = client
         .get(&url)
@@ -937,7 +1440,7 @@ async fn check_github_releases(
         .await
         .map_err(|e| format!("invalid GitHub releases JSON: {e}"))?;
 
-    let allow_prerelease = matches!(channel, "beta" | "nightly");
+    let allow_prerelease = matches!(channel, "alpha" | "beta" | "nightly");
     let mut best: Option<(SemVer, &Value)> = None;
     for rel in &releases {
         if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -963,7 +1466,10 @@ async fn check_github_releases(
     }
 
     let drift = detect_binary_drift();
+    let bin_dir = daemon_bin_dir();
     let Some((best_ver, rel)) = best else {
+        let companion_tools =
+            discover_companion_tools(bin_dir.as_deref(), Some(DAEMON_VERSION), None, None).await;
         return Ok(UpdateCheckResult {
             checked_at: Utc::now(),
             channel: channel.to_string(),
@@ -987,6 +1493,7 @@ async fn check_github_releases(
             },
             target_protocol_version: None,
             removed_apis: Vec::new(),
+            companion_tools,
         });
     };
 
@@ -1008,6 +1515,39 @@ async fn check_github_releases(
         Some(name) => fetch_release_sha256(&client, assets, name).await,
         None => None,
     };
+
+    // Inspect unified releases.json (if present) for supplied CLI & companion tool URLs + SHA-256s
+    let (mut cli_asset, tools_archive) =
+        if let Some(rel_manifest) = fetch_release_manifest_json(&client, assets).await {
+            companion_assets_from_components(&rel_manifest.components)
+        } else {
+            (None, None)
+        };
+    if cli_asset.is_none() {
+        let cli_name = companion_cli_asset_name();
+        if let Some(url) = assets.iter().find_map(|a| {
+            if a.get("name")?.as_str()? == cli_name {
+                a.get("browser_download_url")?.as_str().map(String::from)
+            } else {
+                None
+            }
+        }) {
+            let sha = fetch_release_sha256(&client, assets, &cli_name).await;
+            cli_asset = Some(CustomManifestAsset {
+                url,
+                sha256: sha,
+                pq_signature: None,
+                name: Some(cli_name),
+            });
+        }
+    }
+    let companion_tools = discover_companion_tools(
+        bin_dir.as_deref(),
+        Some(&avail_str),
+        cli_asset.as_ref(),
+        tools_archive.as_ref(),
+    )
+    .await;
 
     Ok(UpdateCheckResult {
         checked_at: Utc::now(),
@@ -1040,12 +1580,16 @@ async fn check_github_releases(
         },
         target_protocol_version: None,
         removed_apis: Vec::new(),
+        companion_tools,
     })
 }
 
 async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
     let drift = detect_binary_drift();
+    let bin_dir = daemon_bin_dir();
     let Some(repo_str) = cfg.source_repo_dir.as_deref() else {
+        let companion_tools =
+            discover_companion_tools(bin_dir.as_deref(), Some(DAEMON_VERSION), None, None).await;
         return UpdateCheckResult {
             checked_at: Utc::now(),
             channel: "git".into(),
@@ -1067,6 +1611,7 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
                     .into(),
             target_protocol_version: None,
             removed_apis: Vec::new(),
+            companion_tools,
         };
     };
 
@@ -1140,12 +1685,16 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
         format!("Up to date with git upstream (v{DAEMON_VERSION} @ {DAEMON_GIT_SHA}).")
     };
 
+    let avail = source_ver.or_else(|| Some(DAEMON_VERSION.into()));
+    let companion_tools =
+        discover_companion_tools(bin_dir.as_deref(), avail.as_deref(), None, None).await;
+
     UpdateCheckResult {
         checked_at: Utc::now(),
         channel: "git".into(),
         source: "git".into(),
         current_version: DAEMON_VERSION.into(),
-        available_version: source_ver.or_else(|| Some(DAEMON_VERSION.into())),
+        available_version: avail,
         update_available,
         restart_required: drift,
         release_url: None,
@@ -1159,6 +1708,7 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
         status_message,
         target_protocol_version: None,
         removed_apis: Vec::new(),
+        companion_tools,
     }
 }
 
@@ -1172,28 +1722,35 @@ pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
     {
         match check_custom_manifest(url, &cfg.channel).await {
             Ok(r) => r,
-            Err(e) => UpdateCheckResult {
-                checked_at: Utc::now(),
-                channel: cfg.channel.clone(),
-                source: "custom_manifest".into(),
-                current_version: DAEMON_VERSION.into(),
-                available_version: None,
-                update_available: false,
-                restart_required: detect_binary_drift(),
-                release_url: None,
-                release_notes: None,
-                published_at: None,
-                asset_url: None,
-                asset_name: None,
-                asset_sha256: None,
-                asset_pq_signature: None,
-                incoming_commits: Vec::new(),
-                status_message: e,
-                target_protocol_version: None,
-                removed_apis: Vec::new(),
-            },
+            Err(e) => {
+                let bin_dir = daemon_bin_dir();
+                let companion_tools =
+                    discover_companion_tools(bin_dir.as_deref(), Some(DAEMON_VERSION), None, None)
+                        .await;
+                UpdateCheckResult {
+                    checked_at: Utc::now(),
+                    channel: cfg.channel.clone(),
+                    source: "custom_manifest".into(),
+                    current_version: DAEMON_VERSION.into(),
+                    available_version: None,
+                    update_available: false,
+                    restart_required: detect_binary_drift(),
+                    release_url: None,
+                    release_notes: None,
+                    published_at: None,
+                    asset_url: None,
+                    asset_name: None,
+                    asset_sha256: None,
+                    asset_pq_signature: None,
+                    incoming_commits: Vec::new(),
+                    status_message: e,
+                    target_protocol_version: None,
+                    removed_apis: Vec::new(),
+                    companion_tools,
+                }
+            }
         }
-    } else if cfg.channel == "git" {
+    } else if matches!(cfg.channel.as_str(), "branch" | "git") {
         check_git_workspace_updates(&cfg).await
     } else {
         match check_github_releases(state, &cfg.release_repo, &cfg.channel).await {
@@ -1442,6 +1999,69 @@ async fn apply_git_source_update(
     }
     push_job_log("Built metrodeck-daemon successfully.");
 
+    // 2b. Auto-rebuild & swap any already-installed supplied companion tools (`metrodeck`, `mdt-*`)
+    let bin_dir = daemon_bin_dir();
+    let installed_companions: Vec<(String, String, PathBuf)> = SUPPLIED_COMPANION_TOOLS
+        .iter()
+        .filter_map(|spec| {
+            locate_companion_binary(spec.name, bin_dir.as_deref())
+                .map(|p| (spec.name.to_string(), spec.cargo_package.to_string(), p))
+        })
+        .collect();
+    if !installed_companions.is_empty() {
+        let names: Vec<&str> = installed_companions.iter().map(|(n, _, _)| n.as_str()).collect();
+        set_job_phase(
+            "building",
+            format!("Rebuilding installed companion tools ({})…", names.join(", ")),
+        );
+        let mut tcmd = Command::new("cargo");
+        tcmd.current_dir(repo).arg("build");
+        if is_release {
+            tcmd.arg("--release");
+        }
+        for (bin_name, pkg, _) in &installed_companions {
+            tcmd.args(["-p", pkg, "--bin", bin_name]);
+        }
+        match tcmd.output().await {
+            Ok(out) if out.status.success() => {
+                let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| repo.join("target"))
+                    .join(if is_release { "release" } else { "debug" });
+                let mut updated_names = Vec::new();
+                for (bin_name, _, dest_path) in &installed_companions {
+                    let built = target_dir.join(companion_binary_filename(bin_name));
+                    if !built.is_file() {
+                        push_job_log(format!("[tools] Built artifact missing for {bin_name}, skipping swap."));
+                        continue;
+                    }
+                    if let Err(e) = swap_companion_binary(&built, dest_path) {
+                        push_job_log(format!("[tools] Warning: failed updating {bin_name}: {e}"));
+                    } else {
+                        updated_names.push(bin_name.clone());
+                    }
+                }
+                if !updated_names.is_empty() {
+                    push_job_log(format!(
+                        "[tools] Auto-updated installed companion tool(s): {}",
+                        updated_names.join(", ")
+                    ));
+                }
+            }
+            Ok(out) => {
+                push_job_log(format!(
+                    "[tools] Warning: companion tool rebuild failed (core daemon update unaffected): {}",
+                    String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("cargo build failed")
+                ));
+            }
+            Err(e) => {
+                push_job_log(format!(
+                    "[tools] Warning: could not run cargo build for companion tools: {e}"
+                ));
+            }
+        }
+    }
+
     // 3. Optionally rebuild Vue UI bundle (monorepo ui/ or legacy sibling repo)
     if rebuild_dashboard {
         if let Some(dash_str) = cfg.dashboard_repo_dir.as_deref() {
@@ -1466,6 +2086,35 @@ async fn apply_git_source_update(
     }
 
     Ok("Rebuild complete. Restart metrodeck-daemon to activate the new version.".to_string())
+}
+
+/// Pure-Rust in-process SHA-256 verification (fails closed when missing or invalid).
+pub fn verify_release_sha256(
+    binary_bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Release metadata did not supply a SHA-256 checksum — refusing to install unverified binary"
+                .to_string()
+        })?;
+    let expected_clean = expected
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if expected_clean.len() != 64 || !expected_clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("Invalid expected SHA-256 format '{expected}'"));
+    }
+    let actual_sha256 = sha256_hex(binary_bytes);
+    if !crate::auth::constant_time_eq(actual_sha256.as_bytes(), expected_clean.as_bytes()) {
+        return Err(format!(
+            "SHA-256 checksum mismatch: expected {expected_clean}, got {actual_sha256}"
+        ));
+    }
+    Ok(actual_sha256)
 }
 
 /// Verify a downloaded release binary against a hybrid `Ed25519 + ML-DSA-65` (FIPS 204)
@@ -1518,6 +2167,379 @@ pub fn verify_release_pq_signature(
     }
 }
 
+/// Atomically stage, backup (`<dest>.bak.<DAEMON_VERSION>`), chmod +x, and swap a companion tool binary.
+fn swap_companion_binary(src_file: &Path, dest_path: &Path) -> Result<(), String> {
+    let parent = dest_path
+        .parent()
+        .ok_or_else(|| format!("destination '{}' has no parent directory", dest_path.display()))?;
+    let fname = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid destination filename '{}'", dest_path.display()))?;
+    let bytes = std::fs::read(src_file)
+        .map_err(|e| format!("failed reading {}: {e}", src_file.display()))?;
+    let staged = write_unique_staged_file(parent, &format!("{fname}.new"), &bytes)?;
+    if dest_path.is_file() {
+        let backup = parent.join(format!("{fname}.bak.{DAEMON_VERSION}"));
+        let _ = std::fs::copy(dest_path, &backup);
+    }
+    replace_executable(&staged, dest_path)
+        .map_err(|e| format!("failed replacing {}: {e}", dest_path.display()))?;
+    Ok(())
+}
+
+/// Safely extract a `.tar.gz` or `.zip` tools bundle into `extract_dir` (rejecting path traversal)
+/// and swap ONLY the supplied companion binaries whose paths are listed in `installed_targets`.
+pub fn extract_and_swap_installed_companion_tools(
+    archive_bytes: &[u8],
+    archive_name: &str,
+    expected_sha256: Option<&str>,
+    installed_targets: &[(String, PathBuf)],
+) -> Result<Vec<String>, String> {
+    if installed_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    verify_release_sha256(archive_bytes, expected_sha256)?;
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "mdt-tools-update-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    std::fs::create_dir_all(&tmp_root)
+        .map_err(|e| format!("failed creating temp extract dir: {e}"))?;
+    let archive_path = tmp_root.join(
+        Path::new(archive_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("metrodeck-tools.tar.gz"),
+    );
+    let extract_dir = tmp_root.join("extracted");
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("failed creating extract subdir: {e}"))?;
+
+    let result = (|| -> Result<Vec<String>, String> {
+        std::fs::write(&archive_path, archive_bytes)
+            .map_err(|e| format!("failed writing temp archive: {e}"))?;
+
+        const MAX_COMPANION_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+        if archive_name.ends_with(".zip") {
+            crate::net_security::safe_extract_zip(
+                archive_bytes,
+                &archive_path,
+                &extract_dir,
+                MAX_COMPANION_EXTRACT_BYTES,
+            )?;
+        } else {
+            crate::net_security::safe_extract_tar_gz(
+                &archive_path,
+                &extract_dir,
+                MAX_COMPANION_EXTRACT_BYTES,
+            )?;
+        }
+
+        let canonical_root = std::fs::canonicalize(&extract_dir)
+            .map_err(|e| format!("canonicalize extract dir failed: {e}"))?;
+        let mut found_files: HashMap<String, PathBuf> = HashMap::new();
+        let mut stack = vec![extract_dir.clone()];
+        while let Some(cur) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if meta.is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&p) {
+                        if canon.starts_with(&canonical_root) {
+                            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                                found_files.insert(fname.to_string(), canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut updated = Vec::new();
+        for (tool_name, dest_path) in installed_targets {
+            let bin_fname = companion_binary_filename(tool_name);
+            let Some(src) = found_files.get(&bin_fname) else {
+                continue;
+            };
+            swap_companion_binary(src, dest_path)?;
+            updated.push(tool_name.clone());
+        }
+        Ok(updated)
+    })();
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    result
+}
+
+const MAX_RELEASE_ASSET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Auto-update any already-installed supplied companion tools (`metrodeck`, `mdt`, `mdt-invoice`,
+/// `mdt-stt`, `mdt-ups-collector`) from the verified release assets. Optional/non-fatal so a single
+/// tool failure never blocks the core daemon update.
+async fn update_installed_companion_tools_from_release(
+    client: &reqwest::Client,
+    cfg: &UpdateConfig,
+    check: &UpdateCheckResult,
+) -> Vec<String> {
+    let target_ver = check.available_version.as_deref().unwrap_or("latest");
+    let mut updated_names = Vec::new();
+    let mut per_tool_status: HashMap<String, String> = HashMap::new();
+
+    // 1. Standalone Core CLI (`metrodeck`) if installed
+    if let Some(cli) = check
+        .companion_tools
+        .iter()
+        .find(|t| t.bundle_group == "core" && t.installed)
+    {
+        match (
+            cli.installed_path.as_deref(),
+            cli.download_url.as_deref(),
+            cli.asset_sha256.as_deref(),
+        ) {
+            (Some(dest_str), Some(url), Some(sha)) if validate_custom_manifest_url(url).is_ok() => {
+                set_job_phase("installing", format!("Auto-updating installed {} CLI…", cli.name));
+                match client
+                    .get(url)
+                    .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => match crate::net_security::read_bounded_response_bytes(resp, MAX_RELEASE_ASSET_BYTES).await {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            let verify_res = verify_release_sha256(&bytes, Some(sha)).and_then(|_| {
+                                verify_release_pq_signature(
+                                    &bytes,
+                                    cli.asset_pq_signature.as_deref(),
+                                    cfg.signing_public_key.as_deref(),
+                                    cfg.require_pq_signature,
+                                )
+                            });
+                            match verify_res {
+                                Ok(_) => {
+                                    let dest = PathBuf::from(dest_str);
+                                    let tmp_bin = std::env::temp_dir().join(format!(
+                                        "mdt-cli-{}-{}",
+                                        cli.name,
+                                        uuid::Uuid::now_v7().simple()
+                                    ));
+                                    let swap_res = std::fs::write(&tmp_bin, &bytes)
+                                        .map_err(|e| format!("write temp CLI failed: {e}"))
+                                        .and_then(|_| swap_companion_binary(&tmp_bin, &dest));
+                                    let _ = std::fs::remove_file(&tmp_bin);
+                                    match swap_res {
+                                        Ok(()) => {
+                                            push_job_log(format!(
+                                                "[tools] Auto-updated {} → v{target_ver} ({})",
+                                                cli.name, dest_str
+                                            ));
+                                            updated_names.push(cli.name.clone());
+                                            per_tool_status.insert(cli.name.clone(), "updated".into());
+                                        }
+                                        Err(e) => {
+                                            push_job_log(format!(
+                                                "[tools] Warning: failed updating {}: {e}",
+                                                cli.name
+                                            ));
+                                            per_tool_status.insert(cli.name.clone(), format!("failed: {e}"));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    push_job_log(format!(
+                                        "[tools] Warning: integrity/PQ signature check failed for {}: {e}",
+                                        cli.name
+                                    ));
+                                    per_tool_status.insert(cli.name.clone(), format!("failed: {e}"));
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            per_tool_status.insert(cli.name.clone(), "failed: empty download".into());
+                        }
+                        Err(e) => {
+                            per_tool_status.insert(cli.name.clone(), format!("failed: {e}"));
+                        }
+                    },
+                    Ok(resp) => {
+                        push_job_log(format!(
+                            "[tools] Warning: {} download returned HTTP {}",
+                            cli.name,
+                            resp.status()
+                        ));
+                        per_tool_status.insert(
+                            cli.name.clone(),
+                            format!("failed: HTTP {}", resp.status()),
+                        );
+                    }
+                    Err(e) => {
+                        push_job_log(format!("[tools] Warning: {} download failed: {e}", cli.name));
+                        per_tool_status.insert(cli.name.clone(), format!("failed: {e}"));
+                    }
+                }
+            }
+            _ => {
+                push_job_log(format!(
+                    "[tools] Skipping {} auto-update (no verified HTTPS release asset in manifest).",
+                    cli.name
+                ));
+                per_tool_status.insert(cli.name.clone(), "skipped_no_manifest_asset".into());
+            }
+        }
+    }
+
+    // 2. Tools bundle (`mdt`, `mdt-invoice`, `mdt-stt`, `mdt-ups-collector`) — download ONCE if any are installed
+    let installed_bundle_tools: Vec<&CompanionToolStatus> = check
+        .companion_tools
+        .iter()
+        .filter(|t| t.bundle_group == "tools" && t.installed && t.installed_path.is_some())
+        .collect();
+    if !installed_bundle_tools.is_empty() {
+        let sample = installed_bundle_tools[0];
+        let targets: Vec<(String, PathBuf)> = installed_bundle_tools
+            .iter()
+            .filter_map(|t| {
+                t.installed_path
+                    .as_deref()
+                    .map(|p| (t.name.clone(), PathBuf::from(p)))
+            })
+            .collect();
+        match (
+            sample.download_url.as_deref(),
+            sample.asset_name.as_deref(),
+            sample.asset_sha256.as_deref(),
+        ) {
+            (Some(url), Some(archive_name), Some(sha)) if validate_custom_manifest_url(url).is_ok() => {
+                set_job_phase(
+                    "installing",
+                    format!("Auto-updating installed companion tools from {archive_name}…"),
+                );
+                match client
+                    .get(url)
+                    .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => match crate::net_security::read_bounded_response_bytes(resp, MAX_RELEASE_ASSET_BYTES).await {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            if let Err(sig_err) = verify_release_pq_signature(
+                                &bytes,
+                                sample.asset_pq_signature.as_deref(),
+                                cfg.signing_public_key.as_deref(),
+                                cfg.require_pq_signature,
+                            ) {
+                                push_job_log(format!(
+                                    "[tools] Warning: PQ signature check failed for {archive_name}: {sig_err}"
+                                ));
+                                for (name, _) in &targets {
+                                    per_tool_status.insert(name.clone(), format!("failed: {sig_err}"));
+                                }
+                            } else {
+                                let aname = archive_name.to_string();
+                                let esha = sha.to_string();
+                                let tclone = targets.clone();
+                                let swap_res = tokio::task::spawn_blocking(move || {
+                                    extract_and_swap_installed_companion_tools(
+                                        &bytes,
+                                        &aname,
+                                        Some(&esha),
+                                        &tclone,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("extract worker panicked: {e}"))
+                                .and_then(|r| r);
+                                match swap_res {
+                                    Ok(swapped) => {
+                                        for name in &swapped {
+                                            push_job_log(format!(
+                                                "[tools] Auto-updated {name} → v{target_ver}"
+                                            ));
+                                            per_tool_status.insert(name.clone(), "updated".into());
+                                        }
+                                        updated_names.extend(swapped);
+                                    }
+                                    Err(e) => {
+                                        push_job_log(format!(
+                                            "[tools] Warning: failed updating companion tools from {archive_name}: {e}"
+                                        ));
+                                        for (name, _) in &targets {
+                                            per_tool_status.insert(name.clone(), format!("failed: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            for (name, _) in &targets {
+                                per_tool_status.insert(name.clone(), "failed: empty archive".into());
+                            }
+                        }
+                        Err(e) => {
+                            for (name, _) in &targets {
+                                per_tool_status.insert(name.clone(), format!("failed: {e}"));
+                            }
+                        }
+                    },
+                    Ok(resp) => {
+                        push_job_log(format!(
+                            "[tools] Warning: {archive_name} download returned HTTP {}",
+                            resp.status()
+                        ));
+                        for (name, _) in &targets {
+                            per_tool_status
+                                .insert(name.clone(), format!("failed: HTTP {}", resp.status()));
+                        }
+                    }
+                    Err(e) => {
+                        push_job_log(format!(
+                            "[tools] Warning: {archive_name} download failed: {e}"
+                        ));
+                        for (name, _) in &targets {
+                            per_tool_status.insert(name.clone(), format!("failed: {e}"));
+                        }
+                    }
+                }
+            }
+            _ => {
+                push_job_log(
+                    "[tools] Skipping companion tools bundle auto-update (no verified HTTPS tools archive in manifest).",
+                );
+            }
+        }
+    }
+
+    // Persist per-tool update outcomes into runtime_state.last_check for immediate UI visibility
+    if let Ok(mut guard) = runtime_state().lock() {
+        if let Some(ref mut lc) = guard.last_check {
+            for tool in &mut lc.companion_tools {
+                if let Some(st) = per_tool_status.get(&tool.name) {
+                    tool.last_update_result = Some(st.clone());
+                    if st == "updated" {
+                        tool.installed_version = lc.available_version.clone();
+                        tool.update_available = false;
+                    }
+                } else if !tool.installed {
+                    tool.last_update_result = Some("not_installed".into());
+                }
+            }
+        }
+    }
+
+    updated_names
+}
+
 async fn apply_release_binary_update(
     cfg: &UpdateConfig,
     check: &UpdateCheckResult,
@@ -1539,15 +2561,11 @@ async fn apply_release_binary_update(
         .unwrap_or("metrodeck-daemon");
 
     set_job_phase("downloading", format!("Downloading {url}…"));
-    if !url.trim().starts_with("https://") {
-        return Err("Refusing to download daemon update over non-HTTPS URL".into());
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("http client error: {e}"))?;
+    let validated_asset_url = validate_custom_manifest_url(url)
+        .map_err(|e| format!("Refusing to download daemon update from unsafe URL: {e}"))?;
+    let client = build_safe_release_download_client(120)?;
     let resp = client
-        .get(url)
+        .get(validated_asset_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
@@ -1555,8 +2573,7 @@ async fn apply_release_binary_update(
     if !resp.status().is_success() {
         return Err(format!("asset download returned HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, MAX_RELEASE_ASSET_BYTES)
         .await
         .map_err(|e| format!("failed reading asset bytes: {e}"))?;
     if bytes.is_empty() {
@@ -1564,41 +2581,9 @@ async fn apply_release_binary_update(
     }
     push_job_log(format!("Downloaded {} bytes.", bytes.len()));
 
-    // Pure-Rust in-process SHA-256 verification (never depends on external `sha256sum`, fails closed).
-    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
-    let actual_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let expected_clean = expected
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if expected_clean.len() != 64 || !expected_clean.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("Invalid expected SHA-256 format '{expected}'"));
-        }
-        if actual_sha256 != expected_clean {
-            return Err(format!(
-                "SHA-256 checksum mismatch: expected {expected_clean}, got {actual_sha256}"
-            ));
-        }
-        push_job_log(format!("Verified SHA-256 checksum ({actual_sha256})."));
-    } else {
-        push_job_log(format!(
-            "Warning: release metadata did not supply a SHA-256 checksum (computed {actual_sha256})."
-        ));
-    }
-
-    // Verify before anything touches disk. GitHub releases publish SHA256SUMS.txt; a
-    // custom manifest may carry its own hash.
-    if let Some(expected) = check.asset_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let actual = sha256_hex(&bytes);
-        if actual != expected.to_ascii_lowercase() {
-            return Err(format!("SHA-256 checksum mismatch: expected {expected}, got {actual}"));
-        }
-        push_job_log("Verified SHA-256 checksum.");
-    } else {
-        push_job_log("No published SHA-256 for this asset.");
-    }
+    // Pure-Rust in-process SHA-256 verification (fails closed when SHA-256 is missing or mismatched).
+    let actual_sha256 = verify_release_sha256(&bytes, check.asset_sha256.as_deref())?;
+    push_job_log(format!("Verified SHA-256 checksum ({actual_sha256})."));
 
     // Hybrid Post-Quantum (`Ed25519 + ML-DSA-65`, FIPS 204) signature verification before binary swap.
     let pq_verified = verify_release_pq_signature(
@@ -1611,16 +2596,7 @@ async fn apply_release_binary_update(
         push_job_log("Verified Hybrid Post-Quantum signature (Ed25519 + ML-DSA-65, FIPS 204).");
     }
 
-    let staged_path = dir.join(format!("{exe_name}.new"));
-    std::fs::write(&staged_path, &bytes)
-        .map_err(|e| format!("failed writing staged binary: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod +x staged binary failed: {e}"))?;
-    }
+    let staged_path = write_unique_staged_file(dir, &format!("{exe_name}.new"), &bytes)?;
 
     set_job_phase("installing", "Backing up current binary and installing update…");
     let backup_path = dir.join(format!("{exe_name}.bak.{DAEMON_VERSION}"));
@@ -1631,9 +2607,17 @@ async fn apply_release_binary_update(
     replace_executable(&staged_path, &exe)
         .map_err(|e| format!("failed replacing binary {}: {e}", exe.display()))?;
 
+    // Auto-update any already-installed supplied companion tools (`metrodeck`, `mdt-*`) in lockstep
+    let updated_tools = update_installed_companion_tools_from_release(&client, cfg, check).await;
+
     let target_ver = check.available_version.as_deref().unwrap_or("latest");
+    let tools_note = if updated_tools.is_empty() {
+        String::new()
+    } else {
+        format!(" + auto-updated {}", updated_tools.join(", "))
+    };
     Ok(format!(
-        "Installed v{target_ver} (backup saved to {}). Restart metrodeck-daemon to activate.",
+        "Installed v{target_ver}{tools_note} (backup saved to {}). Restart metrodeck-daemon to activate.",
         backup_path.display()
     ))
 }
@@ -1655,6 +2639,18 @@ pub fn rollback_to_backup() -> Result<String, String> {
     }
     replace_executable(&staged, &exe)
         .map_err(|e| format!("failed restoring binary {}: {e}", exe.display()))?;
+
+    // Best-effort restore any sibling supplied companion tool backups matching this version
+    if let Some(dir) = exe.parent() {
+        for spec in SUPPLIED_COMPANION_TOOLS {
+            let fname = companion_binary_filename(spec.name);
+            let backup = dir.join(format!("{fname}.bak.{}", latest.version_label));
+            if backup.is_file() {
+                let target = dir.join(&fname);
+                let _ = swap_companion_binary(&backup, &target);
+            }
+        }
+    }
 
     if let Ok(mut guard) = runtime_state().lock() {
         guard.job.restart_required = true;
@@ -1732,6 +2728,13 @@ pub async fn api_update_status(State(state): State<AppState>) -> Json<Value> {
     if version_info.binary_drift_detected {
         job.restart_required = true;
     }
+    let companion_tools = match last_check.as_ref() {
+        Some(lc) if !lc.companion_tools.is_empty() => lc.companion_tools.clone(),
+        _ => {
+            let bin_dir = daemon_bin_dir();
+            discover_companion_tools(bin_dir.as_deref(), Some(DAEMON_VERSION), None, None).await
+        }
+    };
 
     Json(json!({
         "ok": true,
@@ -1740,6 +2743,7 @@ pub async fn api_update_status(State(state): State<AppState>) -> Json<Value> {
         "last_check": last_check,
         "job": job,
         "rollback_backups": backups,
+        "companion_tools": companion_tools,
     }))
 }
 
@@ -1753,6 +2757,7 @@ pub async fn api_update_check(State(state): State<AppState>) -> Json<Value> {
         .lock()
         .map(|g| g.job.clone())
         .unwrap_or_default();
+    let companion_tools = check.companion_tools.clone();
 
     Json(json!({
         "ok": true,
@@ -1761,6 +2766,7 @@ pub async fn api_update_check(State(state): State<AppState>) -> Json<Value> {
         "config": cfg,
         "job": job,
         "rollback_backups": backups,
+        "companion_tools": companion_tools,
     }))
 }
 
@@ -1791,16 +2797,12 @@ pub async fn api_update_config(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut cfg = load_update_config(&state);
     if let Some(ch) = patch.channel {
-        let norm = ch.trim().to_ascii_lowercase();
-        if !matches!(norm.as_str(), "stable" | "beta" | "nightly" | "git") {
-            return Err((
+        let norm = normalize_update_channel(&ch).map_err(|e| {
+            (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "ok": false,
-                    "error": format!("unsupported channel '{ch}' (expected stable, beta, nightly, or git)")
-                })),
-            ));
-        }
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
         cfg.channel = norm;
     }
     if let Some(v) = patch.auto_check {
@@ -1812,12 +2814,24 @@ pub async fn api_update_config(
     if let Some(repo) = patch.release_repo {
         let trimmed = repo.trim().to_string();
         if !trimmed.is_empty() {
+            validate_github_repo_slug(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             cfg.release_repo = trimmed;
         }
     }
     if let Some(repo) = patch.dashboard_repo {
         let trimmed = repo.trim().to_string();
         if !trimmed.is_empty() {
+            validate_github_repo_slug(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             cfg.dashboard_repo = trimmed;
         }
     }
@@ -1826,12 +2840,33 @@ pub async fn api_update_config(
         cfg.custom_manifest_url = if trimmed.is_empty() {
             None
         } else {
+            validate_custom_manifest_url(&trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
             Some(trimmed)
         };
     }
     if let Some(pk) = patch.signing_public_key {
         let trimmed = pk.trim().to_string();
-        if trimmed.is_empty() {
+        let existing_pk = cfg
+            .signing_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(existing) = existing_pk {
+            if trimmed != existing {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "error": "signing_public_key is already configured and cannot be replaced or cleared via HTTP API; rotate keys in local host config/env"
+                    })),
+                ));
+            }
+        } else if trimmed.is_empty() {
             cfg.signing_public_key = None;
         } else {
             metrodeck_vault::HybridVerifyingKey::from_encoded(&trimmed).map_err(|e| {
@@ -1847,6 +2882,15 @@ pub async fn api_update_config(
         }
     }
     if let Some(req_sig) = patch.require_pq_signature {
+        if cfg.require_pq_signature && !req_sig {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "require_pq_signature cannot be disabled via HTTP API once enabled; edit local host config/env"
+                })),
+            ));
+        }
         cfg.require_pq_signature = req_sig;
     }
 
@@ -1952,6 +2996,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_update_channel_maps_alpha_branch_and_legacy_values() {
+        assert_eq!(normalize_update_channel("alpha").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("stable").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("beta").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("nightly").unwrap(), "alpha");
+        assert_eq!(normalize_update_channel("branch").unwrap(), "branch");
+        assert_eq!(normalize_update_channel("git").unwrap(), "branch");
+        assert!(normalize_update_channel("canary").is_err());
+    }
+
+    #[test]
     fn sha256_is_computed_in_process() {
         // Previously shelled out to `sha256sum`, which macOS lacks: verification was skipped.
         assert_eq!(
@@ -2021,5 +3076,201 @@ mod tests {
         assert!(verify_release_pq_signature(bin, None, Some(&pk), true).is_err());
         // Missing signature allowed when optional
         assert_eq!(verify_release_pq_signature(bin, None, Some(&pk), false), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn updater_security_enforces_sha256_fail_closed_repo_slug_https_manifest_and_pq_lock() {
+        // 1. SHA-256 fails closed when missing or mismatched
+        assert!(verify_release_sha256(b"abc", None).is_err());
+        assert!(verify_release_sha256(b"abc", Some("")).is_err());
+        assert!(verify_release_sha256(b"abc", Some(&"0".repeat(64))).is_err());
+        assert!(verify_release_sha256(
+            b"abc",
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        )
+        .is_ok());
+
+        // 2. GitHub repo slug validation
+        assert!(validate_github_repo_slug("AlwaysOverScope/metrodeck").is_ok());
+        assert!(validate_github_repo_slug("owner/repo/extra").is_err());
+        assert!(validate_github_repo_slug("../evil").is_err());
+        assert!(validate_github_repo_slug("owner/repo?foo=1").is_err());
+
+        // 3. custom_manifest_url enforces https:// and blocks loopback/private/metadata IPs
+        assert!(validate_custom_manifest_url("https://releases.example.com/manifest.json").is_ok());
+        assert!(validate_custom_manifest_url("http://releases.example.com/manifest.json").is_err());
+        assert!(validate_custom_manifest_url("https://127.0.0.1/manifest.json").is_err());
+        assert!(validate_custom_manifest_url("https://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_custom_manifest_url("https://10.0.0.1/manifest.json").is_err());
+        assert!(validate_custom_manifest_url("https://[::ffff:169.254.169.254]/m.json").is_err());
+        assert!(validate_custom_manifest_url("https://[fd00:ec2::254]/m.json").is_err());
+
+        // 4. api_update_config prevents disabling require_pq_signature or rotating signing_public_key via API
+        let tmp = std::env::temp_dir().join(format!("ae-updater-sec-{}", uuid::Uuid::now_v7().simple()));
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let kp1 = metrodeck_vault::HybridSigningKeypair::generate().unwrap();
+        let kp2 = metrodeck_vault::HybridSigningKeypair::generate().unwrap();
+        let pk1 = kp1.verifying_key().to_encoded();
+        let pk2 = kp2.verifying_key().to_encoded();
+
+        // Initial set succeeds
+        assert!(api_update_config(
+            State(state.clone()),
+            Json(UpdateConfigPatch {
+                channel: None,
+                auto_check: None,
+                auto_apply: None,
+                release_repo: None,
+                dashboard_repo: None,
+                custom_manifest_url: None,
+                signing_public_key: Some(pk1.clone()),
+                require_pq_signature: Some(true),
+            }),
+        )
+        .await
+        .is_ok());
+
+        // Disabling require_pq_signature -> 403
+        let res = api_update_config(
+            State(state.clone()),
+            Json(UpdateConfigPatch {
+                channel: None,
+                auto_check: None,
+                auto_apply: None,
+                release_repo: None,
+                dashboard_repo: None,
+                custom_manifest_url: None,
+                signing_public_key: None,
+                require_pq_signature: Some(false),
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // Replacing signing_public_key -> 403
+        let res = api_update_config(
+            State(state.clone()),
+            Json(UpdateConfigPatch {
+                channel: None,
+                auto_check: None,
+                auto_apply: None,
+                release_repo: None,
+                dashboard_repo: None,
+                custom_manifest_url: None,
+                signing_public_key: Some(pk2),
+                require_pq_signature: None,
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_version_from_cli_output_extracts_semver() {
+        assert_eq!(parse_version_from_cli_output("mdt-stt 0.2.3\n"), Some("0.2.3".into()));
+        assert_eq!(parse_version_from_cli_output("metrodeck v0.2.4-beta.1"), Some("0.2.4-beta.1".into()));
+        assert_eq!(parse_version_from_cli_output("no version here"), None);
+    }
+
+    #[tokio::test]
+    async fn discover_companion_tools_shows_latest_version_even_when_not_installed() {
+        let empty_dir = std::env::temp_dir().join(format!(
+            "mdt-empty-tools-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let cli_asset = CustomManifestAsset {
+            url: "https://example.com/metrodeck-linux-x86_64".into(),
+            sha256: Some("a".repeat(64)),
+            pq_signature: None,
+            name: Some("metrodeck-linux-x86_64".into()),
+        };
+        let tools_asset = CustomManifestAsset {
+            url: "https://example.com/metrodeck-tools-linux-x86_64.tar.gz".into(),
+            sha256: Some("b".repeat(64)),
+            pq_signature: None,
+            name: Some("metrodeck-tools-linux-x86_64.tar.gz".into()),
+        };
+        let list = discover_companion_tools(
+            Some(&empty_dir),
+            Some("v9.9.9"),
+            Some(&cli_asset),
+            Some(&tools_asset),
+        )
+        .await;
+        assert_eq!(list.len(), SUPPLIED_COMPANION_TOOLS.len());
+        for item in &list {
+            assert_eq!(item.latest_version.as_deref(), Some("9.9.9"));
+            assert!(item.download_url.is_some());
+            assert!(item.asset_sha256.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn extract_and_swap_only_updates_installed_companion_tools_and_verifies_sha256() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-swap-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let bin_dir = tmp.join("bin");
+        let stage_dir = tmp.join("stage/metrodeck-tools-linux-x86_64");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        // Only `mdt-stt` is installed on disk; `mdt-invoice` is NOT installed
+        let installed_stt = bin_dir.join(companion_binary_filename("mdt-stt"));
+        let absent_invoice = bin_dir.join(companion_binary_filename("mdt-invoice"));
+        std::fs::write(&installed_stt, b"old-stt-binary").unwrap();
+
+        std::fs::write(stage_dir.join(companion_binary_filename("mdt-stt")), b"new-stt-binary-v0.2.4").unwrap();
+        std::fs::write(stage_dir.join(companion_binary_filename("mdt-invoice")), b"new-invoice-v0.2.4").unwrap();
+
+        let tar_path = tmp.join("metrodeck-tools-linux-x86_64.tar.gz");
+        let st = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&tar_path)
+            .arg("-C")
+            .arg(tmp.join("stage"))
+            .arg("metrodeck-tools-linux-x86_64")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let bytes = std::fs::read(&tar_path).unwrap();
+        let good_sha = sha256_hex(&bytes);
+
+        // Wrong SHA-256 must fail closed and leave existing binary untouched
+        let bad = extract_and_swap_installed_companion_tools(
+            &bytes,
+            "metrodeck-tools-linux-x86_64.tar.gz",
+            Some(&"0".repeat(64)),
+            &[("mdt-stt".into(), installed_stt.clone())],
+        );
+        assert!(bad.is_err());
+        assert_eq!(std::fs::read(&installed_stt).unwrap(), b"old-stt-binary");
+
+        // Good SHA-256 updates ONLY the installed tool and never creates absent tools
+        let swapped = extract_and_swap_installed_companion_tools(
+            &bytes,
+            "metrodeck-tools-linux-x86_64.tar.gz",
+            Some(&good_sha),
+            &[("mdt-stt".into(), installed_stt.clone())],
+        )
+        .unwrap();
+        assert_eq!(swapped, vec!["mdt-stt".to_string()]);
+        assert_eq!(std::fs::read(&installed_stt).unwrap(), b"new-stt-binary-v0.2.4");
+        assert!(!absent_invoice.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

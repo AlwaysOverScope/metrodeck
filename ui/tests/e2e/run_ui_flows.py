@@ -121,20 +121,26 @@ class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
         return
 
 
-def start_static_server(dist_dir: Path) -> tuple[socketserver.TCPServer, int]:
-    port = pick_free_port()
+def start_static_server(dist_dir: Path, exclude_port: int | None = None) -> tuple[socketserver.TCPServer, int]:
     handler = functools.partial(QuietStaticHandler, directory=str(dist_dir))
     socketserver.TCPServer.allow_reuse_address = True
-    httpd = socketserver.TCPServer(("127.0.0.1", port), handler)
+    while True:
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+        port = int(httpd.server_address[1])
+        if exclude_port is not None and port == exclude_port:
+            httpd.server_close()
+            continue
+        break
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     return httpd, port
 
 
 class FlowHarness:
-    def __init__(self, daemon_url: str, ui_url: str) -> None:
+    def __init__(self, daemon_url: str, ui_url: str, daemon_bin: Path | None = None) -> None:
         self.daemon_url = daemon_url
         self.ui_url = ui_url
+        self.daemon_bin = daemon_bin
         self.pw: Any = None
         self.page_errors: list[str] = []
         self.console_errors: list[str] = []
@@ -361,7 +367,7 @@ def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarn
         == before_projects
     ), "Empty project name must not create a project"
 
-    # Positive check: valid name creates project and updates tabs + backend
+    # Positive check: valid name creates project, opens it immediately as active tab, and persists in backend
     name_input.fill("E2E Flight Deck")
     submit_btn.click()
     expect(modal).not_to_be_visible(timeout=10_000)
@@ -369,11 +375,29 @@ def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarn
     projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
     created = next((p for p in projects if p.get("name") == "E2E Flight Deck"), None)
     assert created is not None, f"Project 'E2E Flight Deck' missing in backend: {projects}"
-    expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+    expect(page.locator(".chrome-tab--active").first).to_contain_text(
+        "E2E Flight Deck", timeout=10_000
+    )
 
     # Navigate to Notepad view and ensure it renders cleanly for the new project
     h.goto_hash(page, "/projects")
     expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+
+    # Creating another project from a secondary Work view must also open it and switch to Workspace
+    new_proj_btn = page.locator("button[aria-label='New Project']").first
+    expect(new_proj_btn).to_be_visible(timeout=10_000)
+    new_proj_btn.click()
+    modal2 = page.locator("form.ae-modal").first
+    expect(modal2).to_be_visible(timeout=5_000)
+    modal2.locator("input[type='text']").first.fill("E2E Second Deck")
+    modal2.locator("button[type='submit']").first.click()
+    expect(modal2).not_to_be_visible(timeout=10_000)
+    expect(page.locator(".chrome-tab--active").first).to_contain_text(
+        "E2E Second Deck", timeout=10_000
+    )
+    assert page.url.endswith("#/") or page.url.endswith("#/work"), (
+        f"Creating a project should open it on Workspace, got {page.url}"
+    )
     h.assert_no_runtime_errors("project_create_and_notepad")
 
 
@@ -460,6 +484,22 @@ def test_07_updates_and_developer_mode_gate(page: Page, h: FlowHarness) -> None:
     expect(page.locator("a[href='#/developer'], .ae-nav-item:has-text('Developer Tools')")).to_have_count(0)
     # Compatibility Test Lab clutter must NOT appear on UpdatesView
     expect(page.locator("body")).not_to_contain_text("Run Isolated Self-Test")
+
+    # Release Channel switcher must only expose Alpha and Branch (no Stable/Beta/Nightly/Git Source)
+    alpha_btn = page.get_by_role("button", name="Alpha", exact=True).first
+    branch_btn = page.get_by_role("button", name="Branch", exact=True).first
+    expect(alpha_btn).to_be_visible(timeout=5_000)
+    expect(branch_btn).to_be_visible(timeout=5_000)
+    expect(page.get_by_role("button", name="Stable", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Beta", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Nightly", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Git Source", exact=True)).to_have_count(0)
+
+    # Clicking Branch reveals the isolated Branch Workspace switcher
+    branch_btn.click()
+    expect(page.locator(".branch-workspace-box")).to_be_visible(timeout=5_000)
+    alpha_btn.click()
+    expect(page.locator(".branch-workspace-box")).to_have_count(0)
 
     # Enable Developer Mode on UpdatesView -> Developer Tools appears in sidebar
     enable_btn = page.get_by_role("button", name="Enable", exact=True).first
@@ -1038,6 +1078,530 @@ def test_15_nyc_subway_tunnel_and_bedside_mobile_ux(page: Page, h: FlowHarness) 
         page.set_viewport_size({"width": 1360, "height": 880})
 
 
+def test_16_git_push_mode_defaults_to_pr_and_toggles(page: Page, h: FlowHarness) -> None:
+    """Verify Git Push Mode defaults to PR (branch_approval) — never direct push — and
+    supports toggling to Direct and back to PR with full backend persistence.
+    """
+    h.goto_hash(page, "/code")
+    pr_btn = page.get_by_role("button", name="PR (Approval)").first
+    direct_btn = page.get_by_role("button", name="Direct", exact=True).first
+    expect(pr_btn).to_be_visible(timeout=10_000)
+    expect(direct_btn).to_be_visible(timeout=5_000)
+
+    # Fresh project MUST default to PR (Approval) active, NOT Direct!
+    pr_cls = pr_btn.get_attribute("class") or ""
+    direct_cls = direct_btn.get_attribute("class") or ""
+    assert "pipe-btn--active" in pr_cls, f"Expected PR (Approval) active by default, got class={pr_cls!r}"
+    assert "pipe-btn--active" not in direct_cls, f"Expected Direct inactive by default, got class={direct_cls!r}"
+
+    # Toggle to Direct and confirm persistence on backend
+    direct_btn.click()
+    page.wait_for_timeout(500)
+    assert "pipe-btn--active" in (direct_btn.get_attribute("class") or "")
+    projects_after_direct = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    assert any(
+        (p.get("metadata") or {}).get("git_pipeline_mode") == "direct"
+        for p in projects_after_direct
+    ), f"Expected git_pipeline_mode='direct' persisted, got: {projects_after_direct}"
+
+    # Toggle back to PR (Approval) and confirm persistence across reload
+    pr_btn.click()
+    page.wait_for_timeout(500)
+    assert "pipe-btn--active" in (pr_btn.get_attribute("class") or "")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(600)
+    expect(pr_btn).to_be_visible(timeout=10_000)
+    assert "pipe-btn--active" in (pr_btn.get_attribute("class") or ""), (
+        "Expected PR (Approval) mode to remain active after reload"
+    )
+
+    # Also verify WorkView stage menu shows Git Push Mode = PR + Submit PR for Review
+    h.goto_hash(page, "/")
+    more_btn = page.locator("button[title='More session actions'], button[aria-label='More actions'], button.stage-more-btn").first
+    if more_btn.is_visible():
+        more_btn.click()
+        page.wait_for_timeout(250)
+        expect(page.locator("body")).to_contain_text("Git Push Mode", timeout=5_000)
+        expect(page.locator("body")).to_contain_text("Submit PR for Review", timeout=5_000)
+    h.assert_no_runtime_errors("git_push_mode_defaults_to_pr")
+
+
+def test_17_tmux_theme_no_black_bar_and_desktop_cleanliness(page: Page, h: FlowHarness) -> None:
+    """Verify tmux terminal inherits active Dark & Light themes dynamically, has ZERO
+    hardcoded #111318 / #000 bottom bar mismatch, and does not show a stray touch keybar
+    on non-touch desktop viewports.
+    """
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".tmux-wrap", state="attached", timeout=10_000)
+
+    def read_tmux_palette() -> dict[str, Any]:
+        return page.evaluate(
+            """() => {
+                const wrap = document.querySelector('.tmux-wrap');
+                const strip = document.querySelector('.tmux-strip');
+                const frame = document.querySelector('.tmux-canvas-frame');
+                const pool = document.querySelector('.tmux-pool');
+                const viewport = document.querySelector('.tmux-pool .xterm-viewport');
+                const keybar = document.querySelector('.tmux-keybar');
+                return {
+                    dataTheme: document.documentElement.getAttribute('data-theme'),
+                    dataPreset: document.documentElement.getAttribute('data-theme-preset'),
+                    wrapBg: wrap ? getComputedStyle(wrap).backgroundColor : null,
+                    stripBg: strip ? getComputedStyle(strip).backgroundColor : null,
+                    frameBg: frame ? getComputedStyle(frame).backgroundColor : null,
+                    poolBg: pool ? getComputedStyle(pool).backgroundColor : null,
+                    viewportBg: viewport ? getComputedStyle(viewport).backgroundColor : null,
+                    hasKeybar: Boolean(keybar),
+                };
+            }"""
+        )
+
+    # 1. Default OLED Ink Dark: true pitch black (#000000), zero legacy #111318, no stray keybar
+    dark_oled = read_tmux_palette()
+    assert dark_oled["wrapBg"] == "rgb(0, 0, 0)", f"Expected OLED Ink tmux bg rgb(0, 0, 0), got {dark_oled}"
+    assert dark_oled["frameBg"] == dark_oled["wrapBg"], f"Canvas frame mismatch: {dark_oled}"
+    assert dark_oled["poolBg"] == dark_oled["wrapBg"], f"Pool bg mismatch: {dark_oled}"
+    assert not dark_oled["hasKeybar"], f"Desktop 1360px viewport should not render touch keybar: {dark_oled}"
+
+    # 2. Switch to Warm Carbon Dark via Appearance and verify live tmux theme update
+    h.goto_hash(page, "/appearance")
+    page.locator("[role='radio']").filter(has_text="Warm Carbon").first.click()
+    page.wait_for_timeout(200)
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".tmux-wrap", state="attached", timeout=10_000)
+    warm_dark = read_tmux_palette()
+    assert warm_dark["wrapBg"] == "rgb(16, 15, 13)", f"Expected Warm Carbon Dark tmux bg rgb(16, 15, 13), got {warm_dark}"
+    assert warm_dark["frameBg"] == warm_dark["wrapBg"], f"Warm Carbon frame mismatch: {warm_dark}"
+
+    # 3. Switch to Light Mode (Warm Carbon Light) and verify tmux adopts light archival paper palette
+    h.goto_hash(page, "/appearance")
+    page.get_by_role("button", name="Light", exact=True).first.click()
+    page.wait_for_timeout(250)
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".tmux-wrap", state="attached", timeout=10_000)
+    warm_light = read_tmux_palette()
+    assert warm_light["dataTheme"] == "light", f"Expected light mode, got {warm_light}"
+    assert warm_light["wrapBg"] == "rgb(249, 246, 240)", f"Expected Warm Carbon Light tmux bg rgb(249, 246, 240), got {warm_light}"
+    assert warm_light["stripBg"] == "rgb(242, 238, 230)", f"Expected themed light strip bg, got {warm_light}"
+    assert warm_light["frameBg"] == warm_light["wrapBg"], f"Light canvas frame mismatch: {warm_light}"
+    if warm_light["viewportBg"] is not None:
+        assert warm_light["viewportBg"] == "rgba(0, 0, 0, 0)", (
+            f"xterm-viewport must stay transparent to avoid bottom black bar, got {warm_light}"
+        )
+
+    # Restore OLED Ink Dark cleanly
+    h.goto_hash(page, "/appearance")
+    page.locator("[role='radio']").filter(has_text="OLED Ink").first.click()
+    page.get_by_role("button", name="Dark", exact=True).first.click()
+    page.wait_for_timeout(200)
+    h.assert_no_runtime_errors("tmux_theme_no_black_bar")
+
+
+def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHarness) -> None:
+    """Full end-to-end regression guard for daemon auth startup, live connect, 401 UX & sign-out:
+    1. Google OIDC daemon boots with NO METRODECK_OIDC_AUDIENCE env and reports
+       `oidc_audience_configured: true` on /health while enforcing HTTP 401 on unauthenticated browser sync.
+    2. Custom non-Google OIDC IdP with no audience env fails closed (`oidc_audience_configured: false`).
+    3. Real Chromium connects to an auth-protected daemon with a valid bearer token and reaches `Online`
+       (live SSE, never stuck on `Syncing`).
+    4. With an invalid/expired token, the UI surfaces the real HTTP 401 detail, switches the top pill
+       to `Sign in` (clicking it opens the login/local-mode modal), shows `Sign in / Switch Mode` in
+       the Sync & Outbox drawer, and lets the user Sign Out cleanly even while getting HTTP 401.
+    """
+    daemon_bin = h.daemon_bin or locate_daemon_bin()
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("METRODECK_OIDC_AUDIENCE", "AE_OIDC_AUDIENCE", "GOOGLE_OAUTH_CLIENT_ID")
+    }
+
+    # --- 1. Google OIDC daemon boots ready out of the box without manual env vars ---
+    oidc_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-oidc-"))
+    oidc_port = pick_free_port()
+    oidc_url = f"http://127.0.0.1:{oidc_port}"
+    oidc_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{oidc_port}",
+            "--db",
+            str(oidc_dir / "oidc.db"),
+            "--credentials-dir",
+            str(oidc_dir / "credentials"),
+            "--workspaces-dir",
+            str(oidc_dir / "workspaces"),
+            "--auth-mode",
+            "oidc",
+            "--oidc-issuer",
+            "https://accounts.google.com",
+            "--oidc-allowed-sub",
+            "111711769917431407201",
+        ],
+        env=clean_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        oidc_health = wait_daemon_healthy(oidc_url)
+        assert oidc_health.get("auth_mode") == "oidc", f"Expected oidc auth_mode, got {oidc_health}"
+        assert oidc_health.get("auth_required") is True, f"Expected auth_required=true, got {oidc_health}"
+        assert oidc_health.get("oidc_audience_configured") is True, (
+            f"Google OIDC daemon must report oidc_audience_configured=true out of the box: {oidc_health}"
+        )
+
+        # Unauthenticated browser-origin sync request must be rejected with HTTP 401
+        req = urllib.request.Request(
+            f"{oidc_url}/api/v1/sync",
+            data=json.dumps({"client_id": "e2e", "after_seq": 0, "limit": 10, "commands": []}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": h.ui_url,
+                "Sec-Fetch-Mode": "cors",
+            },
+        )
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("Expected HTTP 401 for unauthenticated browser-origin OIDC sync")
+        except urllib.error.HTTPError as err:
+            assert err.code == 401, f"Expected HTTP 401, got {err.code}"
+    finally:
+        oidc_proc.terminate()
+        try:
+            oidc_proc.wait(timeout=5)
+        except Exception:
+            oidc_proc.kill()
+        shutil.rmtree(oidc_dir, ignore_errors=True)
+
+    # --- 2. Custom non-Google OIDC IdP stays fail-closed when audience is unconfigured ---
+    custom_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-custom-oidc-"))
+    custom_port = pick_free_port()
+    custom_url = f"http://127.0.0.1:{custom_port}"
+    custom_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{custom_port}",
+            "--db",
+            str(custom_dir / "custom.db"),
+            "--credentials-dir",
+            str(custom_dir / "credentials"),
+            "--workspaces-dir",
+            str(custom_dir / "workspaces"),
+            "--auth-mode",
+            "oidc",
+            "--oidc-issuer",
+            "https://idp.corp.example",
+            "--oidc-allowed-sub",
+            "corp-user-1",
+        ],
+        env=clean_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        custom_health = wait_daemon_healthy(custom_url)
+        assert custom_health.get("auth_mode") == "oidc", custom_health
+        assert custom_health.get("oidc_audience_configured") is False, (
+            f"Custom non-Google IdP without audience must remain fail-closed: {custom_health}"
+        )
+    finally:
+        custom_proc.terminate()
+        try:
+            custom_proc.wait(timeout=5)
+        except Exception:
+            custom_proc.kill()
+        shutil.rmtree(custom_dir, ignore_errors=True)
+
+    # --- 3. Real browser startup -> authenticated connect -> 401 recovery -> Sign Out ---
+    auth_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-auth-"))
+    auth_port = pick_free_port()
+    auth_url = f"http://127.0.0.1:{auth_port}"
+    valid_token = "e2e-valid-bearer-token-9876"
+    auth_proc = subprocess.Popen(
+        [
+            str(daemon_bin),
+            "--bind",
+            f"127.0.0.1:{auth_port}",
+            "--db",
+            str(auth_dir / "auth.db"),
+            "--credentials-dir",
+            str(auth_dir / "credentials"),
+            "--workspaces-dir",
+            str(auth_dir / "workspaces"),
+            "--auth-mode",
+            "pairing_token",
+            "--pairing-token",
+            valid_token,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        auth_health = wait_daemon_healthy(auth_url)
+        assert auth_health.get("auth_required") is True, auth_health
+
+        # Pre-complete onboarding on the auth daemon using the valid bearer token
+        onboard_req = urllib.request.Request(
+            f"{auth_url}/api/v1/account/onboarding",
+            data=json.dumps({"storage_mode": "local_only", "display_name": "E2E Auth Operator"}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {valid_token}",
+            },
+        )
+        with urllib.request.urlopen(onboard_req, timeout=5) as resp:
+            assert resp.status == 200
+
+        b2 = launch_chromium(h.pw)
+        try:
+            ctx = b2.new_context(viewport={"width": 1360, "height": 880})
+            p2 = ctx.new_page()
+            p2_page_errors: list[str] = []
+            p2.on("pageerror", lambda exc: p2_page_errors.append(str(exc)))
+
+            # Step A: Boot connected with valid token -> reaches Online (live SSE)
+            p2.goto(f"{h.ui_url}/#/", wait_until="domcontentloaded")
+            p2.evaluate(
+                """([daemonUrl, token]) => {
+                    localStorage.setItem('metrodeck_settings_v1', JSON.stringify({
+                        schemaVersion: 2,
+                        serverUrl: daemonUrl,
+                        authToken: token,
+                        theme: 'dark',
+                        themePreference: 'dark',
+                        themePreset: 'oled-ink',
+                        setupComplete: true,
+                        simulatedOffline: false,
+                        developerMode: false
+                    }));
+                    localStorage.setItem('md_desktop_core_setup_done_v1', '1');
+                    sessionStorage.setItem('ae_first_run_dismissed', '1');
+                }""",
+                [auth_url, valid_token],
+            )
+            p2.reload(wait_until="domcontentloaded")
+            status_btn = p2.locator("button.status-btn").first
+            expect(status_btn).to_be_visible(timeout=10_000)
+            expect(status_btn).to_contain_text("Online", timeout=10_000)
+            assert not p2_page_errors, f"Page errors during authenticated startup: {p2_page_errors}"
+
+            # Step B: Corrupt/expire token -> UI shows `Sign in` (NOT stuck Syncing) + real 401 detail
+            p2.evaluate(
+                """([daemonUrl]) => {
+                    localStorage.setItem('metrodeck_settings_v1', JSON.stringify({
+                        schemaVersion: 2,
+                        serverUrl: daemonUrl,
+                        authToken: 'expired-invalid-token',
+                        theme: 'dark',
+                        themePreference: 'dark',
+                        themePreset: 'oled-ink',
+                        setupComplete: true,
+                        simulatedOffline: false,
+                        developerMode: false
+                    }));
+                    localStorage.setItem('ae_cloud_sync_session_v1', JSON.stringify({
+                        schemaVersion: 2,
+                        provider: 'google',
+                        accessToken: 'stale-access',
+                        idToken: 'expired-invalid-token',
+                        expiresAt: Date.now() + 3600000,
+                        email: 'e2e@example.com',
+                        displayName: 'E2E User'
+                    }));
+                    sessionStorage.setItem('ae_first_run_dismissed', '1');
+                }""",
+                [auth_url],
+            )
+            p2.reload(wait_until="domcontentloaded")
+            expect(status_btn).to_contain_text("Sign in", timeout=10_000)
+
+            # Open Sync & Outbox drawer with Ctrl+. and verify real server 401 error + recovery button
+            p2.keyboard.press("Control+.")
+            expect(p2.locator(".sync-error-strip")).to_contain_text(
+                "Authentication required (HTTP 401): invalid pairing token",
+                timeout=8_000,
+            )
+            sign_in_drawer_btn = p2.get_by_role("button", name="Sign in / Switch Mode").first
+            expect(sign_in_drawer_btn).to_be_visible(timeout=5_000)
+            sign_in_drawer_btn.click()
+            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
+
+            # Close modal and verify clicking the top `Sign in` pill also opens the modal directly
+            p2.keyboard.press("Escape")
+            p2.wait_for_timeout(250)
+            status_btn.click()
+            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
+            p2.keyboard.press("Escape")
+            p2.wait_for_timeout(250)
+
+            # Step C: Sign Out while daemon returns 401 -> clears local credentials & opens login picker
+            account_pill = p2.locator("button.account-pill").first
+            expect(account_pill).to_be_visible(timeout=5_000)
+            account_pill.click()
+            sign_out_btn = p2.get_by_role("button", name="Sign out").first
+            expect(sign_out_btn).to_be_visible(timeout=5_000)
+            sign_out_btn.click()
+            confirm_btn = p2.get_by_role("button", name="Click again to sign out").first
+            expect(confirm_btn).to_be_visible(timeout=5_000)
+            confirm_btn.click()
+
+            # Modal opens automatically and local auth/cloud credentials are completely wiped
+            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
+            cleared = p2.evaluate(
+                """() => {
+                    const cloud = localStorage.getItem('ae_cloud_sync_session_v1');
+                    const settings = JSON.parse(localStorage.getItem('metrodeck_settings_v1') || '{}');
+                    return { cloud, authToken: settings.authToken || '' };
+                }"""
+            )
+            assert cleared["cloud"] is None, f"Expected cloud session cleared on sign-out, got {cleared}"
+            assert cleared["authToken"] == "", f"Expected authToken cleared on sign-out, got {cleared}"
+            assert not p2_page_errors, f"Page errors during 401 recovery / sign-out: {p2_page_errors}"
+        finally:
+            b2.close()
+    finally:
+        auth_proc.terminate()
+        try:
+            auth_proc.wait(timeout=5)
+        except Exception:
+            auth_proc.kill()
+        shutil.rmtree(auth_dir, ignore_errors=True)
+
+
+def test_18_acp_mode_boolean_toggle_and_transport_handoff(page: Page, h: FlowHarness) -> None:
+    """Verify the global ACP Mode boolean toggle persists, supports AGY, Claude, and Codex
+    with transport='acp' (showing ACP badge instead of Tmux tab), and supports live
+    ACP <-> Tmux handoff via /api/v1/agents/{id}/transport.
+    """
+    # 1. Toggle global ACP Mode ON in Settings -> Agents (/config/agents) and confirm persistence
+    h.goto_hash(page, "/config/agents")
+    acp_switch = page.get_by_role("switch", name="Enable ACP Mode globally for new sessions").first
+    expect(acp_switch).to_be_visible(timeout=10_000)
+    assert acp_switch.get_attribute("aria-checked") == "false"
+    acp_switch.click()
+    page.wait_for_timeout(200)
+    assert acp_switch.get_attribute("aria-checked") == "true"
+
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_timeout(500)
+    expect(acp_switch).to_be_visible(timeout=10_000)
+    assert acp_switch.get_attribute("aria-checked") == "true", "ACP Mode toggle did not persist across reload"
+
+    # 2. Spawn AGY, Claude, and Codex sessions with transport='acp' and verify all 3 succeed
+    projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    proj_id = projects[0]["id"] if projects else None
+    spawned_ids: list[str] = []
+    for rt in ("agy", "claude", "codex"):
+        spawn_resp = http_json(
+            f"{h.daemon_url}/api/v1/agents",
+            method="POST",
+            body={
+                "name": f"e2e-acp-{rt}",
+                "runtime": rt,
+                "role": "worker",
+                "project_id": proj_id,
+                "transport": "acp",
+            },
+        )
+        agent = spawn_resp.get("agent") or {}
+        aid = agent.get("entity_id")
+        assert aid, f"Expected spawned ACP {rt} agent id, got {spawn_resp}"
+        assert agent.get("transport") == "acp", f"Expected transport='acp' for {rt}, got {agent}"
+        tr_resp = http_json(f"{h.daemon_url}/api/v1/agents/{aid}/transcript")
+        assert tr_resp.get("ok") is True and tr_resp.get("source") == "acp", (
+            f"Unexpected ACP transcript for {rt}: {tr_resp}"
+        )
+        spawned_ids.append(aid)
+
+    claude_id = spawned_ids[1]
+
+    # Open WorkView targeting the Claude ACP session -> ACP pill visible, no Tmux tab
+    h.goto_hash(page, f"/?agent={claude_id}")
+    acp_pill = page.locator(".stage-acp-pill").first
+    expect(acp_pill).to_be_visible(timeout=10_000)
+    assert "ACP" in (acp_pill.inner_text() or "")
+
+    # 3. Hand off live to Tmux via the overflow menu ACP Mode toggle and verify backend persists
+    more_btn = page.locator("button.stage-more-btn").first
+    expect(more_btn).to_be_visible(timeout=5_000)
+    more_btn.click()
+    acp_menu_toggle = page.get_by_role("menuitemcheckbox", name="ACP Mode").first
+    expect(acp_menu_toggle).to_be_visible(timeout=5_000)
+    assert acp_menu_toggle.get_attribute("aria-checked") == "true"
+    acp_menu_toggle.click()
+    page.wait_for_timeout(500)
+
+    # Backend should now report transport='tmux' and WorkView shows the Tmux button
+    agents_after = http_json(f"{h.daemon_url}/api/v1/agents").get("agents", [])
+    updated_agent = next((a for a in agents_after if a.get("entity_id") == claude_id), None)
+    assert updated_agent and updated_agent.get("transport") == "tmux", f"Expected tmux handoff, got {updated_agent}"
+    expect(page.get_by_role("button", name="Tmux", exact=True).first).to_be_visible(timeout=5_000)
+
+    # Navigate away from WorkView first so live transcript polling stops before test cleanup
+    h.goto_hash(page, "/config/agents")
+    acp_switch = page.get_by_role("switch", name="Enable ACP Mode globally for new sessions").first
+    expect(acp_switch).to_be_visible(timeout=10_000)
+    if acp_switch.get_attribute("aria-checked") == "true":
+        acp_switch.click()
+        page.wait_for_timeout(200)
+    for aid in spawned_ids:
+        http_json(f"{h.daemon_url}/api/v1/agents/{aid}/shutdown", method="POST")
+    h.assert_no_runtime_errors("acp_mode_boolean_toggle_and_transport_handoff")
+
+
+def test_20_config_sidebar_no_collapse_and_host_machine_modal(
+    page: Page, h: FlowHarness
+) -> None:
+    """Verify Configuration sidebar has no collapse button and Host This Machine opens as a real simplified modal."""
+    h.goto_hash(page, "/infra")
+    expect(page.locator(".ae-sidebar")).to_be_visible(timeout=10_000)
+
+    # 1. Configuration sidebar must stay expanded with no collapse button.
+    assert page.locator(".rail-toggle-btn").count() == 0, (
+        "Configuration sidebar must not render a collapse toggle button"
+    )
+    assert page.locator(".config-shell--collapsed").count() == 0, (
+        "Configuration shell must not be collapsible"
+    )
+    expect(page.locator(".ae-sidebar .nav-label").first).to_be_visible(timeout=5_000)
+
+    # 2. Clicking 'Host This Machine' must open a real teleported modal scrim (position: fixed) on document.body.
+    host_btn = page.get_by_role("button", name="Host This Machine").first
+    expect(host_btn).to_be_visible(timeout=10_000)
+    host_btn.click()
+
+    modal = page.locator("body > .ae-scrim .ae-modal.local-host-modal[role='dialog']")
+    expect(modal).to_be_visible(timeout=5_000)
+    expect(modal.get_by_role("heading", name="Host This Machine")).to_be_visible(timeout=5_000)
+
+    scrim_pos = page.locator("body > .ae-scrim").first.evaluate(
+        "el => window.getComputedStyle(el).position"
+    )
+    assert scrim_pos == "fixed", f"Expected teleported modal scrim position 'fixed', got {scrim_pos!r}"
+
+    # Simplified sections: Network & Access visible, Advanced paths disclosure collapsed by default.
+    expect(modal.get_by_text("Network", exact=True)).to_be_visible(timeout=3_000)
+    expect(modal.get_by_text("Access", exact=True)).to_be_visible(timeout=3_000)
+    advanced_details = modal.locator("details.host-disclosure--section")
+    expect(advanced_details).to_be_visible(timeout=3_000)
+    assert advanced_details.get_attribute("open") is None, (
+        "Advanced workspace/VM paths disclosure should be collapsed by default"
+    )
+
+    # 3. Escape closes the modal cleanly, and Close button closes it cleanly too.
+    page.keyboard.press("Escape")
+    expect(modal).to_be_hidden(timeout=5_000)
+
+    host_btn.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.get_by_role("button", name="Close").click()
+    expect(modal).to_be_hidden(timeout=5_000)
+
+    h.assert_no_runtime_errors("config_sidebar_no_collapse_and_host_machine_modal")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1054,6 +1618,11 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("13_tauri_lna_and_cors_preflight", test_13_tauri_lna_and_cors_preflight),
     ("14_cursor_rewind_on_lower_daemon_seq", test_14_cursor_rewind_on_lower_daemon_seq),
     ("15_nyc_subway_tunnel_and_bedside_mobile_ux", test_15_nyc_subway_tunnel_and_bedside_mobile_ux),
+    ("16_git_push_mode_defaults_to_pr_and_toggles", test_16_git_push_mode_defaults_to_pr_and_toggles),
+    ("17_tmux_theme_no_black_bar_and_desktop_cleanliness", test_17_tmux_theme_no_black_bar_and_desktop_cleanliness),
+    ("18_acp_mode_boolean_toggle_and_transport_handoff", test_18_acp_mode_boolean_toggle_and_transport_handoff),
+    ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
+    ("20_config_sidebar_no_collapse_and_host_machine_modal", test_20_config_sidebar_no_collapse_and_host_machine_modal),
 ]
 
 
@@ -1108,7 +1677,7 @@ def main() -> int:
         stderr=subprocess.STDOUT,
     )
 
-    httpd, ui_port = start_static_server(ui_dist)
+    httpd, ui_port = start_static_server(ui_dist, exclude_port=daemon_port)
     ui_url = f"http://127.0.0.1:{ui_port}"
     print(f"==> Serving {ui_dist} on {ui_url}")
 
@@ -1129,7 +1698,7 @@ def main() -> int:
         except Exception:
             pass
 
-        harness = FlowHarness(daemon_url=daemon_url, ui_url=ui_url)
+        harness = FlowHarness(daemon_url=daemon_url, ui_url=ui_url, daemon_bin=daemon_bin)
         with sync_playwright() as pw:
             harness.pw = pw
             browser = launch_chromium(pw)

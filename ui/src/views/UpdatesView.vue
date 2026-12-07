@@ -6,6 +6,7 @@ import { APP_BUILD_TIME, APP_GIT_SHA, APP_VERSION, formatShortVersion } from '@/
 import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/services/tauriBridge';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import { safeHttpUrl } from '@/utils/urlSafety';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import type { UpdateChannel } from '@/types/protocol';
 
@@ -15,10 +16,14 @@ const isAndroid = isAndroidNativeApp();
 const inTauri = isTauriRuntime() && !isAndroid;
 
 function openReleaseNotes(url?: string | null, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -91,7 +96,7 @@ async function handleUpgradeAllTools() {
 }
 
 const configForm = reactive({
-  channel: 'git' as UpdateChannel | string,
+  channel: 'alpha' as UpdateChannel | string,
   auto_check: true,
   auto_apply: false,
   release_repo: 'AlwaysOverScope/metrodeck',
@@ -103,18 +108,203 @@ const status = computed(() => app.systemUpdateStatus);
 const info = computed(() => status.value?.version_info ?? null);
 const check = computed(() => status.value?.last_check ?? null);
 const job = computed(() => status.value?.job ?? null);
+const companionTools = computed(() => {
+  const fromCheck = check.value?.companion_tools;
+  if (fromCheck && fromCheck.length > 0) return fromCheck;
+  return status.value?.companion_tools ?? [];
+});
+const installedCompanionCount = computed(
+  () => companionTools.value.filter((t) => t.installed).length
+);
+const updatableCompanionCount = computed(
+  () => companionTools.value.filter((t) => t.installed && t.update_available).length
+);
 const backups = computed(() => status.value?.rollback_backups ?? []);
 
 const jobInProgress = computed(() =>
   ['checking', 'downloading', 'pulling', 'building', 'installing'].includes(job.value?.state ?? '')
 );
 
-const isGitChannel = computed(() => configForm.channel === 'git');
+function normalizeChannel(raw?: string | null): UpdateChannel {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (s === 'branch' || s === 'git') return 'branch';
+  return 'alpha';
+}
+
+const isBranchChannel = computed(() => normalizeChannel(configForm.channel) === 'branch');
+
+// Branch Runner state (Desktop / Dev only — Android & other devices stay on Alpha)
+const branchSearch = ref('');
+const selectedBranchName = ref<string>('');
+const branchMode = ref<'auto' | 'ui_only' | 'sandbox' | 'live'>('auto');
+const allowBranchMigrations = ref(false);
+const activatingBranch = ref(false);
+const stoppingBranch = ref(false);
+const copiedPreviewUrl = ref(false);
+let branchPollTimer: ReturnType<typeof setInterval> | null = null;
+
+const branchesOverview = computed(() => app.branchesOverview);
+const activeBranch = computed(() => branchesOverview.value?.active ?? null);
+const branchJob = computed(() => branchesOverview.value?.job ?? null);
+const branchJobInProgress = computed(() =>
+  ['preparing', 'building_ui', 'building_daemon', 'starting_sandbox', 'swapping_live', 'stopping'].includes(
+    branchJob.value?.state ?? ''
+  )
+);
+
+const filteredBranches = computed(() => {
+  const list = branchesOverview.value?.branches ?? [];
+  const q = branchSearch.value.trim().toLowerCase();
+  if (!q) return list;
+  return list.filter(
+    (b) =>
+      b.name.toLowerCase().includes(q) ||
+      b.subject.toLowerCase().includes(q) ||
+      b.sha.toLowerCase().includes(q)
+  );
+});
+
+const selectedBranchInfo = computed(
+  () => (branchesOverview.value?.branches ?? []).find((b) => b.name === selectedBranchName.value) ?? null
+);
+
+const activeBranchPreviewUrl = computed(() => {
+  const active = activeBranch.value;
+  if (!active?.ui_preview_path) return null;
+  const controlOrigin = (settings.branchReturnServerUrl || settings.serverUrl).replace(/\/+$/, '');
+  let targetDaemon = controlOrigin;
+  if (active.mode === 'sandbox' && active.sandbox_port) {
+    try {
+      const u = new URL(controlOrigin);
+      u.port = String(active.sandbox_port);
+      targetDaemon = u.origin;
+    } catch {
+      targetDaemon = `http://127.0.0.1:${active.sandbox_port}`;
+    }
+  }
+  const params = new URLSearchParams({
+    branch_server: targetDaemon,
+    branch_name: active.branch,
+    branch_mode: active.mode,
+  });
+  return `${controlOrigin}${active.ui_preview_path}#/?${params.toString()}`;
+});
+
+const isConnectedToActiveSandbox = computed(() => {
+  const active = activeBranch.value;
+  if (!active || active.mode !== 'sandbox' || !active.sandbox_port) return false;
+  try {
+    return String(new URL(settings.serverUrl).port) === String(active.sandbox_port);
+  } catch {
+    return false;
+  }
+});
+
+function ensureBranchPolling() {
+  if (branchJobInProgress.value && !branchPollTimer) {
+    branchPollTimer = setInterval(() => {
+      void app.pollBranchStatus();
+    }, 1200);
+  } else if (!branchJobInProgress.value && branchPollTimer) {
+    clearInterval(branchPollTimer);
+    branchPollTimer = null;
+  }
+}
+
+watch(branchJobInProgress, (busy, wasBusy) => {
+  ensureBranchPolling();
+  if (wasBusy && !busy && activeBranch.value) {
+    void app.refreshBranches(false);
+  }
+});
+
+async function selectChannel(ch: UpdateChannel) {
+  configForm.channel = ch;
+  if (ch === 'branch' && !isAndroid) {
+    const res = await app.refreshBranches(false);
+    if (!selectedBranchName.value && res?.branches?.length) {
+      const firstFeature = res.branches.find((b) => !b.is_main) ?? res.branches[0];
+      selectedBranchName.value = firstFeature.name;
+    }
+  }
+}
+
+async function handleRefreshBranches() {
+  const res = await app.refreshBranches(true);
+  if (!selectedBranchName.value && res?.branches?.length) {
+    const firstFeature = res.branches.find((b) => !b.is_main) ?? res.branches[0];
+    selectedBranchName.value = firstFeature.name;
+  }
+}
+
+async function handleActivateBranch() {
+  if (!selectedBranchName.value || activatingBranch.value) return;
+  activatingBranch.value = true;
+  try {
+    await app.activateBranch({
+      branch: selectedBranchName.value,
+      mode: branchMode.value,
+      allow_migrations: allowBranchMigrations.value,
+    });
+    ensureBranchPolling();
+  } catch (err) {
+    app.addToast('danger', 'Could not activate branch', String(err));
+  } finally {
+    activatingBranch.value = false;
+  }
+}
+
+async function handleConnectDesktopToSandbox() {
+  const active = activeBranch.value;
+  if (!active?.sandbox_port) return;
+  try {
+    await app.connectThisDesktopToSandbox(active.branch, active.sandbox_port);
+    app.addToast(
+      'success',
+      `Connected to sandbox :${active.sandbox_port}`,
+      `This desktop is now running on branch '${active.branch}'. Android and other devices stay on Alpha.`
+    );
+  } catch (err) {
+    app.addToast('danger', 'Could not connect to sandbox', String(err));
+  }
+}
+
+async function handleReturnToAlpha() {
+  if (stoppingBranch.value) return;
+  stoppingBranch.value = true;
+  try {
+    const restoreLive = Boolean(branchesOverview.value?.alpha_fallback_available);
+    const res = await app.stopBranchAndReturnToAlpha(restoreLive);
+    configForm.channel = 'alpha';
+    if (res.restored_live_alpha) {
+      await waitForDaemonReady();
+      await app.refreshUpdateStatus(true);
+    }
+  } catch (err) {
+    app.addToast('danger', 'Failed to return to Alpha', String(err));
+  } finally {
+    stoppingBranch.value = false;
+  }
+}
+
+async function copyPreviewUrl() {
+  const url = activeBranchPreviewUrl.value;
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    copiedPreviewUrl.value = true;
+    setTimeout(() => {
+      copiedPreviewUrl.value = false;
+    }, 1800);
+  } catch {
+    // ignore clipboard failure
+  }
+}
 
 function syncConfigForm() {
   const cfg = status.value?.config;
   if (!cfg) return;
-  configForm.channel = cfg.channel;
+  configForm.channel = normalizeChannel(cfg.channel);
   configForm.auto_check = cfg.auto_check;
   configForm.auto_apply = cfg.auto_apply;
   configForm.release_repo = cfg.release_repo;
@@ -147,12 +337,26 @@ onMounted(async () => {
   await app.refreshUpdateStatus(true);
   syncConfigForm();
   ensurePolling();
+  if (!isAndroid) {
+    const res = await app.refreshBranches(false);
+    if (res?.active) {
+      selectedBranchName.value = res.active.branch;
+    } else if (res?.branches?.length) {
+      const firstFeature = res.branches.find((b) => !b.is_main) ?? res.branches[0];
+      selectedBranchName.value = firstFeature.name;
+    }
+    ensureBranchPolling();
+  }
 });
 
 onUnmounted(() => {
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
+  }
+  if (branchPollTimer) {
+    clearInterval(branchPollTimer);
+    branchPollTimer = null;
   }
   if (versionTapTimer) {
     clearTimeout(versionTapTimer);
@@ -186,8 +390,8 @@ async function handleApplyUpdate() {
   applyingUpdate.value = true;
   try {
     await app.applySystemUpdate({
-      strategy: configForm.channel === 'git' ? 'git' : 'auto',
-      rebuild_dashboard: isGitChannel.value && rebuildDashboard.value,
+      strategy: isBranchChannel.value ? 'git' : 'auto',
+      rebuild_dashboard: isBranchChannel.value && rebuildDashboard.value,
       auto_restart: autoRestartAfterUpdate.value,
     });
     ensurePolling();
@@ -296,7 +500,7 @@ function formatDate(iso?: string | null): string {
           {{ formatShortVersion(info?.version ?? APP_VERSION) }}
         </span>
         <span v-if="status?.config.channel" class="ae-pill ae-pill--info mono">
-          channel: {{ status.config.channel }}
+          channel: {{ normalizeChannel(status.config.channel) }}
         </span>
       </div>
       <div class="header-actions">
@@ -371,26 +575,26 @@ function formatDate(iso?: string | null): string {
             {{
               jobInProgress
                 ? `Updating (${job?.state})…`
-                : isGitChannel
+                : isBranchChannel
                   ? 'Pull & Rebuild Daemon'
                   : 'Download & Install Update'
             }}
           </button>
           <a
-            v-if="check?.release_url"
-            :href="check.release_url"
+            v-if="safeHttpUrl(check?.release_url)"
+            :href="safeHttpUrl(check?.release_url) ?? undefined"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="ae-btn ae-btn--ghost"
-            @click="openReleaseNotes(check.release_url, $event)"
+            @click="openReleaseNotes(check?.release_url, $event)"
           >
             Release Notes ↗
           </a>
         </div>
       </div>
 
-      <!-- Optional build flags for git channel -->
-      <div v-if="isGitChannel && (app.updateAvailable || jobInProgress)" class="hero-options">
+      <!-- Optional build flags for branch channel -->
+      <div v-if="isBranchChannel && (app.updateAvailable || jobInProgress)" class="hero-options">
         <label class="inline-check">
           <input v-model="rebuildDashboard" type="checkbox" />
           <span>Also rebuild UI (<code class="mono">ui/</code>)</span>
@@ -534,6 +738,87 @@ function formatDate(iso?: string | null): string {
       </article>
     </section>
 
+    <!-- Supplied CLI & Companion Tools (auto-updated alongside Core when installed) -->
+    <section v-if="companionTools.length > 0" class="ae-card tools-ver-card">
+      <div class="card-head">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <h3 class="card-title">Supplied CLI &amp; Companion Tools</h3>
+          <span class="ae-pill ae-pill--muted mono">
+            {{ installedCompanionCount }}/{{ companionTools.length }} installed
+          </span>
+          <span
+            v-if="updatableCompanionCount > 0"
+            class="ae-pill ae-pill--warning mono"
+          >
+            {{ updatableCompanionCount }} auto-update with Core
+          </span>
+        </div>
+        <span class="muted" style="font-size: 11.5px">
+          Installed tools auto-update whenever Core updates
+        </span>
+      </div>
+
+      <div class="tools-ver-list">
+        <div
+          v-for="tool in companionTools"
+          :key="tool.name"
+          class="tools-ver-row"
+          :class="{
+            'tools-ver-row--outdated': tool.installed && tool.update_available,
+          }"
+        >
+          <div class="tools-ver-row__top">
+            <div class="tools-ver-row__main">
+              <span
+                class="tools-ver-dot"
+                :class="tool.installed ? 'tools-ver-dot--on' : 'tools-ver-dot--off'"
+                :title="tool.installed ? `Installed at ${tool.installed_path ?? ''}` : 'Not installed'"
+              />
+              <span class="tools-ver-name mono">{{ tool.name }}</span>
+              <span class="muted" style="font-size: 12px">{{ tool.description }}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+              <template v-if="tool.installed">
+                <span class="ae-pill mono" :class="tool.update_available ? 'ae-pill--warning' : 'ae-pill--success'">
+                  <template v-if="tool.update_available">
+                    {{ formatShortVersion(tool.installed_version) }} → {{ formatShortVersion(tool.latest_version) }}
+                  </template>
+                  <template v-else>
+                    {{ formatShortVersion(tool.installed_version ?? tool.latest_version) }} · up to date
+                  </template>
+                </span>
+                <span
+                  v-if="tool.last_update_result && tool.last_update_result !== 'not_installed'"
+                  class="ae-pill ae-pill--info mono"
+                >
+                  {{ tool.last_update_result }}
+                </span>
+              </template>
+              <template v-else>
+                <span class="ae-pill ae-pill--muted mono">Not installed</span>
+                <span v-if="tool.latest_version" class="ae-pill ae-pill--info mono">
+                  Latest {{ formatShortVersion(tool.latest_version) }}
+                </span>
+                <a
+                  v-if="safeHttpUrl(tool.download_url)"
+                  :href="safeHttpUrl(tool.download_url) ?? undefined"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="openReleaseNotes(tool.download_url, $event)"
+                >
+                  Download
+                </a>
+              </template>
+            </div>
+          </div>
+          <div v-if="tool.installed && tool.installed_path" class="muted mono" style="font-size: 11px; margin-top: 4px">
+            {{ tool.installed_path }}
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Installed Tools & Extensions Versioning Matrix -->
     <section class="ae-card tools-ver-card">
       <div class="card-head">
@@ -669,16 +954,227 @@ function formatDate(iso?: string | null): string {
             <label class="ae-label">Release Channel</label>
             <div class="ae-segmented">
               <button
-                v-for="ch in (['stable', 'beta', 'nightly', 'git'] as const)"
+                v-for="ch in (['alpha', 'branch'] as const)"
                 :key="ch"
                 type="button"
                 class="ae-segmented__btn"
-                :class="{ 'ae-segmented__btn--active': configForm.channel === ch }"
-                @click="configForm.channel = ch"
+                :class="{ 'ae-segmented__btn--active': normalizeChannel(configForm.channel) === ch }"
+                @click="selectChannel(ch)"
               >
-                {{ ch === 'git' ? 'Git Source' : ch.charAt(0).toUpperCase() + ch.slice(1) }}
+                {{ ch === 'branch' ? 'Branch' : 'Alpha' }}
               </button>
             </div>
+            <p class="muted" style="font-size: 11.5px; margin: 6px 0 0">
+              <template v-if="isBranchChannel">
+                Prototype any Git branch in an isolated worktree on this desktop &amp; homelab while
+                Android and other desktops stay safely on Alpha.
+              </template>
+              <template v-else>
+                Tracks official MetroDeck Alpha releases from <code class="mono">main</code>.
+              </template>
+            </p>
+          </div>
+
+          <!-- Branch Workspace Switcher (Desktop / Dev only) -->
+          <div v-if="isBranchChannel" class="branch-workspace-box">
+            <div v-if="isAndroid" class="muted" style="font-size: 12px">
+              Branch mode is a desktop development workflow — your Android app stays safely on Alpha.
+              You can still preview any active branch in mobile Chrome using the Preview URL generated on desktop.
+            </div>
+            <template v-else>
+              <!-- Active Branch Session Banner -->
+              <div v-if="activeBranch || branchesOverview?.is_sandbox_daemon || settings.activeBranchName" class="branch-active-card">
+                <div class="branch-active-head">
+                  <div>
+                    <div class="overline" style="color: var(--ae-emerald-fg)">ACTIVE BRANCH</div>
+                    <div class="mono" style="font-size: 13px; font-weight: 600; margin-top: 2px">
+                      {{ activeBranch?.branch ?? branchesOverview?.sandbox_branch_name ?? settings.activeBranchName }}
+                    </div>
+                  </div>
+                  <span class="ae-pill ae-pill--emerald mono" style="font-size: 10.5px">
+                    {{
+                      activeBranch?.mode === 'sandbox' || branchesOverview?.is_sandbox_daemon
+                        ? `Sandbox :${activeBranch?.sandbox_port ?? '8429'}`
+                        : activeBranch?.mode === 'live'
+                          ? 'Live :8420'
+                          : 'UI Only'
+                    }}
+                  </span>
+                </div>
+                <div v-if="activeBranch?.sandbox_tmux_socket" class="muted mono" style="font-size: 11px">
+                  Isolated tmux socket: {{ activeBranch.sandbox_tmux_socket }} · Snapshot DB (production DB untouched)
+                </div>
+                <div class="branch-active-actions">
+                  <a
+                    v-if="activeBranchPreviewUrl && safeHttpUrl(activeBranchPreviewUrl)"
+                    :href="safeHttpUrl(activeBranchPreviewUrl) ?? undefined"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                  >
+                    Open Branch UI
+                  </a>
+                  <button
+                    v-if="activeBranch?.mode === 'sandbox' && activeBranch.sandbox_port && !isConnectedToActiveSandbox"
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    @click="handleConnectDesktopToSandbox"
+                  >
+                    Point Desktop to Sandbox (:{{ activeBranch.sandbox_port }})
+                  </button>
+                  <button
+                    v-if="activeBranchPreviewUrl"
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="copyPreviewUrl"
+                  >
+                    {{ copiedPreviewUrl ? 'Copied Preview URL' : 'Copy Phone/Browser Preview URL' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--danger ae-btn--sm"
+                    :disabled="stoppingBranch"
+                    @click="handleReturnToAlpha"
+                  >
+                    {{ stoppingBranch ? 'Returning…' : 'Return to Alpha' }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Branch Picker -->
+              <div class="branch-picker-head">
+                <input
+                  v-model="branchSearch"
+                  type="text"
+                  class="ae-input ae-input--sm mono"
+                  style="flex: 1"
+                  placeholder="Filter branches (local + origin)…"
+                />
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  :disabled="app.loadingBranches"
+                  @click="handleRefreshBranches"
+                >
+                  {{ app.loadingBranches ? 'Fetching…' : 'Refresh' }}
+                </button>
+              </div>
+
+              <div v-if="!branchesOverview?.repo_dir" class="muted" style="font-size: 12px">
+                No local MetroDeck git repository detected on this daemon. Set
+                <code class="mono">AE_SOURCE_REPO_DIR</code> or keep a checkout under
+                <code class="mono">workspaces/metrodeck/main</code>.
+              </div>
+              <div v-else-if="filteredBranches.length === 0" class="muted" style="font-size: 12px">
+                No matching branches found.
+              </div>
+              <div v-else class="branch-list">
+                <button
+                  v-for="b in filteredBranches"
+                  :key="b.name"
+                  type="button"
+                  class="branch-row"
+                  :class="{ 'branch-row--selected': selectedBranchName === b.name }"
+                  @click="selectedBranchName = b.name"
+                >
+                  <div class="branch-row__top">
+                    <span class="mono branch-row__name">{{ b.name }}</span>
+                    <div class="branch-row__badges">
+                      <span v-if="b.touches_migrations" class="ae-pill ae-pill--amber mono" style="font-size: 10px">
+                        Schema
+                      </span>
+                      <span
+                        class="ae-pill mono"
+                        :class="b.touches_backend ? 'ae-pill--info' : 'ae-pill--emerald'"
+                        style="font-size: 10px"
+                      >
+                        {{ b.touches_backend ? 'Full Stack' : 'UI Only' }}
+                      </span>
+                      <span class="muted mono" style="font-size: 10.5px">{{ b.sha }}</span>
+                    </div>
+                  </div>
+                  <div class="branch-row__sub">
+                    <span class="branch-row__subj">{{ b.subject }}</span>
+                    <span v-if="!b.is_main && (b.ahead_of_main || b.behind_main)" class="muted mono" style="font-size: 10px; flex-shrink: 0">
+                      +{{ b.ahead_of_main }} / -{{ b.behind_main }}
+                    </span>
+                  </div>
+                </button>
+              </div>
+
+              <!-- Execution Mode & Activate -->
+              <div v-if="selectedBranchInfo" class="branch-mode-panel">
+                <label class="ae-label" style="margin-bottom: 4px">Execution Mode</label>
+                <div class="ae-segmented">
+                  <button
+                    v-for="m in ([
+                      { id: 'auto', label: 'Auto' },
+                      { id: 'ui_only', label: 'UI Only' },
+                      { id: 'sandbox', label: 'Sandbox :8429' },
+                      { id: 'live', label: 'Live :8420' },
+                    ] as const)"
+                    :key="m.id"
+                    type="button"
+                    class="ae-segmented__btn"
+                    :class="{ 'ae-segmented__btn--active': branchMode === m.id }"
+                    @click="branchMode = m.id"
+                  >
+                    {{ m.label }}
+                  </button>
+                </div>
+                <p class="muted" style="font-size: 11px; margin: 6px 0 0">
+                  <template v-if="branchMode === 'live'">
+                    Atomically swaps live daemon (:8420) with staging smoke check, DB snapshot, and
+                    an Alpha rollback anchor. Other devices stay on Alpha UI.
+                  </template>
+                  <template v-else-if="branchMode === 'ui_only' || (branchMode === 'auto' && !selectedBranchInfo.touches_backend)">
+                    Builds only the branch UI (~6s) and serves it against your live daemon — zero
+                    restart, zero impact on Android or other desktops.
+                  </template>
+                  <template v-else>
+                    Runs the branch daemon + UI in an isolated sandbox (:8429) with a snapshot copy
+                    of your DB and separate tmux socket. Production :8420 stays untouched.
+                  </template>
+                </p>
+
+                <label
+                  v-if="branchMode === 'live' && selectedBranchInfo.touches_migrations"
+                  class="inline-check"
+                  style="margin-top: 6px"
+                >
+                  <input v-model="allowBranchMigrations" type="checkbox" />
+                  <span class="warn-text">I understand this branch modifies SQLite migrations on live :8420</span>
+                </label>
+
+                <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="
+                      activatingBranch ||
+                      branchJobInProgress ||
+                      (branchMode === 'live' && selectedBranchInfo.touches_migrations && !allowBranchMigrations)
+                    "
+                    @click="handleActivateBranch"
+                  >
+                    {{
+                      branchJobInProgress
+                        ? `Building (${branchJob?.state})…`
+                        : `Activate ${selectedBranchInfo.name}`
+                    }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Branch Build Log -->
+              <div v-if="branchJob && (branchJobInProgress || branchJob.error || branchJob.logs.length > 0)" class="branch-log-box">
+                <div class="branch-log-head mono">
+                  <span>{{ branchJob.message || branchJob.state }}</span>
+                  <span v-if="branchJob.error" class="warn-text">failed</span>
+                </div>
+                <pre v-if="branchJob.logs.length > 0" class="branch-log-pre mono">{{ branchJob.logs.slice(-14).join('\n') }}</pre>
+              </div>
+            </template>
           </div>
 
           <div class="ae-field">
@@ -1141,6 +1637,143 @@ function formatDate(iso?: string | null): string {
   display: flex;
   justify-content: space-between;
   font-size: 11.5px;
+}
+
+.branch-workspace-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+}
+
+.branch-active-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.branch-active-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.branch-active-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.branch-picker-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.branch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.branch-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.branch-row:hover {
+  border-color: var(--ae-border-default);
+}
+
+.branch-row--selected {
+  border-color: var(--ae-accent-primary);
+  background: color-mix(in srgb, var(--ae-accent-primary) 10%, var(--ae-bg-sunken));
+}
+
+.branch-row__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.branch-row__name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.branch-row__badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.branch-row__sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.branch-row__subj {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.branch-mode-panel {
+  padding-top: 8px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.branch-log-box {
+  padding: 8px 10px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.branch-log-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.branch-log-pre {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  max-height: 140px;
+  overflow-y: auto;
+  color: var(--ae-text-secondary);
 }
 
 @media (max-width: 820px) {

@@ -151,25 +151,71 @@ fn exact_tmux_pane_target(session_name: &str) -> String {
     format!("={bare}:")
 }
 
-/// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `history-limit 10000`) to a
-/// session. Uses the `=session:` target form so tmux 3.2a (Ubuntu 22.04) and newer accept it
-/// reliably (`set-option -t =name` without a trailing colon fails on tmux 3.2a).
+fn configured_tmux_sessions_cache() -> &'static std::sync::Mutex<HashSet<String>> {
+    static CONFIGURED: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    CONFIGURED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mark_tmux_session_unconfigured(session_name: &str) {
+    if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+        guard.remove(session_name);
+    }
+}
+
+/// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `window-size latest`,
+/// `aggressive-resize on`, `history-limit 10000`) to a session in a **single** batched `tmux`
+/// invocation (instead of 7 sequential subprocess spawns!). Uses the `=session:` target form so
+/// tmux 3.2a (Ubuntu 22.04) and newer accept it reliably, and caches already-configured live
+/// sessions in memory so subsequent WebSocket attaches skip the subprocess completely.
 async fn configure_tmux_session_options(
     session_name: &str,
     exec_target: SessionExecutionTarget,
     exec_distro: Option<&str>,
+    force: bool,
 ) {
+    if !force {
+        if let Ok(guard) = configured_tmux_sessions_cache().lock() {
+            if guard.contains(session_name) {
+                return;
+            }
+        }
+    }
     let opt_target = exact_tmux_pane_target(session_name);
+    let batched = tmux_command_for(exec_target, exec_distro)
+        .args([
+            "set-option", "-t", opt_target.as_str(), "status", "off", ";",
+            "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
+            "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
+            "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
+            "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
+            "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
+            "set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on",
+        ])
+        .output()
+        .await;
+    if batched.map(|o| o.status.success()).unwrap_or(false) {
+        if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+            guard.insert(session_name.to_string());
+        }
+        return;
+    }
+    // Fallback for older/unusual tmux builds where one option fails the batch
     for opt in [
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
         ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
-        ["set-option", "-t", opt_target.as_str(), "default-terminal", "xterm-256color"],
+        ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
+        ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
+        ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
+        ["set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on"],
     ] {
         let _ = tmux_command_for(exec_target, exec_distro)
             .args(opt)
             .output()
             .await;
+    }
+    if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+        guard.insert(session_name.to_string());
     }
 }
 
@@ -251,6 +297,59 @@ fn pane_looks_ready_for_input(pane: &str) -> bool {
     false
 }
 
+/// Isolate lines belonging to the active bottom TUI input box (ignoring historical scrollback
+/// above the input box's top divider rule and status footer lines below the bottom divider).
+fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    let tail_start = non_empty.len().saturating_sub(14);
+    let tail = &non_empty[tail_start..];
+
+    let rule_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| if is_tui_rule_line(l) { Some(i) } else { None })
+        .collect();
+
+    if rule_indices.len() >= 2 {
+        let top = rule_indices[rule_indices.len() - 2];
+        let bottom = rule_indices[rule_indices.len() - 1];
+        if bottom > top + 1 {
+            return tail[top + 1..bottom].to_vec();
+        }
+    }
+    if let Some(&last_rule) = rule_indices.last() {
+        let after_rule: Vec<&str> = tail[last_rule + 1..]
+            .iter()
+            .copied()
+            .filter(|l| !is_tui_footer_chrome(l))
+            .collect();
+        if !after_rule.is_empty() {
+            return after_rule;
+        }
+        let start = last_rule.saturating_sub(4);
+        return tail[start..last_rule]
+            .iter()
+            .copied()
+            .filter(|l| !is_tui_rule_line(l))
+            .collect();
+    }
+
+    let filtered: Vec<&str> = tail
+        .iter()
+        .copied()
+        .filter(|l| !is_tui_footer_chrome(l))
+        .collect();
+    let keep = filtered.len().saturating_sub(3);
+    filtered[keep..].to_vec()
+}
+
 /// Detect when a freshly pasted prompt is still sitting unsubmitted in the TUI input box
 /// (e.g. Claude Code's `[Pasted text #1 +22 lines]` or prompt text still after `❯`/`›`/`>`).
 fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
@@ -262,13 +361,14 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
     if non_empty.is_empty() {
         return false;
     }
-    let tail_start = non_empty.len().saturating_sub(12);
+    let tail_start = non_empty.len().saturating_sub(14);
     let tail = &non_empty[tail_start..];
 
     // If the CLI already transitioned into an active working/thinking state, it was submitted!
     for line in tail {
         let lower = line.to_ascii_lowercase();
         if lower.contains("esc to interrupt")
+            || lower.contains("esc to cancel")
             || lower.contains("ctrl+c to interrupt")
             || lower.contains("thinking")
             || lower.contains("working")
@@ -276,6 +376,17 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
         {
             return false;
         }
+    }
+
+    let input_box = extract_active_input_box_lines(pane);
+    if input_box.is_empty() {
+        return false;
+    }
+    if input_box
+        .iter()
+        .all(|l| matches!(l.trim(), "❯" | ">" | "›" | "│ ❯" | "│ >" | "│ ›"))
+    {
+        return false;
     }
 
     let first_line_needle: String = prompt
@@ -296,7 +407,7 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
         .take(36)
         .collect();
 
-    for line in tail {
+    for line in &input_box {
         let lower = line.to_ascii_lowercase();
         if lower.contains("[pasted text #")
             || lower.contains("[pasted content")
@@ -304,26 +415,74 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
         {
             return true;
         }
-        let is_prompt_line = line.starts_with('❯')
-            || line.starts_with('›')
-            || line.starts_with("> ")
-            || line.starts_with("│ ❯")
-            || line.starts_with("│ >");
-        if is_prompt_line {
-            if !first_line_needle.is_empty() && line.contains(&first_line_needle) {
-                return true;
-            }
-            if !last_line_needle.is_empty() && line.contains(&last_line_needle) {
-                return true;
-            }
+        if !first_line_needle.is_empty() && line.contains(&first_line_needle) {
+            return true;
+        }
+        if !last_line_needle.is_empty() && line.contains(&last_line_needle) {
+            return true;
         }
     }
     false
 }
 
-/// Deliver text into a tmux pane using bracketed paste (`load-buffer` + `paste-buffer -p`)
+/// Normalize pasted prompt text so newlines stay pure LF (`\n`) and embedded escape sequences
+/// cannot prematurely close bracketed paste (`\x1b[201~`) or inject stray CR (`\r`) submits.
+fn sanitize_paste_payload(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "")
+}
+
+/// Compute initial post-paste settle wait scaled gently by payload size so large mega prompts
+/// finish draining across 4 KiB kernel PTY chunks before Enter is pressed.
+fn paste_initial_settle_ms(payload_bytes: usize) -> u64 {
+    let extra = ((payload_bytes / 2048) as u64).saturating_mul(50).min(1000);
+    350 + extra
+}
+
+/// Wait until a bracketed paste has finished streaming into the tmux pane and the TUI stops
+/// re-rendering paste chunks (2 consecutive identical captures, bounded so we never stall).
+async fn wait_for_paste_to_settle(
+    exact_target: &str,
+    payload_bytes: usize,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) {
+    let initial_ms = paste_initial_settle_ms(payload_bytes);
+    tokio::time::sleep(std::time::Duration::from_millis(initial_ms)).await;
+
+    if payload_bytes <= 1024 {
+        return;
+    }
+
+    let mut prev = capture_pane_plain_for(exact_target, target, distro)
+        .await
+        .unwrap_or_default();
+    let mut stable_ticks = 0u8;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let Ok(curr) = capture_pane_plain_for(exact_target, target, distro).await else {
+            break;
+        };
+        if curr == prev {
+            stable_ticks += 1;
+            if stable_ticks >= 2 {
+                break;
+            }
+        } else {
+            stable_ticks = 0;
+            prev = curr;
+        }
+    }
+}
+
+/// Deliver text into a tmux pane using bracketed paste (`load-buffer` + `paste-buffer -p -r`)
 /// for multiline/long prompts (or when `force_bracketed` is true, e.g. image file paths for
 /// AGY's `handleImplicitPasteMedia` and Claude Code's `[Image #1]` paste detector).
+///
+/// Passing `-r` is critical: without `-r`, tmux replaces every `\n` with `\r` (Enter), which
+/// breaks mega prompts across 4 KiB PTY chunk boundaries into multiple separate submissions.
 async fn deliver_text_to_tmux_opts_for(
     exact_target: &str,
     text: &str,
@@ -334,40 +493,62 @@ async fn deliver_text_to_tmux_opts_for(
     let use_bracketed_paste =
         force_bracketed || text.contains('\n') || text.contains('\r') || text.len() > 160;
     if use_bracketed_paste {
-        let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
-        let mut load = tmux_command_for(target, distro)
-            .args(["load-buffer", "-b", &buf_name, "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
-
-        if let Some(mut stdin) = load.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(text.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let load_out = load
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
-
-        if load_out.status.success() {
-            let paste_out = tmux_command_for(target, distro)
-                .args(["paste-buffer", "-p", "-d", "-b", &buf_name, "-t", exact_target])
-                .output()
-                .await
-                .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
-            if paste_out.status.success() {
-                return Ok(true);
+        let sanitized = sanitize_paste_payload(text);
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
-            // Clean up buffer if paste failed before falling back
-            let _ = tmux_command_for(target, distro)
-                .args(["delete-buffer", "-b", &buf_name])
-                .output()
-                .await;
+            let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
+            let mut load = tmux_command_for(target, distro)
+                .args(["load-buffer", "-b", &buf_name, "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
+
+            if let Some(mut stdin) = load.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(sanitized.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+
+            let load_out = load
+                .wait_with_output()
+                .await
+                .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
+
+            if load_out.status.success() {
+                let paste_out = tmux_command_for(target, distro)
+                    .args(["paste-buffer", "-p", "-r", "-d", "-b", &buf_name, "-t", exact_target])
+                    .output()
+                    .await
+                    .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
+                if paste_out.status.success() {
+                    return Ok(true);
+                }
+                last_err = format!(
+                    "tmux paste-buffer error: {}",
+                    String::from_utf8_lossy(&paste_out.stderr).trim()
+                );
+                let _ = tmux_command_for(target, distro)
+                    .args(["delete-buffer", "-b", &buf_name])
+                    .output()
+                    .await;
+            } else {
+                last_err = format!(
+                    "tmux load-buffer error: {}",
+                    String::from_utf8_lossy(&load_out.stderr).trim()
+                );
+            }
+        }
+        if sanitized.contains('\n') || sanitized.len() > 160 {
+            return Err(if last_err.is_empty() {
+                "tmux bracketed paste failed for multiline/large prompt".into()
+            } else {
+                last_err
+            });
         }
     }
 
@@ -625,21 +806,30 @@ pub async fn send_prompt_to_tmux(
         deliver_text_to_tmux_for(&exact_target, prompt, exec_target, exec_distro.as_deref()).await?
     };
 
-    // Wait for Ink/TUI paste-debounce window to close before pressing Enter so Enter submits
-    // the prompt instead of being swallowed into the paste burst!
-    let settle_ms = if was_pasted { 400 } else { 120 };
-    tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
-
-    send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await?;
-
-    // Verify submission: if the pasted draft is still sitting in the input box (common on
-    // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
-    // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
+    // Wait for Ink/TUI paste-debounce window & multi-chunk PTY drain to finish before pressing
+    // Enter so mega prompts submit atomically as ONE message instead of splitting mid-paste!
     let check_prompt = if !image_paths.is_empty() {
         caption.as_str()
     } else {
         prompt
     };
+    if was_pasted {
+        wait_for_paste_to_settle(
+            &exact_target,
+            check_prompt.len(),
+            exec_target,
+            exec_distro.as_deref(),
+        )
+        .await;
+    } else {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await?;
+
+    // Verify submission: if the pasted draft is still sitting in the active input box (common on
+    // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
+    // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
     for _ in 0..2 {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         let Ok(after) =
@@ -994,6 +1184,32 @@ mod tests {
     }
 
     #[test]
+    fn prompt_matches_expected_guards_stale_cross_pc_clicks() {
+        let prompt_1 = "Allow calling this tool?\nMCP metrodeck/notes_read\n1. Yes, allow once";
+        let prompt_2 = "Allow calling this tool?\nBash command: rm -rf /tmp/foo\n1. Yes, allow once";
+
+        // Exact & whitespace-normalized matches pass
+        assert!(prompt_matches_expected(prompt_1, Some(prompt_1)));
+        assert!(prompt_matches_expected(
+            prompt_1,
+            Some("  Allow   calling this tool? MCP metrodeck/notes_read 1. Yes, allow once ")
+        ));
+        // Partial substring match passes (e.g. stripped banner vs full dialog)
+        assert!(prompt_matches_expected(
+            prompt_1,
+            Some("MCP metrodeck/notes_read")
+        ));
+        // Stale click for Prompt #1 MUST NOT match a subsequent Prompt #2
+        assert!(!prompt_matches_expected(prompt_2, Some(prompt_1)));
+        assert!(!prompt_matches_expected(prompt_1, Some(prompt_2)));
+        // Omitted expected prompt remains backwards-compatible
+        assert!(prompt_matches_expected(prompt_1, None));
+        assert!(prompt_matches_expected(prompt_1, Some("   ")));
+        // Empty live pane never matches an expected prompt
+        assert!(!prompt_matches_expected("", Some(prompt_1)));
+    }
+
+    #[test]
     fn sync_fleet_rules_writes_and_clears_all_runtime_profiles() {
         let tmp = std::env::temp_dir().join(format!("ae-tmux-rules-{}", uuid::Uuid::new_v4()));
         let creds_dir = tmp.join("credentials");
@@ -1104,7 +1320,7 @@ mod tests {
 
 const AE_QNA_POLICY_START: &str = "<!-- AE_QNA_POLICY_START -->";
 const AE_QNA_POLICY_END: &str = "<!-- AE_QNA_POLICY_END -->";
-const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## MetroDeck Interaction Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the MetroDeck MCP `ask_user` tool (Claude: `mcp__metrodeck__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"metrodeck\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use MetroDeck MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n<!-- AE_QNA_POLICY_END -->";
+const AE_QNA_POLICY_BODY: &str = "<!-- AE_QNA_POLICY_START -->\n## MetroDeck Interaction & Compute Offload Policy\nNever use native CLI `AskUserQuestion`, `ask_question`, or interactive terminal Q&A prompts. Always use the MetroDeck MCP `ask_user` tool (Claude: `mcp__metrodeck__ask_user`; Gemini Antigravity / AGY: `call_mcp_tool` with `ServerName=\"metrodeck\"`, `ToolName=\"ask_user\"`) to ask structured questions—provide concise choices in natural order (the UI numbers them 1, 2, 3...) and mark any recommended choice with `(recommended)` rather than reordering choices. Also use MetroDeck MCP `submit_suggestion` for suggestions/PR proposals, `request_access` for elevated tool/secret/station access, and `get_stack_topology` when checking available compute/VMs.\n\n### Remote Compute & Build Offloading\nWhen running heavy compiles, builds, test suites, cross-architecture builds, or memory-intensive jobs, you may offload compute onto authorized VMs, homelab servers, or shared hosts in the MetroDeck fleet:\n1. Call `compute_catalog` to inspect available hosts, live CPU/RAM/disk headroom, installed toolchains (`rust`, `node`, `docker`, `android-sdk`, etc.), availability mode (`active`, `idle_only`, `draining`, `paused`), and your current authorization.\n2. If a host or the catalog requires permission, call `compute_request_access` to prompt the operator via Inbox. Prefer `access_tier=\"isolated_build\"` (isolated VM, hardened container, or resource-capped sandbox) by default. Only request `access_tier=\"direct_ssh\"` elevation when direct box shell access is genuinely necessary, with an explicit justification and short TTL.\n3. Execute builds via `compute_run` and inspect/cancel with `compute_job_status` / `compute_cancel_job`. All SSH execution is host-brokered by MetroDeck's Vault — never attempt to read, print, or exfiltrate SSH private keys or vault credentials.\n4. Respect host availability and emergency kill switches unconditionally: if a host returns `host_paused_or_cut_off` or a job terminates with `killed_by_switch`, stop targeting that machine immediately (the owner reclaimed their laptop/host) and either select another available host from `compute_catalog` or ask the user.\n<!-- AE_QNA_POLICY_END -->";
 
 const AE_FLEET_RULES_START: &str = "<!-- AE_FLEET_RULES_START -->";
 const AE_FLEET_RULES_END: &str = "<!-- AE_FLEET_RULES_END -->";
@@ -1246,6 +1462,11 @@ fn project_claude_settings_rules(
                     "mcp__metrodeck__submit_suggestion",
                     "mcp__metrodeck__request_access",
                     "mcp__metrodeck__get_stack_topology",
+                    "mcp__metrodeck__compute_catalog",
+                    "mcp__metrodeck__compute_request_access",
+                    "mcp__metrodeck__compute_run",
+                    "mcp__metrodeck__compute_job_status",
+                    "mcp__metrodeck__compute_cancel_job",
                     "mcp__metrodeck__agent_rules_get",
                     "mcp__metrodeck__agent_rules_list_resources",
                     "mcp__metrodeck__agent_rules_read_resource",
@@ -1439,7 +1660,7 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
 /// ISOLATED profile directory so interactive tmux sessions launch directly into the ready agent
 /// prompt without repetitive welcome wizards.
 /// Never touches the host user's personal `~/.gemini`, `~/.claude`, or `~/.codex`.
-fn seed_runtime_onboarding_defaults(
+pub(crate) fn seed_runtime_onboarding_defaults(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
@@ -1543,7 +1764,21 @@ fn seed_runtime_onboarding_defaults(
                 if let Some(ws) = effective_cwd {
                     trust_paths.push(ws.to_string_lossy().to_string());
                     if let Ok(out) = std::process::Command::new("git")
-                        .args(["-C", &ws.to_string_lossy(), "rev-parse", "--git-common-dir"])
+                        .args([
+                            "-c",
+                            "protocol.ext.allow=never",
+                            "-c",
+                            "protocol.file.allow=never",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-C",
+                            &ws.to_string_lossy(),
+                            "rev-parse",
+                            "--git-common-dir",
+                        ])
+                        .env("GIT_TERMINAL_PROMPT", "0")
                         .output()
                     {
                         if out.status.success() {
@@ -1613,7 +1848,7 @@ fn seed_runtime_onboarding_defaults(
 }
 
 /// Resolve the HTTP base URL for the local daemon (used by injected MCP bridges & session env).
-fn local_daemon_http_url(state: &AppState) -> String {
+pub(crate) fn local_daemon_http_url(state: &AppState) -> String {
     let bind = state.config.bind_addr.trim();
     if bind.starts_with("http://") || bind.starts_with("https://") {
         bind.trim_end_matches('/').to_string()
@@ -1627,36 +1862,89 @@ fn local_daemon_http_url(state: &AppState) -> String {
     }
 }
 
+/// Resolve the on-disk executable path for `ae-daemon`/`metrodeck-daemon`, stripping any Linux
+/// `" (deleted)"` suffix left behind by atomic binary swaps.
+pub(crate) fn current_daemon_exe_path() -> String {
+    let raw = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ae-daemon".into());
+    raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_string()
+}
+
+/// Build the standard ACP `mcpServers` JSON array (used by `session/new` and `session/load`)
+/// so AGY and other Standard ACP runtimes always have MetroDeck's stdio MCP server connected.
+pub(crate) fn build_acp_mcp_servers_param(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Value {
+    let daemon_exe = current_daemon_exe_path();
+    let daemon_url = local_daemon_http_url(state);
+    let mcp_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
+    let mut env_list = vec![
+        json!({ "name": "AE_DAEMON_URL", "value": daemon_url }),
+        json!({ "name": "AE_AGENT_ID", "value": spec.entity_id }),
+        json!({ "name": "AE_AGENT_NAME", "value": spec.name }),
+        json!({ "name": "AE_AGENT_ROLE", "value": spec.role }),
+        json!({ "name": "AE_MCP_TOKEN", "value": mcp_token }),
+    ];
+    if let Some(ref pid) = spec.project_id {
+        env_list.push(json!({ "name": "AE_PROJECT_ID", "value": pid }));
+    }
+    json!([
+        {
+            "name": "metrodeck",
+            "command": daemon_exe,
+            "args": ["--mcp"],
+            "env": env_list,
+        }
+    ])
+}
+
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
 ///
 /// For Claude Code, also writes a per-session `--mcp-config` JSON file so concurrent sessions
 /// sharing one isolated profile each receive their own `AE_AGENT_ID` & `AE_PROJECT_ID`.
-fn seed_session_mcp_config(
+pub(crate) fn seed_session_mcp_config(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    let daemon_exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "ae-daemon".into());
+    let daemon_exe = current_daemon_exe_path();
     let daemon_url = local_daemon_http_url(state);
+
+    let mcp_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
 
     let mut mcp_env = serde_json::Map::new();
     mcp_env.insert("AE_DAEMON_URL".into(), json!(daemon_url));
     mcp_env.insert("AE_AGENT_ID".into(), json!(spec.entity_id));
     mcp_env.insert("AE_AGENT_NAME".into(), json!(spec.name));
     mcp_env.insert("AE_AGENT_ROLE".into(), json!(spec.role));
+    mcp_env.insert("AE_MCP_TOKEN".into(), json!(mcp_token));
     if let Some(ref pid) = spec.project_id {
         mcp_env.insert("AE_PROJECT_ID".into(), json!(pid));
     }
 
     match spec.runtime {
         AgentRuntime::Claude => {
-            let claude_dir = env_map.get("CLAUDE_CONFIG_DIR")?;
-            let sessions_dir = Path::new(claude_dir).join("mcp-sessions");
+            let sessions_dir = env_map
+                .get("CLAUDE_CONFIG_DIR")
+                .map(|dir| Path::new(dir).join("mcp-sessions"))
+                .unwrap_or_else(|| state.config.credentials_dir.join("_mcp_sessions"));
             let _ = std::fs::create_dir_all(&sessions_dir);
             if crate::interop::is_cross_to_windows(spec.execution_target) {
                 if let Some(win_cfg) = crate::interop::write_windows_mcp_config_from_wsl(
@@ -1728,17 +2016,27 @@ fn seed_session_mcp_config(
             let _ = std::fs::create_dir_all(&codex_dir);
             let cfg_path = codex_dir.join("config.toml");
             let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            if !existing.contains("[mcp_servers.metrodeck]") {
-                let mut next = existing;
-                if !next.is_empty() && !next.ends_with('\n') {
-                    next.push('\n');
+            let block = format!(
+                "[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
+                daemon_exe
+            );
+            let next = if let Some(start) = existing.find("[mcp_servers.metrodeck]") {
+                let tail = &existing[start + "[mcp_servers.metrodeck]".len()..];
+                let end_offset = tail
+                    .find("\n[")
+                    .map(|idx| start + "[mcp_servers.metrodeck]".len() + idx + 1)
+                    .unwrap_or(existing.len());
+                format!("{}{}{}", &existing[..start], block, &existing[end_offset..])
+            } else {
+                let mut out = existing;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
                 }
-                next.push_str(&format!(
-                    "\n[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
-                    daemon_exe
-                ));
-                let _ = std::fs::write(&cfg_path, next);
-            }
+                out.push('\n');
+                out.push_str(&block);
+                out
+            };
+            let _ = std::fs::write(&cfg_path, next);
             None
         }
         AgentRuntime::Custom(_) => None,
@@ -1894,6 +2192,26 @@ pub struct TmuxEnsureResult {
     pub mode: Option<String>,
 }
 
+/// Parse the first line of `tmux list-panes -t =<session> -F "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}"`.
+/// Returns `Some((is_dead_pane, pane_pid, pane_cmd))` ONLY if the reported `session_name` strictly
+/// matches `expected_session` (guards against tmux 3.2a returning exit 0 with empty fields or a
+/// bystander session when a target session does not exist).
+fn parse_tmux_pane_probe(stdout: &str, expected_session: &str) -> Option<(bool, u32, String)> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.split('\t');
+    let probed_session = parts.next()?.trim();
+    if probed_session != expected_session {
+        return None;
+    }
+    let is_dead_pane = parts.next().map(str::trim) == Some("1");
+    let pane_pid = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let pane_cmd = parts.next().map(str::trim).unwrap_or("").to_string();
+    Some((is_dead_pane, pane_pid, pane_cmd))
+}
+
 /// Ensure a persistent detached `tmux` session exists for `agent_id`.
 ///
 /// If the session does not yet exist (or died / was idle-reaped), rebuilds it using
@@ -1952,24 +2270,32 @@ pub async fn ensure_tmux_session_detailed(
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref());
 
-    // Check if tmux session already exists (exact `=name` match like Clawtree to prevent prefix collisions)
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &exact_target])
+    // Single fast `list-panes` probe replaces 3 sequential subprocesses
+    // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).
+    // NOTE: Do NOT use `display-message -p -t =name` here — on tmux 3.2a (Ubuntu 22.04),
+    // `display-message` returns exit code 0 with empty `\t\t\t` when the target session does
+    // not exist as long as any other tmux session is running on the server! `list-panes` exits
+    // non-zero on missing targets AND we verify `#{session_name} == sess_name` strictly.
+    let pane_probe = tmux_command_for(exec_target, exec_distro)
+        .args([
+            "list-panes",
+            "-t",
+            &exact_target,
+            "-F",
+            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+        ])
         .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .await;
+    let probed = pane_probe
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name));
 
-    if exists {
-        // If the pane already exited (dead pane), kill & recreate it cleanly instead of attaching to `[exited]`.
-        let is_dead_pane = tmux_command_for(exec_target, exec_distro)
-            .args(["display-message", "-p", "-t", &exact_target, "#{pane_dead}"])
-            .output()
-            .await
-            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
-            .unwrap_or(false);
+    if let Some((is_dead_pane, pane_pid, pane_cmd)) = probed {
+        let pane_cmd = pane_cmd.as_str();
 
         if is_dead_pane {
+            mark_tmux_session_unconfigured(&sess_name);
             let _ = tmux_command_for(exec_target, exec_distro)
                 .args(["kill-session", "-t", &exact_target])
                 .output()
@@ -1984,6 +2310,7 @@ pub async fn ensure_tmux_session_detailed(
                 .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
                 .unwrap_or(false);
             if is_unauth_shell {
+                mark_tmux_session_unconfigured(&sess_name);
                 let _ = tmux_command_for(exec_target, exec_distro)
                     .args(["kill-session", "-t", &exact_target])
                     .output()
@@ -1991,56 +2318,27 @@ pub async fn ensure_tmux_session_detailed(
             } else {
                 // Also detect internal CLI crash where the tmux pane stayed alive but dropped
                 // back to a bare shell (`bash`/`sh`/`zsh`) with no running agent descendant!
-                let mut crashed_to_shell = false;
-                if matches!(
+                let crashed_to_shell = matches!(
                     spec.runtime,
                     AgentRuntime::Claude | AgentRuntime::Agy | AgentRuntime::Codex
                 ) && !cross_to_windows
                     && !cross_to_wsl
-                {
-                    if let Ok(info_out) = tmux_command_for(exec_target, exec_distro)
-                        .args([
-                            "display-message",
-                            "-p",
-                            "-t",
-                            &exact_target,
-                            "#{pane_pid}\t#{pane_current_command}",
-                        ])
-                        .output()
-                        .await
-                    {
-                        if info_out.status.success() {
-                            let line = String::from_utf8_lossy(&info_out.stdout);
-                            let mut parts = line.trim().split('\t');
-                            let pane_pid = parts
-                                .next()
-                                .and_then(|s| s.trim().parse::<u32>().ok())
-                                .unwrap_or(0);
-                            let cmd = parts.next().map(str::trim).unwrap_or("");
-                            if crate::recovery::is_bare_shell_command(cmd)
-                                && !crate::recovery::has_live_agent_descendant(
-                                    pane_pid,
-                                    &spec.runtime,
-                                )
-                            {
-                                crashed_to_shell = true;
-                            }
-                        }
-                    }
-                }
+                    && crate::recovery::is_bare_shell_command(pane_cmd)
+                    && !crate::recovery::has_live_agent_descendant(pane_pid, &spec.runtime);
                 if crashed_to_shell {
                     tracing::warn!(
                         agent_id = %agent_id,
                         tmux_session = %sess_name,
                         "detected agent CLI exited to bare shell inside live tmux pane; rebuilding to resume conversation"
                     );
+                    mark_tmux_session_unconfigured(&sess_name);
                     let _ = tmux_command_for(exec_target, exec_distro)
                         .args(["kill-session", "-t", &exact_target])
                         .output()
                         .await;
                 } else {
-                    // Ensure existing sessions always have mouse scrolling & embedded styling enabled
-                    configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
+                    // Ensure existing sessions have mouse scrolling & embedded styling (cached after first apply)
+                    configure_tmux_session_options(&sess_name, exec_target, exec_distro, false).await;
 
                     // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
                     if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
@@ -2117,6 +2415,8 @@ pub async fn ensure_tmux_session_detailed(
         "120",
         "-y",
         "36",
+        "-e",
+        "TERM=tmux-256color",
     ]);
     if let Some(dir) = &cwd {
         let effective_cwd = if cross_to_wsl {
@@ -2156,7 +2456,7 @@ pub async fn ensure_tmux_session_detailed(
     let pipeline_mode = linked_project
         .as_ref()
         .map(crate::code_review::project_git_pipeline_mode)
-        .unwrap_or(crate::code_review::PIPELINE_MODE_DIRECT);
+        .unwrap_or(crate::code_review::PIPELINE_MODE_BRANCH_APPROVAL);
     let pipeline_mode_file = spec.project_id.as_deref().and_then(|pid| {
         crate::code_review::write_pipeline_mode_file(
             &state.config.credentials_dir,
@@ -2180,16 +2480,24 @@ pub async fn ensure_tmux_session_detailed(
     let base_path_env = std::env::var("PATH")
         .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
 
+    let mcp_session_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
     let merge_with_git = |base: &std::collections::BTreeMap<String, String>| {
         let mut merged = base.clone();
         if let Some(ref gb) = git_bundle {
             merged.extend(gb.env.clone());
         }
-        // Inject MetroDeck session identity, daemon URL, and Branch-Approval Git push guard.
+        // Inject MetroDeck session identity, signed MCP token, daemon URL, and Branch-Approval Git push guard.
         merged.insert("AE_DAEMON_URL".into(), daemon_url.clone());
         merged.insert("AE_AGENT_ID".into(), spec.entity_id.clone());
         merged.insert("AE_AGENT_NAME".into(), spec.name.clone());
         merged.insert("AE_AGENT_ROLE".into(), spec.role.clone());
+        merged.insert("AE_MCP_TOKEN".into(), mcp_session_token.clone());
         merged.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
         merged.insert("AE_REAL_GIT".into(), real_git_bin.clone());
         if let Some(ref mode_file) = pipeline_mode_file {
@@ -2581,8 +2889,8 @@ pub async fn ensure_tmux_session_detailed(
         return Err(format!("tmux new-session failed: {stderr}"));
     }
 
-    // Configure sleek Clawtree-style embedded tmux options (no bottom green status bar, mouse scroll on)
-    configure_tmux_session_options(&sess_name, exec_target, exec_distro).await;
+    // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
+    configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
 
     // For freshly launched Claude YOLO sessions (including direct WebSocket attaches), watch the
     // startup pane briefly and auto-accept the `Bypass Permissions mode` / `Yes, I accept` prompt
@@ -3143,6 +3451,42 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
 /// Supports:
 /// - `allow_once` -> `"1"` (or `"y"` for `[y/n]` prompts) + Enter
 /// - `allow_always` -> `"2"` + Enter
+fn normalize_prompt_signature(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn recent_answered_tui_prompts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static ANSWERED: OnceLock<Mutex<HashMap<String, (String, std::time::Instant)>>> =
+        OnceLock::new();
+    ANSWERED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prompt_matches_expected(live_prompt_text: &str, expected: Option<&str>) -> bool {
+    let Some(exp) = expected.map(normalize_prompt_signature).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let live = normalize_prompt_signature(live_prompt_text);
+    if live.is_empty() {
+        return false;
+    }
+    live == exp || live.contains(&exp) || exp.contains(&live)
+}
+
+/// Send an interactive approval response into the agent's live tmux pane.
+///
+/// Idempotent across multiple connected devices:
+/// - Verifies an active interactive permission dialog is actually still present in the pane.
+/// - If `expected_prompt_text` is provided, verifies it matches the live dialog so a stale click
+///   from another PC can never approve a *subsequent* permission prompt.
+/// - Suppresses duplicate responses for the exact same dialog within a 4s redraw window.
+/// - Returns `Ok(false)` (no keys typed) when already answered elsewhere.
+///
+/// Supports:
+/// - `allow_once` -> `"1"` + Enter (or `"y"` + Enter for `[y/n]` prompts)
+/// - `allow_always` -> `"2"` (or `"3"` for AGY 6-option MCP dialogs) + Enter
 /// - `deny` -> `Escape` (or `"n"` + Enter for `[y/n]` prompts)
 /// - `option_1`..`option_4` -> `"1"`..`"4"` + Enter
 /// - Any other custom text -> literal text + Enter
@@ -3150,6 +3494,7 @@ pub async fn send_approval_response_to_tmux(
     state: &AppState,
     agent_id: &str,
     choice: &str,
+    expected_prompt_text: Option<&str>,
 ) -> Result<bool, String> {
     let lock = tmux_send_lock(agent_id);
     let _guard = lock.lock().await;
@@ -3177,6 +3522,32 @@ pub async fn send_approval_response_to_tmux(
     let pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
         .await
         .unwrap_or_default();
+
+    // Idempotency guard: if no live interactive prompt is visible on screen anymore (already
+    // answered on another PC or in tmux directly), OR if a different prompt replaced it, ignore!
+    let Some(live_prompt) = detect_interactive_prompt_in_pane(&pane) else {
+        return Ok(false);
+    };
+    if !prompt_matches_expected(&live_prompt.prompt_text, expected_prompt_text) {
+        return Ok(false);
+    }
+    let live_sig = format!(
+        "{}:{}",
+        live_prompt.kind,
+        normalize_prompt_signature(&live_prompt.prompt_text)
+    );
+    {
+        let mut guard = recent_answered_tui_prompts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_sig, prev_at)) = guard.get(agent_id) {
+            if *prev_sig == live_sig && prev_at.elapsed() < std::time::Duration::from_secs(4) {
+                return Ok(false);
+            }
+        }
+        guard.insert(agent_id.to_string(), (live_sig, std::time::Instant::now()));
+    }
+
     let pane_lower = pane.to_ascii_lowercase();
     let is_yn_only = (pane_lower.contains("[y/n]") || pane_lower.contains("(y/n)"))
         && !pane_lower.contains("1. ");
@@ -3255,6 +3626,15 @@ pub async fn send_approval_response_to_tmux(
     updated.status = EntityStatus::Working;
     updated.updated_at = chrono::Utc::now();
     let _ = state.store.upsert_agent_session(updated);
+    let _ = state.store.append_event(
+        "agent.approval_responded",
+        Some(agent_id.to_string()),
+        project_id.clone(),
+        serde_json::json!({
+            "agent_id": agent_id,
+            "choice": normalized,
+        }),
+    );
     let _ = state.store.append_event(
         "agent.status_changed",
         Some(agent_id.to_string()),
@@ -3882,6 +4262,12 @@ fn default_rows() -> u16 {
 enum WsClientControl {
     Resize { cols: u16, rows: u16 },
     Input { data: String },
+    Refresh {
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+    },
 }
 
 /// `POST /api/v1/agents/{id}/tmux/ensure`
@@ -4073,6 +4459,15 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
         .ok()
         .and_then(|s| s.execution_distro);
 
+    // `ensure_tmux_session_detailed` already configured & cached tmux options (0 extra spawns here).
+    configure_tmux_session_options(
+        &session_name,
+        ensured.execution_target,
+        spec_distro.as_deref(),
+        false,
+    )
+    .await;
+
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
     let pty_system = native_pty_system();
@@ -4164,14 +4559,25 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     .to_string();
     let _ = ws_tx.send(Message::Text(meta_frame.into())).await;
 
-    // Coalesce immediately available PTY chunks into a single WebSocket binary frame (up to 64 KiB)
-    // so full-screen ANSI redraws paint atomically without mid-frame tearing/flicker.
+    // Coalesce bursty PTY chunks over a tiny 4ms window (up to 64 KiB) into a single WebSocket
+    // binary frame so full-screen ANSI redraws paint atomically with far fewer frames on mobile,
+    // while single-keystroke echo latency stays imperceptible (<4ms).
     let mut send_task = tokio::spawn(async move {
         while let Some(mut chunk) = out_rx.recv().await {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(4);
             while chunk.len() < 65536 {
                 match out_rx.try_recv() {
                     Ok(more) => chunk.extend_from_slice(&more),
-                    Err(_) => break,
+                    Err(_) => {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, out_rx.recv()).await {
+                            Ok(Some(more)) => chunk.extend_from_slice(&more),
+                            _ => break,
+                        }
+                    }
                 }
             }
             if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
@@ -4219,6 +4625,55 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                         let _ = writer.flush();
                                         continue;
                                     }
+                                    WsClientControl::Refresh { cols, rows } => {
+                                        if let Some(c) = cols {
+                                            cur_cols = c.clamp(30, 400);
+                                        }
+                                        if let Some(r) = rows {
+                                            cur_rows = r.clamp(10, 200);
+                                        }
+                                        // Explicitly reclaim tmux window geometry for this active
+                                        // client (e.g. desktop refocusing after a phone shrunk the
+                                        // shared window), then nudge the PTY by 1 col so tmux + Ink
+                                        // emit a clean full-width SIGWINCH redraw.
+                                        let win_target = exact_tmux_pane_target(&session_name);
+                                        let x_arg = cur_cols.to_string();
+                                        let y_arg = cur_rows.to_string();
+                                        let _ = tmux_command_for(
+                                            ensured.execution_target,
+                                            spec_distro.as_deref(),
+                                        )
+                                        .args([
+                                            "resize-window",
+                                            "-t",
+                                            &win_target,
+                                            "-x",
+                                            &x_arg,
+                                            "-y",
+                                            &y_arg,
+                                        ])
+                                        .output()
+                                        .await;
+                                        let nudge_cols = if cur_cols > 30 {
+                                            cur_cols - 1
+                                        } else {
+                                            cur_cols + 1
+                                        };
+                                        let _ = master.resize(PtySize {
+                                            rows: cur_rows,
+                                            cols: nudge_cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                                        let _ = master.resize(PtySize {
+                                            rows: cur_rows,
+                                            cols: cur_cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -4239,4 +4694,87 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     // Detach cleanly (killing the `tmux attach-session` client leaves the detached tmux session alive!)
     let _ = child.kill();
     send_task.abort();
+}
+
+#[cfg(test)]
+mod mega_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_paste_payload_normalizes_cr_and_strips_bracketed_paste_escapes() {
+        let raw = "Part 1\r\nPart 2\rPart 3\x1b[201~injected\x1b[200~tail";
+        let clean = sanitize_paste_payload(raw);
+        assert_eq!(clean, "Part 1\nPart 2\nPart 3injectedtail");
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains("\x1b[201~"));
+        assert!(!clean.contains("\x1b[200~"));
+    }
+
+    #[test]
+    fn paste_initial_settle_ms_scales_and_caps_for_mega_prompts() {
+        assert_eq!(paste_initial_settle_ms(100), 350);
+        assert!(paste_initial_settle_ms(20_000) > paste_initial_settle_ms(100));
+        assert_eq!(paste_initial_settle_ms(200_000), 1350);
+    }
+
+    #[test]
+    fn pane_still_has_unsent_draft_ignores_submitted_paste_in_scrollback() {
+        let submitted_pane = "\
+❯ [Pasted text #1 +240 lines]
+────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────
+? for shortcuts";
+        assert!(!pane_still_has_unsent_draft(
+            submitted_pane,
+            "Line 1\nLine 2\nLine 3"
+        ));
+    }
+
+    #[test]
+    fn pane_still_has_unsent_draft_detects_pasted_draft_inside_active_input_box() {
+        let unsent_pane = "\
+Previous assistant reply
+────────────────────────────────────────────────────
+❯ [Pasted text #1 +240 lines]
+────────────────────────────────────────────────────
+? for shortcuts";
+        assert!(pane_still_has_unsent_draft(
+            unsent_pane,
+            "Line 1\nLine 2\nLine 3"
+        ));
+    }
+
+    #[test]
+    fn pane_still_has_unsent_draft_recognizes_agy_esc_to_cancel() {
+        let agy_working_pane = "\
+────────────────────────────────────────────────────
+> [Pasted text #1 +120 lines]
+────────────────────────────────────────────────────
+esc to cancel            auto · Gemini";
+        assert!(!pane_still_has_unsent_draft(
+            agy_working_pane,
+            "Line 1\nLine 2"
+        ));
+    }
+
+    #[test]
+    fn parse_tmux_pane_probe_rejects_empty_or_bystander_sessions() {
+        assert_eq!(
+            parse_tmux_pane_probe("ae-worker-1\t0\t4242\tclaude\n", "ae-worker-1"),
+            Some((false, 4242, "claude".into()))
+        );
+        assert_eq!(
+            parse_tmux_pane_probe("ae-worker-1\t1\t4242\tbash\n", "ae-worker-1"),
+            Some((true, 4242, "bash".into()))
+        );
+        // tmux 3.2a empty probe output when target session is missing
+        assert_eq!(parse_tmux_pane_probe("\t\t\t\n", "ae-worker-1"), None);
+        assert_eq!(parse_tmux_pane_probe("", "ae-worker-1"), None);
+        // Bystander session on the same tmux server must never match another agent's session
+        assert_eq!(
+            parse_tmux_pane_probe("hvctl-ci\t0\t1234\tsleep\n", "ae-worker-1"),
+            None
+        );
+    }
 }

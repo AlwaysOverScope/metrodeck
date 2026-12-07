@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import type { BrowserPreviewTab } from '@/types/protocol';
+import { safeHttpUrl, safePreviewIframeUrl } from '@/utils/urlSafety';
 
 const props = defineProps<{
   tab: BrowserPreviewTab;
@@ -48,18 +49,27 @@ watch(
   }
 );
 
+function safeBrowserUrl(raw: string | undefined | null): string | null {
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
+  return safePreviewIframeUrl(raw, currentOrigin);
+}
+
+const safeIframeSrc = computed(() => safeBrowserUrl(props.tab.url) ?? 'about:blank');
+
 const iframeKey = computed(
-  () => `${props.tab.id}:${props.tab.url}:${props.tab.reload_seq}:${localReloadTick.value}`
+  () => `${props.tab.id}:${safeIframeSrc.value}:${props.tab.reload_seq}:${localReloadTick.value}`
 );
 
 function normalizeUserUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^(localhost|127\.0\.0\.1|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(trimmed)) {
-    return `http://${trimmed}`;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return safeBrowserUrl(trimmed);
   }
-  return `https://${trimmed}`;
+  if (/^(localhost|127\.0\.0\.1|\[::1\]|\d{1,3}(?:\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(trimmed)) {
+    return safeBrowserUrl(`http://${trimmed}`);
+  }
+  return safeBrowserUrl(`https://${trimmed}`);
 }
 
 function submitUrl() {
@@ -80,8 +90,10 @@ function reloadFrame() {
 }
 
 function openExternal() {
+  const safe = safeHttpUrl(props.tab.url);
+  if (!safe) return;
   try {
-    window.open(props.tab.url, '_blank', 'noopener,noreferrer');
+    window.open(safe, '_blank', 'noopener,noreferrer');
   } catch {
     // ignore
   }
@@ -228,10 +240,10 @@ function openExternal() {
       <div class="browser-frame-wrap" :class="`browser-frame-wrap--${viewport}`">
         <iframe
           :key="iframeKey"
-          :src="tab.url"
+          :src="safeIframeSrc"
           class="browser-iframe"
-          :title="tab.title || tab.url"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+          :title="tab.title || safeIframeSrc"
+          sandbox="allow-scripts allow-forms allow-popups"
           allow="fullscreen; autoplay"
           referrerpolicy="no-referrer"
           @load="isLoading = false"

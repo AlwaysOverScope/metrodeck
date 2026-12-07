@@ -11,7 +11,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metrodeck_protocol::InfraAuthMode;
@@ -22,12 +23,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use ring::digest::{digest, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{
     RsaPublicKeyComponents, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED,
     ED25519, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::state::AppState;
@@ -48,6 +51,21 @@ pub const SUPPORTED_OIDC_ALGS: &[&str] = &[
 const CLOCK_SKEW_SECS: i64 = 30;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
 const JWKS_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub const DEVICE_ACCESS_PREFIX: &str = "mdk_ds_";
+pub const DEVICE_REFRESH_PREFIX: &str = "mdk_dr_";
+const DEVICE_ACCESS_TTL_SECS: i64 = 24 * 3600; // 24 hours
+const DEVICE_REFRESH_TTL_SECS: i64 = 30 * 24 * 3600; // 30 days sliding
+const DEVICE_SESSION_MAX_AGE_SECS: i64 = 90 * 24 * 3600; // 90 days absolute ceiling
+const MAX_DEVICE_SESSIONS_PER_DAEMON: usize = 32;
+
+/// Verified identity attached to request extensions after OIDC JWT or device-session authentication.
+#[derive(Debug, Clone)]
+pub struct VerifiedOidcIdentity {
+    pub sub: String,
+    pub email: Option<String>,
+    pub from_device_session: bool,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -236,10 +254,7 @@ static OIDC_VERIFIER: OnceLock<DaemonOidcVerifier> = OnceLock::new();
 
 fn oidc_verifier() -> &'static DaemonOidcVerifier {
     OIDC_VERIFIER.get_or_init(|| DaemonOidcVerifier {
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+        http: crate::net_security::build_lan_http_client(Duration::from_secs(10), false)
             .unwrap_or_else(|_| reqwest::Client::new()),
         jwks_cache: RwLock::new(HashMap::new()),
         last_force_refresh: RwLock::new(HashMap::new()),
@@ -247,10 +262,16 @@ fn oidc_verifier() -> &'static DaemonOidcVerifier {
 }
 
 fn is_loopback_http_url(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    )
 }
 
 impl DaemonOidcVerifier {
@@ -297,7 +318,7 @@ impl DaemonOidcVerifier {
             .json()
             .await
             .map_err(|e| format!("invalid OIDC discovery JSON: {e}"))?;
-        if !doc.jwks_uri.starts_with("https://") && !is_loopback_http_url(&key) {
+        if !doc.jwks_uri.starts_with("https://") && !is_loopback_http_url(&doc.jwks_uri) {
             return Err("OIDC jwks_uri must use https://".into());
         }
 
@@ -332,7 +353,8 @@ impl DaemonOidcVerifier {
         issuer_url: &str,
         allowed_subs: &[String],
         allowed_emails: &[String],
-    ) -> Result<(), (StatusCode, String)> {
+        expected_audiences: &[String],
+    ) -> Result<VerifiedOidcIdentity, (StatusCode, String)> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             return Err((StatusCode::UNAUTHORIZED, "malformed JWT".into()));
@@ -390,9 +412,176 @@ impl DaemonOidcVerifier {
             issuer_url,
             allowed_subs,
             allowed_emails,
-            &configured_oidc_audiences(),
-        )
+            expected_audiences,
+        )?;
+        Ok(VerifiedOidcIdentity {
+            sub: claims.sub,
+            email: claims.email,
+            from_device_session: false,
+        })
     }
+}
+
+/// Public Google OAuth Client ID for MetroDeck's hosted auth broker (`https://auth.metrodeck.app`).
+/// Used as the default expected `aud` when `issuer_url == https://accounts.google.com` and no
+/// custom `METRODECK_OIDC_AUDIENCE` / `GOOGLE_OAUTH_CLIENT_ID` / `--oidc-audience` override is set.
+pub(crate) const DEFAULT_METRODECK_GOOGLE_CLIENT_ID: &str =
+    "976143710117-kbnp4hmk6eotlvr370td6d06nulq1h14.apps.googleusercontent.com";
+
+pub(crate) fn daemon_oidc_issuer(state: &AppState) -> &str {
+    state
+        .config
+        .oidc_issuer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://accounts.google.com")
+}
+
+/// Resolve the effective expected OIDC audiences for the daemon (env + CLI/config + linked profile +
+/// default MetroDeck Google OAuth Client ID when issuer is Google). Used identically by both
+/// `daemon_auth_middleware` and `/health` readiness checks so misconfigurations are caught immediately.
+pub(crate) fn daemon_effective_oidc_audiences(state: &AppState) -> Vec<String> {
+    let issuer = daemon_oidc_issuer(state);
+    let mut extra_audiences = state.config.oidc_audiences.clone();
+    if extra_audiences.is_empty() {
+        let prof = crate::account_sync::get_or_init_profile(state);
+        for acct in prof.linked_accounts {
+            if let Some(cid) = acct.oidc_client_id.filter(|s| !s.trim().is_empty()) {
+                if !extra_audiences.iter().any(|a| a == &cid) {
+                    extra_audiences.push(cid);
+                }
+            }
+        }
+    }
+    resolve_expected_oidc_audiences(issuer, &configured_oidc_audiences(), &extra_audiences)
+}
+
+pub fn daemon_oidc_audience_configured(state: &AppState) -> bool {
+    !daemon_effective_oidc_audiences(state).is_empty()
+}
+
+/// Returns `true` if `token` is a 3-segment JWT whose `exp` claim is within 30s of expiry or already expired.
+/// Non-JWT strings (or JWTs without an `exp` claim) return `false`.
+pub(crate) fn jwt_is_expired(token: &str) -> bool {
+    let mut parts = token.trim().split('.');
+    let (Some(_h), Some(payload_b64), Some(_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64.trim_end_matches('=')) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = val.get("exp").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    now >= exp.saturating_sub(30)
+}
+
+static LATEST_VERIFIED_OIDC_JWT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+/// Cache the latest cryptographically verified OIDC JWT in memory (keyed by issuer) so
+/// daemon -> infra control-plane requests automatically self-heal when the daemon's own
+/// vaulted refresh token has expired or been rotated.
+pub(crate) fn record_verified_oidc_jwt(issuer: &str, token: &str) {
+    let clean_tok = token.trim();
+    if clean_tok.split('.').count() != 3 || jwt_is_expired(clean_tok) {
+        return;
+    }
+    let norm_iss = issuer.trim().trim_end_matches('/').to_ascii_lowercase();
+    let lock = LATEST_VERIFIED_OIDC_JWT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((norm_iss, clean_tok.to_string()));
+    }
+}
+
+/// Return the latest in-memory verified OIDC JWT if it is still non-expired and matches `expected_issuer`.
+pub(crate) fn latest_verified_oidc_jwt(expected_issuer: Option<&str>) -> Option<String> {
+    let lock = LATEST_VERIFIED_OIDC_JWT.get_or_init(|| Mutex::new(None));
+    let guard = lock.lock().ok()?;
+    let (iss, tok) = guard.as_ref()?;
+    if jwt_is_expired(tok) {
+        return None;
+    }
+    if let Some(exp_iss) = expected_issuer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm_exp = exp_iss.trim_end_matches('/').to_ascii_lowercase();
+        if !norm_exp.is_empty() && iss != &norm_exp {
+            return None;
+        }
+    }
+    Some(tok.clone())
+}
+
+/// Shared cryptographic OIDC JWT verifier (signature via JWKS + `iss` + `aud` + `exp` + `nbf` +
+/// `email_verified` + fail-closed allowlist). Returns the verified `VerifiedOidcIdentity`.
+pub(crate) async fn verify_oidc_bearer_identity(
+    token: &str,
+    issuer_url: &str,
+    allowed_subs: &[String],
+    allowed_emails: &[String],
+    extra_audiences: &[String],
+) -> Result<VerifiedOidcIdentity, (StatusCode, String)> {
+    let expected_audiences = resolve_expected_oidc_audiences(
+        issuer_url,
+        &configured_oidc_audiences(),
+        extra_audiences,
+    );
+    oidc_verifier()
+        .verify_rs256_jwt(
+            token,
+            issuer_url,
+            allowed_subs,
+            allowed_emails,
+            &expected_audiences,
+        )
+        .await
+}
+
+fn resolve_expected_oidc_audiences(
+    issuer_url: &str,
+    env_audiences: &[String],
+    extra_audiences: &[String],
+) -> Vec<String> {
+    let mut expected_audiences = Vec::new();
+    for aud in env_audiences.iter().chain(extra_audiences.iter()) {
+        let clean = aud.trim();
+        if !clean.is_empty() && !expected_audiences.iter().any(|x| x == clean) {
+            expected_audiences.push(clean.to_string());
+        }
+    }
+    if expected_audiences.is_empty()
+        && issuer_url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("https://accounts.google.com")
+    {
+        expected_audiences.push(DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string());
+    }
+    expected_audiences
+}
+
+/// Shared cryptographic OIDC JWT verifier returning the verified `sub` claim.
+pub(crate) async fn verify_oidc_bearer_token(
+    token: &str,
+    issuer_url: &str,
+    allowed_subs: &[String],
+    allowed_emails: &[String],
+    extra_audiences: &[String],
+) -> Result<String, (StatusCode, String)> {
+    verify_oidc_bearer_identity(token, issuer_url, allowed_subs, allowed_emails, extra_audiences)
+        .await
+        .map(|id| id.sub)
 }
 
 fn configured_oidc_audiences() -> Vec<String> {
@@ -444,17 +633,22 @@ fn validate_jwt_claims(
         return Err((StatusCode::UNAUTHORIZED, "JWT issuer mismatch".into()));
     }
 
-    if !expected_audiences.is_empty() {
-        let aud_ok = claims
-            .aud
-            .as_ref()
-            .is_some_and(|aud| expected_audiences.iter().any(|exp_aud| aud.contains(exp_aud)));
-        if !aud_ok {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "JWT audience ('aud') does not match configured client".into(),
-            ));
-        }
+    if expected_audiences.is_empty() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "OIDC audience ('aud') is not configured — set METRODECK_OIDC_AUDIENCE or GOOGLE_OAUTH_CLIENT_ID"
+                .into(),
+        ));
+    }
+    let aud_ok = claims
+        .aud
+        .as_ref()
+        .is_some_and(|aud| expected_audiences.iter().any(|exp_aud| aud.contains(exp_aud)));
+    if !aud_ok {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "JWT audience ('aud') does not match configured client".into(),
+        ));
     }
 
     // Fail closed when no allowlist subjects or emails are configured.
@@ -468,12 +662,7 @@ fn validate_jwt_claims(
     }
 
     let sub_ok = allowed_subs.iter().any(|s| s == &claims.sub);
-    let email_verified_ok = if expected_iss.contains("accounts.google.com") {
-        claims.email_verified == Some(true)
-    } else {
-        claims.email_verified != Some(false)
-    };
-    let email_ok = email_verified_ok
+    let email_ok = claims.email_verified == Some(true)
         && claims
             .email
             .as_deref()
@@ -488,25 +677,55 @@ fn validate_jwt_claims(
     Ok(())
 }
 
+/// Extract `(lowercase_hostname, optional_explicit_port)` from a `Host` header value.
+fn extract_host_and_port(host_header: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ipv6, after) = rest.split_once(']')?;
+        let host = ipv6.to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        let h = host.to_ascii_lowercase();
+        if h.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((h, Some(port)));
+    }
+    Some((trimmed.to_ascii_lowercase(), None))
+}
+
 /// Extract bare lowercase hostname from a `Host` header value (stripping optional `:port`).
 fn extract_host_name(host_header: &str) -> String {
-    let trimmed = host_header.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ipv6, _)) = rest.split_once(']') {
-            return ipv6.to_ascii_lowercase();
-        }
-    }
-    trimmed
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    extract_host_and_port(host_header)
+        .map(|(h, _)| h)
+        .unwrap_or_default()
 }
 
 fn is_loopback_hostname(host: &str) -> bool {
     matches!(
         host.to_ascii_lowercase().as_str(),
         "localhost" | "127.0.0.1" | "::1" | "[::1]" | "tauri.localhost"
+    )
+}
+
+/// Returns true only for native Tauri desktop/mobile WebView origins, which regular web browser
+/// pages on `http://localhost:*` or `https://*` cannot forge.
+fn is_tauri_shell_origin(origin: &str) -> bool {
+    matches!(
+        origin.trim(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
     )
 }
 
@@ -518,13 +737,7 @@ pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
     }
 
     // 1. Tauri desktop / mobile WebView origins
-    if matches!(
-        trimmed,
-        "tauri://localhost"
-            | "http://tauri.localhost"
-            | "https://tauri.localhost"
-            | "capacitor://localhost"
-    ) {
+    if is_tauri_shell_origin(trimmed) || trimmed == "capacitor://localhost" {
         return true;
     }
 
@@ -558,19 +771,50 @@ pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
         return true;
     }
 
-    // 4. Same-host origin (e.g. Web UI served from homelab LAN IP, Tailscale `*.ts.net`, or custom domain)
+    // 4. Same-host + exact-port origin (e.g. Web UI served from homelab LAN IP, Tailscale `*.ts.net`,
+    //    or custom domain). Requiring matching port (and scheme for default ports 80/443) blocks
+    //    cross-port attacks from unrelated services sharing the same LAN/Tailscale host.
     if let Some(req_host) = host_header {
-        let req_host_clean = extract_host_name(req_host);
-        if !req_host_clean.is_empty() && req_host_clean == origin_host_clean {
-            return true;
+        if let Some((req_host_clean, req_port)) = extract_host_and_port(req_host) {
+            if !req_host_clean.is_empty() && req_host_clean == origin_host_clean {
+                let port_matches = match req_port {
+                    Some(443) => {
+                        parsed.scheme() == "https" && parsed.port_or_known_default() == Some(443)
+                    }
+                    Some(80) => {
+                        parsed.scheme() == "http" && parsed.port_or_known_default() == Some(80)
+                    }
+                    Some(p) => parsed.port_or_known_default() == Some(p),
+                    None => parsed.port().is_none(),
+                };
+                if port_matches {
+                    return true;
+                }
+            }
         }
     }
 
     false
 }
 
+fn trust_proxy_enabled() -> bool {
+    std::env::var("METRODECK_TRUST_PROXY")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Prevent DNS rebinding against direct loopback connections: reject unknown public `Host` headers.
+#[cfg(test)]
 fn is_allowed_loopback_host(host_header: &str, bind_addr: &str) -> bool {
+    is_allowed_loopback_host_with_proxy(host_header, bind_addr, true)
+}
+
+fn is_allowed_loopback_host_with_proxy(
+    host_header: &str,
+    bind_addr: &str,
+    allow_configured_hosts: bool,
+) -> bool {
     let host = extract_host_name(host_header);
     if host.is_empty() || is_loopback_hostname(&host) {
         return true;
@@ -579,13 +823,15 @@ fn is_allowed_loopback_host(host_header: &str, bind_addr: &str) -> bool {
     if !bind_host.is_empty() && bind_host != "0.0.0.0" && bind_host != "::" && host == bind_host {
         return true;
     }
-    if let Ok(extra) = std::env::var("METRODECK_ALLOWED_HOSTS") {
-        if extra
-            .split(',')
-            .map(str::trim)
-            .any(|h| !h.is_empty() && h.eq_ignore_ascii_case(&host))
-        {
-            return true;
+    if allow_configured_hosts {
+        if let Ok(extra) = std::env::var("METRODECK_ALLOWED_HOSTS") {
+            if extra
+                .split(',')
+                .map(str::trim)
+                .any(|h| !h.is_empty() && h.eq_ignore_ascii_case(&host))
+            {
+                return true;
+            }
         }
     }
     false
@@ -597,7 +843,7 @@ fn allows_query_token(path: &str) -> bool {
     path == "/api/v1/events/stream" || path.ends_with("/ws") || path.ends_with("/stream")
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -671,17 +917,519 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn is_public_path(path: &str) -> bool {
-    // Public health/OAuth callback + self-authenticated per-infra rotating lease endpoints
-    // (which perform their own cryptographic verification of `mdk_iat_...` / `mdk_irt_...`).
+    // Public health/info/OAuth callback + self-authenticated endpoints (which perform
+    // their own cryptographic verification of scoped broker tokens, signed MCP session
+    // tokens, rotating mobile/device refresh tokens, or per-infra `mdk_iat_...` / `mdk_irt_...` leases).
     matches!(
         path,
         "/health"
+            | "/healthz"
+            | "/api/v1/info"
             | "/api/v1/account/oauth/callback"
+            | "/api/v1/auth/device-session/refresh"
+            | "/api/v1/auth/device-session/revoke"
+            | "/api/v1/internal/git-credential"
+            | "/mcp"
             | "/api/v1/infra-leases/rotate"
             | "/api/v1/infra-leases/whoami"
             | "/api/v1/infra-leases/secrets"
             | "/api/v1/infra-leases/secrets/resolve"
     )
+}
+
+// ============================================================================
+// Rotating Device-Bound Sessions (`mdk_ds_` access + `mdk_dr_` single-use refresh)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredDeviceSession {
+    session_id: String,
+    family_id: String,
+    client_id: String,
+    device_name: String,
+    subject: String,
+    #[serde(default)]
+    email: Option<String>,
+    access_hash: String,
+    access_expires_at: i64,
+    refresh_hash: String,
+    refresh_expires_at: i64,
+    created_at: i64,
+    last_used_at: i64,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    used_refresh_hashes: Vec<String>,
+}
+
+fn device_sessions_cache() -> &'static Mutex<HashMap<PathBuf, Vec<StoredDeviceSession>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<StoredDeviceSession>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn device_sessions_file_path(state: &AppState) -> PathBuf {
+    state.config.credentials_dir.join("device_sessions.json")
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn sha256_b64(raw: &str) -> String {
+    let d = digest(&SHA256, raw.as_bytes());
+    URL_SAFE_NO_PAD.encode(d.as_ref())
+}
+
+fn generate_prefixed_secret(prefix: &str) -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 32];
+    rng.fill(&mut bytes)
+        .map_err(|_| "CSPRNG unavailable".to_string())?;
+    Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+fn load_device_sessions_locked<'a>(
+    cache: &'a mut HashMap<PathBuf, Vec<StoredDeviceSession>>,
+    path: &Path,
+) -> &'a mut Vec<StoredDeviceSession> {
+    cache.entry(path.to_path_buf()).or_insert_with(|| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<StoredDeviceSession>>(&raw).ok())
+            .unwrap_or_default()
+    })
+}
+
+fn persist_device_sessions(path: &Path, sessions: &[StoredDeviceSession]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(json_bytes) = serde_json::to_vec_pretty(sessions) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json_bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn resolve_effective_oidc_allowlist(state: &AppState) -> (Vec<String>, Vec<String>) {
+    let mut allowed_subs = state.config.oidc_allowed_subs.clone();
+    let mut allowed_emails = state.config.oidc_allowed_emails.clone();
+    if allowed_subs.is_empty() && allowed_emails.is_empty() {
+        let prof = crate::account_sync::get_or_init_profile(state);
+        for acct in prof.linked_accounts {
+            if !acct.subject.trim().is_empty() {
+                allowed_subs.push(acct.subject);
+            }
+            if let Some(em) = acct.email.filter(|s| !s.trim().is_empty()) {
+                allowed_emails.push(em);
+            }
+        }
+        if let Some(em) = prof.primary_email.filter(|s| !s.trim().is_empty()) {
+            if !allowed_emails.iter().any(|a| a.eq_ignore_ascii_case(&em)) {
+                allowed_emails.push(em);
+            }
+        }
+    }
+    (allowed_subs, allowed_emails)
+}
+
+fn identity_is_still_allowed(
+    state: &AppState,
+    sub: &str,
+    email: Option<&str>,
+) -> bool {
+    if state.config.auth_mode != InfraAuthMode::Oidc {
+        return true;
+    }
+    let (allowed_subs, allowed_emails) = resolve_effective_oidc_allowlist(state);
+    if allowed_subs.is_empty() && allowed_emails.is_empty() {
+        return false;
+    }
+    let sub_ok = !sub.trim().is_empty() && allowed_subs.iter().any(|s| s == sub);
+    let email_ok = email
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .is_some_and(|em| allowed_emails.iter().any(|a| a.eq_ignore_ascii_case(em)));
+    sub_ok || email_ok
+}
+
+fn verify_device_access_token(
+    state: &AppState,
+    token: &str,
+) -> Result<VerifiedOidcIdentity, (StatusCode, String)> {
+    let token_hash = sha256_b64(token);
+    let path = device_sessions_file_path(state);
+    let now = now_unix_secs();
+
+    let mut guard = device_sessions_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = load_device_sessions_locked(&mut guard, &path);
+    let Some(sess) = list
+        .iter_mut()
+        .find(|s| constant_time_eq(s.access_hash.as_bytes(), token_hash.as_bytes()))
+    else {
+        return Err((StatusCode::UNAUTHORIZED, "unknown device session token".into()));
+    };
+    if sess.revoked {
+        return Err((StatusCode::UNAUTHORIZED, "device session has been revoked".into()));
+    }
+    if now > sess.access_expires_at || now > sess.created_at + DEVICE_SESSION_MAX_AGE_SECS {
+        return Err((StatusCode::UNAUTHORIZED, "device session access token expired".into()));
+    }
+    let sub = sess.subject.clone();
+    let email = sess.email.clone();
+    sess.last_used_at = now;
+    drop(guard);
+
+    if !identity_is_still_allowed(state, &sub, email.as_deref()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "device session account is no longer authorized for this daemon".into(),
+        ));
+    }
+
+    Ok(VerifiedOidcIdentity {
+        sub,
+        email,
+        from_device_session: true,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateDeviceSessionBody {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+/// `POST /api/v1/auth/device-session` — Exchange a verified OIDC sign-in (or active operator auth)
+/// for a 24h access token + 30-day single-use rotating refresh token bound to this device.
+pub async fn api_create_device_session(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let identity = req.extensions().get::<VerifiedOidcIdentity>().cloned();
+    if state.config.auth_mode == InfraAuthMode::Oidc && identity.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "valid OIDC identity required to mint a device session" })),
+        ));
+    }
+    let body_bytes = axum::body::to_bytes(req.into_body(), 32 * 1024)
+        .await
+        .unwrap_or_default();
+    let body: CreateDeviceSessionBody = serde_json::from_slice(&body_bytes).unwrap_or(CreateDeviceSessionBody {
+        client_id: None,
+        device_name: None,
+    });
+
+    let access_token = generate_prefixed_secret(DEVICE_ACCESS_PREFIX).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let refresh_token = generate_prefixed_secret(DEVICE_REFRESH_PREFIX).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+
+    let now = now_unix_secs();
+    let access_expires_at = now + DEVICE_ACCESS_TTL_SECS;
+    let refresh_expires_at = now + DEVICE_REFRESH_TTL_SECS;
+    let session_id = format!("ds_{}", uuid::Uuid::now_v7().simple());
+    let family_id = format!("df_{}", uuid::Uuid::now_v7().simple());
+    let client_id = body
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mobile-client")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let device_name = body
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Mobile Device")
+        .chars()
+        .take(120)
+        .collect::<String>();
+
+    let (subject, email) = match identity {
+        Some(id) => (id.sub, id.email),
+        None => ("local-operator".to_string(), None),
+    };
+
+    let record = StoredDeviceSession {
+        session_id: session_id.clone(),
+        family_id,
+        client_id: client_id.clone(),
+        device_name,
+        subject,
+        email,
+        access_hash: sha256_b64(&access_token),
+        access_expires_at,
+        refresh_hash: sha256_b64(&refresh_token),
+        refresh_expires_at,
+        created_at: now,
+        last_used_at: now,
+        revoked: false,
+        used_refresh_hashes: Vec::new(),
+    };
+
+    let path = device_sessions_file_path(&state);
+    {
+        let mut guard = device_sessions_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = load_device_sessions_locked(&mut guard, &path);
+        // Replace previous non-revoked sessions for the exact same client_id so re-enrolling
+        // from the same phone doesn't accumulate stale device rows.
+        list.retain(|s| s.client_id != client_id || s.revoked);
+        // Prune expired / revoked records older than 7 days
+        list.retain(|s| {
+            (!s.revoked && now <= s.refresh_expires_at)
+                || (now - s.last_used_at < 7 * 24 * 3600)
+        });
+        list.push(record);
+        if list.len() > MAX_DEVICE_SESSIONS_PER_DAEMON {
+            list.sort_by_key(|s| s.last_used_at);
+            let excess = list.len() - MAX_DEVICE_SESSIONS_PER_DAEMON;
+            list.drain(0..excess);
+        }
+        persist_device_sessions(&path, list);
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": session_id,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_in": DEVICE_ACCESS_TTL_SECS,
+        "refresh_expires_in": DEVICE_REFRESH_TTL_SECS,
+        "expires_at": access_expires_at,
+        "refresh_expires_at": refresh_expires_at,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RefreshDeviceSessionBody {
+    pub refresh_token: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+/// `POST /api/v1/auth/device-session/refresh` — Rotate a single-use `mdk_dr_...` refresh token
+/// for a new 24h access token + 30d refresh token (with reuse-detection family revocation).
+pub async fn api_refresh_device_session(
+    State(state): State<AppState>,
+    Json(body): Json<RefreshDeviceSessionBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let raw = body.refresh_token.trim();
+    if !raw.starts_with(DEVICE_REFRESH_PREFIX) || raw.len() < DEVICE_REFRESH_PREFIX.len() + 16 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid refresh token format" })),
+        ));
+    }
+
+    let presented_hash = sha256_b64(raw);
+    let path = device_sessions_file_path(&state);
+    let now = now_unix_secs();
+
+    let next_access = generate_prefixed_secret(DEVICE_ACCESS_PREFIX).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    let next_refresh = generate_prefixed_secret(DEVICE_REFRESH_PREFIX).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+
+    let mut guard = device_sessions_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = load_device_sessions_locked(&mut guard, &path);
+
+    // 1. Reuse detection: if this refresh token was already rotated out, revoke the entire family!
+    if let Some(reused_family) = list
+        .iter()
+        .find(|s| {
+            s.used_refresh_hashes
+                .iter()
+                .any(|h| constant_time_eq(h.as_bytes(), presented_hash.as_bytes()))
+        })
+        .map(|s| s.family_id.clone())
+    {
+        for s in list.iter_mut() {
+            if s.family_id == reused_family {
+                s.revoked = true;
+            }
+        }
+        persist_device_sessions(&path, list);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "refresh token reuse detected — device session revoked" })),
+        ));
+    }
+
+    let Some(idx) = list
+        .iter()
+        .position(|s| constant_time_eq(s.refresh_hash.as_bytes(), presented_hash.as_bytes()))
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid or expired device refresh token" })),
+        ));
+    };
+
+    let sess = &list[idx];
+    if sess.revoked {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "device session has been revoked" })),
+        ));
+    }
+    if now > sess.refresh_expires_at || now > sess.created_at + DEVICE_SESSION_MAX_AGE_SECS {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "device refresh token has expired — please sign in again" })),
+        ));
+    }
+    if let Some(cid) = body.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if sess.client_id != cid {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "device session client_id mismatch" })),
+            ));
+        }
+    }
+    let sub = sess.subject.clone();
+    let email = sess.email.clone();
+    if !identity_is_still_allowed(&state, &sub, email.as_deref()) {
+        list[idx].revoked = true;
+        persist_device_sessions(&path, list);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "account is no longer authorized for this daemon" })),
+        ));
+    }
+
+    let access_expires_at = (now + DEVICE_ACCESS_TTL_SECS).min(list[idx].created_at + DEVICE_SESSION_MAX_AGE_SECS);
+    let refresh_expires_at = (now + DEVICE_REFRESH_TTL_SECS).min(list[idx].created_at + DEVICE_SESSION_MAX_AGE_SECS);
+
+    let old_refresh_hash = list[idx].refresh_hash.clone();
+    list[idx].used_refresh_hashes.push(old_refresh_hash);
+    if list[idx].used_refresh_hashes.len() > 24 {
+        let excess = list[idx].used_refresh_hashes.len() - 24;
+        list[idx].used_refresh_hashes.drain(0..excess);
+    }
+    list[idx].access_hash = sha256_b64(&next_access);
+    list[idx].access_expires_at = access_expires_at;
+    list[idx].refresh_hash = sha256_b64(&next_refresh);
+    list[idx].refresh_expires_at = refresh_expires_at;
+    list[idx].last_used_at = now;
+    let session_id = list[idx].session_id.clone();
+
+    persist_device_sessions(&path, list);
+
+    Ok(Json(json!({
+        "ok": true,
+        "session_id": session_id,
+        "access_token": next_access,
+        "refresh_token": next_refresh,
+        "expires_in": (access_expires_at - now).max(0),
+        "refresh_expires_in": (refresh_expires_at - now).max(0),
+        "expires_at": access_expires_at,
+        "refresh_expires_at": refresh_expires_at,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeDeviceSessionBody {
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+}
+
+/// `POST /api/v1/auth/device-session/revoke` — Immediately revoke a device session on sign-out.
+pub async fn api_revoke_device_session(
+    State(state): State<AppState>,
+    Json(body): Json<RevokeDeviceSessionBody>,
+) -> Json<Value> {
+    let ref_hash = body
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with(DEVICE_REFRESH_PREFIX))
+        .map(sha256_b64);
+    let acc_hash = body
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with(DEVICE_ACCESS_PREFIX))
+        .map(sha256_b64);
+
+    if ref_hash.is_none() && acc_hash.is_none() {
+        return Json(json!({ "ok": true, "revoked": 0 }));
+    }
+
+    let path = device_sessions_file_path(&state);
+    let mut guard = device_sessions_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = load_device_sessions_locked(&mut guard, &path);
+
+    let mut target_families: Vec<String> = Vec::new();
+    for s in list.iter() {
+        let match_ref = ref_hash.as_deref().is_some_and(|h| {
+            constant_time_eq(s.refresh_hash.as_bytes(), h.as_bytes())
+                || s.used_refresh_hashes
+                    .iter()
+                    .any(|u| constant_time_eq(u.as_bytes(), h.as_bytes()))
+        });
+        let match_acc = acc_hash
+            .as_deref()
+            .is_some_and(|h| constant_time_eq(s.access_hash.as_bytes(), h.as_bytes()));
+        if match_ref || match_acc {
+            target_families.push(s.family_id.clone());
+        }
+    }
+
+    let mut revoked = 0usize;
+    for s in list.iter_mut() {
+        if target_families.contains(&s.family_id) && !s.revoked {
+            s.revoked = true;
+            revoked += 1;
+        }
+    }
+    if revoked > 0 {
+        persist_device_sessions(&path, list);
+    }
+
+    Json(json!({ "ok": true, "revoked": revoked }))
 }
 
 fn auth_error_response(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -698,13 +1446,47 @@ fn auth_error_response(status: StatusCode, msg: impl Into<String>) -> Response {
 
 pub async fn daemon_auth_middleware(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    // 1. Always enforce Origin allowlist (blocks cross-origin browser attacks against localhost
-    //    even in Disabled auth mode or on loopback connections).
     let host_header = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+
+    // 1. Always enforce DNS-rebinding Host guard on loopback peer sockets BEFORE Origin
+    //    matching (so spoofed `Host: attacker` + `Origin: http://attacker` + `X-Real-Ip`
+    //    can never pass same-host Origin matching or bypass Host validation).
+    let has_forwarded = req.headers().contains_key("x-forwarded-for")
+        || req.headers().contains_key("x-forwarded-host")
+        || req.headers().contains_key("forwarded")
+        || req.headers().contains_key("x-real-ip")
+        || req.headers().contains_key("cf-connecting-ip");
+    let is_loopback_peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback());
+    let trust_proxy = trust_proxy_enabled();
+    if is_loopback_peer {
+        let enforce_host_guard =
+            state.config.auth_mode == InfraAuthMode::Disabled || !has_forwarded || !trust_proxy;
+        if enforce_host_guard {
+            if let Some(h) = host_header {
+                let allow_configured = !has_forwarded || trust_proxy;
+                if !is_allowed_loopback_host_with_proxy(
+                    h,
+                    &state.config.bind_addr,
+                    allow_configured,
+                ) {
+                    return auth_error_response(
+                        StatusCode::FORBIDDEN,
+                        "invalid Host header for loopback request",
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Always enforce Origin allowlist (blocks cross-origin browser attacks against localhost
+    //    even in Disabled auth mode or on loopback connections).
+    let origin_allowed = if let Some(origin_val) = req.headers().get(header::ORIGIN) {
         let allowed = origin_val
             .to_str()
             .map(|o| is_allowed_origin(o, host_header))
@@ -715,23 +1497,24 @@ pub async fn daemon_auth_middleware(
                 "cross-origin request blocked by daemon origin policy",
             );
         }
-    }
+        true
+    } else {
+        false
+    };
 
-    // 2. Always enforce DNS-rebinding Host guard on direct loopback requests.
-    let has_forwarded = req.headers().contains_key("x-forwarded-for")
-        || req.headers().contains_key("x-forwarded-host")
-        || req.headers().contains_key("forwarded");
-    let is_direct_loopback = !has_forwarded
-        && req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback());
-    if is_direct_loopback {
-        if let Some(h) = host_header {
-            if !is_allowed_loopback_host(h, &state.config.bind_addr) {
+    // 2b. Block cross-site browser mutating requests via Sec-Fetch-Site unless the request
+    //     carries an explicitly allowlisted Origin (e.g. Tauri Desktop WebView2 at
+    //     `http://tauri.localhost` or a Tailscale web UI talking to a loopback/LAN daemon).
+    if !origin_allowed && !matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS) {
+        if let Some(sfs) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        {
+            if sfs.trim().eq_ignore_ascii_case("cross-site") {
                 return auth_error_response(
                     StatusCode::FORBIDDEN,
-                    "invalid Host header for loopback request",
+                    "cross-site mutating request blocked by Sec-Fetch-Site policy",
                 );
             }
         }
@@ -740,12 +1523,28 @@ pub async fn daemon_auth_middleware(
     if state.config.auth_mode == InfraAuthMode::Disabled {
         return next.run(req).await;
     }
-    if req.method() == Method::OPTIONS || is_public_path(req.uri().path()) {
+    if req.method() == Method::OPTIONS
+        || is_public_path(req.uri().path())
+        || (req.method() == Method::GET && req.uri().path().starts_with("/branch-ui/"))
+    {
         return next.run(req).await;
     }
 
-    // Allow direct loopback requests (local MCP / CLI / git-credential-helper) unless reverse-proxied.
-    if is_direct_loopback {
+    // Allow direct loopback requests from:
+    //   1) Non-browser local clients (CLI / MCP / git-credential-helper) with no browser headers, OR
+    //   2) The native Tauri desktop WebView (`tauri://localhost`, `http(s)://tauri.localhost`),
+    //      whose Origin cannot be forged by regular browser tabs on `http://localhost:*` or `https://*`.
+    // Browser requests from any other localhost/web origin or carrying `Sec-Fetch-Mode` without a
+    // Tauri shell Origin MUST still present valid credentials when auth_mode != Disabled.
+    let is_direct_loopback = is_loopback_peer && !has_forwarded;
+    let is_tauri_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_tauri_shell_origin);
+    let has_browser_headers = req.headers().contains_key(header::ORIGIN)
+        || req.headers().contains_key("sec-fetch-mode");
+    if is_direct_loopback && (!has_browser_headers || is_tauri_origin) {
         return next.run(req).await;
     }
 
@@ -792,39 +1591,38 @@ pub async fn daemon_auth_middleware(
                 }
             }
 
-            let issuer = state
-                .config
-                .oidc_issuer
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("https://accounts.google.com");
-
-            let mut allowed_subs = state.config.oidc_allowed_subs.clone();
-            let mut allowed_emails = state.config.oidc_allowed_emails.clone();
-            if allowed_subs.is_empty() && allowed_emails.is_empty() {
-                // Fall back to the daemon's own linked SetupSyncProfile accounts
-                let prof = crate::account_sync::get_or_init_profile(&state);
-                for acct in prof.linked_accounts {
-                    if !acct.subject.trim().is_empty() {
-                        allowed_subs.push(acct.subject);
+            // Accept short-lived device-bound access tokens (`mdk_ds_...`) minted from a prior
+            // verified OIDC sign-in (still re-checked live against the OIDC allowlist).
+            if token.starts_with(DEVICE_ACCESS_PREFIX) {
+                match verify_device_access_token(&state, &token) {
+                    Ok(identity) => {
+                        req.extensions_mut().insert(identity);
+                        return next.run(req).await;
                     }
-                    if let Some(em) = acct.email.filter(|s| !s.trim().is_empty()) {
-                        allowed_emails.push(em);
-                    }
-                }
-                if let Some(em) = prof.primary_email.filter(|s| !s.trim().is_empty()) {
-                    if !allowed_emails.iter().any(|a| a.eq_ignore_ascii_case(&em)) {
-                        allowed_emails.push(em);
-                    }
+                    Err((status, msg)) => return auth_error_response(status, msg),
                 }
             }
 
-            match oidc_verifier()
-                .verify_rs256_jwt(&token, issuer, &allowed_subs, &allowed_emails)
-                .await
+            let issuer = daemon_oidc_issuer(&state);
+
+            let (allowed_subs, allowed_emails) = resolve_effective_oidc_allowlist(&state);
+
+            let extra_audiences = daemon_effective_oidc_audiences(&state);
+
+            match verify_oidc_bearer_identity(
+                &token,
+                issuer,
+                &allowed_subs,
+                &allowed_emails,
+                &extra_audiences,
+            )
+            .await
             {
-                Ok(()) => next.run(req).await,
+                Ok(identity) => {
+                    record_verified_oidc_jwt(issuer, &token);
+                    req.extensions_mut().insert(identity);
+                    next.run(req).await
+                }
                 Err((status, msg)) => auth_error_response(status, msg),
             }
         }
@@ -1004,7 +1802,7 @@ mod tests {
                 "https://accounts.google.com",
                 &["user-123".into()],
                 &[],
-                &[],
+                &["test-aud".to_string()],
             )
             .unwrap_err()
             .0,
@@ -1212,6 +2010,26 @@ mod tests {
         let resp = app.clone().oneshot(rebind_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
+        // 3b. SRV-R3-C1: DNS-rebinding with spoofed Origin + X-Real-Ip / X-Forwarded-For MUST still be rejected with 403
+        for fwd_hdr in ["x-real-ip", "x-forwarded-for"] {
+            let mut rebind_fwd_req = Request::builder()
+                .uri("/api/v1/projects")
+                .header(header::HOST, "rebind.attacker.example:8420")
+                .header(header::ORIGIN, "http://rebind.attacker.example:8420")
+                .header(fwd_hdr, "1.2.3.4")
+                .body(Body::empty())
+                .unwrap();
+            rebind_fwd_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54325))));
+            let resp = app.clone().oneshot(rebind_fwd_req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "spoofed {fwd_hdr} must not bypass loopback DNS-rebinding Host guard"
+            );
+        }
+
         // 4. Trusted Tauri desktop origin + valid loopback Host succeeds
         let mut ok_req = Request::builder()
             .uri("/api/v1/projects")
@@ -1232,6 +2050,539 @@ mod tests {
         assert!(is_allowed_origin("https://deck.myhomelab.ts.net", Some("deck.myhomelab.ts.net")));
         assert!(!is_allowed_origin("https://evil.example", Some("deck.myhomelab.ts.net")));
         assert!(!is_allowed_origin("null", Some("127.0.0.1:8420")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn security_hardening_checks_loopback_url_oidc_fail_closed_sec_fetch_and_forwarded_headers() {
+        // 1. is_loopback_http_url exact host check blocks prefix spoofing
+        assert!(is_loopback_http_url("http://localhost:8080/jwks"));
+        assert!(is_loopback_http_url("http://127.0.0.1:8080/jwks"));
+        assert!(is_loopback_http_url("http://[::1]:8080/jwks"));
+        assert!(!is_loopback_http_url("http://localhost.evil.com/jwks"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com/jwks"));
+        assert!(!is_loopback_http_url("https://localhost:8080/jwks"));
+
+        // 2. OIDC fails closed on empty expected_audiences and requires email_verified=true for ALL issuers
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 600;
+        let non_google_unverified = JwtClaims {
+            sub: "user-999".into(),
+            iss: Some("https://idp.corp.example".into()),
+            aud: Some(JwtAudience::Single("corp-client".into())),
+            exp: Some(future_exp),
+            nbf: None,
+            email: Some("owner@corp.example".into()),
+            email_verified: None,
+        };
+        assert_eq!(
+            validate_jwt_claims(
+                &non_google_unverified,
+                "https://idp.corp.example",
+                &["user-999".into()],
+                &[],
+                &[],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Email match fails when email_verified is None even for non-Google issuer
+        assert_eq!(
+            validate_jwt_claims(
+                &non_google_unverified,
+                "https://idp.corp.example",
+                &[],
+                &["owner@corp.example".into()],
+                &["corp-client".into()],
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // sub-matched account still succeeds when email_verified is absent
+        assert!(validate_jwt_claims(
+            &non_google_unverified,
+            "https://idp.corp.example",
+            &["user-999".into()],
+            &[],
+            &["corp-client".into()],
+        )
+        .is_ok());
+
+        // 3. Sec-Fetch-Site, x-real-ip, cf-connecting-ip, and /api/v1/internal/git-credential
+        let tmp = std::env::temp_dir().join(format!("ae-auth-sec-{}", uuid::Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::PairingToken,
+            pairing_token: Some("tok-sec-123".into()),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        let app = build_router(state);
+
+        // Sec-Fetch-Site: cross-site without allowlisted Origin blocks mutating POST
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/projects")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Sec-Fetch-Site: cross-site WITH explicitly allowlisted Tauri Origin passes origin/CSRF check
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/sync")
+                    .header(header::ORIGIN, "http://tauri.localhost")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::from(r#"{"client_id":"desktop","after_seq":0,"limit":10,"commands":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Sec-Fetch-Site: cross-site does not block GET
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/projects")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // x-real-ip and cf-connecting-ip disable direct loopback bypass -> 401
+        for hdr in ["x-real-ip", "cf-connecting-ip"] {
+            let mut req = Request::builder()
+                .uri("/api/v1/projects")
+                .header(hdr, "203.0.113.10")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "header {hdr} must block loopback bypass");
+        }
+
+        assert!(is_public_path("/api/v1/internal/git-credential"));
+
+        // SRV-R2-C2: Direct loopback WITH browser Origin or Sec-Fetch-Mode requires auth when enabled
+        let mut browser_origin_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::ORIGIN, "http://localhost:5173")
+            .body(Body::empty())
+            .unwrap();
+        browser_origin_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55556))));
+        let resp = app.clone().oneshot(browser_origin_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let mut browser_fetch_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header("sec-fetch-mode", "cors")
+            .body(Body::empty())
+            .unwrap();
+        browser_fetch_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55557))));
+        let resp = app.clone().oneshot(browser_fetch_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // When auth_mode != Disabled, unauthenticated remote and proxied requests MUST be rejected
+        // on all privileged operator endpoints (even without browser Origin/Sec-Fetch-Mode headers).
+        for (method, uri) in [
+            (Method::GET, "/api/v1/projects"),
+            (Method::GET, "/api/v1/secrets"),
+            (Method::POST, "/api/v1/approvals/apr-1/decide"),
+            (Method::GET, "/api/v1/extensions"),
+            (Method::GET, "/api/v1/infras"),
+        ] {
+            let mut remote_req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header(header::HOST, "homelab.ts.net:8420")
+                .body(Body::empty())
+                .unwrap();
+            remote_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([100, 70, 189, 55], 55558))));
+            let resp = app.clone().oneshot(remote_req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated remote request to {uri} must be rejected in PairingToken mode"
+            );
+
+            let mut proxied_req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8420")
+                .header("x-forwarded-for", "100.70.189.55")
+                .body(Body::empty())
+                .unwrap();
+            proxied_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55558))));
+            let resp = app.clone().oneshot(proxied_req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated proxied loopback request to {uri} must be rejected in PairingToken mode"
+            );
+        }
+
+        // Authenticated loopback request with valid Bearer token succeeds
+        let mut authed_cli_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+            .body(Body::empty())
+            .unwrap();
+        authed_cli_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55559))));
+        let resp = app.clone().oneshot(authed_cli_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Native Tauri desktop WebView on direct loopback succeeds (browser tabs cannot forge tauri://localhost),
+        // while proxied/remote requests carrying a spoofed Tauri Origin still require valid credentials.
+        for tauri_origin in ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"] {
+            let mut tauri_local = Request::builder()
+                .uri("/api/v1/projects")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::ORIGIN, tauri_origin)
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap();
+            tauri_local
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55559))));
+            let resp = app.clone().oneshot(tauri_local).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "local Tauri origin {tauri_origin} should succeed");
+
+            let mut tauri_remote = Request::builder()
+                .uri("/api/v1/projects")
+                .header(header::HOST, "homelab.ts.net:8420")
+                .header(header::ORIGIN, tauri_origin)
+                .header("sec-fetch-mode", "cors")
+                .body(Body::empty())
+                .unwrap();
+            tauri_remote
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([100, 70, 189, 55], 55560))));
+            let resp = app.clone().oneshot(tauri_remote).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "remote Tauri origin {tauri_origin} must still require auth"
+            );
+        }
+
+        // SRV-R2-C2: Same-host cross-port Origin on LAN/Tailscale is blocked
+        assert!(is_allowed_origin("http://homelab.ts.net:8420", Some("homelab.ts.net:8420")));
+        assert!(!is_allowed_origin("http://homelab.ts.net:3000", Some("homelab.ts.net:8420")));
+        assert!(!is_allowed_origin("http://homelab.ts.net:3000", Some("homelab.ts.net")));
+        assert!(!is_allowed_origin("http://homelab.ts.net:443", Some("homelab.ts.net:443")));
+
+        // SRV-R2-C2: Private Network Access preflight omits Allow-Private-Network for untrusted Origin
+        let evil_pna = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/v1/sync")
+            .header(header::ORIGIN, "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-private-network", "true")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(evil_pna).await.unwrap();
+        assert!(
+            resp.headers()
+                .get("access-control-allow-private-network")
+                .is_none(),
+            "untrusted origin must not receive Access-Control-Allow-Private-Network"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_expected_oidc_audiences_defaults_to_metrodeck_google_client_and_fails_closed_for_custom_idps() {
+        // Google issuer with no overrides defaults to MetroDeck's public Google OAuth Client ID
+        assert_eq!(
+            resolve_expected_oidc_audiences("https://accounts.google.com", &[], &[]),
+            vec![DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string()]
+        );
+        assert_eq!(
+            resolve_expected_oidc_audiences("https://accounts.google.com/", &[], &[]),
+            vec![DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string()]
+        );
+
+        // Explicit env or config overrides replace the default rather than widening it
+        assert_eq!(
+            resolve_expected_oidc_audiences(
+                "https://accounts.google.com",
+                &["custom-google-client.apps.googleusercontent.com".into()],
+                &[],
+            ),
+            vec!["custom-google-client.apps.googleusercontent.com".to_string()]
+        );
+        assert_eq!(
+            resolve_expected_oidc_audiences(
+                "https://accounts.google.com",
+                &[],
+                &["config-client.apps.googleusercontent.com".into()],
+            ),
+            vec!["config-client.apps.googleusercontent.com".to_string()]
+        );
+
+        // Non-Google issuers remain strictly fail-closed when unconfigured
+        assert!(resolve_expected_oidc_audiences("https://idp.corp.example", &[], &[]).is_empty());
+
+        // Validate claims against resolved default Google audience: accepts MetroDeck client, rejects third-party Google app
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 600;
+        let google_default_aud =
+            resolve_expected_oidc_audiences("https://accounts.google.com", &[], &[]);
+        let metrodeck_google_claims = JwtClaims {
+            sub: "111711769917431407201".into(),
+            iss: Some("https://accounts.google.com".into()),
+            aud: Some(JwtAudience::Single(DEFAULT_METRODECK_GOOGLE_CLIENT_ID.into())),
+            exp: Some(future_exp),
+            nbf: None,
+            email: Some("owner@gmail.com".into()),
+            email_verified: Some(true),
+        };
+        assert!(validate_jwt_claims(
+            &metrodeck_google_claims,
+            "https://accounts.google.com",
+            &["111711769917431407201".into()],
+            &[],
+            &google_default_aud,
+        )
+        .is_ok());
+
+        let third_party_google_claims = JwtClaims {
+            aud: Some(JwtAudience::Single("other-app.apps.googleusercontent.com".into())),
+            ..metrodeck_google_claims
+        };
+        assert_eq!(
+            validate_jwt_claims(
+                &third_party_google_claims,
+                "https://accounts.google.com",
+                &["111711769917431407201".into()],
+                &[],
+                &google_default_aud,
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_reports_oidc_audience_readiness_for_google_and_custom_idps() {
+        let tmp = std::env::temp_dir().join(format!("ae-oidc-health-{}", uuid::Uuid::now_v7().simple()));
+        let google_cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("google.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://accounts.google.com".into()),
+            oidc_allowed_subs: vec!["111711769917431407201".into()],
+            ..AppConfig::default()
+        };
+        let app = build_router(AppState::new(google_cfg, Store::open_in_memory().unwrap()));
+        let resp = app
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["auth_mode"], "oidc");
+        assert_eq!(json["oidc_audience_configured"], true);
+
+        let custom_cfg = AppConfig {
+            credentials_dir: tmp.join("credentials2"),
+            workspaces_dir: tmp.join("workspaces2"),
+            db_path: tmp.join("custom.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://idp.corp.example".into()),
+            oidc_allowed_subs: vec!["user-1".into()],
+            ..AppConfig::default()
+        };
+        let app2 = build_router(AppState::new(custom_cfg, Store::open_in_memory().unwrap()));
+        let resp2 = app2
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body2 = axum::body::to_bytes(resp2.into_body(), 1024 * 64).await.unwrap();
+        let json2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(json2["auth_mode"], "oidc");
+        // Only false when no ambient METRODECK_OIDC_AUDIENCE/AE_OIDC_AUDIENCE/GOOGLE_OAUTH_CLIENT_ID is set in test env
+        if configured_oidc_audiences().is_empty() {
+            assert_eq!(json2["oidc_audience_configured"], false);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn device_session_rotates_detects_reuse_and_enforces_oidc_allowlist() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-devsess-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_allowed_subs: vec!["google-sub-42".into()],
+            oidc_allowed_emails: vec!["alice@example.com".into()],
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        let app = build_router(state.clone());
+
+        // Mint a device session directly via the handler with a verified OIDC identity extension
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/device-session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "client_id": "phone-1", "device_name": "Pixel 9" }).to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut().insert(VerifiedOidcIdentity {
+            sub: "google-sub-42".into(),
+            email: Some("alice@example.com".into()),
+            from_device_session: false,
+        });
+        let created = api_create_device_session(State(state.clone()), req)
+            .await
+            .unwrap()
+            .0;
+        let access_1 = created["access_token"].as_str().unwrap().to_string();
+        let refresh_1 = created["refresh_token"].as_str().unwrap().to_string();
+        assert!(access_1.starts_with(DEVICE_ACCESS_PREFIX));
+        assert!(refresh_1.starts_with(DEVICE_REFRESH_PREFIX));
+
+        // Access token authenticates protected endpoints via daemon_auth_middleware
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::AUTHORIZATION, format!("Bearer {access_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Rotate refresh token -> yields new pair
+        let rot_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/device-session/refresh")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "refresh_token": refresh_1, "client_id": "phone-1" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot_resp.status(), StatusCode::OK);
+        let rot_body = axum::body::to_bytes(rot_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rot_json: Value = serde_json::from_slice(&rot_body).unwrap();
+        let access_2 = rot_json["access_token"].as_str().unwrap().to_string();
+        let refresh_2 = rot_json["refresh_token"].as_str().unwrap().to_string();
+        assert_ne!(access_1, access_2);
+        assert_ne!(refresh_1, refresh_2);
+
+        // New access token works
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::AUTHORIZATION, format!("Bearer {access_2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Reusing old refresh_1 triggers family revocation -> 401 and invalidates access_2 too!
+        let reuse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/device-session/refresh")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "refresh_token": refresh_1, "client_id": "phone-1" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reuse_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let revoked_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/projects")
+                    .header(header::AUTHORIZATION, format!("Bearer {access_2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_resp.status(), StatusCode::UNAUTHORIZED);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

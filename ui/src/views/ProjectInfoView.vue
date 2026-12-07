@@ -18,11 +18,142 @@ import {
 import { renderMarkdown } from '@/utils/markdown';
 import AeDrawer from '@/components/AeDrawer.vue';
 import AeAllocationModePicker from '@/components/AeAllocationModePicker.vue';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
 const router = useRouter();
 
 const activeProject = computed(() => app.activeProject ?? app.projects[0] ?? null);
+const closingResources = ref(false);
+
+const activeProjectAgentCount = computed(() => {
+  const pid = activeProject.value?.id;
+  if (!pid) return 0;
+  return app.agents.filter((a) => a.project_id === pid).length;
+});
+
+const activeProjectBrowserTabCount = computed(() => {
+  const pid = activeProject.value?.id;
+  if (!pid) return 0;
+  return app.browserTabs.filter((t) => t.project_id === pid).length;
+});
+
+async function handleCloseProjectResources() {
+  const proj = activeProject.value;
+  if (!proj || closingResources.value) return;
+  closingResources.value = true;
+  try {
+    await app.closeProjectResources(proj.id);
+  } catch (err) {
+    app.addToast('danger', 'Failed to close project resources', err instanceof Error ? err.message : String(err));
+  } finally {
+    closingResources.value = false;
+  }
+}
+
+function openRepoContextMenu(ev: MouseEvent, repo: DiscoveredRepo) {
+  const items: ContextMenuItem[] = [
+    {
+      id: 'open-folder',
+      label: 'Open Folder Here',
+      icon: 'folder',
+      action: () => navigateTo(repo.rel_path),
+    },
+    {
+      id: 'open-code',
+      label: 'Inspect in Code & Diffs',
+      icon: 'code',
+      action: () => void router.push('/code'),
+    },
+  ];
+  if (!app.platform?.is_mobile) {
+    items.push({
+      id: 'open-vscode',
+      label: 'Open in VS Code',
+      icon: 'external',
+      action: () =>
+        void app.openInVsCode({
+          project_id: activeProject.value?.id,
+          path: repo.abs_path,
+          mode: 'desktop',
+        }),
+    });
+  }
+  items.push(
+    {
+      id: 'copy-abs',
+      label: 'Copy Full Path',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(repo.abs_path, 'Repository Path', app.addToast),
+    },
+    ...(repo.remote_url
+      ? [
+          {
+            id: 'copy-remote',
+            label: 'Copy Remote URL',
+            icon: 'copy' as const,
+            action: () => void copyTextWithToast(repo.remote_url!, 'Remote URL', app.addToast),
+          },
+        ]
+      : [])
+  );
+  openContextMenu(ev, {
+    title: repo.name,
+    subtitle: repo.branch ? `${repo.branch} · ${repo.rel_path || './'}` : repo.rel_path || './',
+    items,
+  });
+}
+
+function openFsEntryContextMenu(ev: MouseEvent, entry: FsEntry) {
+  const basePath = info.value?.local_path?.replace(/\/+$/, '') || '';
+  const absPath = basePath ? `${basePath}/${entry.rel_path}` : entry.rel_path;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'open-entry',
+      label: entry.kind === 'dir' ? 'Open Folder' : 'Preview File',
+      icon: entry.kind === 'dir' ? 'folder' : 'open',
+      action: () => openEntry(entry),
+    },
+  ];
+  if (!app.platform?.is_mobile && basePath) {
+    items.push({
+      id: 'open-vscode',
+      label: 'Open in VS Code',
+      icon: 'external',
+      action: () =>
+        void app.openInVsCode({
+          project_id: activeProject.value?.id,
+          path: absPath,
+          mode: 'desktop',
+        }),
+    });
+  }
+  items.push(
+    {
+      id: 'copy-rel',
+      label: 'Copy Relative Path',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(entry.rel_path, 'Relative Path', app.addToast),
+    },
+    ...(basePath
+      ? [
+          {
+            id: 'copy-abs',
+            label: 'Copy Full Path',
+            icon: 'folder' as const,
+            action: () => void copyTextWithToast(absPath, 'Full Path', app.addToast),
+          },
+        ]
+      : [])
+  );
+  openContextMenu(ev, {
+    title: entry.name,
+    subtitle: entry.rel_path,
+    items,
+  });
+}
 
 const info = ref<ProjectWorkspaceInfo | null>(null);
 const loading = ref(true);
@@ -1208,6 +1339,7 @@ async function copyPreviewContent() {
             class="ae-card ae-card--interactive repo-card"
             :class="{ 'repo-card--active': isCurrentRepo(repo) }"
             @click="navigateTo(repo.rel_path)"
+            @contextmenu="openRepoContextMenu($event, repo)"
           >
             <div class="repo-card__top">
               <div class="repo-name-wrap">
@@ -1294,6 +1426,7 @@ async function copyPreviewContent() {
             type="button"
             class="fs-row"
             @click="openEntry(entry)"
+            @contextmenu="openFsEntryContextMenu($event, entry)"
           >
             <div class="fs-row__main">
               <!-- Folder / Git Repo Icon -->
@@ -1428,6 +1561,43 @@ async function copyPreviewContent() {
               {{ cap }}
             </span>
           </div>
+        </div>
+      </section>
+
+      <!-- Project Lifecycle & Zero-Zombie Teardown -->
+      <section class="ae-card pinfo-danger-card">
+        <div class="pinfo-danger-head">
+          <div>
+            <div class="overline">Project Lifecycle &amp; Cleanup</div>
+            <p class="pinfo-danger-desc">
+              Close all active agent tmux sessions, queues, watchers, VM/SSH terminals, browser
+              preview tabs, and pending approvals without leaving zombie processes. Local Git
+              and workspace files on disk are always preserved.
+            </p>
+          </div>
+          <div class="pinfo-danger-counts mono">
+            <span>{{ activeProjectAgentCount }} session{{ activeProjectAgentCount === 1 ? '' : 's' }}</span>
+            <span>·</span>
+            <span>{{ activeProjectBrowserTabCount }} browser tab{{ activeProjectBrowserTabCount === 1 ? '' : 's' }}</span>
+          </div>
+        </div>
+        <div class="pinfo-danger-actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="closingResources"
+            @click="handleCloseProjectResources"
+          >
+            {{ closingResources ? 'Closing resources…' : 'Close All Active Resources' }}
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--danger ae-btn--sm"
+            :disabled="closingResources"
+            @click="app.requestDeleteProject(activeProject)"
+          >
+            Delete Project &amp; Close Resources…
+          </button>
         </div>
       </section>
     </template>
@@ -1640,6 +1810,45 @@ async function copyPreviewContent() {
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.pinfo-danger-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-color: color-mix(in srgb, var(--ae-rose-fg) 24%, var(--ae-border-subtle));
+}
+
+.pinfo-danger-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pinfo-danger-desc {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ae-text-secondary);
+  max-width: 660px;
+}
+
+.pinfo-danger-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+}
+
+.pinfo-danger-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .repo-card--active {

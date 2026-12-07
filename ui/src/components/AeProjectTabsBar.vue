@@ -5,6 +5,12 @@ import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import type { ClawtreeStatus, Project } from '@/types/protocol';
+import {
+  buildProjectContextMenu,
+  closeContextMenu,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
 import AeProjectGitFields, {
   buildProjectGitSetup,
   createDefaultGitFormState,
@@ -669,81 +675,100 @@ function moveProjectTab(projectId: string, delta: -1 | 1) {
 }
 
 // --------------------------------------------------------------------------
-// Right-Click Project Tab Context Menu
+// Unified Right-Click Context Menu (Project Tabs + Dropdown List + Trigger)
 // --------------------------------------------------------------------------
-const tabCtxMenu = ref<{
-  open: boolean;
-  x: number;
-  y: number;
-  project: Project | null;
-}>({
-  open: false,
-  x: 0,
-  y: 0,
-  project: null,
-});
+function closeTabContextMenu() {
+  closeContextMenu();
+}
 
-const tabCtxMovableList = computed<Project[]>(() => {
-  const proj = tabCtxMenu.value.project;
-  if (!proj) return [];
-  if (hasFavoriteFilter.value) {
-    return favoriteSet.value.has(proj.id) ? starredOrderedProjects.value : [];
+function openProjectContextMenu(
+  ev: MouseEvent,
+  project: Project,
+  source: 'tab' | 'list' | 'trigger'
+) {
+  const menu = buildProjectContextMenu(project, {
+    app,
+    router,
+    onRename:
+      source === 'tab'
+        ? (p) => startInlineRename(p)
+        : (p) => {
+            app.setActiveProject(p.id);
+            closeProjectList();
+            void router.push('/project-info');
+          },
+    afterAction: () => {
+      if (source === 'list') closeProjectList();
+    },
+  });
+
+  const extraItems: ContextMenuItem[] = [
+    {
+      id: 'toggle-pin-tabbar',
+      label: isPinnedInTabBar(project.id) ? 'Remove from Tab Bar' : 'Pin to Tab Bar',
+      icon: isPinnedInTabBar(project.id) ? 'unpin' : 'pin',
+      separatorBefore: true,
+      action: () => {
+        toggleTabPinFromMenu(project);
+      },
+    },
+  ];
+
+  if (source === 'tab') {
+    const movable = hasFavoriteFilter.value
+      ? favoriteSet.value.has(project.id)
+        ? starredOrderedProjects.value
+        : []
+      : orderedProjects.value;
+    const idx = movable.findIndex((p) => p.id === project.id);
+    if (movable.length > 1 && idx !== -1) {
+      extraItems.push(
+        {
+          id: 'move-left',
+          label: 'Move Tab Left',
+          disabled: idx <= 0,
+          action: () => moveProjectTab(project.id, -1),
+        },
+        {
+          id: 'move-right',
+          label: 'Move Tab Right',
+          disabled: idx >= movable.length - 1,
+          action: () => moveProjectTab(project.id, 1),
+        }
+      );
+    }
   }
-  return orderedProjects.value;
-});
 
-const tabCtxIndex = computed(() => {
-  if (!tabCtxMenu.value.project) return -1;
-  return tabCtxMovableList.value.findIndex((p) => p.id === tabCtxMenu.value.project?.id);
-});
+  // Insert pin / reorder items before the rename/copy section
+  const insertAt = menu.items.findIndex((item) => item.id === 'rename' || item.id === 'copy-id');
+  if (insertAt !== -1) {
+    menu.items.splice(insertAt, 0, ...extraItems);
+  } else {
+    menu.items.push(...extraItems);
+  }
+
+  menu.items.push({
+    id: 'new-project',
+    label: 'New Project…',
+    icon: 'plus',
+    separatorBefore: true,
+    action: () => openNewProjectModal(),
+  });
+
+  openContextMenu(ev, menu);
+}
 
 function openTabContextMenu(ev: MouseEvent, project: Project) {
-  const menuWidth = 216;
-  const menuHeight = 256;
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-  const x = Math.max(8, Math.min(ev.clientX, vw - menuWidth - 8));
-  const y = Math.max(8, Math.min(ev.clientY, vh - menuHeight - 8));
-  tabCtxMenu.value = { open: true, x, y, project };
-}
-
-function closeTabContextMenu() {
-  if (tabCtxMenu.value.open) {
-    tabCtxMenu.value = { open: false, x: 0, y: 0, project: null };
-  }
-}
-
-function openProjectInfoFromMenu(project: Project) {
-  app.setActiveProject(project.id);
-  closeTabContextMenu();
-  void router.push('/project-info');
-}
-
-function openProjectWorkspaceFromMenu(project: Project) {
-  app.setActiveProject(project.id);
-  closeTabContextMenu();
-  void router.push('/');
-}
-
-async function copyProjectIdFromMenu(project: Project) {
-  closeTabContextMenu();
-  try {
-    await navigator.clipboard.writeText(project.id);
-    app.addToast('success', 'Copied Project ID', project.id);
-  } catch {
-    app.addToast('info', 'Project ID', project.id);
-  }
+  openProjectContextMenu(ev, project, 'tab');
 }
 
 function onGlobalPointerDown(ev: MouseEvent) {
   const target = ev.target as HTMLElement | null;
-  if (tabCtxMenu.value.open && !target?.closest('.ptab-ctx-menu')) {
-    closeTabContextMenu();
-  }
   if (
     projectListOpen.value &&
     !target?.closest('.plist-popover') &&
-    !target?.closest('.plist-trigger')
+    !target?.closest('.plist-trigger') &&
+    !target?.closest('.ae-ctx-menu')
   ) {
     closeProjectList();
   }
@@ -756,7 +781,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
       return;
     }
     if (showProjectModal.value) showProjectModal.value = false;
-    if (tabCtxMenu.value.open) closeTabContextMenu();
+    closeContextMenu();
     if (projectListOpen.value) closeProjectList();
   }
 }
@@ -812,10 +837,21 @@ async function submitProject() {
       git: gitSetup,
     });
     const createdId = created && 'project' in created ? created.project?.id : null;
-    if (createdId && hasFavoriteFilter.value) {
-      settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+    if (createdId) {
+      if (hasFavoriteFilter.value && !favoriteSet.value.has(createdId)) {
+        settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+      }
+      app.setActiveProject(createdId);
     }
     showProjectModal.value = false;
+    closeProjectList();
+    if (router.currentRoute.value.path !== '/') {
+      void router.push('/');
+    }
+    void nextTick(() => {
+      const activeTab = tabBarScrollEl.value?.querySelector<HTMLElement>('.chrome-tab--active');
+      activeTab?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    });
   } catch (err) {
     createProjectError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -838,8 +874,9 @@ async function submitProject() {
       class="plist-trigger plist-trigger--titlebar"
       :class="{ 'plist-trigger--open': projectListOpen }"
       :aria-expanded="projectListOpen"
-      :title="activeProject ? `Project: ${activeProject.name} — click to switch` : 'Switch project'"
+      :title="activeProject ? `Project: ${activeProject.name} — click to switch, right-click for actions` : 'Switch project'"
       @click="toggleProjectList"
+      @contextmenu="activeProject && openProjectContextMenu($event, activeProject, 'trigger')"
     >
       <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true" class="plist-trigger__grid">
         <rect x="2" y="2.5" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
@@ -1042,6 +1079,7 @@ async function submitProject() {
               }"
               :data-plist-project-id="p.id"
               @click="selectProjectFromList(p)"
+              @contextmenu="openProjectContextMenu($event, p, 'list')"
               @pointerdown="onListRowPointerDown($event, p, false)"
             >
               <span
@@ -1097,6 +1135,7 @@ async function submitProject() {
               }"
               :data-plist-project-id="p.id"
               @click="selectProjectFromList(p)"
+              @contextmenu="openProjectContextMenu($event, p, 'list')"
               @pointerdown="onListRowPointerDown($event, p, false)"
             >
               <span
@@ -1151,6 +1190,7 @@ async function submitProject() {
               }"
               :data-plist-project-id="p.id"
               @click="selectProjectFromList(p)"
+              @contextmenu="openProjectContextMenu($event, p, 'list')"
               @pointerdown="onListRowPointerDown($event, p, false)"
             >
               <span
@@ -1271,119 +1311,7 @@ async function submitProject() {
       </div>
     </Teleport>
 
-    <!-- Right-Click Project Tab Context Menu -->
-    <Teleport to="body">
-      <div
-        v-if="tabCtxMenu.open && tabCtxMenu.project"
-        class="ptab-ctx-menu"
-        role="menu"
-        :style="{ left: `${tabCtxMenu.x}px`, top: `${tabCtxMenu.y}px` }"
-        @contextmenu.prevent
-      >
-        <div class="ptab-ctx-head">
-          <div class="ptab-ctx-title">{{ tabCtxMenu.project.name }}</div>
-          <div class="ptab-ctx-sub mono">{{ tabCtxMenu.project.id }}</div>
-        </div>
-        <div class="ptab-ctx-sep" />
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          @click="toggleTabPinFromMenu(tabCtxMenu.project)"
-        >
-          <span style="width: 13px; text-align: center; font-size: 13px; color: var(--ae-amber-fg, #fbbf24)">
-            {{ isPinnedInTabBar(tabCtxMenu.project.id) ? '★' : '☆' }}
-          </span>
-          <span>
-            {{ isPinnedInTabBar(tabCtxMenu.project.id) ? 'Remove from Tab Bar' : 'Pin to Tab Bar' }}
-          </span>
-        </button>
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          @click="startInlineRename(tabCtxMenu.project)"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-          </svg>
-          <span>Rename Project</span>
-        </button>
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          @click="openProjectInfoFromMenu(tabCtxMenu.project)"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
-            <path d="M8 7.2v3.6M8 5.2h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          </svg>
-          <span>Project Info</span>
-        </button>
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          @click="openProjectWorkspaceFromMenu(tabCtxMenu.project)"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <rect x="2.2" y="2.5" width="11.6" height="11" rx="2" stroke="currentColor" stroke-width="1.35" />
-            <path d="M6 2.5v11" stroke="currentColor" stroke-width="1.35" />
-          </svg>
-          <span>Open Workspace</span>
-        </button>
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          @click="copyProjectIdFromMenu(tabCtxMenu.project)"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" stroke="currentColor" stroke-width="1.3" />
-            <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6" stroke="currentColor" stroke-width="1.3" />
-          </svg>
-          <span>Copy Project ID</span>
-        </button>
-        <div class="ptab-ctx-sep" />
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          :disabled="tabCtxIndex <= 0"
-          @click="moveProjectTab(tabCtxMenu.project.id, -1)"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span>Move Left</span>
-        </button>
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          :disabled="tabCtxIndex === -1 || tabCtxIndex >= tabCtxMovableList.length - 1"
-          @click="moveProjectTab(tabCtxMenu.project.id, 1)"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span>Move Right</span>
-        </button>
-        <div class="ptab-ctx-sep" />
-        <button
-          type="button"
-          class="ptab-ctx-item"
-          role="menuitem"
-          @click="openNewProjectModal"
-        >
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          </svg>
-          <span>New Project…</span>
-        </button>
-      </div>
-    </Teleport>
+    <!-- Right-Click Project Context Menu is rendered globally by <AeContextMenu /> -->
 
     <!-- New Project Modal (with GitHub / GitLab / Local Git Hookup) -->
     <Teleport to="body">

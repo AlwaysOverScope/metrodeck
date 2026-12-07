@@ -72,6 +72,7 @@ fn make_spec(id: &str, runtime: AgentRuntime) -> AgentSessionSpec {
         entity_id: id.to_string(),
         name: id.to_string(),
         runtime,
+        transport: Default::default(),
         role: "coder".to_string(),
         host_id: "local".to_string(),
         infra_id: None,
@@ -122,6 +123,43 @@ async fn real_tmux_crash_recovery_handles_dead_pane_missing_session_dormant_and_
     cfg.enable_local_agent_exec = false;
     let state = AppState::new(cfg, store);
     let router = build_router(state.clone());
+
+    // Keep an unrelated bystander session alive on the same tmux server throughout the test
+    // (mirrors real hosts with other tmux sessions like `hvctl-ci` so missing-session probes
+    // cannot rely on `no server running` — catches tmux 3.2a `display-message` exit-0 bugs!).
+    let bystander = iso
+        .tmux()
+        .args(["new-session", "-d", "-s", "bystander-ci", "sleep 600"])
+        .output()
+        .expect("spawn bystander tmux session");
+    assert!(
+        bystander.status.success(),
+        "spawn bystander session failed: {}",
+        String::from_utf8_lossy(&bystander.stderr)
+    );
+
+    // -------------------------------------------------------------------------
+    // 0. Brand-new session creation with bystander session already running
+    // -------------------------------------------------------------------------
+    let spec_fresh = make_spec("worker-fresh", AgentRuntime::Custom("bash".into()));
+    let sess_fresh = metrodeck_server::tmux::tmux_session_name(&spec_fresh.entity_id, None);
+    state.store.upsert_agent_session(spec_fresh.clone()).unwrap();
+    let ensured_fresh =
+        metrodeck_server::tmux::ensure_tmux_session_detailed(&state, &spec_fresh.entity_id)
+            .await
+            .expect("ensure_tmux_session_detailed must create fresh session");
+    assert!(
+        ensured_fresh.created,
+        "expected fresh session to be created even while bystander-ci is running"
+    );
+    assert!(
+        list_live_tmux_sessions().await.contains_key(&sess_fresh),
+        "fresh tmux session {sess_fresh} must actually exist in tmux ls"
+    );
+    let _ = iso
+        .tmux()
+        .args(["kill-session", "-t", &format!("={sess_fresh}")])
+        .output();
 
     // -------------------------------------------------------------------------
     // 1. Real `PaneDead` crash (`remain-on-exit on` + exiting process)

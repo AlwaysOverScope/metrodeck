@@ -20,10 +20,13 @@ import {
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
 import AeInfraLeasesPanel from '@/components/AeInfraLeasesPanel.vue';
+import AeComputePolicyPanel from '@/components/AeComputePolicyPanel.vue';
 import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -104,7 +107,7 @@ const simpleForm = reactive({
 });
 
 const simpleManualInstallCmd = computed(() => {
-  const hostName = simpleForm.name.trim() || 'my-machine';
+  const hostName = sanitizeShellHostName(simpleForm.name);
   const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
   const netFlag =
     simpleForm.network === 'netbird'
@@ -114,7 +117,7 @@ const simpleManualInstallCmd = computed(() => {
         : simpleForm.network === 'wireguard'
           ? '--connectivity lan'
           : '--connectivity public-port';
-  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name "${hostName}" ${modeFlag} ${netFlag} --auth oidc`;
+  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name '${hostName}' ${modeFlag} ${netFlag} --auth oidc`;
 });
 
 // Host This Station Step 2: Workspace & Local VM Paths
@@ -366,10 +369,14 @@ function formatAuditTime(ts: string): string {
 }
 
 function openExternalLink(url?: string | null, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -1844,6 +1851,65 @@ async function runInfraPower(id: string, action: string) {
   }
 }
 
+function openInfraCardContextMenu(ev: MouseEvent, inf: ManagedInfraSpec) {
+  const endpoint = app.infraLiveEndpoints[inf.id]?.online
+    ? app.infraLiveEndpoints[inf.id].url
+    : inf.endpoint;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'configure',
+      label: getStationSetupState(inf) === 'failed' ? 'Fix & Retry Setup' : 'Configure Machine',
+      icon: 'settings',
+      action: () => openInfraInspector(inf),
+    },
+    {
+      id: 'probe',
+      label: 'Probe Live Health',
+      icon: 'refresh',
+      disabled: busyInfraId.value === inf.id,
+      action: () => void probeInfra(inf.id),
+    },
+    {
+      id: 'ssh',
+      label: 'Open SSH Terminal',
+      icon: 'terminal',
+      action: () => void router.push({ path: '/terminals', query: { open: '1' } }),
+    },
+  ];
+  if (endpoint) {
+    items.push({
+      id: 'copy-endpoint',
+      label: 'Copy Endpoint URL',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () => void copyTextWithToast(endpoint, 'Endpoint URL', app.addToast),
+    });
+  }
+  items.push(
+    {
+      id: 'copy-id',
+      label: 'Copy Machine ID',
+      hint: inf.id.slice(0, 14),
+      icon: 'copy',
+      action: () => void copyTextWithToast(inf.id, 'Machine ID', app.addToast),
+    },
+    {
+      id: 'remove',
+      label: confirmRemoveInfraId.value === inf.id ? 'Confirm Remove Machine' : 'Remove Machine',
+      icon: 'trash',
+      danger: true,
+      separatorBefore: true,
+      disabled: busyInfraId.value === inf.id,
+      action: () => void removeInfra(inf.id),
+    }
+  );
+  openContextMenu(ev, {
+    title: inf.name,
+    subtitle: `${modeLabel(inf)} · ${inf.health}`,
+    items,
+  });
+}
+
 async function submitAddInfra() {
   addInfraBusy.value = true;
   addInfraOutput.value = null;
@@ -2481,6 +2547,16 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div style="margin-top: 10px">
+        <AeComputePolicyPanel
+          infra-id="local-pc"
+          infra-name="This Machine"
+          :is-local="true"
+          :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+          @updated="app.refreshAll(true)"
+        />
+      </div>
+
       <div
         v-if="isLocalMachineHosted && (app.localInfra?.endpoints?.length ?? 0) > 0"
         class="local-infra-endpoints"
@@ -2497,70 +2573,112 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- Host This Machine Modal (Desktop only — hidden behind header/section button) -->
-    <Transition name="fade">
+    <!-- Host This Machine Modal (Desktop only — teleported real modal overlay, simplified) -->
+    <Teleport to="body">
       <div
         v-if="showHostMachineModal && !isAndroid"
-        class="ae-modal-backdrop"
+        class="ae-scrim"
         @click.self="showHostMachineModal = false"
       >
-        <div class="ae-modal local-host-modal">
-          <div class="local-infra-top">
+        <div
+          class="ae-modal local-host-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="host-machine-modal-title"
+        >
+          <div class="ae-section-header local-host-modal__head">
             <div>
               <div class="local-infra-title-row">
-                <strong style="font-size: 15px">Host This Machine</strong>
+                <h2 id="host-machine-modal-title" style="margin: 0; font-size: 16px">
+                  Host This Machine
+                </h2>
                 <span
                   class="ae-pill"
                   :class="isLocalMachineHosted ? 'ae-pill--emerald' : ''"
                 >
-                  {{ isLocalMachineHosted ? 'Hosting Active' : 'Not Hosted (Local Only)' }}
-                </span>
-                <span v-if="isLocalMachineHosted" class="ae-pill ae-pill--cyan">
-                  {{ authLabel(app.localInfra!.config.auth_mode) }}
+                  {{ isLocalMachineHosted ? 'Active' : 'Local Only' }}
                 </span>
               </div>
               <p class="muted" style="font-size: 12px; margin: 4px 0 0">
-                Make this PC reachable as a Machine so your phone, web dashboard, or remote laptops can connect securely.
+                Make this PC reachable from your phone, browser, or other machines.
               </p>
             </div>
+            <button
+              type="button"
+              class="ae-btn ae-btn--ghost ae-btn--sm"
+              @click="showHostMachineModal = false"
+            >
+              Close
+            </button>
+          </div>
 
-            <div style="display: flex; align-items: center; gap: 6px">
-              <button
-                type="button"
-                class="ae-btn"
-                :class="isLocalMachineHosted ? 'ae-btn--danger' : 'ae-btn--primary'"
-                :disabled="busyLocalInfra"
-                @click="toggleLocalHostInfra"
+          <div class="local-host-toggle-card">
+            <div>
+              <div class="local-host-toggle-title">
+                {{ isLocalMachineHosted ? 'Remote hosting is enabled' : 'Remote hosting is off' }}
+              </div>
+              <div class="muted" style="font-size: 11.5px; margin-top: 2px">
+                {{
+                  isLocalMachineHosted
+                    ? `Listening via ${app.localInfra?.config.connectivity || 'tailscale'} (${authLabel(app.localInfra?.config.auth_mode || 'pairing_token')})`
+                    : 'Turn on hosting to connect to this machine over Tailscale, NetBird, or LAN.'
+                }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ae-btn"
+              :class="isLocalMachineHosted ? 'ae-btn--danger' : 'ae-btn--primary'"
+              :disabled="busyLocalInfra"
+              @click="toggleLocalHostInfra"
+            >
+              {{
+                busyLocalInfra
+                  ? 'Updating…'
+                  : isLocalMachineHosted
+                    ? 'Stop Hosting'
+                    : 'Start Hosting'
+              }}
+            </button>
+          </div>
+
+          <!-- Network -->
+          <div class="host-modal-section">
+            <div class="host-modal-section__head">
+              <span class="host-modal-label">Network</span>
+              <span
+                v-if="
+                  (!app.localInfra?.config.connectivity ||
+                    app.localInfra.config.connectivity === 'tailscale') &&
+                  app.localInfra?.tailscale
+                "
+                class="ae-pill"
+                :class="app.localInfra.tailscale.active ? 'ae-pill--emerald' : 'ae-pill--amber'"
+                style="font-size: 10.5px"
               >
                 {{
-                  busyLocalInfra
-                    ? 'Updating…'
-                    : isLocalMachineHosted
-                      ? 'Stop Hosting'
-                      : 'Host This Machine'
+                  app.localInfra.tailscale.active
+                    ? app.localInfra.tailscale.dns_name || app.localInfra.tailscale.ip
+                    : 'Tailscale inactive'
                 }}
-              </button>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="showHostMachineModal = false"
+              </span>
+              <span
+                v-else-if="
+                  app.localInfra?.config.connectivity === 'netbird' && app.localInfra?.netbird
+                "
+                class="ae-pill"
+                :class="app.localInfra.netbird.active ? 'ae-pill--cyan' : 'ae-pill--amber'"
+                style="font-size: 10.5px"
               >
-                Close
-              </button>
+                {{
+                  app.localInfra.netbird.active
+                    ? app.localInfra.netbird.fqdn || app.localInfra.netbird.ip
+                    : 'NetBird inactive'
+                }}
+              </span>
             </div>
-          </div>
 
-          <div class="local-infra-controls">
-        <!-- Step 1: Connectivity -->
-        <div class="host-step-block">
-          <div class="host-step-label">
-            <span class="host-step-num">1</span>
-            <span>Connectivity &amp; Owner-Only Access</span>
-          </div>
-
-          <div class="local-infra-auth-row">
-            <span class="muted" style="font-size: 11.5px; font-weight: 600">Connectivity:</span>
-            <div class="ae-segmented">
+            <div class="ae-segmented host-modal-segmented">
               <button
                 type="button"
                 class="ae-segmented__btn"
@@ -2589,17 +2707,6 @@ onUnmounted(() => {
                 type="button"
                 class="ae-segmented__btn"
                 :class="{
-                  'ae-segmented__btn--active': app.localInfra?.config.connectivity === 'public_port',
-                }"
-                :disabled="busyLocalInfra"
-                @click="setLocalConnectivity('public_port')"
-              >
-                Open Port (Owner-Only Auth)
-              </button>
-              <button
-                type="button"
-                class="ae-segmented__btn"
-                :class="{
                   'ae-segmented__btn--active': app.localInfra?.config.connectivity === 'lan_only',
                 }"
                 :disabled="busyLocalInfra"
@@ -2607,77 +2714,277 @@ onUnmounted(() => {
               >
                 LAN Only
               </button>
-            </div>
-            <span
-              v-if="app.localInfra?.tailscale"
-              class="ae-pill"
-              :class="app.localInfra.tailscale.active ? 'ae-pill--emerald' : 'ae-pill--amber'"
-            >
-              {{
-                app.localInfra.tailscale.active
-                  ? `Tailscale: ${app.localInfra.tailscale.dns_name || app.localInfra.tailscale.ip}`
-                  : 'Tailscale Not Active'
-              }}
-            </span>
-            <span
-              v-if="app.localInfra?.netbird"
-              class="ae-pill"
-              :class="app.localInfra.netbird.active ? 'ae-pill--cyan' : 'ae-pill--amber'"
-            >
-              {{
-                app.localInfra.netbird.active
-                  ? `NetBird: ${app.localInfra.netbird.fqdn || app.localInfra.netbird.ip}`
-                  : 'NetBird Not Active'
-              }}
-            </span>
-            <button
-              v-if="!app.localInfra?.tailscale?.active"
-              type="button"
-              class="ae-btn ae-btn--sm"
-              :class="showLocalTsSetup ? 'ae-btn--primary' : ''"
-              @click="showLocalTsSetup = !showLocalTsSetup"
-            >
-              {{ showLocalTsSetup ? 'Hide Tailscale Setup' : '1-Click Setup Tailscale' }}
-            </button>
-            <button
-              v-if="!app.localInfra?.netbird?.active"
-              type="button"
-              class="ae-btn ae-btn--sm"
-              :class="showLocalNbSetup ? 'ae-btn--primary' : ''"
-              @click="showLocalNbSetup = !showLocalNbSetup"
-            >
-              {{ showLocalNbSetup ? 'Hide NetBird Setup' : '1-Click Setup NetBird' }}
-            </button>
-          </div>
-
-          <!-- Open Port Strict Owner-Only Callout -->
-          <div
-            v-if="app.localInfra?.config.connectivity === 'public_port'"
-            class="station-callout station-callout--cyan"
-          >
-            <strong>Strict owner-only authentication:</strong> Open Port hosting refuses any connection that isn't authenticated as you.
-          </div>
-
-          <!-- Local-Only Data Store OIDC Callout -->
-          <div
-            v-if="isLocalOnlyDataStore"
-            class="station-callout station-callout--amber"
-          >
-            <strong>Local-only data store active:</strong> Account OIDC sign-in isn't available without a synced account, so only paired or explicitly allowlisted machines using your pairing token can connect.
-          </div>
-
-          <div class="local-infra-auth-row">
-            <span class="muted" style="font-size: 11.5px; font-weight: 600">Access Mode:</span>
-            <div class="ae-segmented">
               <button
                 type="button"
                 class="ae-segmented__btn"
-                :class="{ 'ae-segmented__btn--active': app.localInfra?.config.auth_mode === 'disabled' }"
+                :class="{
+                  'ae-segmented__btn--active': app.localInfra?.config.connectivity === 'public_port',
+                }"
                 :disabled="busyLocalInfra"
-                @click="setLocalInfraAuthMode('disabled')"
+                @click="setLocalConnectivity('public_port')"
               >
-                Disabled (Open)
+                Open Port
               </button>
+            </div>
+
+            <!-- Context-sensitive Tailscale 1-click setup -->
+            <template
+              v-if="
+                (!app.localInfra?.config.connectivity ||
+                  app.localInfra.config.connectivity === 'tailscale') &&
+                !app.localInfra?.tailscale?.active
+              "
+            >
+              <div class="host-inline-action-row">
+                <span class="muted" style="font-size: 11.5px">
+                  Private WireGuard mesh with zero open ports.
+                </span>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="showLocalTsSetup = !showLocalTsSetup"
+                >
+                  {{ showLocalTsSetup ? 'Hide Setup' : 'Setup Tailscale' }}
+                </button>
+              </div>
+              <div v-if="showLocalTsSetup" class="host-subpanel">
+                <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
+                  <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+                    <input v-model="localTsForm.install_windows_client" type="checkbox" />
+                    <span>Install Windows Client (winget)</span>
+                  </label>
+                  <label
+                    v-if="!localTsForm.install_windows_client"
+                    style="display: flex; align-items: center; gap: 6px; cursor: pointer"
+                  >
+                    <input v-model="localTsForm.advertise_lan_subnet" type="checkbox" />
+                    <span>Advertise LAN subnet</span>
+                  </label>
+                </div>
+                <div v-if="!localTsForm.install_windows_client" class="ae-grid-2">
+                  <input
+                    v-model="localTsForm.auth_key"
+                    type="password"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="Optional auth key (tskey-auth-...)"
+                    autocomplete="off"
+                  />
+                  <input
+                    v-model="localTsForm.sudo_password"
+                    type="password"
+                    class="ae-input ae-input--sm mono"
+                    :placeholder="
+                      localTsResult?.needs_sudo_password
+                        ? 'Sudo password required'
+                        : 'Optional sudo password'
+                    "
+                    autocomplete="off"
+                  />
+                </div>
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="localTsBusy"
+                    @click="runLocalTailscaleSetup"
+                  >
+                    {{ localTsBusy ? 'Setting up…' : 'Run Tailscale Setup' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="app.refreshLocalInfra()"
+                  >
+                    Refresh
+                  </button>
+                </div>
+                <div v-if="localTsResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
+                  <div v-if="localTsResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                    <a
+                      v-if="safeHttpUrl(localTsResult.auth_url)"
+                      :href="safeHttpUrl(localTsResult.auth_url) ?? undefined"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="ae-btn ae-btn--primary ae-btn--sm"
+                      @click="openExternalLink(localTsResult.auth_url, $event)"
+                    >
+                      Open Tailscale Login
+                    </a>
+                    <span class="mono muted" style="font-size: 11px">{{ localTsResult.auth_url }}</span>
+                  </div>
+                  <div v-if="localTsResult.ip || localTsResult.dns_name" class="mono" style="font-size: 11.5px; color: var(--ae-emerald-fg)">
+                    Connected: {{ localTsResult.dns_name || localTsResult.ip }}
+                  </div>
+                  <pre v-if="localTsResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 100px; overflow: auto">{{ localTsResult.output }}</pre>
+                </div>
+              </div>
+            </template>
+
+            <!-- Context-sensitive NetBird 1-click setup -->
+            <template
+              v-else-if="
+                app.localInfra?.config.connectivity === 'netbird' && !app.localInfra?.netbird?.active
+              "
+            >
+              <div class="host-inline-action-row">
+                <span class="muted" style="font-size: 11.5px">
+                  WireGuard mesh via NetBird Cloud or self-hosted server.
+                </span>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="showLocalNbSetup = !showLocalNbSetup"
+                >
+                  {{ showLocalNbSetup ? 'Hide Setup' : 'Setup NetBird' }}
+                </button>
+              </div>
+              <div v-if="showLocalNbSetup" class="host-subpanel">
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px">
+                  <input v-model="localNbForm.install_windows_client" type="checkbox" />
+                  <span>Install Windows Client (winget)</span>
+                </label>
+                <div v-if="!localNbForm.install_windows_client" class="ae-grid-2">
+                  <input
+                    v-model="localNbForm.setup_key"
+                    type="password"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="Optional setup key"
+                    autocomplete="off"
+                  />
+                  <input
+                    v-model="localNbForm.management_url"
+                    type="url"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="Optional management URL"
+                    autocomplete="off"
+                  />
+                </div>
+                <input
+                  v-if="!localNbForm.install_windows_client"
+                  v-model="localNbForm.sudo_password"
+                  type="password"
+                  class="ae-input ae-input--sm mono"
+                  :placeholder="
+                    localNbResult?.needs_sudo_password
+                      ? 'Sudo password required'
+                      : 'Optional sudo password'
+                  "
+                  autocomplete="off"
+                />
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="localNbBusy"
+                    @click="runLocalNetbirdSetup"
+                  >
+                    {{ localNbBusy ? 'Setting up…' : 'Run NetBird Setup' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--ghost ae-btn--sm"
+                    @click="app.refreshLocalInfra()"
+                  >
+                    Refresh
+                  </button>
+                </div>
+                <div v-if="localNbResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
+                  <div v-if="localNbResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                    <a
+                      v-if="safeHttpUrl(localNbResult.auth_url)"
+                      :href="safeHttpUrl(localNbResult.auth_url) ?? undefined"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="ae-btn ae-btn--primary ae-btn--sm"
+                      @click="openExternalLink(localNbResult.auth_url, $event)"
+                    >
+                      Open NetBird Login
+                    </a>
+                    <span class="mono muted" style="font-size: 11px">{{ localNbResult.auth_url }}</span>
+                  </div>
+                  <div v-if="localNbResult.ip || localNbResult.fqdn" class="mono" style="font-size: 11.5px; color: var(--ae-cyan-fg)">
+                    Connected: {{ localNbResult.fqdn || localNbResult.ip }}
+                  </div>
+                  <pre v-if="localNbResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 100px; overflow: auto">{{ localNbResult.output }}</pre>
+                </div>
+              </div>
+            </template>
+
+            <!-- Context-sensitive Open Port settings -->
+            <div
+              v-else-if="app.localInfra?.config.connectivity === 'public_port'"
+              class="host-subpanel"
+            >
+              <div style="display: flex; gap: 6px; align-items: center">
+                <input
+                  v-model="localPublicUrl"
+                  type="url"
+                  class="ae-input ae-input--sm mono"
+                  style="flex: 1"
+                  placeholder="https://pc.yourdomain.com"
+                />
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  :disabled="busyLocalInfra"
+                  @click="setLocalConnectivity('public_port')"
+                >
+                  Save URL
+                </button>
+              </div>
+              <details v-if="app.localInfra?.firewall_help" class="host-disclosure">
+                <summary>Firewall commands (TCP {{ app.localInfra.firewall_help.port }})</summary>
+                <div class="host-fw-rows mono">
+                  <div class="host-fw-row">
+                    <span>{{ app.localInfra.firewall_help.windows_powershell }}</span>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="copyString(app.localInfra.firewall_help.windows_powershell, 'fw-win')"
+                    >
+                      {{ copiedText === 'fw-win' ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+                  <div class="host-fw-row">
+                    <span>{{ app.localInfra.firewall_help.linux_ufw }}</span>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="copyString(app.localInfra.firewall_help.linux_ufw, 'fw-ufw')"
+                    >
+                      {{ copiedText === 'fw-ufw' ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- Access -->
+          <div class="host-modal-section">
+            <div class="host-modal-section__head">
+              <span class="host-modal-label">Access</span>
+              <button
+                v-if="app.localInfra?.account_oidc_available && app.localInfra?.config.auth_mode !== 'oidc'"
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="busyLocalInfra"
+                @click="useMyAccountOidcForLocal"
+              >
+                Use My Login
+              </button>
+              <button
+                v-else-if="app.localInfra?.config.auth_mode === 'pairing_token'"
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                :disabled="busyLocalInfra"
+                @click="rotateLocalToken"
+              >
+                Rotate Token
+              </button>
+            </div>
+
+            <div class="ae-segmented host-modal-segmented">
               <button
                 type="button"
                 class="ae-segmented__btn"
@@ -2697,332 +3004,147 @@ onUnmounted(() => {
                 :disabled="busyLocalInfra"
                 @click="setLocalInfraAuthMode('oidc')"
               >
-                OIDC Owner / Multi-Tenant
+                Account (OIDC)
+              </button>
+              <button
+                type="button"
+                class="ae-segmented__btn"
+                :class="{ 'ae-segmented__btn--active': app.localInfra?.config.auth_mode === 'disabled' }"
+                :disabled="busyLocalInfra"
+                @click="setLocalInfraAuthMode('disabled')"
+              >
+                Open
               </button>
             </div>
-            <button
-              v-if="app.localInfra?.account_oidc_available"
-              type="button"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="busyLocalInfra"
-              @click="useMyAccountOidcForLocal"
-            >
-              Use My Login (OIDC)
-            </button>
-            <button
-              v-if="app.localInfra?.config.auth_mode === 'pairing_token'"
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              :disabled="busyLocalInfra"
-              @click="rotateLocalToken"
-            >
-              Rotate Token
-            </button>
-          </div>
-        </div>
 
-        <!-- Inline 1-Click Local Tailscale Installer -->
-        <div v-if="showLocalTsSetup" class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px">
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
-            <strong style="font-size: 12.5px">1-Click Tailscale Setup (This Machine)</strong>
-            <span class="muted" style="font-size: 11px">Installs Tailscale &amp; opens browser authorization — zero open ports</span>
-          </div>
-          <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
-            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-              <input v-model="localTsForm.install_windows_client" type="checkbox" />
-              <span>Install Windows Client (winget)</span>
-            </label>
-            <label v-if="!localTsForm.install_windows_client" style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-              <input v-model="localTsForm.advertise_lan_subnet" type="checkbox" />
-              <span>Advertise local LAN subnet router</span>
-            </label>
-          </div>
-          <div v-if="!localTsForm.install_windows_client" class="ae-grid-2">
-            <input
-              v-model="localTsForm.auth_key"
-              type="password"
-              class="ae-input ae-input--sm mono"
-              placeholder="Optional Auth Key (tskey-auth-...) — leave blank for browser login"
-              autocomplete="off"
-            />
-            <input
-              v-model="localTsForm.sudo_password"
-              type="password"
-              class="ae-input ae-input--sm mono"
-              :placeholder="localTsResult?.needs_sudo_password ? 'Sudo password required (in-memory only)' : 'Optional sudo password (only if prompted)'"
-              autocomplete="off"
-            />
-          </div>
-          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-            <button
-              type="button"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="localTsBusy"
-              @click="runLocalTailscaleSetup"
+            <div
+              v-if="isLocalOnlyDataStore && app.localInfra?.config.auth_mode === 'oidc'"
+              class="muted"
+              style="font-size: 11.5px"
             >
-              {{ localTsBusy ? 'Setting up Tailscale…' : 'Run 1-Click Tailscale Setup' }}
-            </button>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="app.refreshLocalInfra()"
-            >
-              Refresh Status
-            </button>
-          </div>
-          <div v-if="localTsResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
-            <div v-if="localTsResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-              <strong style="font-size: 12px; color: var(--ae-emerald-fg)">Authorize this machine →</strong>
-              <a
-                :href="localTsResult.auth_url"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="ae-btn ae-btn--primary ae-btn--sm"
-              >
-                Open Tailscale Login ↗
-              </a>
-              <span class="mono muted" style="font-size: 11px">{{ localTsResult.auth_url }}</span>
+              Sign in with a synced account to use automatic account login, or configure a custom OIDC provider below.
             </div>
-            <div v-if="localTsResult.ip || localTsResult.dns_name" class="mono" style="font-size: 11.5px; color: var(--ae-emerald-fg)">
-              ✓ Connected: {{ localTsResult.dns_name || localTsResult.ip }}
-              <span v-if="localTsResult.ip && localTsResult.dns_name"> ({{ localTsResult.ip }})</span>
-            </div>
-            <pre v-if="localTsResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ localTsResult.output }}</pre>
-          </div>
-        </div>
 
-        <!-- Inline 1-Click Local NetBird Installer -->
-        <div v-if="showLocalNbSetup" class="settings-subcard" style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px">
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
-            <strong style="font-size: 12.5px">1-Click NetBird Setup (This Machine)</strong>
-            <span class="muted" style="font-size: 11px">Installs NetBird WireGuard mesh (Cloud or Self-Hosted) — zero open ports</span>
-          </div>
-          <div style="display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px">
-            <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-              <input v-model="localNbForm.install_windows_client" type="checkbox" />
-              <span>Install Windows Client (winget)</span>
-            </label>
-          </div>
-          <div v-if="!localNbForm.install_windows_client" class="ae-grid-2">
-            <input
-              v-model="localNbForm.setup_key"
-              type="password"
-              class="ae-input ae-input--sm mono"
-              placeholder="Optional Setup Key — leave blank for SSO browser login"
-              autocomplete="off"
-            />
-            <input
-              v-model="localNbForm.management_url"
-              type="url"
-              class="ae-input ae-input--sm mono"
-              placeholder="Optional Self-Hosted Management URL (defaults to NetBird Cloud)"
-              autocomplete="off"
-            />
-          </div>
-          <input
-            v-if="!localNbForm.install_windows_client"
-            v-model="localNbForm.sudo_password"
-            type="password"
-            class="ae-input ae-input--sm mono"
-            :placeholder="localNbResult?.needs_sudo_password ? 'Sudo password required (in-memory only)' : 'Optional sudo password (only if prompted)'"
-            autocomplete="off"
-          />
-          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-            <button
-              type="button"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="localNbBusy"
-              @click="runLocalNetbirdSetup"
-            >
-              {{ localNbBusy ? 'Setting up NetBird…' : 'Run 1-Click NetBird Setup' }}
-            </button>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="app.refreshLocalInfra()"
-            >
-              Refresh Status
-            </button>
-          </div>
-          <div v-if="localNbResult" class="status-note" style="display: flex; flex-direction: column; gap: 6px">
-            <div v-if="localNbResult.auth_url" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-              <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird →</strong>
-              <a
-                :href="localNbResult.auth_url"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="ae-btn ae-btn--primary ae-btn--sm"
-                @click="openExternalLink(localNbResult.auth_url, $event)"
-              >
-                Open NetBird Login ↗
-              </a>
-              <span class="mono muted" style="font-size: 11px">{{ localNbResult.auth_url }}</span>
-            </div>
-            <div v-if="localNbResult.ip || localNbResult.fqdn" class="mono" style="font-size: 11.5px; color: var(--ae-cyan-fg)">
-              Connected: {{ localNbResult.fqdn || localNbResult.ip }}
-              <span v-if="localNbResult.ip && localNbResult.fqdn"> ({{ localNbResult.ip }})</span>
-            </div>
-            <pre v-if="localNbResult.output" class="mono" style="margin: 0; white-space: pre-wrap; font-size: 11px; max-height: 110px; overflow: auto">{{ localNbResult.output }}</pre>
-          </div>
-        </div>
+            <details v-if="app.localInfra?.config.auth_mode === 'oidc'" class="host-disclosure">
+              <summary>Custom OIDC provider settings</summary>
+              <div class="ae-grid-2" style="margin-top: 8px">
+                <input
+                  v-model="localOidcIssuer"
+                  type="url"
+                  class="ae-input ae-input--sm mono"
+                  placeholder="Issuer URL (e.g. https://accounts.google.com)"
+                />
+                <div style="display: flex; gap: 6px">
+                  <input
+                    v-model="localOidcClientId"
+                    type="text"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="Client ID"
+                  />
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--primary ae-btn--sm"
+                    :disabled="busyLocalInfra"
+                    @click="setLocalInfraAuthMode('oidc')"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </details>
 
-        <div
-          v-if="app.localInfra?.config.connectivity === 'public_port'"
-          class="status-note"
-          style="display: flex; flex-direction: column; gap: 8px"
-        >
-          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
-            <input
-              v-model="localPublicUrl"
-              type="url"
-              class="ae-input mono"
-              style="flex: 1; min-width: 240px"
-              placeholder="Public URL (e.g. https://pc.yourdomain.com or http://<public-ip>:8420)"
-            />
-            <button
-              type="button"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="busyLocalInfra"
-              @click="setLocalConnectivity('public_port')"
-            >
-              Save Public URL
-            </button>
-          </div>
-          <div v-if="app.localInfra.firewall_help" class="mono" style="font-size: 11px; display: flex; flex-direction: column; gap: 4px">
-            <div class="muted">
-              Open TCP port {{ app.localInfra.firewall_help.port }} on your host firewall &amp; router (or use HTTPS reverse proxy):
-            </div>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-              <span>Windows: {{ app.localInfra.firewall_help.windows_powershell }}</span>
+            <div v-if="latestLocalToken" class="endpoint-chip endpoint-chip--token">
+              <span class="mono" style="font-size: 11.5px; overflow: hidden; text-overflow: ellipsis">
+                Token: {{ latestLocalToken }}
+              </span>
               <button
                 type="button"
                 class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="copyString(app.localInfra.firewall_help.windows_powershell, 'fw-win')"
+                @click="copyString(latestLocalToken, 'local-token')"
               >
-                {{ copiedText === 'fw-win' ? 'Copied' : 'Copy' }}
+                {{ copiedText === 'local-token' ? 'Copied' : 'Copy' }}
               </button>
             </div>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-              <span>Linux: {{ app.localInfra.firewall_help.linux_ufw }}</span>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="copyString(app.localInfra.firewall_help.linux_ufw, 'fw-ufw')"
+            <div
+              v-else-if="
+                app.localInfra?.config.enabled &&
+                app.localInfra.config.pairing_token_hint &&
+                app.localInfra.config.auth_mode === 'pairing_token'
+              "
+              class="muted mono"
+              style="font-size: 11.5px"
+            >
+              Vault token: {{ app.localInfra.config.pairing_token_hint }}
+            </div>
+          </div>
+
+          <!-- Active Endpoints -->
+          <div
+            v-if="app.localInfra?.config.enabled && (app.localInfra.endpoints?.length ?? 0) > 0"
+            class="host-modal-section"
+          >
+            <span class="host-modal-label">Reachable Endpoints</span>
+            <div class="host-endpoint-list">
+              <div
+                v-for="ep in (app.localInfra.endpoints ?? []).slice(0, 4)"
+                :key="ep.url"
+                class="host-endpoint-row"
               >
-                {{ copiedText === 'fw-ufw' ? 'Copied' : 'Copy' }}
-              </button>
+                <span class="ae-pill mono" style="font-size: 10px">{{ ep.kind }}</span>
+                <span class="mono host-endpoint-url">{{ ep.url }}</span>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--ghost ae-btn--sm"
+                  @click="copyString(ep.url, ep.url)"
+                >
+                  {{ copiedText === ep.url ? 'Copied' : 'Copy' }}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div
-          v-if="app.localInfra?.config.auth_mode === 'oidc'"
-          class="ae-grid-2"
-          style="margin-top: 8px"
-        >
-          <input
-            v-model="localOidcIssuer"
-            type="url"
-            class="ae-input mono"
-            placeholder="OIDC Issuer URL (e.g. https://auth.example.com)"
-          />
-          <div style="display: flex; gap: 6px">
-            <input
-              v-model="localOidcClientId"
-              type="text"
-              class="ae-input mono"
-              placeholder="Client ID"
-            />
-            <button
-              type="button"
-              class="ae-btn ae-btn--primary ae-btn--sm"
-              :disabled="busyLocalInfra"
-              @click="setLocalInfraAuthMode('oidc')"
-            >
-              Save OIDC
-            </button>
-          </div>
-        </div>
-
-        <div v-if="app.localInfra?.config.enabled" class="local-infra-endpoints">
-          <div
-            v-for="ep in (app.localInfra.endpoints ?? []).slice(0, 6)"
-            :key="ep.url"
-            class="endpoint-chip"
-          >
-            <span class="ae-pill mono" style="font-size: 10px">{{ ep.kind }}</span>
-            <span class="mono">{{ ep.url }}</span>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="copyString(ep.url, ep.url)"
-            >
-              {{ copiedText === ep.url ? 'Copied' : 'Copy' }}
-            </button>
-          </div>
-          <div v-if="latestLocalToken" class="endpoint-chip endpoint-chip--token">
-            <span class="mono">Token: {{ latestLocalToken }}</span>
-            <button
-              type="button"
-              class="ae-btn ae-btn--ghost ae-btn--sm"
-              @click="copyString(latestLocalToken, 'local-token')"
-            >
-              {{ copiedText === 'local-token' ? 'Copied' : 'Copy Token' }}
-            </button>
-          </div>
-          <div
-            v-else-if="app.localInfra.config.pairing_token_hint && app.localInfra.config.auth_mode === 'pairing_token'"
-            class="muted mono"
-            style="font-size: 11.5px; align-self: center"
-          >
-            Vault Token: {{ app.localInfra.config.pairing_token_hint }}
-          </div>
-        </div>
-
-        <!-- Step 2: Workspace & Local VM Paths -->
-        <div class="host-step-block host-step-block--paths">
-          <div class="host-step-label">
-            <span class="host-step-num">2</span>
-            <span>Workspace &amp; Local VM Paths</span>
-          </div>
-          <div class="ae-grid-2">
-            <div class="ae-field">
-              <label class="ae-label">Default Workspace Path</label>
-              <input
-                v-model="localWorkspacePath"
-                type="text"
-                class="ae-input ae-input--sm mono"
-                placeholder="~/metrodeck/workspaces"
-              />
+          <!-- Advanced: Storage Paths -->
+          <details class="host-disclosure host-disclosure--section">
+            <summary>Advanced: Workspace &amp; VM paths</summary>
+            <div class="host-subpanel" style="margin-top: 8px">
+              <div class="ae-grid-2">
+                <div class="ae-field">
+                  <label class="ae-label">Default Workspace Path</label>
+                  <input
+                    v-model="localWorkspacePath"
+                    type="text"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="~/metrodeck/workspaces"
+                  />
+                </div>
+                <div class="ae-field">
+                  <label class="ae-label">VM Storage Path (optional)</label>
+                  <input
+                    v-model="localVmStoragePath"
+                    type="text"
+                    class="ae-input ae-input--sm mono"
+                    placeholder="~/metrodeck/vms"
+                  />
+                </div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 10px">
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--sm"
+                  :disabled="savingLocalPaths"
+                  @click="saveLocalStationPaths"
+                >
+                  {{ savingLocalPaths ? 'Saving…' : 'Save Paths' }}
+                </button>
+                <span v-if="localPathsSavedAt" class="muted" style="font-size: 11px">
+                  Saved {{ localPathsSavedAt }}
+                </span>
+              </div>
             </div>
-            <div class="ae-field">
-              <label class="ae-label">Local Docker VM Storage Path (optional)</label>
-              <input
-                v-model="localVmStoragePath"
-                type="text"
-                class="ae-input ae-input--sm mono"
-                placeholder="~/metrodeck/vms"
-              />
-            </div>
-          </div>
-          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-            <button
-              type="button"
-              class="ae-btn ae-btn--sm"
-              :disabled="savingLocalPaths"
-              @click="saveLocalStationPaths"
-            >
-              {{ savingLocalPaths ? 'Saving Paths…' : 'Save Paths' }}
-            </button>
-            <span v-if="localPathsSavedAt" class="muted" style="font-size: 11px">
-              Saved at {{ localPathsSavedAt }}
-            </span>
-          </div>
-        </div>
-          </div>
+          </details>
         </div>
       </div>
-    </Transition>
+    </Teleport>
 
     <!-- Direct Machines (Static OS Hosts) -->
     <section class="infra-section">
@@ -3048,6 +3170,7 @@ onUnmounted(() => {
           :key="inf.id"
           class="ae-card device-card"
           @click="openInfraInspector(inf)"
+          @contextmenu="openInfraCardContextMenu($event, inf)"
         >
           <div class="device-top">
             <div class="device-name">{{ inf.name }}</div>
@@ -3082,6 +3205,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3167,6 +3314,7 @@ onUnmounted(() => {
           :key="inf.id"
           class="ae-card device-card"
           @click="openInfraInspector(inf)"
+          @contextmenu="openInfraCardContextMenu($event, inf)"
         >
           <div class="device-top">
             <div class="device-name">{{ inf.name }}</div>
@@ -3195,6 +3343,30 @@ onUnmounted(() => {
             </span>
             <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
               Strict Mode
+            </span>
+            <span
+              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
+              class="ae-pill ae-pill--rose"
+            >
+              Agents Cut Off
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
+              class="ae-pill ae-pill--cyan"
+            >
+              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
+            </span>
+            <span
+              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
+              class="ae-pill ae-pill--amber"
+            >
+              Finishing Builds
+            </span>
+            <span
+              v-if="inf.compute_policy?.allow_direct_ssh"
+              class="ae-pill ae-pill--rose"
+            >
+              Direct SSH Opt-In
             </span>
             <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
             <span
@@ -3711,6 +3883,15 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <!-- Compute Hosting Mode, Resource Quotas & Emergency Kill Switch -->
+            <AeComputePolicyPanel
+              :infra-id="inspectingInfra.id"
+              :infra-name="inspectingInfra.name"
+              :is-local="inspectingInfra.id === 'local-pc'"
+              :initial-policy="inspectingInfra.compute_policy ?? null"
+              @updated="app.refreshAll(true)"
+            />
+
             <!-- Strict Mode Security Toggle -->
             <div class="settings-subcard strict-mode-row">
               <div style="flex: 1; min-width: 0">
@@ -4018,7 +4199,8 @@ onUnmounted(() => {
                     <strong style="font-size: 12px; color: #34d399">Authorize this machine in Tailscale:</strong>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap">
                       <a
-                        :href="infraTsResult.auth_url"
+                        v-if="safeHttpUrl(infraTsResult.auth_url)"
+                        :href="safeHttpUrl(infraTsResult.auth_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4027,8 +4209,8 @@ onUnmounted(() => {
                         Open Tailscale Login ↗
                       </a>
                       <a
-                        v-if="infraTsResult.advertised_subnet"
-                        :href="infraTsResult.admin_console_url"
+                        v-if="infraTsResult.advertised_subnet && safeHttpUrl(infraTsResult.admin_console_url)"
+                        :href="safeHttpUrl(infraTsResult.admin_console_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--sm"
@@ -4044,7 +4226,8 @@ onUnmounted(() => {
                   </div>
                   <div v-if="infraTsResult.advertised_subnet && !infraTsResult.auth_url" style="font-size: 11.5px">
                     <a
-                      :href="infraTsResult.admin_console_url"
+                      v-if="safeHttpUrl(infraTsResult.admin_console_url)"
+                      :href="safeHttpUrl(infraTsResult.admin_console_url) ?? undefined"
                       target="_blank"
                       rel="noopener noreferrer"
                       style="color: var(--ae-accent-primary)"
@@ -4107,7 +4290,8 @@ onUnmounted(() => {
                     <strong style="font-size: 12px; color: var(--ae-cyan-fg)">Authorize this peer in NetBird:</strong>
                     <div style="display: flex; gap: 6px; flex-wrap: wrap">
                       <a
-                        :href="infraNbResult.auth_url"
+                        v-if="safeHttpUrl(infraNbResult.auth_url)"
+                        :href="safeHttpUrl(infraNbResult.auth_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--primary ae-btn--sm"
@@ -4116,7 +4300,8 @@ onUnmounted(() => {
                         Open NetBird Login ↗
                       </a>
                       <a
-                        :href="infraNbResult.admin_console_url"
+                        v-if="safeHttpUrl(infraNbResult.admin_console_url)"
+                        :href="safeHttpUrl(infraNbResult.admin_console_url) ?? undefined"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="ae-btn ae-btn--sm"
@@ -5723,7 +5908,8 @@ onUnmounted(() => {
               <strong style="font-size: 12px; color: #34d399">Tailscale Authorization Link Ready:</strong>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
                 <a
-                  :href="addInfraOutput.tailscaleAuthUrl"
+                  v-if="safeHttpUrl(addInfraOutput.tailscaleAuthUrl)"
+                  :href="safeHttpUrl(addInfraOutput.tailscaleAuthUrl) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="ae-btn ae-btn--primary ae-btn--sm"
@@ -5752,7 +5938,8 @@ onUnmounted(() => {
               <strong style="font-size: 12px; color: var(--ae-cyan-fg)">NetBird Authorization Link Ready:</strong>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
                 <a
-                  :href="addInfraOutput.netbirdAuthUrl"
+                  v-if="safeHttpUrl(addInfraOutput.netbirdAuthUrl)"
+                  :href="safeHttpUrl(addInfraOutput.netbirdAuthUrl) ?? undefined"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="ae-btn ae-btn--primary ae-btn--sm"
@@ -7282,12 +7469,142 @@ onUnmounted(() => {
 }
 
 .local-host-modal {
-  max-width: 760px;
-  width: min(760px, 94vw);
+  max-width: 560px;
+  width: min(560px, 94vw);
   max-height: 86vh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.local-host-modal__head {
+  margin-bottom: 0;
+}
+
+.local-host-toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+}
+
+.local-host-toggle-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.host-modal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.host-modal-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.host-modal-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ae-text-muted);
+}
+
+.host-modal-segmented {
+  width: 100%;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+}
+
+.host-inline-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.host-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+}
+
+.host-disclosure {
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.host-disclosure > summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+  color: var(--ae-text-secondary);
+}
+
+.host-disclosure--section {
+  padding-top: 10px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.host-fw-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11px;
+}
+
+.host-fw-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.host-fw-row > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-endpoint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.host-endpoint-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+  font-size: 11.5px;
+}
+
+.host-endpoint-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

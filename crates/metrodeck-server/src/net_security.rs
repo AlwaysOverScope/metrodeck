@@ -1,0 +1,859 @@
+//! Shared network SSRF defense, DNS-rebinding-safe `reqwest::dns::Resolve`,
+//! bounded HTTP response reading, endpoint origin comparison, URL path-segment
+//! validation, and atomic `0600` secret file persistence.
+
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::redirect::Policy;
+
+/// Returns `true` if an IPv4 address is cloud metadata, link-local, unspecified,
+/// broadcast, multicast, or reserved special-use (blocked for ALL outbound URLs).
+pub fn is_metadata_or_special_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_alibaba_meta = o == [100, 100, 100, 200];
+    let is_this_network = o[0] == 0;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_reserved = o[0] >= 240;
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_alibaba_meta
+        || is_this_network
+        || is_benchmark
+        || is_reserved
+}
+
+/// Returns `true` if an IPv4 address is private (RFC1918), loopback, or CGNAT (`100.64.0.0/10`).
+pub fn is_private_or_loopback_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    v4.is_private() || v4.is_loopback() || is_cgnat || is_metadata_or_special_v4(v4)
+}
+
+/// Extract an embedded IPv4 address from RFC 2765 SIIT (`::ffff:0:0:0/96`),
+/// NAT64 well-known (`64:ff9b::/96`), NAT64 local-use (`64:ff9b:1::/48`),
+/// Teredo (`2001:0000::/32`), 6to4 (`2002::/16`), IPv4-mapped (`::ffff:0:0/96`),
+/// or deprecated IPv4-compatible (`::/96`) IPv6 addresses.
+fn is_special_transition_v6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    // Deprecated IPv6 site-local (`fec0::/10`)
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    // AWS EC2 IPv6 IMDS (`fd00:ec2::254`)
+    let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    // NAT64 well-known (`64:ff9b::/96`) & local-use (`64:ff9b:1::/48`)
+    let is_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+            || segs[2] == 0x0001);
+    // Teredo (`2001:0000::/32`)
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    // 6to4 (`2002::/16`)
+    let is_6to4 = segs[0] == 0x2002;
+    // RFC 2765 / SIIT IPv4-translated (`::ffff:0:0:0/96`)
+    let is_rfc2765_siit = segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0;
+    // Deprecated IPv4-compatible IPv6 (`::/96`, excluding `::1` loopback and `::` unspecified)
+    let is_v4_compat =
+        segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified();
+    let is_mapped_blocked = v6
+        .to_ipv4_mapped()
+        .is_some_and(is_metadata_or_special_v4);
+
+    is_link_local
+        || is_site_local
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_aws_imds_v6
+        || is_nat64
+        || is_teredo
+        || is_6to4
+        || is_rfc2765_siit
+        || is_v4_compat
+        || is_mapped_blocked
+}
+
+/// Returns `true` if an IP is cloud metadata, link-local, transition-tunnel, or special-use.
+/// Blocked for ALL outbound connections (including LAN/homelab infras and peers).
+pub fn is_metadata_or_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_metadata_or_special_v4(v4),
+        IpAddr::V6(v6) => is_special_transition_v6(v6),
+    }
+}
+
+/// Returns `true` if an IP is loopback, private RFC1918/CGNAT, IPv6 ULA, or metadata/special.
+/// Blocked for all remote/internet-facing URL fetches.
+pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    if is_metadata_or_special_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            v6.is_loopback()
+                || is_ula
+                || v6.to_ipv4_mapped().is_some_and(is_private_or_loopback_v4)
+        }
+    }
+}
+
+pub fn is_blocked_metadata_hostname(bare_lower: &str) -> bool {
+    bare_lower == "metadata.google.internal"
+        || bare_lower == "metadata.goog"
+        || bare_lower == "metadata.azure.internal"
+        || bare_lower == "instance-data"
+}
+
+pub fn is_private_or_local_hostname(bare_lower: &str) -> bool {
+    is_blocked_metadata_hostname(bare_lower)
+        || bare_lower == "localhost"
+        || bare_lower.ends_with(".localhost")
+        || bare_lower.ends_with(".local")
+        || bare_lower.ends_with(".internal")
+}
+
+/// Custom `reqwest::dns::Resolve` implementation that validates every resolved IP
+/// immediately at connect time, defeating DNS rebinding & CNAME-to-metadata SSRF.
+#[derive(Debug, Clone)]
+pub struct SsrfBlockingResolver {
+    /// When `false`: block loopback, RFC1918, CGNAT, ULA, AND all metadata/special IPs.
+    /// When `true`: allow loopback/LAN/Tailscale private IPs (for managed infras, peers,
+    /// local Ollama, Vault, 1Password Connect) while STILL blocking cloud metadata,
+    /// link-local (`169.254.0.0/16`, `fe80::/10`), Alibaba `100.100.100.200`, AWS IMDS
+    /// `fd00:ec2::254`, NAT64, Teredo, 6to4, RFC2765, and IPv4-mapped metadata.
+    allow_private_and_loopback: bool,
+}
+
+impl SsrfBlockingResolver {
+    pub fn remote() -> Self {
+        Self {
+            allow_private_and_loopback: false,
+        }
+    }
+
+    pub fn allow_lan() -> Self {
+        Self {
+            allow_private_and_loopback: true,
+        }
+    }
+
+    pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
+        if is_metadata_or_special_ip(ip) {
+            return Err(format!(
+                "SSRF guard blocked resolved metadata/special IP '{ip}'"
+            ));
+        }
+        if !self.allow_private_and_loopback && is_private_or_loopback_ip(ip) {
+            return Err(format!(
+                "SSRF guard blocked resolved private/loopback IP '{ip}'"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Resolve for SsrfBlockingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allow_private = self.allow_private_and_loopback;
+        let resolver = self.clone();
+        Box::pin(async move {
+            let bare = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if is_blocked_metadata_hostname(&bare) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF guard blocked metadata hostname '{bare}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_private && is_private_or_local_hostname(&bare) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("SSRF guard blocked private/local hostname '{bare}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            if let Ok(ip) = bare.parse::<IpAddr>() {
+                resolver.check_ip(ip).map_err(|msg| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &resolved {
+                resolver.check_ip(addr.ip()).map_err(|msg| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Build a hardened `reqwest::Client` for internet/remote URLs:
+/// blocks redirects (`Policy::none()`) and blocks private/loopback/metadata/transition IPs at DNS resolution.
+pub fn build_remote_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfBlockingResolver::remote()))
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))
+}
+
+/// Build a hardened `reqwest::Client` for LAN/homelab-permitted endpoints (infras, peers,
+/// self-hosted Vault/1Password/GitLab/Ollama): blocks redirects (`Policy::none()`) and blocks
+/// cloud metadata, link-local, NAT64, Teredo, 6to4, RFC2765, and IPv4-mapped metadata at DNS resolution.
+pub fn build_lan_http_client(
+    timeout: Duration,
+    tls_skip_verify: bool,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfBlockingResolver::allow_lan()));
+    if tls_skip_verify {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))
+}
+
+/// Read an HTTP response body into memory with a strict upper bound (`max_bytes`),
+/// guarding against oversized responses even when `Content-Length` is absent or spoofed.
+pub async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!(
+                "response body too large ({len} bytes exceeds limit of {max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read response body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "response body exceeded maximum size of {max_bytes} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Return a normalized `(scheme, host_lower, effective_port)` origin string for comparing
+/// whether a configured service endpoint changed origin (scheme, host, or port).
+pub fn normalize_endpoint_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(0);
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Returns `true` when `old_url` and `new_url` refer to different origins (or when an
+/// existing URL changes to a new/unparseable value).
+pub fn endpoint_origin_changed(old_url: Option<&str>, new_url: Option<&str>) -> bool {
+    let old_clean = old_url.map(str::trim).filter(|s| !s.is_empty());
+    let new_clean = new_url.map(str::trim).filter(|s| !s.is_empty());
+    match (old_clean, new_clean) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(o), Some(n)) => {
+            if o.eq_ignore_ascii_case(n) {
+                return false;
+            }
+            match (normalize_endpoint_origin(o), normalize_endpoint_origin(n)) {
+                (Some(oo), Some(no)) => oo != no,
+                _ => o != n,
+            }
+        }
+    }
+}
+
+/// Validate a single URL path segment (e.g. GitHub owner, repo name, namespace, mount name).
+/// Rejects path traversal, slashes, query/fragment injection, percent-encoding, and control chars.
+pub fn validate_url_path_segment<'a>(label: &str, raw: &'a str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("{label} must be between 1 and 128 characters"));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!("{label} cannot contain '..' path traversal segments"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%' | '\0' | '\r' | '\n') || c.is_control())
+    {
+        return Err(format!(
+            "{label} contains forbidden URL path/control characters"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "{label} may only contain ASCII letters, digits, '.', '-', and '_'"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate a slash-separated relative URL path (e.g. GitLab nested group `org/sub`, Vault KV mount
+/// or path prefix `secret/metrodeck`). Rejects empty segments, `.` / `..`, `?`, `#`, `%`, `\`, and control chars.
+pub fn validate_url_subpath<'a>(label: &str, raw: &'a str) -> Result<&'a str, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(format!("{label} must be between 1 and 256 characters"));
+    }
+    for seg in trimmed.split('/') {
+        validate_url_path_segment(label, seg)?;
+    }
+    Ok(trimmed)
+}
+
+/// Atomically write sensitive secret/credential bytes to `path` with mode `0600` BEFORE
+/// writing any payload bytes (prevents TOCTOU world-readable window and symlink clobber).
+pub fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write secret file through symlink: {}",
+                path.display()
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid secret file path: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("secret");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp secret file {}: {e}", tmp_path.display()))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temp secret file: {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace secret file {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly validate a ZIP archive's Central Directory in pure Rust BEFORE extraction:
+/// rejects path traversal (`..`), absolute paths, drive prefixes, symlinks/special files,
+/// and zip bombs exceeding `max_total_bytes`.
+pub fn validate_zip_archive_bytes(bytes: &[u8], max_total_bytes: u64) -> Result<(), String> {
+    if bytes.len() < 22 {
+        return Err("zip archive is truncated (< 22 bytes)".into());
+    }
+    // Locate End of Central Directory (EOCD) record `PK\x05\x06`
+    let search_start = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for i in (search_start..=bytes.len() - 22).rev() {
+        if bytes[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([bytes[i + 20], bytes[i + 21]]) as usize;
+            if i + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "invalid zip archive: missing EOCD record".to_string())?;
+    let entry_count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        bytes[eocd + 12],
+        bytes[eocd + 13],
+        bytes[eocd + 14],
+        bytes[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+    if cd_offset == 0xffff_ffff || cd_size == 0xffff_ffff || entry_count == 0xffff {
+        return Err("unsupported ZIP64 archive".into());
+    }
+    if cd_offset.saturating_add(cd_size) > bytes.len() {
+        return Err("zip central directory extends past end of archive".into());
+    }
+
+    let mut pos = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    let mut total_uncomp: u64 = 0;
+    let mut seen = 0usize;
+    while pos < cd_end && seen < entry_count {
+        if pos + 46 > cd_end {
+            return Err("truncated zip central directory header".into());
+        }
+        if bytes[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err("invalid zip central directory header signature".into());
+        }
+        let uncomp_size = u32::from_le_bytes([
+            bytes[pos + 24],
+            bytes[pos + 25],
+            bytes[pos + 26],
+            bytes[pos + 27],
+        ]);
+        if uncomp_size == 0xffff_ffff {
+            return Err("unsupported ZIP64 entry size".into());
+        }
+        let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([
+            bytes[pos + 38],
+            bytes[pos + 39],
+            bytes[pos + 40],
+            bytes[pos + 41],
+        ]);
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end + extra_len + comment_len > cd_end {
+            return Err("zip entry metadata extends past central directory".into());
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| "zip archive contains non-UTF-8 entry name".to_string())?;
+        if name.is_empty()
+            || name.contains('\0')
+            || name.starts_with('/')
+            || name.starts_with('\\')
+            || (name.len() >= 2 && name.as_bytes()[1] == b':')
+            || name.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(format!("refusing unsafe zip archive entry '{name}'"));
+        }
+        // Reject Unix symlinks (0o120000), FIFOs (0o010000), devices (0o020000/0o060000), sockets (0o140000)
+        let unix_mode = (ext_attr >> 16) & 0o170000;
+        if matches!(unix_mode, 0o120000 | 0o010000 | 0o020000 | 0o060000 | 0o140000) {
+            return Err(format!(
+                "refusing symlink or special file entry '{name}' in zip archive"
+            ));
+        }
+        total_uncomp = total_uncomp.saturating_add(uncomp_size as u64);
+        if total_uncomp > max_total_bytes {
+            return Err(format!(
+                "zip archive uncompressed size ({total_uncomp} bytes) exceeds cap ({max_total_bytes} bytes)"
+            ));
+        }
+        pos = name_end + extra_len + comment_len;
+        seen += 1;
+    }
+    if seen != entry_count {
+        return Err("zip central directory entry count mismatch".into());
+    }
+    Ok(())
+}
+
+/// Safely extract a validated `.zip` archive into `extract_dir` (rejecting path traversal,
+/// symlinks, special files, and oversized uncompressed outputs, and avoiding PowerShell
+/// string interpolation).
+pub fn safe_extract_zip(
+    archive_bytes: &[u8],
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    validate_zip_archive_bytes(archive_bytes, max_total_bytes)?;
+
+    #[cfg(windows)]
+    let status = std::process::Command::new("powershell")
+        .env("MDT_ARCHIVE_PATH", archive_path)
+        .env("MDT_EXTRACT_DIR", extract_dir)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:MDT_ARCHIVE_PATH -DestinationPath $env:MDT_EXTRACT_DIR -Force",
+        ])
+        .status()
+        .map_err(|e| format!("Expand-Archive failed: {e}"))?;
+
+    #[cfg(not(windows))]
+    let status = {
+        if std::process::Command::new("unzip")
+            .arg("-v")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            std::process::Command::new("unzip")
+                .args(["-q", "-o"])
+                .arg(archive_path)
+                .arg("-d")
+                .arg(extract_dir)
+                .status()
+                .map_err(|e| format!("unzip failed: {e}"))?
+        } else {
+            // Safe python3 fallback passing paths via argv/env with per-member checks
+            std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    concat!(
+                        "import os, sys, zipfile; ",
+                        "src, dst = sys.argv[1], os.path.realpath(sys.argv[2]); ",
+                        "cap = int(sys.argv[3]); total = 0; ",
+                        "zf = zipfile.ZipFile(src); ",
+                        "\nfor info in zf.infolist():\n",
+                        "    name = info.filename\n",
+                        "    if not name or name.startswith(('/', '\\\\')) or '..' in name.replace('\\\\', '/').split('/'): raise SystemExit('unsafe entry')\n",
+                        "    if ((info.external_attr >> 16) & 0o170000) == 0o120000: raise SystemExit('symlink entry')\n",
+                        "    total += info.file_size\n",
+                        "    if total > cap: raise SystemExit('zip bomb')\n",
+                        "    target = os.path.realpath(os.path.join(dst, name))\n",
+                        "    if not (target == dst or target.startswith(dst + os.sep)): raise SystemExit('escape')\n",
+                        "    if info.is_dir(): os.makedirs(target, exist_ok=True)\n",
+                        "    else:\n",
+                        "        os.makedirs(os.path.dirname(target), exist_ok=True)\n",
+                        "        with zf.open(info) as fi, open(target, 'wb') as fo: fo.write(fi.read(cap))\n"
+                    ),
+                ])
+                .arg(archive_path)
+                .arg(extract_dir)
+                .arg(max_total_bytes.to_string())
+                .status()
+                .map_err(|e| format!("python3 safe zip extract failed: {e}"))?
+        }
+    };
+
+    if !status.success() {
+        return Err(format!("zip extraction failed (exit {status})"));
+    }
+    verify_extracted_dir_clean(extract_dir, max_total_bytes)
+}
+
+/// Inspect a `.tar.gz` archive via `tar -tvzf` BEFORE extraction to block path traversal,
+/// symlinks (`l`), hardlinks (`h`), special device/FIFO nodes (`c`/`b`/`p`), and bombs.
+pub fn safe_extract_tar_gz(
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let list_out = std::process::Command::new("tar")
+        .arg("-tvzf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| format!("tar -tvzf failed: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "tar listing failed: {}",
+            String::from_utf8_lossy(&list_out.stderr).trim()
+        ));
+    }
+    let mut total_bytes: u64 = 0;
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first = trimmed.chars().next().unwrap_or('?');
+        if matches!(first, 'l' | 'h' | 'c' | 'b' | 'p') {
+            return Err(format!(
+                "refusing symlink/hardlink/special entry in tar archive: '{trimmed}'"
+            ));
+        }
+        // Standard `tar -tvzf` format: `perms owner/group size date time path...`
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 6 {
+            if let Ok(sz) = cols[2].parse::<u64>() {
+                total_bytes = total_bytes.saturating_add(sz);
+                if total_bytes > max_total_bytes {
+                    return Err(format!(
+                        "tar archive uncompressed size ({total_bytes} bytes) exceeds cap ({max_total_bytes} bytes)"
+                    ));
+                }
+            }
+            let entry_path = cols[5..].join(" ");
+            if entry_path.starts_with('/')
+                || entry_path.starts_with('\\')
+                || entry_path.contains('\0')
+                || entry_path.split(['/', '\\']).any(|seg| seg == "..")
+                || entry_path.contains(" -> ")
+                || entry_path.contains(" link to ")
+            {
+                return Err(format!("refusing unsafe tar archive entry '{entry_path}'"));
+            }
+        }
+    }
+    let status = std::process::Command::new("tar")
+        .arg("--no-same-owner")
+        .arg("--no-same-permissions")
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(extract_dir)
+        .status()
+        .map_err(|e| format!("tar -xzf failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("tar.gz extraction failed (exit {status})"));
+    }
+    verify_extracted_dir_clean(extract_dir, max_total_bytes)
+}
+
+fn verify_extracted_dir_clean(extract_dir: &Path, max_total_bytes: u64) -> Result<(), String> {
+    let canon_root = std::fs::canonicalize(extract_dir)
+        .map_err(|e| format!("canonicalize extract dir failed: {e}"))?;
+    let mut stack = vec![extract_dir.to_path_buf()];
+    let mut total: u64 = 0;
+    while let Some(cur) = stack.pop() {
+        let entries = std::fs::read_dir(&cur)
+            .map_err(|e| format!("scan extracted dir failed: {e}"))?;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("stat extracted file failed: {e}"))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("extracted archive contained forbidden symlink '{}'", p.display()));
+            }
+            let canon = std::fs::canonicalize(&p)
+                .map_err(|e| format!("canonicalize extracted entry failed: {e}"))?;
+            if !canon.starts_with(&canon_root) {
+                return Err(format!("extracted entry '{}' escaped destination root", p.display()));
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > max_total_bytes {
+                    return Err(format!(
+                        "extracted archive size ({total} bytes) exceeded cap ({max_total_bytes} bytes)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_resolver_blocks_metadata_nat64_teredo_rfc2765_and_ipv4_mapped() {
+        let remote = SsrfBlockingResolver::remote();
+        let lan = SsrfBlockingResolver::allow_lan();
+
+        // Always blocked in BOTH remote and LAN modes
+        for ip_str in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "fe80::1",
+            "fd00:ec2::254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+            "2002:a9fe:a9fe::1",                        // 6to4
+            "::ffff:0:169.254.169.254",                 // RFC 2765 SIIT
+            "::ffff:169.254.169.254",                   // IPv4-mapped metadata
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(remote.check_ip(ip).is_err(), "remote must block {ip_str}");
+            assert!(lan.check_ip(ip).is_err(), "lan must block {ip_str}");
+        }
+
+        // Loopback & RFC1918 blocked in remote mode, allowed in LAN mode
+        for ip_str in ["127.0.0.1", "10.0.0.5", "192.168.1.10", "::1", "fd12:3456::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(remote.check_ip(ip).is_err(), "remote must block {ip_str}");
+            assert!(lan.check_ip(ip).is_ok(), "lan must allow {ip_str}");
+        }
+
+        // Public IP allowed in both
+        let pub_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        assert!(remote.check_ip(pub_ip).is_ok());
+        assert!(lan.check_ip(pub_ip).is_ok());
+    }
+
+    #[test]
+    fn endpoint_origin_comparison_detects_scheme_host_and_port_changes() {
+        assert!(!endpoint_origin_changed(
+            Some("https://vault.example.com:8200/v1"),
+            Some("https://VAULT.EXAMPLE.COM:8200/v2")
+        ));
+        assert!(endpoint_origin_changed(
+            Some("https://vault.example.com:8200"),
+            Some("https://attacker.example.com:8200")
+        ));
+        assert!(endpoint_origin_changed(
+            Some("https://vault.example.com"),
+            Some("http://vault.example.com")
+        ));
+        assert!(endpoint_origin_changed(
+            Some("https://vault.example.com:8200"),
+            Some("https://vault.example.com:8201")
+        ));
+    }
+
+    #[test]
+    fn url_path_segment_validation_blocks_traversal_and_query_injection() {
+        assert!(validate_url_path_segment("owner", "AlwaysOverScope").is_ok());
+        assert!(validate_url_path_segment("owner", "my-org_1.2").is_ok());
+        assert!(validate_url_path_segment("owner", "../admin").is_err());
+        assert!(validate_url_path_segment("owner", "org/sub").is_err());
+        assert!(validate_url_path_segment("owner", "org?x=1").is_err());
+        assert!(validate_url_path_segment("owner", "org#frag").is_err());
+        assert!(validate_url_path_segment("owner", "org%2fsub").is_err());
+
+        assert!(validate_url_subpath("namespace", "org/sub-group").is_ok());
+        assert!(validate_url_subpath("namespace", "org/../secret").is_err());
+        assert!(validate_url_subpath("namespace", "org//sub").is_err());
+    }
+
+    #[test]
+    fn zip_validator_blocks_traversal_absolute_symlink_and_size_cap() {
+        // Minimal valid single-entry stored ZIP builder for test vectors
+        let build_zip = |name: &str, payload: &[u8], ext_attr: u32| -> Vec<u8> {
+            let mut out = Vec::new();
+            let local_off = out.len() as u32;
+            // Local file header
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(payload);
+
+            let cd_off = out.len() as u32;
+            // Central directory header
+            out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            out.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&ext_attr.to_le_bytes());
+            out.extend_from_slice(&local_off.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            let cd_size = (out.len() as u32) - cd_off;
+
+            // EOCD
+            out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+
+        let regular_attr = 0o100755u32 << 16;
+        let symlink_attr = 0o120777u32 << 16;
+        assert!(validate_zip_archive_bytes(&build_zip("bws", b"hello", regular_attr), 1024).is_ok());
+        assert!(validate_zip_archive_bytes(&build_zip("../evil", b"x", regular_attr), 1024).is_err());
+        assert!(validate_zip_archive_bytes(&build_zip("/etc/passwd", b"x", regular_attr), 1024).is_err());
+        assert!(validate_zip_archive_bytes(&build_zip("link", b"/etc/passwd", symlink_attr), 1024).is_err());
+        assert!(validate_zip_archive_bytes(&build_zip("big", &[0u8; 2048], regular_attr), 1024).is_err());
+    }
+}

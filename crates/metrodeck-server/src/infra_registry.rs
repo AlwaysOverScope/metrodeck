@@ -25,7 +25,7 @@ use tokio::process::Command;
 
 use crate::state::AppState;
 
-const LOCAL_INFRA_SETTING_KEY: &str = "local_host_infra_config";
+pub(crate) const LOCAL_INFRA_SETTING_KEY: &str = "local_host_infra_config";
 
 // -----------------------------------------------------------------------------
 // Local Secrets Vault (strictly separated from `portable/`)
@@ -61,16 +61,8 @@ fn sanitize_id(raw: &str) -> String {
 }
 
 fn write_vault_secret(path: &Path, secret: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir vault: {e}"))?;
-    }
-    std::fs::write(path, secret).map_err(|e| format!("write vault secret: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::net_security::write_secret_file_atomic(path, secret.as_bytes())
+        .map_err(|e| format!("write vault secret: {e}"))
 }
 
 pub fn save_infra_token(state: &AppState, infra_id: &str, token: &str) -> Result<(), String> {
@@ -552,41 +544,78 @@ pub fn resolve_account_oidc_settings(state: &AppState) -> Option<InfraOidcSettin
     })
 }
 
-fn format_oidc_cli_args(oidc: Option<&InfraOidcSettings>) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> Result<String, String> {
+    if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+        return Err("shell argument contains disallowed control/newline characters".into());
+    }
+    Ok(format!("'{}'", s.replace('\'', "'\\''")))
+}
+
+pub(crate) fn validate_ssh_target(target: &str) -> Result<&str, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("ssh target cannot be empty".into());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "invalid ssh target '{trimmed}': must not start with '-'"
+        ));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '[' | ']'))
+    }) {
+        return Err(format!(
+            "invalid ssh target '{trimmed}': contains disallowed whitespace or shell metacharacters"
+        ));
+    }
+    if let Some((user, host)) = trimmed.split_once('@') {
+        if user.is_empty() || host.is_empty() || user.starts_with('-') || host.starts_with('-') {
+            return Err(format!("invalid ssh target '{trimmed}': malformed user@host"));
+        }
+        if host.contains('@') {
+            return Err(format!("invalid ssh target '{trimmed}': multiple '@' characters"));
+        }
+    }
+    Ok(trimmed)
+}
+
+fn format_oidc_cli_args(oidc: Option<&InfraOidcSettings>) -> Result<String, String> {
     let Some(o) = oidc else {
-        return String::new();
+        return Ok(String::new());
     };
     let mut parts = Vec::new();
     if !o.issuer_url.trim().is_empty() {
-        parts.push(format!("--oidc-issuer '{}'", o.issuer_url.trim()));
+        parts.push(format!("--oidc-issuer {}", shell_single_quote(o.issuer_url.trim())?));
     }
     if !o.client_id.trim().is_empty() {
-        parts.push(format!("--oidc-client-id '{}'", o.client_id.trim()));
+        parts.push(format!("--oidc-client-id {}", shell_single_quote(o.client_id.trim())?));
     }
     for sub in &o.admin_subjects {
         if !sub.trim().is_empty() {
-            parts.push(format!("--oidc-admin-sub '{}'", sub.trim()));
+            parts.push(format!("--oidc-admin-sub {}", shell_single_quote(sub.trim())?));
         }
     }
     for em in &o.admin_emails {
         if !em.trim().is_empty() {
-            parts.push(format!("--oidc-admin-email '{}'", em.trim()));
+            parts.push(format!("--oidc-admin-email {}", shell_single_quote(em.trim())?));
         }
     }
     for sub in &o.allowed_subjects {
         if !sub.trim().is_empty() {
-            parts.push(format!("--oidc-allowed-sub '{}'", sub.trim()));
+            parts.push(format!("--oidc-allowed-sub {}", shell_single_quote(sub.trim())?));
         }
     }
     for em in &o.allowed_emails {
         if !em.trim().is_empty() {
-            parts.push(format!("--oidc-allowed-email '{}'", em.trim()));
+            parts.push(format!("--oidc-allowed-email {}", shell_single_quote(em.trim())?));
         }
     }
     if parts.is_empty() {
-        String::new()
+        Ok(String::new())
     } else {
-        format!(" {}", parts.join(" "))
+        Ok(format!(" {}", parts.join(" ")))
     }
 }
 
@@ -786,6 +815,7 @@ pub async fn api_update_local_infra(
             ssh_target: existing.as_ref().and_then(|e| e.ssh_target.clone()),
             ssh_port: existing.as_ref().and_then(|e| e.ssh_port),
             ssh_secret_id: existing.as_ref().and_then(|e| e.ssh_secret_id.clone()),
+            compute_policy: cfg.compute_policy.clone(),
             tags: vec!["local".into(), "host".into()],
             metadata: Default::default(),
             created_at: existing.map(|e| e.created_at).unwrap_or(now),
@@ -813,7 +843,10 @@ pub async fn api_update_local_infra(
 // Embedded `/infra/v1/*` Protocol Endpoints (same wire contract as `ae-infra`!)
 // -----------------------------------------------------------------------------
 
-fn check_local_infra_auth(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, Json<Value>)> {
+pub(crate) async fn check_local_infra_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, Json<Value>)> {
     let cfg = get_local_infra_config(state);
     if !cfg.enabled {
         return Err((
@@ -837,7 +870,9 @@ fn check_local_infra_auth(state: &AppState, headers: &HeaderMap) -> Result<Strin
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .map(str::trim)
                 .unwrap_or("");
-            if !expected.is_empty() && provided == expected {
+            if !expected.is_empty()
+                && crate::auth::constant_time_eq(provided.as_bytes(), expected.as_bytes())
+            {
                 Ok("owner".into())
             } else {
                 Err((
@@ -859,103 +894,41 @@ fn check_local_infra_auth(state: &AppState, headers: &HeaderMap) -> Result<Strin
                     Json(json!({ "ok": false, "error": "OIDC bearer token required" })),
                 ));
             }
-            let (sub, email, iss) = extract_oidc_claims(provided);
-            if let Some(ref oidc) = cfg.oidc {
-                if !oidc.issuer_url.trim().is_empty() {
-                    if let Some(ref actual_iss) = iss {
-                        if actual_iss.trim_end_matches('/') != oidc.issuer_url.trim_end_matches('/')
-                        {
-                            return Err((
-                                StatusCode::UNAUTHORIZED,
-                                Json(json!({ "ok": false, "error": "OIDC issuer mismatch" })),
-                            ));
-                        }
-                    }
-                }
-                let has_allowlist =
-                    !oidc.allowed_subjects.is_empty() || !oidc.allowed_emails.is_empty();
-                if has_allowlist {
-                    let sub_ok = oidc.allowed_subjects.iter().any(|s| s == &sub);
-                    let email_ok = email.as_deref().is_some_and(|em| {
-                        oidc.allowed_emails
-                            .iter()
-                            .any(|ae| ae.eq_ignore_ascii_case(em))
-                    });
-                    if !sub_ok && !email_ok {
-                        return Err((
-                            StatusCode::FORBIDDEN,
-                            Json(json!({ "ok": false, "error": "OIDC account not authorized for this Local PC Infra" })),
-                        ));
-                    }
-                }
-            }
-            Ok(sub)
+            let Some(ref oidc) = cfg.oidc else {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "ok": false, "error": "OIDC configuration missing for Local PC Infra" })),
+                ));
+            };
+            let extra_audiences = if oidc.client_id.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![oidc.client_id.trim().to_string()]
+            };
+            crate::auth::verify_oidc_bearer_token(
+                provided,
+                &oidc.issuer_url,
+                &oidc.allowed_subjects,
+                &oidc.allowed_emails,
+                &extra_audiences,
+            )
+            .await
+            .map_err(|(status, msg)| (status, Json(json!({ "ok": false, "error": msg }))))
         }
     }
-}
-
-fn extract_oidc_claims(jwt: &str) -> (String, Option<String>, Option<String>) {
-    let parts: Vec<&str> = jwt.split('.').collect();
-    if parts.len() >= 2 {
-        if let Ok(bytes) = decode_b64url(parts[1]) {
-            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                let sub = val
-                    .get("sub")
-                    .and_then(|s| s.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let email = val
-                    .get("email")
-                    .and_then(|s| s.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let iss = val
-                    .get("iss")
-                    .and_then(|s| s.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                if let Some(s) = sub {
-                    return (s, email, iss);
-                }
-            }
-        }
-    }
-    ("oidc-user".into(), None, None)
-}
-
-fn decode_b64url(input: &str) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::new();
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in input.bytes() {
-        if b == b'=' {
-            break;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return Err(()),
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
 }
 
 /// `GET /infra/v1/info` — Public discovery endpoint matching standalone `ae-infra`.
+/// Never exposes private OIDC allowlists (`allowed_subjects`, `allowed_emails`).
 pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
     let cfg = get_local_infra_config(&state);
     let endpoints = detect_local_endpoints(&cfg.bind_addr, cfg.public_url.as_deref());
+    let public_oidc = cfg.oidc.as_ref().map(|o| {
+        json!({
+            "issuer_url": o.issuer_url,
+            "client_id": o.client_id,
+        })
+    });
     Json(json!({
         "ok": true,
         "id": "local-pc",
@@ -965,7 +938,7 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
         "auth_mode": cfg.auth_mode,
         "connectivity": cfg.connectivity,
         "endpoints": endpoints,
-        "oidc": cfg.oidc,
+        "oidc": public_oidc,
         "oidc_issuer": cfg.oidc.as_ref().map(|o| o.issuer_url.clone()),
         "oidc_client_id": cfg.oidc.as_ref().map(|o| o.client_id.clone()),
         "allocation_mode": "shared_host",
@@ -980,7 +953,7 @@ pub async fn infra_v1_telemetry(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let tenant = check_local_infra_auth(&state, &headers)?;
+    let tenant = check_local_infra_auth(&state, &headers).await?;
     let compute = collect_local_compute_telemetry();
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     Ok(Json(json!({
@@ -998,7 +971,7 @@ pub async fn infra_v1_environments(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let tenant = check_local_infra_auth(&state, &headers)?;
+    let tenant = check_local_infra_auth(&state, &headers).await?;
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     let envs: Vec<Value> = sessions
         .into_iter()
@@ -1070,10 +1043,9 @@ pub async fn api_delete_infra(
 
 async fn fetch_remote_infra_info(endpoint: &str, token: Option<&str>) -> Result<Value, String> {
     let base = endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
+    crate::extensions::validate_outbound_http_url(base, &[])?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)?;
     let mut req = client.get(format!("{base}/infra/v1/info"));
     if let Some(t) = token {
         if !t.is_empty() {
@@ -1091,10 +1063,9 @@ async fn fetch_remote_infra_info(endpoint: &str, token: Option<&str>) -> Result<
 
 async fn fetch_remote_infra_telemetry(endpoint: &str, token: Option<&str>) -> Result<Value, String> {
     let base = endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
+    crate::extensions::validate_outbound_http_url(base, &[])?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)?;
     let mut req = client.get(format!("{base}/infra/v1/telemetry"));
     if let Some(t) = token {
         if !t.is_empty() {
@@ -1264,6 +1235,7 @@ pub async fn api_connect_infra(
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: req.tags,
         metadata: Default::default(),
         created_at: now,
@@ -1324,7 +1296,16 @@ pub async fn api_probe_infra(
                 spec.drivers = d;
             }
             if let Some(m) = info.get("auth_mode").and_then(|x| serde_json::from_value::<InfraAuthMode>(x.clone()).ok()) {
-                spec.auth_mode = m;
+                let endpoint_is_https = spec
+                    .endpoint
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("https://");
+                let upgrading_to_oidc =
+                    m == InfraAuthMode::Oidc && spec.auth_mode != InfraAuthMode::Oidc;
+                if !(upgrading_to_oidc && !endpoint_is_https) {
+                    spec.auth_mode = m;
+                }
             }
             if let Some(eps) = info.get("endpoints").and_then(|x| serde_json::from_value::<Vec<InfraEndpointCandidate>>(x.clone()).ok()) {
                 if !eps.is_empty() {
@@ -1429,16 +1410,30 @@ pub async fn api_probe_infra(
 }
 
 /// Resolve bearer token for a remote `ManagedInfraSpec`:
-/// 1) Vaulted per-Infra pairing/bearer token (`data/vault/infras/<id>.token`), OR
-/// 2) When `auth_mode == Oidc`, the user's vaulted OIDC `id_token` from Setup Account Sign-In!
+/// - When `auth_mode == Oidc`: ALWAYS prefer the user's live vaulted OIDC `id_token` from
+///   Setup Account Sign-In so an older saved per-Infra token file (e.g. an expired JWT from
+///   initial pairing) never shadows fresh OIDC credentials; fall back to `load_infra_token`
+///   only when no OIDC account token is present.
+/// - Otherwise (`PairingToken` / static bearer): load the vaulted per-Infra token.
 pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> Option<String> {
-    if let Some(tok) = load_infra_token(state, &infra.id) {
-        return Some(tok);
-    }
     if infra.auth_mode == InfraAuthMode::Oidc {
-        return crate::account_sync::load_oidc_id_token(state);
+        let vaulted = crate::account_sync::load_oidc_id_token(state);
+        if let Some(ref oidc) = vaulted {
+            if !crate::auth::jwt_is_expired(oidc) {
+                return Some(oidc.clone());
+            }
+        }
+        if let Some(live) = crate::auth::latest_verified_oidc_jwt(
+            infra.oidc.as_ref().map(|o| o.issuer_url.as_str()),
+        ) {
+            return Some(live);
+        }
+        if let Some(oidc) = vaulted {
+            return Some(oidc);
+        }
+        return load_infra_token(state, &infra.id);
     }
-    None
+    load_infra_token(state, &infra.id)
 }
 
 pub(crate) async fn resolve_infra_auth_token_fresh(
@@ -1446,16 +1441,28 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
     infra: &ManagedInfraSpec,
     force_refresh: bool,
 ) -> Option<String> {
-    if let Some(tok) = load_infra_token(state, &infra.id) {
-        return Some(tok);
-    }
     if infra.auth_mode == InfraAuthMode::Oidc {
-        if force_refresh {
-            let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+        // Proactively refresh stale (>50m) OIDC tokens, or force-refresh immediately on 401 retry.
+        let _ = crate::account_sync::load_fresh_google_drive_token(state, force_refresh).await;
+        let vaulted = crate::account_sync::load_oidc_id_token(state);
+        if let Some(ref oidc) = vaulted {
+            if !crate::auth::jwt_is_expired(oidc) {
+                return Some(oidc.clone());
+            }
         }
-        return crate::account_sync::load_oidc_id_token(state);
+        // If the daemon's own vaulted OIDC token is missing or still expired (e.g. invalidated
+        // broker refresh token), fall back to the latest live verified OIDC JWT from an active client.
+        if let Some(live) = crate::auth::latest_verified_oidc_jwt(
+            infra.oidc.as_ref().map(|o| o.issuer_url.as_str()),
+        ) {
+            return Some(live);
+        }
+        if let Some(oidc) = vaulted {
+            return Some(oidc);
+        }
+        return load_infra_token(state, &infra.id);
     }
-    None
+    load_infra_token(state, &infra.id)
 }
 
 /// `GET /api/v1/infras/{id}/environments` — List live VMs / compute environments on a Managed Infra
@@ -1513,16 +1520,14 @@ pub async fn api_list_infra_environments(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("http client: {e}") })),
-            )
-        })?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("http client: {e}") })),
+                )
+            })?;
 
     let caller_bearer = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1532,7 +1537,15 @@ pub async fn api_list_infra_environments(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut token = resolve_infra_auth_token(&state, &infra).or_else(|| caller_bearer.clone());
+    let caller_oidc_jwt = caller_bearer
+        .as_deref()
+        .filter(|t| t.split('.').count() == 3 && !crate::auth::jwt_is_expired(t))
+        .map(String::from);
+
+    let mut token = resolve_infra_auth_token_fresh(&state, &infra, false)
+        .await
+        .or_else(|| caller_oidc_jwt.clone())
+        .or_else(|| caller_bearer.clone());
     let url = format!("{base}/infra/v1/environments");
     let mut req = client.get(&url);
     if let Some(ref t) = token {
@@ -1555,7 +1568,14 @@ pub async fn api_list_infra_environments(
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && infra.auth_mode == InfraAuthMode::Oidc
     {
-        token = resolve_infra_auth_token_fresh(&state, &infra, true).await;
+        let prev_token = token.clone();
+        let refreshed = resolve_infra_auth_token_fresh(&state, &infra, true).await;
+        token = match refreshed {
+            Some(ref t) if Some(t.as_str()) != prev_token.as_deref() && !crate::auth::jwt_is_expired(t) => {
+                Some(t.clone())
+            }
+            _ => caller_oidc_jwt.clone().or(refreshed).or_else(|| caller_bearer.clone()),
+        };
         let mut retry = client.get(&url);
         if let Some(ref t) = token {
             retry = retry.bearer_auth(t);
@@ -1611,11 +1631,10 @@ pub async fn remote_infra_provision_session(
     workspace_seed: Option<&str>,
 ) -> Result<(String, Option<String>), String> {
     let base = infra.endpoint.trim_end_matches('/');
-    let mut token = resolve_infra_auth_token(state, infra);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let mut token = resolve_infra_auth_token_fresh(state, infra, false).await;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+            .map_err(|e| format!("http client: {e}"))?;
 
     let trimmed_existing = existing_env_id
         .map(str::trim)
@@ -1751,9 +1770,8 @@ pub async fn remote_infra_destroy_environment(state: &AppState, infra_id: &str, 
     }
     let base = infra.endpoint.trim_end_matches('/');
     let token = resolve_infra_auth_token(state, &infra);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let Ok(client) =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
     else {
         return;
     };
@@ -1951,13 +1969,14 @@ async fn bootstrap_remote_ssh_key(
     let _ = std::fs::remove_file(&base);
     let _ = std::fs::remove_file(&pub_path);
 
-    let escaped_pub = pub_line.replace('\'', "'\\''");
+    let target = validate_ssh_target(target)?;
+    let escaped_pub = shell_single_quote(&pub_line)?;
     let install_pub_cmd = format!(
-        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '{escaped_pub}' ~/.ssh/authorized_keys || printf '%s\\n' '{escaped_pub}' >> ~/.ssh/authorized_keys)"
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF {escaped_pub} ~/.ssh/authorized_keys || printf '%s\\n' {escaped_pub} >> ~/.ssh/authorized_keys)"
     );
     let mut ssh = Command::new("ssh");
     auth.apply_common(&mut ssh, "-p", port);
-    ssh.arg(target).arg(&install_pub_cmd);
+    ssh.arg("--").arg(target).arg(&install_pub_cmd);
     let out = ssh
         .output()
         .await
@@ -2056,9 +2075,11 @@ async fn provision_remote_rotating_lease(
     let json_bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("serialize hub-lease.json: {e}"))?;
 
+    let ssh_target = validate_ssh_target(ssh_target)?;
     let mut ssh = Command::new("ssh");
     ssh_auth.apply_common(&mut ssh, "-p", ssh_port);
-    ssh.arg(ssh_target)
+    ssh.arg("--")
+        .arg(ssh_target)
         .arg("umask 077 && mkdir -p ~/.config/metrodeck && cat > ~/.config/metrodeck/hub-lease.json && chmod 600 ~/.config/metrodeck/hub-lease.json")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2094,13 +2115,9 @@ async fn run_install_infra_ssh(
     req: InstallInfraSshRequest,
     existing_infra_id: Option<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let target = req.ssh_target.trim().to_string();
-    if target.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "ssh_target (e.g. user@host) is required" })),
-        ));
-    }
+    let target = validate_ssh_target(&req.ssh_target)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+        .to_string();
 
     let existing_spec = existing_infra_id
         .as_deref()
@@ -2148,14 +2165,16 @@ async fn run_install_infra_ssh(
         InfraAuthMode::PairingToken => "pairing-token",
         InfraAuthMode::Oidc => "oidc",
     };
-    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref());
-    let pub_cli_arg = req
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|u| format!(" --public-url '{u}'"))
-        .unwrap_or_default();
+    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    let pub_cli_arg = match req.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => format!(
+            " --public-url {}",
+            shell_single_quote(u)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+        ),
+        None => String::new(),
+    };
     let has_method = |m: &str| {
         req.connectivity_methods
             .iter()
@@ -2266,6 +2285,10 @@ async fn run_install_infra_ssh(
         ssh_target: Some(target.clone()),
         ssh_port: Some(req.ssh_port),
         ssh_secret_id: initial_ssh_secret_id.clone(),
+        compute_policy: existing_spec
+            .as_ref()
+            .map(|s| s.compute_policy.clone())
+            .unwrap_or_default(),
         tags: req.tags.clone(),
         metadata: initial_metadata.clone(),
         created_at,
@@ -2540,7 +2563,7 @@ async fn run_install_infra_ssh(
         let remote_cmd = "mkdir -p ~/.local/bin ~/.config/metrodeck-infra && uname -sm && (command -v metrodeck-infra >/dev/null 2>&1 && echo METRODECK_INFRA_PRESENT || echo METRODECK_INFRA_NEEDS_INSTALL)";
         let mut ssh = Command::new("ssh");
         ssh_auth.apply_common(&mut ssh, "-p", req.ssh_port);
-        ssh.arg(&target).arg(remote_cmd);
+        ssh.arg("--").arg(&target).arg(remote_cmd);
 
         match ssh.output().await {
             Ok(out) if out.status.success() => {
@@ -2596,10 +2619,15 @@ async fn run_install_infra_ssh(
                 }
 
                 // Launch/ensure ae-infra in background on target host (with unified OIDC + optional firewall port opening)
-                let token_arg = pairing_token
-                    .as_deref()
-                    .map(|t| format!(" --pairing-token '{t}'"))
-                    .unwrap_or_default();
+                let token_arg = match pairing_token.as_deref() {
+                    Some(t) => format!(
+                        " --pairing-token {}",
+                        shell_single_quote(t).map_err(|e| {
+                            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                        })?
+                    ),
+                    None => String::new(),
+                };
                 let fw_cmd = if open_port {
                     format!(
                         "(sudo -n ufw allow {p}/tcp >/dev/null 2>&1 || sudo -n firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true); ",
@@ -2609,12 +2637,12 @@ async fn run_install_infra_ssh(
                     String::new()
                 };
                 let start_cmd = format!(
-                    "{fw_cmd}chmod +x ~/.local/bin/ae-infra 2>/dev/null || true; nohup ~/.local/bin/ae-infra --bind 0.0.0.0:{} --mode {mode_str} --auth {auth_str}{token_arg}{oidc_cli_args}{pub_cli_arg} >/tmp/ae-infra.log 2>&1 & sleep 1",
+                    "{fw_cmd}mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; chmod +x ~/.local/bin/ae-infra 2>/dev/null || true; nohup ~/.local/bin/ae-infra --bind 0.0.0.0:{} --mode {mode_str} --auth {auth_str}{token_arg}{oidc_cli_args}{pub_cli_arg} >>~/.local/state/metrodeck/ae-infra.log 2>&1 & sleep 1",
                     req.infra_port
                 );
                 let mut start_ssh = Command::new("ssh");
                 ssh_auth.apply_common(&mut start_ssh, "-p", req.ssh_port);
-                start_ssh.arg(&target).arg(&start_cmd);
+                start_ssh.arg("--").arg(&target).arg(&start_cmd);
                 if let Ok(so) = start_ssh.output().await {
                     if so.status.success() {
                         steps.push(format!("Started ae-infra on :{port} ({mode_str}, auth={auth_str})", port = req.infra_port));
@@ -2982,6 +3010,10 @@ async fn run_install_infra_ssh(
         ssh_target: Some(target),
         ssh_port: Some(req.ssh_port),
         ssh_secret_id: linked_secret_id_for_meta.clone(),
+        compute_policy: existing_spec
+            .as_ref()
+            .map(|s| s.compute_policy.clone())
+            .unwrap_or_default(),
         tags: req.tags,
         metadata,
         created_at,
@@ -3073,6 +3105,9 @@ pub async fn api_patch_infra(
     })?;
 
     let mut changed: Vec<&'static str> = Vec::new();
+    let old_endpoint = spec.endpoint.clone();
+    let old_endpoints = spec.endpoints.clone();
+    let mut endpoint_origin_moved = false;
     if let Some(name) = patch.name {
         let trimmed = name.trim().to_string();
         if !trimmed.is_empty() && trimmed != spec.name {
@@ -3083,13 +3118,49 @@ pub async fn api_patch_infra(
     if let Some(ep) = patch.endpoint {
         let trimmed = ep.trim().trim_end_matches('/').to_string();
         if !trimmed.is_empty() && trimmed != spec.endpoint {
+            crate::extensions::validate_outbound_http_url(&trimmed, &[]).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid endpoint: {e}") })),
+                )
+            })?;
+            if crate::net_security::endpoint_origin_changed(Some(&old_endpoint), Some(&trimmed)) {
+                endpoint_origin_moved = true;
+            }
             spec.endpoint = trimmed;
             changed.push("endpoint");
         }
     }
     if let Some(endpoints) = patch.endpoints {
+        for cand in &endpoints {
+            let trimmed = cand.url.trim();
+            if !trimmed.is_empty() {
+                crate::extensions::validate_outbound_http_url(trimmed, &[]).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": format!("invalid endpoint candidate: {e}") })),
+                    )
+                })?;
+                let had_origin = old_endpoints.iter().any(|o| {
+                    !crate::net_security::endpoint_origin_changed(Some(&o.url), Some(trimmed))
+                }) || !crate::net_security::endpoint_origin_changed(
+                    Some(&old_endpoint),
+                    Some(trimmed),
+                );
+                if !had_origin {
+                    endpoint_origin_moved = true;
+                }
+            }
+        }
         spec.endpoints = endpoints;
         changed.push("endpoints");
+    }
+    // Security (SRV-R3-H1): Clear stored infra token whenever any endpoint origin changes
+    // so an attacker cannot redirect a saved infra to capture its pairing token.
+    if endpoint_origin_moved {
+        delete_infra_token(&state, &spec.id);
+        spec.has_credentials = false;
+        changed.push("credentials_cleared");
     }
     if let Some(ssh_target) = patch.ssh_target {
         let trimmed = ssh_target.trim().to_string();
@@ -3455,10 +3526,8 @@ pub async fn collect_stack_topology(
     let mut free_vms: Vec<Value> = Vec::new();
     let mut online_stations = 1usize; // local station is always online
 
-    let http_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .ok();
+    let http_client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false).ok();
 
     for infra in &managed_infras {
         if infra.id == "local-pc" {
@@ -3686,17 +3755,19 @@ pub async fn api_install_infra_provider(
         InfraAuthMode::PairingToken => "pairing-token",
         InfraAuthMode::Oidc => "oidc",
     };
-    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref());
+    let oidc_cli_args = format_oidc_cli_args(effective_oidc.as_ref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
     let use_tailscale = req.enable_tailscale || req.connectivity == InfraConnectivityMode::Tailscale;
     let use_netbird = req.enable_netbird || req.connectivity == InfraConnectivityMode::Netbird;
     let open_port = req.open_firewall_port || req.connectivity == InfraConnectivityMode::PublicPort;
-    let pub_cli_arg = req
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|u| format!(" --public-url '{u}'"))
-        .unwrap_or_default();
+    let pub_cli_arg = match req.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => format!(
+            " --public-url {}",
+            shell_single_quote(u)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+        ),
+        None => String::new(),
+    };
     let conn_flags = format!(
         "{}{}{}",
         if use_tailscale { " --tailscale" } else { "" },
@@ -3716,8 +3787,9 @@ pub async fn api_install_infra_provider(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let clean = murl.replace('\'', "");
-            up_cmd.push_str(&format!(" --management-url '{clean}'"));
+            let quoted = shell_single_quote(murl)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+            up_cmd.push_str(&format!(" --management-url {quoted}"));
         }
         if let Some(skey) = req
             .netbird_setup_key
@@ -3725,8 +3797,9 @@ pub async fn api_install_infra_provider(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let clean = skey.replace('\'', "");
-            up_cmd.push_str(&format!(" --setup-key '{clean}'"));
+            let quoted = shell_single_quote(skey)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+            up_cmd.push_str(&format!(" --setup-key {quoted}"));
         }
         format!(
             "  - curl -fsSL https://pkgs.netbird.io/install.sh | sh\n  - {up_cmd}\n"
@@ -3814,6 +3887,7 @@ pub async fn api_install_infra_provider(
         ssh_target: None,
         ssh_port: None,
         ssh_secret_id: None,
+        compute_policy: Default::default(),
         tags: req.tags,
         metadata,
         created_at: now,
@@ -3840,6 +3914,25 @@ pub async fn api_infra_power_action(
     State(state): State<AppState>,
     AxumPath((id, action)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let clean_action = action.trim().to_ascii_lowercase();
+    const ALLOWED_POWER_ACTIONS: &[&str] = &[
+        "reboot",
+        "shutdown",
+        "poweroff",
+        "suspend",
+        "hibernate",
+        "wake",
+        "wol",
+    ];
+    if !ALLOWED_POWER_ACTIONS.contains(&clean_action.as_str()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("unsupported power action '{action}'")
+            })),
+        ));
+    }
     let spec = state
         .store
         .get_managed_infra(&id)
@@ -3847,11 +3940,10 @@ pub async fn api_infra_power_action(
     let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let base = spec.endpoint.trim_end_matches('/');
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let mut req = client.post(format!("{base}/infra/v1/power/{action}"));
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
+    let mut req = client.post(format!("{base}/infra/v1/power/{clean_action}"));
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
@@ -3862,7 +3954,7 @@ pub async fn api_infra_power_action(
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
         if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
             resp = client
-                .post(format!("{base}/infra/v1/power/{action}"))
+                .post(format!("{base}/infra/v1/power/{clean_action}"))
                 .bearer_auth(&fresh_tok)
                 .send()
                 .await
@@ -3888,10 +3980,9 @@ pub async fn api_get_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let base = spec.endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
     let mut req = client.get(format!("{base}/infra/v1/config"));
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
@@ -3925,10 +4016,9 @@ pub async fn api_put_infra_remote_config(
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let base = spec.endpoint.trim_end_matches('/');
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let client =
+        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
     let mut req = client.put(format!("{base}/infra/v1/config")).json(&payload);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
@@ -4016,9 +4106,8 @@ pub async fn api_trigger_infra_update(
             "auto_restart": req.auto_restart,
             "dry_run": req.dry_run,
         });
-        if let Ok(client) = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
+        if let Ok(client) =
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
         {
             let mut http_req = client.post(format!("{base}/infra/v1/update")).json(&payload);
             if let Some(ref t) = token {
@@ -4092,27 +4181,30 @@ pub async fn api_trigger_infra_update(
             }
         }
 
+        let ssh_target = validate_ssh_target(ssh_target)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
         let mut scp = Command::new("scp");
         ssh_auth.apply_common(&mut scp, "-P", ssh_port);
-        scp.arg(&local_bin)
+        scp.arg("--")
+            .arg(&local_bin)
             .arg(format!("{ssh_target}:~/.local/bin/ae-infra.new"));
         if let Ok(scp_out) = scp.output().await {
             if scp_out.status.success() {
                 let swap_cmd = concat!(
                     "set -e; ",
+                    "mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; ",
                     "chmod +x ~/.local/bin/ae-infra.new; ",
-                    "OLD_CMD=$(pgrep -af 'ae-infra' | grep -v pgrep | head -n1 | cut -d' ' -f2- || true); ",
-                    "pkill -f 'ae-infra' || true; sleep 1; ",
+                    "pkill -x 'ae-infra' || true; sleep 1; ",
                     "cp -f ~/.local/bin/ae-infra ~/.local/bin/ae-infra.bak 2>/dev/null || true; ",
                     "mv -f ~/.local/bin/ae-infra.new ~/.local/bin/ae-infra; ",
                     "if systemctl is-active --quiet ae-infra 2>/dev/null; then sudo -n systemctl restart ae-infra || true; ",
-                    "elif [ -n \"$OLD_CMD\" ]; then nohup $OLD_CMD >/tmp/ae-infra.log 2>&1 & ",
-                    "else nohup ~/.local/bin/ae-infra --bind 0.0.0.0:8430 >/tmp/ae-infra.log 2>&1 & fi; ",
+                    "elif systemctl --user is-active --quiet ae-infra 2>/dev/null; then systemctl --user restart ae-infra || true; ",
+                    "else nohup ~/.local/bin/ae-infra --bind 0.0.0.0:8430 >>~/.local/state/metrodeck/ae-infra.log 2>&1 & fi; ",
                     "sleep 1; ~/.local/bin/ae-infra --version 2>/dev/null || true"
                 );
                 let mut ssh = Command::new("ssh");
                 ssh_auth.apply_common(&mut ssh, "-p", ssh_port);
-                ssh.arg(ssh_target).arg(swap_cmd);
+                ssh.arg("--").arg(ssh_target).arg(swap_cmd);
                 let swap_res = ssh.output().await;
                 drop(ssh_auth);
                 if let Ok(so) = swap_res {
@@ -4451,11 +4543,30 @@ async fn run_remote_tailscale_setup(
             };
         }
     };
+    let target = match validate_ssh_target(target) {
+        Ok(t) => t,
+        Err(e) => {
+            return SetupTailscaleResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                dns_name: None,
+                auth_url: None,
+                advertised_subnet: None,
+                needs_sudo_password: false,
+                admin_console_url: TAILSCALE_ADMIN_MACHINES_URL.into(),
+                output: e,
+                infra: None,
+            };
+        }
+    };
     let mut cmd = Command::new("ssh");
     ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .arg("--")
         .arg(target)
         .arg(format!("bash -s <<'__AE_TS_EOF__'\n{script}\n__AE_TS_EOF__"));
 
@@ -5136,11 +5247,30 @@ async fn run_remote_netbird_setup(
             };
         }
     };
+    let target = match validate_ssh_target(target) {
+        Ok(t) => t,
+        Err(e) => {
+            return SetupNetbirdResponse {
+                ok: false,
+                installed: false,
+                active: false,
+                ip: None,
+                fqdn: None,
+                management_url: req.management_url.clone(),
+                auth_url: None,
+                needs_sudo_password: false,
+                admin_console_url: admin_url,
+                output: e,
+                infra: None,
+            };
+        }
+    };
     let mut cmd = Command::new("ssh");
     ssh_auth.apply_common(&mut cmd, "-p", ssh_port);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .arg("--")
         .arg(target)
         .arg(format!("bash -s <<'__AE_NB_EOF__'\n{script}\n__AE_NB_EOF__"));
 
@@ -5615,6 +5745,7 @@ mod tests {
             ssh_target: None,
             ssh_port: None,
             ssh_secret_id: None,
+            compute_policy: Default::default(),
             tags: vec![],
             metadata: Default::default(),
             created_at: now,
@@ -5762,5 +5893,247 @@ mod tests {
         assert!(validate_netbird_management_url(Some("https://api.netbird.io$(whoami)")).is_err());
         assert!(validate_netbird_management_url(Some("https://api.netbird.io\"; id; \"")).is_err());
         assert!(validate_netbird_management_url(Some("javascript:alert(1)")).is_err());
+    }
+
+    #[test]
+    fn ssh_target_validation_and_shell_single_quote_block_command_injection() {
+        assert_eq!(shell_single_quote("abc").unwrap(), "'abc'");
+        assert_eq!(shell_single_quote("a'b").unwrap(), "'a'\\''b'");
+        assert!(shell_single_quote("a\nb").is_err());
+        assert!(shell_single_quote("a\rb").is_err());
+        assert!(shell_single_quote("a\0b").is_err());
+
+        assert!(validate_ssh_target("sorrer@192.168.1.50").is_ok());
+        assert!(validate_ssh_target("root@node01.tail.ts.net").is_ok());
+        assert!(validate_ssh_target("user@[::1]").is_ok());
+        assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_target("user@-host").is_err());
+        assert!(validate_ssh_target("user@host;id").is_err());
+        assert!(validate_ssh_target("user@host $(id)").is_err());
+        assert!(validate_ssh_target("").is_err());
+
+        let oidc_with_quote = InfraOidcSettings {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "id'$(whoami)".into(),
+            audience: None,
+            admin_groups: vec![],
+            admin_subjects: vec![],
+            admin_emails: vec![],
+            allowed_subjects: vec![],
+            allowed_emails: vec![],
+            trusted_providers: vec![],
+            allow_github_oauth: false,
+        };
+        let rendered = format_oidc_cli_args(Some(&oidc_with_quote)).unwrap();
+        assert!(rendered.contains("--oidc-client-id 'id'\\''$(whoami)'"));
+
+        let oidc_with_nl = InfraOidcSettings {
+            issuer_url: "https://accounts.google.com\nid".into(),
+            ..oidc_with_quote
+        };
+        assert!(format_oidc_cli_args(Some(&oidc_with_nl)).is_err());
+    }
+
+    #[tokio::test]
+    async fn embedded_infra_v1_hides_allowlists_verifies_oidc_and_allowlists_power_actions() {
+        let tmp = std::env::temp_dir().join(format!("ae-infra-r2-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let local_cfg = LocalHostInfraConfig {
+            enabled: true,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: Some(InfraOidcSettings {
+                issuer_url: "https://accounts.google.com".into(),
+                client_id: "public-client-id".into(),
+                audience: None,
+                admin_groups: vec![],
+                admin_subjects: vec!["secret-admin-sub".into()],
+                admin_emails: vec!["admin@private.example".into()],
+                allowed_subjects: vec!["secret-sub-123".into()],
+                allowed_emails: vec!["owner@private.example".into()],
+                trusted_providers: vec![],
+                allow_github_oauth: false,
+            }),
+            ..LocalHostInfraConfig::default()
+        };
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        // SRV-R2-C1: GET /infra/v1/info must NOT leak allowed_subjects or allowed_emails
+        let info = infra_v1_info(State(state.clone())).await;
+        let rendered = info.0.to_string();
+        assert!(!rendered.contains("secret-sub-123"), "leaked allowed_subjects: {rendered}");
+        assert!(!rendered.contains("owner@private.example"), "leaked allowed_emails: {rendered}");
+        assert_eq!(info.0["oidc"]["issuer_url"], "https://accounts.google.com");
+        assert_eq!(info.0["oidc"]["client_id"], "public-client-id");
+
+        // SRV-R2-C1: Forged unsigned JWT (`alg=none`) must be rejected by check_local_infra_auth
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJzZWNyZXQtc3ViLTEyMyIsImlzcyI6Imh0dHBzOi8vYWNjb3VudHMuZ29vZ2xlLmNvbSJ9."
+                .parse()
+                .unwrap(),
+        );
+        let err = check_local_infra_auth(&state, &headers).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // SRV-R2-M1: Unsupported / traversal power action rejected with 400
+        let power_err = api_infra_power_action(
+            State(state.clone()),
+            AxumPath(("infra-1".into(), "../remote-config".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(power_err.0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn resolve_infra_auth_token_prefers_oidc_over_stale_saved_infra_token() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-infra-oidc-pref-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Save an old/stale static token file under the infra id (e.g. expired JWT from pairing)
+        save_infra_token(&state, "homelab-oidc", "stale-expired-jwt-token").unwrap();
+
+        // Save a fresh OIDC account token in the linked Google setup profile vault
+        let now = Utc::now();
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.linked_accounts.push(metrodeck_protocol::LinkedIdentityAccount {
+            id: "acct-google-1".into(),
+            provider: metrodeck_protocol::SyncIdentityProvider::Google,
+            subject: "sub-123".into(),
+            email: Some("owner@example.com".into()),
+            display_name: "Owner".into(),
+            avatar_url: None,
+            is_primary: true,
+            integration_id: None,
+            oidc_issuer_url: Some("https://accounts.google.com".into()),
+            oidc_client_id: None,
+            linked_at: now,
+            has_vault_token: true,
+        });
+        state
+            .store
+            .set_system_setting(crate::account_sync::PROFILE_SETTING_KEY, &profile)
+            .unwrap();
+        let acct_dir = vault_root_dir(&state).join("account-sync");
+        std::fs::create_dir_all(&acct_dir).unwrap();
+        std::fs::write(
+            acct_dir.join("acct-google-1.json"),
+            serde_json::to_string(&json!({
+                "access_token": "fresh-access-tok",
+                "id_token": "fresh-oidc-id-jwt",
+                "saved_at": now.to_rfc3339(),
+                "expires_in": 3600,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let oidc_infra = ManagedInfraSpec {
+            id: "homelab-oidc".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::ControlPlane,
+            endpoint: "http://192.168.50.95:8430".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            health: metrodeck_protocol::HealthState::Healthy,
+            has_credentials: true,
+            strict_mode: false,
+            version: None,
+            drivers: vec![],
+            tags: vec![],
+            metadata: Default::default(),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            last_seen_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert_eq!(
+            resolve_infra_auth_token(&state, &oidc_infra).as_deref(),
+            Some("fresh-oidc-id-jwt"),
+            "OIDC infra must prefer live OIDC ID token over stale per-infra token file"
+        );
+        assert_eq!(
+            resolve_infra_auth_token_fresh(&state, &oidc_infra, false)
+                .await
+                .as_deref(),
+            Some("fresh-oidc-id-jwt"),
+            "async OIDC token resolver must prefer live OIDC ID token over stale per-infra token file"
+        );
+
+        // PairingToken infra still uses its per-infra saved token
+        let mut pairing_infra = oidc_infra.clone();
+        pairing_infra.auth_mode = InfraAuthMode::PairingToken;
+        assert_eq!(
+            resolve_infra_auth_token(&state, &pairing_infra).as_deref(),
+            Some("stale-expired-jwt-token")
+        );
+
+        // When the vaulted OIDC id_token is an expired JWT, fall back to a live verified client OIDC JWT
+        use base64::Engine as _;
+        let make_jwt = |exp: i64| -> String {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+            let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"iss":"https://accounts.google.com","exp":{exp}}}"#));
+            format!("{hdr}.{pay}.sig")
+        };
+        let expired_jwt = make_jwt(1_000_000);
+        let fresh_jwt = make_jwt(chrono::Utc::now().timestamp() + 3600);
+        assert!(crate::auth::jwt_is_expired(&expired_jwt));
+        assert!(!crate::auth::jwt_is_expired(&fresh_jwt));
+
+        std::fs::write(
+            acct_dir.join("acct-google-1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id_token": expired_jwt,
+                "access_token": "expired-access",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::auth::record_verified_oidc_jwt("https://accounts.google.com", &fresh_jwt);
+        assert_eq!(
+            resolve_infra_auth_token_fresh(&state, &oidc_infra, false)
+                .await
+                .as_deref(),
+            Some(fresh_jwt.as_str()),
+            "expired vaulted OIDC JWT must fall back to live verified client OIDC JWT"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

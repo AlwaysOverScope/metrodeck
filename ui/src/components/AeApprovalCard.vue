@@ -11,16 +11,22 @@ import type {
 import { formatKind } from '@/types/protocol';
 import AeStatusBadge from './AeStatusBadge.vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { safeHttpUrl } from '@/utils/urlSafety';
+import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const router = useRouter();
 const app = useAppStore();
 const isAndroid = isAndroidNativeApp();
 
 function openExternalLink(url: string, ev?: Event) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (!safe) {
+    ev?.preventDefault();
+    return;
+  }
   if (isAndroid) {
     ev?.preventDefault();
-    openAuthBrowser(url);
+    openAuthBrowser(safe);
   }
 }
 
@@ -70,6 +76,7 @@ const isUserQuestion = computed(() => kindStr.value === 'user_question');
 const isSuggestion = computed(() => kindStr.value === 'suggestion');
 const isAccessRequest = computed(() => kindStr.value === 'access_request');
 const isExtensionInstall = computed(() => kindStr.value === 'extension_install');
+const isComputeAccess = computed(() => kindStr.value === 'compute_access');
 
 const onApproveRec = computed<Record<string, unknown>>(() => {
   const raw = props.item.on_approve_action as unknown;
@@ -97,6 +104,15 @@ const kindBadge = computed<{ label: string; cls: string } | null>(() => {
   if (isUserQuestion.value) return { label: 'Question', cls: 'ae-pill--cyan' };
   if (isSuggestion.value) return { label: 'Suggestion Box', cls: 'ae-pill--violet' };
   if (isAccessRequest.value) return { label: 'Access Request', cls: 'ae-pill--amber' };
+  if (isComputeAccess.value) {
+    if (computeAccessTier.value === 'direct_ssh') {
+      return { label: 'Elevated · Direct Machine SSH', cls: 'ae-pill--rose' };
+    }
+    if (computeAccessTier.value === 'isolated_build') {
+      return { label: 'Machine Build (Isolated)', cls: 'ae-pill--amber' };
+    }
+    return { label: 'Machine Catalog', cls: 'ae-pill--cyan' };
+  }
   if (isExtensionInstall.value) return { label: 'Extension Request', cls: 'ae-pill--indigo' };
   if (isCodeReview.value) return { label: 'Code Review', cls: 'ae-pill--cyan' };
   if (isLockAi.value) return { label: 'Sandbox Access', cls: 'ae-pill--amber' };
@@ -117,10 +133,33 @@ const questionText = computed(() =>
 const questionContext = computed(() =>
   pickString(previewObj.value.context, previewObj.value.details, previewObj.value.background)
 );
+const allowFreeText = computed(() => previewObj.value.allow_free_text !== false);
+
+function questionOptionSortKey(opt: string): [number, number] | null {
+  const trimmed = opt.trim().replace(/^option\s+/i, '');
+  const letterMatch = /^([A-Z])\s*[—–\-:.)]\s*/i.exec(trimmed);
+  if (letterMatch) {
+    return [0, letterMatch[1].toUpperCase().charCodeAt(0) - 65];
+  }
+  const numMatch = /^(\d{1,3})\s*[—–\-:.)]\s*/.exec(trimmed);
+  if (numMatch) {
+    return [1, parseInt(numMatch[1], 10)];
+  }
+  return null;
+}
+
+function isRecommendedOption(opt: string): boolean {
+  return /\(recommended\)/i.test(opt);
+}
+
+function displayOptionLabel(opt: string): string {
+  return opt.trim().replace(/^\d{1,2}\s*[—–\-:.)]\s+/, '');
+}
+
 const questionOptions = computed<QuestionOption[]>(() => {
   const raw = previewObj.value.options ?? previewObj.value.choices;
   if (!Array.isArray(raw)) return [];
-  return raw
+  const parsed = raw
     .map((entry): QuestionOption | null => {
       if (typeof entry === 'string' && entry.trim()) {
         return { label: entry.trim(), value: entry.trim() };
@@ -135,6 +174,23 @@ const questionOptions = computed<QuestionOption[]>(() => {
       return null;
     })
     .filter((o): o is QuestionOption => Boolean(o));
+
+  const indexed = parsed.map((opt, idx) => ({
+    opt,
+    idx,
+    key: questionOptionSortKey(opt.label),
+  }));
+  const keyed = indexed.filter((x) => x.key !== null);
+  if (keyed.length < 2) return parsed;
+  const unkeyed = indexed.filter((x) => x.key === null);
+  keyed.sort((a, b) => {
+    const ka = a.key!;
+    const kb = b.key!;
+    if (ka[0] !== kb[0]) return ka[0] - kb[0];
+    if (ka[1] !== kb[1]) return ka[1] - kb[1];
+    return a.idx - b.idx;
+  });
+  return [...keyed, ...unkeyed].map((x) => x.opt);
 });
 const questionAnswer = ref('');
 
@@ -199,6 +255,66 @@ function formatTtlLabel(sec: number | null): string {
   if (sec < 3600) return `${Math.round(sec / 60)}m`;
   return `${(sec / 3600).toFixed(sec % 3600 === 0 ? 0 : 1)}h`;
 }
+
+// Compute Access Request (`compute_access`)
+const computeAccessTier = computed(() =>
+  pickString(previewObj.value.access_tier, onApproveRec.value.access_tier, 'isolated_build')
+);
+const computeInfraName = computed(() =>
+  pickString(previewObj.value.infra_name, previewObj.value.infra_id, props.item.target, 'Compute Catalog')
+);
+const computeIsolation = computed(() =>
+  pickString(previewObj.value.isolation, onApproveRec.value.isolation, 'auto')
+);
+const computeTierLabel = computed(() => {
+  if (computeAccessTier.value === 'direct_ssh') return 'Direct Machine SSH (Elevated)';
+  if (computeAccessTier.value === 'isolated_build') return 'Isolated Build (Resources Only)';
+  return 'Browse Available Machines';
+});
+const computeIsolationLabel = computed(() => {
+  switch (computeIsolation.value) {
+    case 'vm':
+      return 'Isolated VM';
+    case 'container':
+      return 'Hardened Container';
+    case 'sandbox_dir':
+      return 'Isolated Sandbox';
+    case 'direct_ssh':
+      return 'Direct Machine SSH';
+    default:
+      return 'Best Available Isolation';
+  }
+});
+const computeReason = computed(() =>
+  pickString(previewObj.value.reason, props.item.summary)
+);
+const computeSecurityNote = computed(() =>
+  pickString(previewObj.value.security_note)
+);
+const computeHostAllowsDirectSsh = computed(() => previewObj.value.host_allow_direct_ssh !== false);
+const computeEnableDirectSshOverride = ref(false);
+const computeInitialTtl = computed<number | null>(() =>
+  pickNumber(previewObj.value.ttl_seconds, onApproveRec.value.ttl_seconds)
+);
+const selectedComputeTtl = ref<number>(
+  computeInitialTtl.value ?? (computeAccessTier.value === 'direct_ssh' ? 900 : 3600)
+);
+const computeTtlOptions = computed<Array<{ label: string; sec: number }>>(() =>
+  computeAccessTier.value === 'direct_ssh'
+    ? [
+        { label: '5m', sec: 300 },
+        { label: '15m', sec: 900 },
+        { label: '30m', sec: 1800 },
+        { label: '1h', sec: 3600 },
+        { label: '4h', sec: 14400 },
+      ]
+    : [
+        { label: '15m', sec: 900 },
+        { label: '1h', sec: 3600 },
+        { label: '4h', sec: 14400 },
+        { label: '24h', sec: 86400 },
+      ]
+);
 
 // Extension Install (`extension_install`)
 const extName = computed(() =>
@@ -306,6 +422,11 @@ const approveButtonLabel = computed(() => {
   if (isUserQuestion.value) return 'Send Answer';
   if (isSuggestion.value) return 'Approve & Create PR';
   if (isAccessRequest.value) return 'Grant Access';
+  if (isComputeAccess.value) {
+    if (computeAccessTier.value === 'direct_ssh') return 'Approve Direct SSH';
+    if (computeAccessTier.value === 'isolated_build') return 'Allow Isolated Builds';
+    return 'Allow Machine Catalog';
+  }
   if (isExtensionInstall.value) return 'Install & Approve Extension';
   if (isInvoice.value) return 'Approve & Send';
   if (isCodeReview.value) return 'Approve & Execute';
@@ -315,7 +436,7 @@ const approveButtonLabel = computed(() => {
 const denyButtonLabel = computed(() => {
   if (isCodeReview.value) return 'Request Changes';
   if (isUserQuestion.value) return 'Dismiss';
-  if (isSuggestion.value || isAccessRequest.value || isExtensionInstall.value) return 'Deny';
+  if (isSuggestion.value || isAccessRequest.value || isComputeAccess.value || isExtensionInstall.value) return 'Deny';
   return 'Reject';
 });
 
@@ -342,6 +463,14 @@ function submitDecision(approve: boolean) {
       selectedAccessTtl.value != null
         ? { ttl_seconds: selectedAccessTtl.value }
         : { ttl_seconds: null, permanent: true };
+  }
+  if (approve && isComputeAccess.value) {
+    decision.override_args = {
+      ttl_seconds: selectedComputeTtl.value,
+      ...(computeAccessTier.value === 'direct_ssh' && !computeHostAllowsDirectSsh.value
+        ? { enable_direct_ssh: computeEnableDirectSshOverride.value }
+        : {}),
+    };
   }
   if (approve && isInvoice.value && memoOverride.value.trim()) {
     decision.override_args = { memo: memoOverride.value.trim() };
@@ -380,6 +509,96 @@ function formatDate(iso: string) {
     return iso;
   }
 }
+
+function openApprovalContextMenu(ev: MouseEvent) {
+  const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+  if (sel) return;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'toggle-details',
+      label: expanded.value ? 'Hide Details' : 'Expand Details',
+      icon: 'info',
+      action: () => {
+        expanded.value = !expanded.value;
+      },
+    },
+  ];
+  if (isPending.value) {
+    items.push(
+      {
+        id: 'approve',
+        label: approveButtonLabel.value,
+        icon: 'check',
+        disabled: approveDisabled.value,
+        separatorBefore: true,
+        action: () => submitDecision(true),
+      },
+      {
+        id: 'deny',
+        label: denyButtonLabel.value,
+        icon: 'deny',
+        danger: true,
+        disabled: Boolean(props.queuedCommandId),
+        action: () => submitDecision(false),
+      }
+    );
+  }
+  if (isCodeReview.value) {
+    items.push({
+      id: 'open-review',
+      label: 'Open in Code Review Workbench',
+      icon: 'code',
+      separatorBefore: true,
+      action: () => openCodeReviewWorkbench(),
+    });
+    if (!isAndroid) {
+      items.push({
+        id: 'open-vscode',
+        label: 'Open Repo in VS Code',
+        icon: 'external',
+        action: () => openReviewInVsCode(),
+      });
+    }
+  }
+  if (props.item.project_id) {
+    items.push({
+      id: 'open-project',
+      label: 'Open Project Workspace',
+      icon: 'open',
+      separatorBefore: !isCodeReview.value,
+      action: () => {
+        app.setActiveProject(props.item.project_id!);
+        void router.push('/');
+      },
+    });
+  }
+  items.push(
+    {
+      id: 'copy-summary',
+      label: 'Copy Summary',
+      icon: 'copy',
+      separatorBefore: true,
+      action: () =>
+        void copyTextWithToast(
+          `${props.item.title}\n${props.item.summary || ''}`.trim(),
+          'Approval Summary',
+          app.addToast
+        ),
+    },
+    {
+      id: 'copy-id',
+      label: 'Copy Approval ID',
+      hint: props.item.id.slice(0, 12),
+      icon: 'copy',
+      action: () => void copyTextWithToast(props.item.id, 'Approval ID', app.addToast),
+    }
+  );
+  openContextMenu(ev, {
+    title: props.item.title,
+    subtitle: kindBadge.value?.label || kindStr.value,
+    items,
+  });
+}
 </script>
 
 <template>
@@ -389,6 +608,7 @@ function formatDate(iso: string) {
       'ae-card--rail-warning': isPending,
       'ae-card--optimistic': Boolean(queuedCommandId),
     }"
+    @contextmenu="openApprovalContextMenu"
   >
     <div class="approval-head">
       <div class="approval-badges">
@@ -428,7 +648,7 @@ function formatDate(iso: string) {
     <div class="approval-summary-row">
       <div class="approval-summary-text">
         <h3 class="approval-title">{{ item.title }}</h3>
-        <p class="approval-summary">{{ item.summary }}</p>
+        <p v-if="!isUserQuestion" class="approval-summary">{{ item.summary }}</p>
       </div>
       <div v-if="isInvoice" class="invoice-hero-amt mono">{{ invoiceAmount }}</div>
       <div v-else-if="isCodeReview && codeReviewPreview" class="code-hero-stats mono">
@@ -453,20 +673,26 @@ function formatDate(iso: string) {
 
       <div v-if="questionOptions.length > 0 && isPending" class="qa-options">
         <button
-          v-for="opt in questionOptions"
+          v-for="(opt, optIdx) in questionOptions"
           :key="opt.value"
           type="button"
           class="qa-opt-pill"
-          :class="{ 'qa-opt-pill--selected': questionAnswer === opt.value }"
+          :class="{
+            'qa-opt-pill--selected': questionAnswer === opt.value,
+            'qa-opt-pill--recommended': isRecommendedOption(opt.label),
+          }"
           :title="opt.description"
           @click="selectQuestionOption(opt)"
         >
-          <span>{{ opt.label }}</span>
+          <span class="qa-opt-row">
+            <span class="qa-opt-num mono">{{ optIdx + 1 }}</span>
+            <span>{{ displayOptionLabel(opt.label) }}</span>
+          </span>
           <span v-if="opt.description" class="qa-opt-desc">{{ opt.description }}</span>
         </button>
       </div>
 
-      <div v-if="isPending" class="ae-field" style="margin-top: 8px">
+      <div v-if="isPending && (allowFreeText || questionOptions.length === 0)" class="ae-field" style="margin-top: 8px">
         <label class="ae-label">Your Answer</label>
         <textarea
           v-model="questionAnswer"
@@ -531,6 +757,96 @@ function formatDate(iso: string) {
             class="ae-segmented__btn"
             :class="{ 'ae-segmented__btn--active': selectedAccessTtl === opt.sec }"
             @click="selectedAccessTtl = opt.sec"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="isComputeAccess" class="detail-box compute-access-box">
+      <div
+        v-if="computeAccessTier === 'direct_ssh'"
+        class="compute-ssh-warn"
+        style="
+          border: 1px solid rgba(244, 63, 94, 0.45);
+          background: rgba(244, 63, 94, 0.08);
+          border-radius: 8px;
+          padding: 8px 10px;
+          margin-bottom: 10px;
+          font-size: 12px;
+          color: var(--ae-text-primary);
+        "
+      >
+        <strong style="color: var(--ae-rose, #f43f5e); display: block; margin-bottom: 2px">
+          Elevated Access: Direct Machine SSH
+        </strong>
+        <span>
+          Lets this agent run shell commands directly on this machine for the duration below. Your SSH keys stay
+          strictly in MetroDeck's Vault (never shown to the agent), and you can cut off access anytime from Machines.
+        </span>
+        <label
+          v-if="!computeHostAllowsDirectSsh && isPending"
+          style="display: flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; font-weight: 500"
+        >
+          <input v-model="computeEnableDirectSshOverride" type="checkbox" />
+          <span>Also turn on Direct SSH requests for {{ computeInfraName }} (currently off)</span>
+        </label>
+      </div>
+
+      <div class="rich-kv-grid mono">
+        <div class="rich-kv">
+          <span class="overline">Access Level</span>
+          <span
+            class="ae-pill"
+            :class="
+              computeAccessTier === 'direct_ssh'
+                ? 'ae-pill--rose'
+                : computeAccessTier === 'isolated_build'
+                  ? 'ae-pill--amber'
+                  : 'ae-pill--cyan'
+            "
+          >
+            {{ computeTierLabel }}
+          </span>
+        </div>
+        <div class="rich-kv">
+          <span class="overline">Machine</span>
+          <span class="rich-kv__val">{{ computeInfraName }}</span>
+        </div>
+        <div class="rich-kv">
+          <span class="overline">Environment</span>
+          <span class="rich-kv__val">{{ computeIsolationLabel }}</span>
+        </div>
+        <div class="rich-kv">
+          <span class="overline">Duration</span>
+          <span class="rich-kv__val">{{ formatTtlLabel(selectedComputeTtl) }}</span>
+        </div>
+      </div>
+
+      <div v-if="computeReason" class="lockai-just" style="margin-top: 10px; margin-bottom: 0">
+        <div class="overline">Justification</div>
+        <p style="margin: 4px 0 0; font-size: 13px; color: var(--ae-text-primary)">{{ computeReason }}</p>
+      </div>
+
+      <p
+        v-if="computeSecurityNote && computeAccessTier !== 'direct_ssh'"
+        class="muted"
+        style="margin: 8px 0 0; font-size: 11.5px; line-height: 1.45"
+      >
+        {{ computeSecurityNote }}
+      </p>
+
+      <div v-if="isPending && !compact" class="ttl-row">
+        <span class="ae-label">Grant Duration</span>
+        <div class="ae-segmented">
+          <button
+            v-for="opt in computeTtlOptions"
+            :key="opt.label"
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': selectedComputeTtl === opt.sec }"
+            @click="selectedComputeTtl = opt.sec"
           >
             {{ opt.label }}
           </button>
@@ -756,6 +1072,7 @@ function formatDate(iso: string) {
               !isUserQuestion &&
               !isSuggestion &&
               !isAccessRequest &&
+              !isComputeAccess &&
               !isExtensionInstall &&
               Object.keys(previewObj).length > 0
             "
@@ -786,20 +1103,20 @@ function formatDate(iso: string) {
         </div>
         <div v-if="isCodeReview || isSuggestion" class="cr-head-btns">
           <a
-            v-if="typeof execResultObj?.pr_url === 'string' && execResultObj.pr_url"
-            :href="String(execResultObj.pr_url)"
+            v-if="typeof execResultObj?.pr_url === 'string' && safeHttpUrl(execResultObj.pr_url)"
+            :href="safeHttpUrl(String(execResultObj.pr_url)) ?? undefined"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="ae-btn ae-btn--primary ae-btn--sm"
             @click="openExternalLink(String(execResultObj.pr_url), $event)"
           >
             Open PR ↗
           </a>
           <a
-            v-else-if="typeof execResultObj?.compare_url === 'string' && execResultObj.compare_url"
-            :href="String(execResultObj.compare_url)"
+            v-else-if="typeof execResultObj?.compare_url === 'string' && safeHttpUrl(execResultObj.compare_url)"
+            :href="safeHttpUrl(String(execResultObj.compare_url)) ?? undefined"
             target="_blank"
-            rel="noopener"
+            rel="noopener noreferrer"
             class="ae-btn ae-btn--sm"
             @click="openExternalLink(String(execResultObj.compare_url), $event)"
           >
@@ -1262,6 +1579,32 @@ function formatDate(iso: string) {
 .qa-opt-pill:hover {
   border-color: var(--ae-accent-border);
   background: var(--ae-bg-surface-hover);
+}
+
+.qa-opt-pill--recommended {
+  border-color: var(--ae-accent-border);
+}
+
+.qa-opt-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.qa-opt-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .qa-opt-pill--selected {
