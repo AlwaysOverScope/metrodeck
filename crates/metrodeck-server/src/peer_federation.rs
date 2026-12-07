@@ -32,18 +32,58 @@ pub struct PeerDaemon {
     pub configured_auth_mode: InfraAuthMode,
 }
 
+/// Transport check for URLs only (no DNS): HTTPS, loopback, or a literal Tailscale IP.
+/// `*.ts.net` names need [`is_secure_oidc_peer_transport`], which also checks DNS.
 fn is_secure_oidc_peer_url(raw: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
         return false;
     };
     match parsed.scheme() {
         "https" => true,
-        "http" => matches!(
-            parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        ),
+        "http" => {
+            let host = parsed.host_str().unwrap_or_default();
+            match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || is_tailscale_ip(ip),
+                Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+                Err(_) => host.eq_ignore_ascii_case("localhost"),
+            }
+        }
         _ => false,
     }
+}
+
+/// Tailscale's CGNAT range 100.64.0.0/10. Traffic to these addresses goes through the
+/// WireGuard tunnel, so it is encrypted end to end even over plain `http`.
+fn is_tailscale_ip(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+/// Whether an OIDC ID token may be sent to `raw`: HTTPS, loopback, or Tailscale.
+///
+/// A `*.ts.net` MagicDNS name only counts when it resolves **exclusively** to Tailscale IPs:
+/// a hostile network's DNS could otherwise point the name at itself and receive the token
+/// over plaintext. Plain-`http` LAN addresses are never secure.
+async fn is_secure_oidc_peer_transport(raw: &str) -> bool {
+    if is_secure_oidc_peer_url(raw) {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if parsed.scheme() != "http" || !host.ends_with(".ts.net") || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let Ok(Ok(addrs)) =
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host.as_str(), port))).await
+    else {
+        return false;
+    };
+    let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+    !addrs.is_empty()
+        && addrs.iter().all(|a| matches!(a.ip(), std::net::IpAddr::V4(v4) if is_tailscale_ip(v4)))
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +284,18 @@ fn parse_auth_mode_str(raw: &str) -> Option<InfraAuthMode> {
     }
 }
 
+/// Picks the endpoint to use among reachable ones (`(priority index, url, auth, secure)`).
+/// With OIDC, an address the ID token may be sent to wins over a closer one it may not (e.g.
+/// Tailscale over plain-`http` LAN), so the peer stays reachable instead of being refused.
+fn pick_peer_endpoint(
+    mut reachable: Vec<(usize, String, InfraAuthMode, bool)>,
+    configured: InfraAuthMode,
+) -> Option<(String, InfraAuthMode)> {
+    let needs_secure = configured == InfraAuthMode::Oidc;
+    reachable.sort_by_key(|(idx, _, _, secure)| (needs_secure && !*secure, *idx));
+    reachable.into_iter().next().map(|(_, url, auth, _)| (url, auth))
+}
+
 async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
     let urls = collect_daemon_candidate_urls(infra);
     if urls.is_empty() {
@@ -285,11 +337,11 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
                 .get("auth_mode")
                 .and_then(Value::as_str)
                 .and_then(parse_auth_mode_str);
+            let secure = is_secure_oidc_peer_transport(&url).await;
             // Never allow an unauthenticated `/health` response to upgrade a peer to OIDC auth
             // (which would leak Google/OIDC ID tokens to an untrusted or plaintext endpoint).
             let auth_mode = match reported_auth {
-                Some(InfraAuthMode::Oidc)
-                    if fallback_auth == InfraAuthMode::Oidc && is_secure_oidc_peer_url(&url) =>
+                Some(InfraAuthMode::Oidc) if fallback_auth == InfraAuthMode::Oidc && secure =>
                 {
                     InfraAuthMode::Oidc
                 }
@@ -297,17 +349,16 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
                 Some(other) => other,
                 None => fallback_auth,
             };
-            Some((idx, url, auth_mode))
+            Some((idx, url, auth_mode, secure))
         }
     });
 
-    let mut winners: Vec<(usize, String, InfraAuthMode)> = futures_util::future::join_all(futs)
+    let winners: Vec<(usize, String, InfraAuthMode, bool)> = futures_util::future::join_all(futs)
         .await
         .into_iter()
         .flatten()
         .collect();
-    winners.sort_by_key(|(idx, _, _)| *idx);
-    let (_, base_url, auth_mode) = winners.into_iter().next()?;
+    let (base_url, auth_mode) = pick_peer_endpoint(winners, fallback_auth)?;
     Some(PeerDaemon {
         infra_id: infra.id.clone(),
         infra_name: infra.name.clone(),
@@ -332,7 +383,7 @@ pub async fn resolve_peer_auth_token(
         }
         InfraAuthMode::Oidc => {
             if peer.configured_auth_mode != InfraAuthMode::Oidc
-                || !is_secure_oidc_peer_url(&peer.base_url)
+                || !is_secure_oidc_peer_transport(&peer.base_url).await
             {
                 tracing::warn!(
                     infra_id = %peer.infra_id,
@@ -870,6 +921,15 @@ mod tests {
         assert!(is_secure_oidc_peer_url("http://[::1]:8420"));
         assert!(!is_secure_oidc_peer_url("http://192.168.1.50:8420"));
         assert!(!is_secure_oidc_peer_url("http://localhost.evil.com:8420"));
+        // Tailscale (WireGuard-encrypted): literal CGNAT IPs only, never neighbours of the range.
+        assert!(is_secure_oidc_peer_url("http://100.70.189.55:8430"));
+        assert!(is_secure_oidc_peer_url("http://100.64.0.1:8430"));
+        assert!(is_secure_oidc_peer_url("http://100.127.255.254:8430"));
+        assert!(!is_secure_oidc_peer_url("http://100.63.255.255:8430"));
+        assert!(!is_secure_oidc_peer_url("http://100.128.0.1:8430"));
+        assert!(!is_secure_oidc_peer_url("http://10.100.70.1:8430"));
+        // A MagicDNS name is not trusted from the URL alone (DNS could be hostile).
+        assert!(!is_secure_oidc_peer_url("http://homelab.tail1234.ts.net:8430"));
 
         let tmp = std::env::temp_dir().join(format!("ae-peer-sec-{}", uuid::Uuid::now_v7().simple()));
         let cfg = AppConfig {
@@ -901,5 +961,40 @@ mod tests {
         assert!(resolve_peer_auth_token(&state, &unconfigured_peer, false).await.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn magicdns_names_only_count_when_they_resolve_to_tailscale() {
+        // Resolves via public DNS to non-Tailscale (or nothing): must not be trusted.
+        assert!(!is_secure_oidc_peer_transport("http://not-a-real-node.example.ts.net:8430").await);
+        assert!(!is_secure_oidc_peer_transport("http://evil.ts.net.example.com:8430").await);
+        assert!(!is_secure_oidc_peer_transport("http://192.168.50.95:8430").await);
+        assert!(is_secure_oidc_peer_transport("http://100.70.189.55:8430").await);
+        assert!(is_secure_oidc_peer_transport("https://homelab.example.com").await);
+    }
+
+    #[test]
+    fn oidc_peers_prefer_an_endpoint_the_token_may_be_sent_to() {
+        let reachable = vec![
+            (0, "http://192.168.50.95:8430".to_string(), InfraAuthMode::Oidc, false),
+            (9, "http://sorrerserver.tail.ts.net:8430".to_string(), InfraAuthMode::Oidc, true),
+            (10, "http://100.70.189.55:8430".to_string(), InfraAuthMode::Oidc, true),
+        ];
+        assert_eq!(
+            pick_peer_endpoint(reachable.clone(), InfraAuthMode::Oidc).map(|(u, _)| u).as_deref(),
+            Some("http://sorrerserver.tail.ts.net:8430"),
+            "OIDC must skip the plaintext LAN address for the first secure one"
+        );
+        assert_eq!(
+            pick_peer_endpoint(reachable, InfraAuthMode::PairingToken).map(|(u, _)| u).as_deref(),
+            Some("http://192.168.50.95:8430"),
+            "other auth modes keep the closest address"
+        );
+        let lan_only = vec![(0, "http://192.168.50.95:8430".to_string(), InfraAuthMode::Oidc, false)];
+        assert_eq!(
+            pick_peer_endpoint(lan_only, InfraAuthMode::Oidc).map(|(u, _)| u).as_deref(),
+            Some("http://192.168.50.95:8430"),
+            "still reported (token then refused) rather than hiding the peer"
+        );
     }
 }
