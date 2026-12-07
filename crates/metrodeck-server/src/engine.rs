@@ -6145,6 +6145,7 @@ All steps complete.
             sandbox_id: "local".into(),
             runtime: AgentRuntime::Claude,
             transport: metrodeck_protocol::AgentTransport::Acp,
+            mcp_ids: Vec::new(),
             model: None,
             effort: None,
             role: "worker".into(),
