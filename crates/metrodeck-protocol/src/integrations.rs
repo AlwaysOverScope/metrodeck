@@ -317,3 +317,170 @@ pub struct ProviderLoginSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+// -----------------------------------------------------------------------------
+// External MCP Server Integrations (First-Class Integration Type)
+// -----------------------------------------------------------------------------
+
+/// Transport protocol used to connect to an external MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportKind {
+    /// Local command launched over stdio (e.g. `npx`, `uvx`, or a local binary).
+    #[default]
+    Stdio,
+    /// Remote or local Streamable HTTP / SSE MCP endpoint.
+    Http,
+}
+
+impl McpTransportKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// Access policy governing which agent sessions can access a configured MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccessPolicy {
+    /// Automatically injected into every agent session.
+    AllAgents,
+    /// Only injected into explicitly selected agent sessions (`allowed_agent_ids` / session `mcp_ids`).
+    #[default]
+    SelectiveAgents,
+    /// Saved & configured, but blocked from all agent sessions unless explicitly granted or changed.
+    NoAgents,
+}
+
+impl McpAccessPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AllAgents => "all_agents",
+            Self::SelectiveAgents => "selective_agents",
+            Self::NoAgents => "no_agents",
+        }
+    }
+}
+
+/// Sanitized, API-safe specification of a configured external MCP Server integration.
+///
+/// Raw secret values (API tokens, passwords, Bearer headers) are NEVER stored in this struct
+/// or exposed over REST/SSE APIs; they live strictly in the host Vault or External Secret Manager.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerIntegration {
+    pub id: String,
+    /// Human-readable name (e.g. `"Playwright"`, `"Context7"`, `"Linear"`).
+    pub name: String,
+    /// Canonical MCP server key injected into agent runtime configs (e.g. `"playwright"`).
+    pub server_key: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub transport: McpTransportKind,
+    /// Executable command for `stdio` transport (e.g. `"npx"`, `"uvx"`, `"/usr/local/bin/my-mcp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Command arguments for `stdio` transport (e.g. `["-y", "@playwright/mcp@latest"]`).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Endpoint URL for `http` transport (e.g. `"https://mcp.example.com/mcp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Non-secret environment variables for `stdio` transport.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Non-secret HTTP headers for `http` transport.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// External secret manager references for env vars (`bw://`, `op://`, `vault://`, `env://`).
+    #[serde(default)]
+    pub secret_env_refs: BTreeMap<String, String>,
+    /// External secret manager references for HTTP headers (`bw://`, `op://`, `vault://`, `env://`).
+    #[serde(default)]
+    pub secret_header_refs: BTreeMap<String, String>,
+    /// Computed on read: env var keys that currently have a host Vault secret stored (values hidden).
+    #[serde(default)]
+    pub configured_secret_env_keys: Vec<String>,
+    /// Computed on read: HTTP header keys that currently have a host Vault secret stored (values hidden).
+    #[serde(default)]
+    pub configured_secret_header_keys: Vec<String>,
+    /// Whether all agents, selected agents, or no agents have access to this MCP server.
+    #[serde(default)]
+    pub access_policy: McpAccessPolicy,
+    /// Explicit agent session `entity_id`s granted access when `access_policy == SelectiveAgents`.
+    #[serde(default)]
+    pub allowed_agent_ids: Vec<String>,
+    /// Master enable toggle (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Request to create or update an external MCP Server integration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpsertMcpIntegrationRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub server_key: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub transport: McpTransportKind,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Optional raw secret env values to store in host Vault (never persisted in SQLite).
+    #[serde(default)]
+    pub secret_env: BTreeMap<String, String>,
+    /// Optional raw secret HTTP headers to store in host Vault (never persisted in SQLite).
+    #[serde(default)]
+    pub secret_headers: BTreeMap<String, String>,
+    /// Optional external secret refs (`bw://`, `op://`, `vault://`, `env://`) for env vars.
+    #[serde(default)]
+    pub secret_env_refs: BTreeMap<String, String>,
+    /// Optional external secret refs (`bw://`, `op://`, `vault://`, `env://`) for headers.
+    #[serde(default)]
+    pub secret_header_refs: BTreeMap<String, String>,
+    /// Optional host-vault secret env keys to delete.
+    #[serde(default)]
+    pub remove_secret_env_keys: Vec<String>,
+    /// Optional host-vault secret header keys to delete.
+    #[serde(default)]
+    pub remove_secret_header_keys: Vec<String>,
+    #[serde(default)]
+    pub access_policy: McpAccessPolicy,
+    #[serde(default)]
+    pub allowed_agent_ids: Vec<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Partial update request for toggling access policy, allowed agents, or enabled state on an MCP integration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateMcpIntegrationRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub server_key: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub access_policy: Option<McpAccessPolicy>,
+    #[serde(default)]
+    pub allowed_agent_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}

@@ -184,6 +184,47 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
+fn mcp_integration_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_mcps",
+            "description": "List external MCP servers configured in MetroDeck Integrations, showing each MCP's id, name, server_key, description, transport, access_policy, enabled state, and whether this session currently has access. Use this before calling request_mcp_access.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional keyword filter across MCP name, server_key, and description."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "request_mcp_access",
+            "description": "Ask the operator via MetroDeck Inbox for permission to access a configured external MCP server (from list_mcps). On 1-click approval, MetroDeck automatically grants this session access and updates its MCP configuration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "MCP integration ID, server_key, or name (from list_mcps)."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Clear justification explaining why this session needs access to the MCP server."
+                    },
+                    "ttl_seconds": {
+                        "type": "integer",
+                        "description": "Optional temporary grant duration in seconds."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["target", "reason"]
+            }
+        }),
+    ]
+}
+
 pub fn mcp_tool_definitions() -> Value {
     let mut tools = json!([
         {
@@ -626,18 +667,18 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "request_access",
-            "description": "Request elevated access to a tool, lock-ai capability, Vault secret, or Managed Station. Surfaces an approval request in the user's Inbox for 1-click grant.",
+            "description": "Request elevated access to a tool, lock-ai capability, Vault secret, Managed Station, or configured MCP server. Surfaces an approval request in the user's Inbox for 1-click grant.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "resource_kind": {
                         "type": "string",
-                        "enum": ["tool", "lock_ai", "secret", "station"],
-                        "description": "Category of resource access requested."
+                        "enum": ["tool", "lock_ai", "secret", "station", "mcp"],
+                        "description": "Category of resource access requested (use 'mcp' to request access to an MCP server from list_mcps)."
                     },
                     "target": {
                         "type": "string",
-                        "description": "Target capability, tool pattern, domain, secret name, or station ID."
+                        "description": "Target capability, tool pattern, domain, secret name, station ID, or MCP server ID/name."
                     },
                     "reason": {
                         "type": "string",
@@ -876,6 +917,7 @@ pub fn mcp_tool_definitions() -> Value {
     if let Some(arr) = tools.as_array_mut() {
         arr.extend(compute_mcp_tool_definitions());
         arr.extend(specflow_mcp_tool_definitions());
+        arr.extend(mcp_integration_tool_definitions());
     }
     tools
 }
@@ -1943,14 +1985,28 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            if !matches!(resource_kind, "tool" | "lock_ai" | "secret" | "station") {
+            if !matches!(resource_kind, "tool" | "lock_ai" | "secret" | "station" | "mcp") {
                 return mcp_tool_err(
-                    "resource_kind must be one of: 'tool', 'lock_ai', 'secret', 'station'",
+                    "resource_kind must be one of: 'tool', 'lock_ai', 'secret', 'station', 'mcp'",
                 );
             }
             if target.is_empty() || reason.is_empty() {
                 return mcp_tool_err("target and reason are required");
             }
+            let matched_mcp = if resource_kind == "mcp" {
+                crate::mcp_integrations::find_mcp_integration(state, target)
+            } else {
+                None
+            };
+            let effective_target = matched_mcp
+                .as_ref()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| target.to_string());
+            let title = if let Some(ref m) = matched_mcp {
+                format!("MCP access request: {}", m.name)
+            } else {
+                format!("Access request ({resource_kind}): {target}")
+            };
             let runtime = args
                 .get("runtime")
                 .and_then(|v| v.as_str())
@@ -1967,15 +2023,18 @@ async fn execute_mcp_tool_direct(
             let item = metrodeck_protocol::ApprovalItem {
                 id: format!("apr_acc_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
                 kind: metrodeck_protocol::ApprovalKind::AccessRequest,
-                title: format!("Access request ({resource_kind}): {target}"),
+                title,
                 summary: reason.to_string(),
                 status: metrodeck_protocol::ApprovalStatus::Pending,
                 requester_entity_id: ctx.agent_id.clone(),
                 project_id: pid,
-                target: Some(target.to_string()),
+                target: Some(effective_target.clone()),
                 preview: json!({
                     "resource_kind": resource_kind,
-                    "target": target,
+                    "target": effective_target,
+                    "mcp_name": matched_mcp.as_ref().map(|m| m.name.as_str()),
+                    "mcp_server_key": matched_mcp.as_ref().map(|m| m.server_key.as_str()),
+                    "mcp_transport": matched_mcp.as_ref().map(|m| m.transport.as_str()),
                     "reason": reason,
                     "runtime": runtime,
                     "ttl_seconds": ttl_seconds,
@@ -1984,7 +2043,7 @@ async fn execute_mcp_tool_direct(
                 }),
                 on_approve_action: Some(metrodeck_protocol::ApprovalContinuation::GrantResourceAccess {
                     resource_kind: resource_kind.to_string(),
-                    target: target.to_string(),
+                    target: effective_target,
                     scope,
                     runtime,
                     ttl_seconds,
@@ -2006,6 +2065,139 @@ async fn execute_mcp_tool_direct(
                     "note": "Access request sent to operator Inbox; poll get_approval_status to check approval.",
                 })),
                 Err(e) => mcp_tool_err(format!("failed to create access request approval: {e}")),
+            }
+        }
+        "list_mcps" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let current_spec = ctx
+                .agent_id
+                .as_deref()
+                .and_then(|aid| state.store.get_agent_session(aid).ok());
+            let mcps: Vec<Value> = crate::mcp_integrations::list_mcp_integrations(state)
+                .into_iter()
+                .filter(|m| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    m.id.to_ascii_lowercase().contains(&q)
+                        || m.name.to_ascii_lowercase().contains(&q)
+                        || m.server_key.to_ascii_lowercase().contains(&q)
+                        || m.description.to_ascii_lowercase().contains(&q)
+                })
+                .map(|m| {
+                    let has_access = current_spec
+                        .as_ref()
+                        .map(|s| crate::mcp_integrations::agent_has_mcp_access(&m, s))
+                        .unwrap_or(false);
+                    json!({
+                        "id": m.id,
+                        "name": m.name,
+                        "server_key": m.server_key,
+                        "description": m.description,
+                        "transport": m.transport.as_str(),
+                        "access_policy": m.access_policy.as_str(),
+                        "enabled": m.enabled,
+                        "has_access": has_access,
+                    })
+                })
+                .collect();
+            mcp_tool_ok(json!({
+                "ok": true,
+                "count": mcps.len(),
+                "mcps": mcps,
+            }))
+        }
+        "request_mcp_access" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if target.is_empty() || reason.is_empty() {
+                return mcp_tool_err("target and reason are required");
+            }
+            let Some(mcp) = crate::mcp_integrations::find_mcp_integration(state, target) else {
+                return mcp_tool_err(format!(
+                    "MCP server '{target}' not found. Call list_mcps to see available MCP integrations."
+                ));
+            };
+            if let Some(ref aid) = ctx.agent_id {
+                if let Ok(spec) = state.store.get_agent_session(aid) {
+                    if crate::mcp_integrations::agent_has_mcp_access(&mcp, &spec) {
+                        return mcp_tool_ok(json!({
+                            "ok": true,
+                            "already_granted": true,
+                            "mcp_id": mcp.id,
+                            "name": mcp.name,
+                            "server_key": mcp.server_key,
+                            "note": "This session already has access to this MCP server.",
+                        }));
+                    }
+                }
+            }
+            let ttl_seconds = args.get("ttl_seconds").and_then(|v| v.as_u64());
+            let pid = resolve_pid().ok();
+            let scope = pid
+                .as_ref()
+                .map(|p| format!("project:{p}"))
+                .or_else(|| Some("global".into()));
+            let now = chrono::Utc::now();
+            let item = metrodeck_protocol::ApprovalItem {
+                id: format!("apr_mcp_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                kind: metrodeck_protocol::ApprovalKind::AccessRequest,
+                title: format!("MCP access request: {}", mcp.name),
+                summary: reason.to_string(),
+                status: metrodeck_protocol::ApprovalStatus::Pending,
+                requester_entity_id: ctx.agent_id.clone(),
+                project_id: pid,
+                target: Some(mcp.id.clone()),
+                preview: json!({
+                    "resource_kind": "mcp",
+                    "target": mcp.id,
+                    "mcp_name": mcp.name,
+                    "mcp_server_key": mcp.server_key,
+                    "mcp_transport": mcp.transport.as_str(),
+                    "reason": reason,
+                    "ttl_seconds": ttl_seconds,
+                    "scope": scope,
+                    "requester_name": sender_label,
+                }),
+                on_approve_action: Some(metrodeck_protocol::ApprovalContinuation::GrantResourceAccess {
+                    resource_kind: "mcp".to_string(),
+                    target: mcp.id.clone(),
+                    scope,
+                    runtime: None,
+                    ttl_seconds,
+                }),
+                decision_note: None,
+                decided_by: None,
+                execution_result: None,
+                created_at: now,
+                updated_at: now,
+                expires_at: ttl_seconds
+                    .map(|s| now + chrono::Duration::seconds(s.min(86_400 * 30) as i64)),
+            };
+            match state.store.create_approval(item) {
+                Ok((saved, seq)) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "approval_id": saved.id,
+                    "mcp_id": mcp.id,
+                    "name": mcp.name,
+                    "server_key": mcp.server_key,
+                    "status": "pending",
+                    "seq": seq,
+                    "note": "MCP access request sent to operator Inbox; poll get_approval_status to check approval.",
+                })),
+                Err(e) => mcp_tool_err(format!("failed to create MCP access approval: {e}")),
             }
         }
         "search_extensions" => {
@@ -3346,6 +3538,188 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("missing signed MCP session token"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_can_discover_and_request_mcp_access_and_approval_wires_runtime_configs() {
+        let tmp = std::env::temp_dir().join(format!("md-mcp-req-test-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let agent = metrodeck_protocol::AgentSessionSpec {
+            entity_id: "agt_mcp_requester".into(),
+            name: "Playwright Worker".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            role: "worker".into(),
+            host_id: "local-default".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx_mcp_1".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj_mcp".into()),
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: Some("agt_mcp_requester".into()),
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            updated_at: chrono::Utc::now(),
+        };
+        state.store.upsert_agent_session(agent.clone()).unwrap();
+
+        // Add a locked-down MCP (`no_agents`) with a vaulted secret env var
+        let (mcp, _) = crate::mcp_integrations::upsert_mcp_integration(
+            &state,
+            metrodeck_protocol::UpsertMcpIntegrationRequest {
+                name: "Playwright".into(),
+                description: "Browser automation MCP".into(),
+                transport: metrodeck_protocol::McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "@playwright/mcp@latest".into()],
+                secret_env: std::collections::BTreeMap::from([(
+                    "PW_TOKEN".into(),
+                    "vault-only-secret".into(),
+                )]),
+                access_policy: metrodeck_protocol::McpAccessPolicy::NoAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let tok = sign_mcp_session_token(
+            &state,
+            Some(&agent.entity_id),
+            agent.project_id.as_deref(),
+            Some(&agent.name),
+            &agent.role,
+        );
+
+        // 1. Agent calls `list_mcps` — sees Playwright with `has_access: false` and zero secret leak
+        let r_list = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                token: Some(tok.clone()),
+                ..McpHttpQuery::default()
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": { "name": "list_mcps", "arguments": {} }
+            })),
+        )
+        .await;
+        let list_text = r_list.0["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!list_text.contains("vault-only-secret"));
+        let list_json: Value = serde_json::from_str(list_text).unwrap();
+        assert_eq!(list_json["mcps"][0]["id"], mcp.id);
+        assert_eq!(list_json["mcps"][0]["has_access"], false);
+
+        // 2. Agent calls `request_mcp_access` — creates an Inbox approval item
+        let r_req = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                token: Some(tok.clone()),
+                ..McpHttpQuery::default()
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_mcp_access",
+                    "arguments": {
+                        "target": "Playwright",
+                        "reason": "Need browser inspection to verify UI layout"
+                    }
+                }
+            })),
+        )
+        .await;
+        let req_json: Value =
+            serde_json::from_str(r_req.0["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let approval_id = req_json["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(req_json["status"], "pending");
+
+        // 3. Operator approves in Inbox — auto-grants access to this agent & wires Claude + ACP configs
+        let (decided, _) = crate::engine::decide_approval(
+            &state,
+            &approval_id,
+            metrodeck_protocol::DecideApprovalRequest {
+                approve: true,
+                note: Some("go ahead".into()),
+                decided_by: Some("operator".into()),
+                override_args: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(decided.status, metrodeck_protocol::ApprovalStatus::Fulfilled);
+
+        // Verify agent now has access via `list_mcps`
+        let r_list2 = api_mcp_http(
+            State(state.clone()),
+            Query(McpHttpQuery {
+                token: Some(tok),
+                ..McpHttpQuery::default()
+            }),
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": { "name": "list_mcps", "arguments": {} }
+            })),
+        )
+        .await;
+        let list2_json: Value =
+            serde_json::from_str(r_list2.0["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(list2_json["mcps"][0]["has_access"], true);
+        assert_eq!(list2_json["mcps"][0]["access_policy"], "selective_agents");
+
+        // Verify ACP mcpServers array AND Claude session JSON both include Playwright + vaulted env
+        let updated_agent = state.store.get_agent_session(&agent.entity_id).unwrap();
+        let acp_mcps = crate::tmux::build_acp_mcp_servers_param(&state, &updated_agent);
+        let acp_arr = acp_mcps.as_array().unwrap();
+        assert!(acp_arr.iter().any(|s| s["name"] == "metrodeck"));
+        let pw_acp = acp_arr.iter().find(|s| s["name"] == "playwright").unwrap();
+        assert_eq!(pw_acp["command"], "npx");
+        assert!(pw_acp["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "PW_TOKEN" && e["value"] == "vault-only-secret"));
+
+        let claude_cfg_path = crate::tmux::seed_session_mcp_config(
+            &state,
+            &updated_agent,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("Claude session MCP config path");
+        let claude_cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_cfg_path).unwrap()).unwrap();
+        assert_eq!(claude_cfg["mcpServers"]["playwright"]["command"], "npx");
+        assert_eq!(
+            claude_cfg["mcpServers"]["playwright"]["env"]["PW_TOKEN"],
+            "vault-only-secret"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
