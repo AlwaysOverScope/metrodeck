@@ -4,8 +4,10 @@ const REPO = "AlwaysOverScope/metrodeck";
 const RELEASES_FALLBACK_PAGE = `https://github.com/${REPO}/releases/latest`;
 const RELEASES_DOWNLOAD_PATH_RE = /^\/AlwaysOverScope\/metrodeck\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const RELEASES_PAGE_PATH_RE = /^\/AlwaysOverScope\/metrodeck\/releases\/(?:latest|tag\/[A-Za-z0-9._-]+)$/;
-const RELEASES_LIST_API = `https://api.github.com/repos/${REPO}/releases?per_page=25`;
+const RELEASES_LIST_API = `https://api.github.com/repos/${REPO}/releases?per_page=100`;
 const RELEASES_LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+const RELEASES_BY_TAG_API = (tag) =>
+  `https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`;
 
 function hasUnsafeEncodedPath(pathname) {
   if (/\\|%2e|%2f|%5c/i.test(pathname)) return true;
@@ -62,23 +64,51 @@ export const isTrustedReleasePageUrl = isValidReleasePageUrl;
 
 let cachedReleasesPromise = null;
 
+function fetchJson(url) {
+  return fetch(url, {
+    headers: { Accept: "application/vnd.github+json" },
+  })
+    .then((res) => (res.ok ? res.json() : null))
+    .catch(() => null);
+}
+
 function fetchReleases() {
   if (!cachedReleasesPromise) {
-    cachedReleasesPromise = fetch(RELEASES_LIST_API, {
-      headers: { Accept: "application/vnd.github+json" },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((list) => {
-        if (Array.isArray(list) && list.length > 0) {
-          return list.filter((r) => r && !r.draft);
+    cachedReleasesPromise = (async () => {
+      // 1. Always resolve the canonical latest core release (O(1), never truncated by GitHub's
+      //    /releases pagination or lexicographic tag sorting across split v*/app-v*/tools-v*/site-v* tags).
+      const latestCore = await fetchJson(RELEASES_LATEST_API);
+      const validCore = latestCore && !latestCore.draft ? latestCore : null;
+
+      // 2. Directly fetch the matching split app release tag (app-vX.Y.Z) when latest core is vX.Y.Z.
+      let pairedApp = null;
+      if (validCore?.tag_name && /^v\d/i.test(validCore.tag_name)) {
+        const candidate = await fetchJson(RELEASES_BY_TAG_API(`app-${validCore.tag_name}`));
+        if (candidate && !candidate.draft) {
+          pairedApp = candidate;
         }
-        return fetch(RELEASES_LATEST_API, {
-          headers: { Accept: "application/vnd.github+json" },
-        })
-          .then((res) => (res.ok ? res.json() : null))
-          .then((single) => (single && !single.draft ? [single] : []));
-      })
-      .catch(() => []);
+      }
+
+      if (pairedApp && validCore) {
+        return [pairedApp, validCore];
+      }
+
+      // 3. Fallback (e.g. core-only release without a matching app-vX.Y.Z): scan up to 100 releases.
+      const list = await fetchJson(RELEASES_LIST_API);
+      const collected = [];
+      const seen = new Set();
+      const push = (rel) => {
+        if (!rel || rel.draft || !rel.tag_name || seen.has(rel.tag_name)) return;
+        seen.add(rel.tag_name);
+        collected.push(rel);
+      };
+      push(pairedApp);
+      push(validCore);
+      if (Array.isArray(list)) {
+        for (const r of list) push(r);
+      }
+      return collected;
+    })().catch(() => []);
   }
   return cachedReleasesPromise;
 }
