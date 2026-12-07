@@ -57,6 +57,7 @@ const settingsAlertCount = computed(
 
 // Project-scoped routes directly in the More sheet; System screens stay grouped under Settings
 const projectRoutes = [
+  { path: '/specflow', label: 'SpecFlow' },
   { path: '/terminals', label: 'Terminals' },
   { path: '/git', label: 'Git' },
   { path: '/project-info', label: 'Project Info' },

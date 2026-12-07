@@ -14,7 +14,7 @@ const app = useAppStore();
 const settings = useSettingsStore();
 const accountPopoverOpen = ref(false);
 
-export type FocusArea = 'dashboard' | 'work' | 'config';
+export type FocusArea = 'dashboard' | 'work' | 'specflow' | 'config';
 
 const props = defineProps<{
   area: FocusArea;
@@ -127,19 +127,10 @@ async function handleDragMouseDown(e: MouseEvent) {
         :class="{
           'brand-toggle--dashboard': props.area === 'dashboard',
           'brand-toggle--work': props.area === 'work',
+          'brand-toggle--specflow': props.area === 'specflow',
         }"
-        :title="
-          props.area === 'dashboard'
-            ? 'Switch to Work'
-            : props.area === 'work'
-              ? 'Switch to Dashboard'
-              : 'Return to Workspace / Dashboard'
-        "
-        :aria-label="
-          props.area === 'dashboard'
-            ? 'MetroDeck — Dashboard mode. Click to switch to Work'
-            : 'MetroDeck — Work mode. Click to switch to Dashboard'
-        "
+        title="Click to cycle Work / SpecFlow / Dashboard"
+        :aria-label="`MetroDeck — ${props.area} mode. Click to cycle mode`"
         @click="emit('toggle-brand-mode')"
       >
         <span class="unifi-mark" aria-hidden="true">
@@ -148,7 +139,15 @@ async function handleDragMouseDown(e: MouseEvent) {
         <span class="titlebar-brand">METRODECK</span>
         <span class="brand-mode-sep" aria-hidden="true">/</span>
         <span class="brand-mode-pill">
-          <span>{{ props.area === 'dashboard' ? 'Dashboard' : props.area === 'config' ? 'Settings' : 'Work' }}</span>
+          <span>{{
+            props.area === 'dashboard'
+              ? 'Dashboard'
+              : props.area === 'specflow'
+                ? 'SpecFlow'
+                : props.area === 'config'
+                  ? 'Settings'
+                  : 'Work'
+          }}</span>
           <span
             v-if="(props.area === 'work' && props.dashboardAlert) || (props.area === 'dashboard' && props.workAlert)"
             class="focus-dot focus-dot--amber"
@@ -165,6 +164,34 @@ async function handleDragMouseDown(e: MouseEvent) {
           </svg>
         </span>
       </button>
+
+      <!-- Direct Top-Level Mode Switcher: Work | SpecFlow | Dashboard -->
+      <nav class="titlebar-mode-nav" aria-label="Workspace Modes">
+        <button
+          type="button"
+          class="titlebar-mode-btn"
+          :class="{ 'titlebar-mode-btn--active': props.area === 'work' }"
+          @click="emit('switch-area', 'work')"
+        >
+          Work
+        </button>
+        <button
+          type="button"
+          class="titlebar-mode-btn"
+          :class="{ 'titlebar-mode-btn--active': props.area === 'specflow' }"
+          @click="emit('switch-area', 'specflow')"
+        >
+          SpecFlow
+        </button>
+        <button
+          type="button"
+          class="titlebar-mode-btn"
+          :class="{ 'titlebar-mode-btn--active': props.area === 'dashboard' }"
+          @click="emit('switch-area', 'dashboard')"
+        >
+          Dashboard
+        </button>
+      </nav>
 
       <!-- Compact Project Dropdown (when tab bar is hidden in preferences) -->
       <AeProjectTabsBar
@@ -356,6 +383,38 @@ async function handleDragMouseDown(e: MouseEvent) {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.titlebar-mode-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--ae-bg-base, rgba(0, 0, 0, 0.2));
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.titlebar-mode-btn {
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ae-text-muted, #8a92a6);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease;
+}
+
+.titlebar-mode-btn:hover {
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.titlebar-mode-btn--active {
+  background: var(--ae-bg-surface, rgba(255, 255, 255, 0.1));
+  color: var(--ae-text-primary, #f3f4fa);
 }
 
 .titlebar-project-ghost {

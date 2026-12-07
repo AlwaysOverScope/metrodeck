@@ -240,6 +240,7 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
     let manifest = json!({
         "schema_version": PORTABLE_TREE_SCHEMA_VERSION,
         "min_reader_version": 1,
+        "specflow_schema_version": crate::specflow::SPECFLOW_SCHEMA_VERSION,
         "app_version": env!("CARGO_PKG_VERSION"),
         "vault_archive_format": 2,
         "exported_at": Utc::now().to_rfc3339(),
@@ -258,37 +259,62 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
 }
 
 fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> {
-    let mut written = 0usize;
-    if let Ok(src_meta) = std::fs::symlink_metadata(src) {
-        if src_meta.file_type().is_symlink() {
-            return Ok(0);
-        }
-    }
-    let Ok(entries) = std::fs::read_dir(src) else {
-        return Ok(0);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            written += copy_markdown_notes_checked(&path, &dst.join(&name))?;
-        } else if meta.is_file() && name_str.to_lowercase().ends_with(".md") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                write_checked_file(&dst.join(&name), &text)?;
-                written += 1;
+    fn walk_non_hidden(src: &Path, dst: &Path) -> Result<usize, String> {
+        let mut written = 0usize;
+        if let Ok(src_meta) = std::fs::symlink_metadata(src) {
+            if src_meta.file_type().is_symlink() {
+                return Ok(0);
             }
         }
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return Ok(0);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                written += walk_non_hidden(&path, &dst.join(&name))?;
+            } else if meta.is_file() {
+                let low = name_str.to_lowercase();
+                if low.ends_with(".md") || low.ends_with(".board.json") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        write_checked_file(&dst.join(&name), &text)?;
+                        written += 1;
+                    }
+                }
+            }
+        }
+        Ok(written)
     }
+
+    let mut written = walk_non_hidden(src, dst)?;
+
+    // Explicitly include versioned SpecFlow state (`.specflow/state.json`) if non-symlink & secret-clean.
+    let sf_dir = src.join(".specflow");
+    let sf_file = sf_dir.join("state.json");
+    let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let sf_file_ok = std::fs::symlink_metadata(&sf_file)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if sf_dir_ok && sf_file_ok {
+        if let Ok(text) = std::fs::read_to_string(&sf_file) {
+            write_checked_file(&dst.join(".specflow").join("state.json"), &text)?;
+            written += 1;
+        }
+    }
+
     Ok(written)
 }
 
@@ -1034,12 +1060,7 @@ pub fn merge_remote_sync_bundle(
         }
         for (rel_path, content) in proj_notes {
             let trimmed = rel_path.trim().trim_start_matches('/');
-            if trimmed.is_empty()
-                || trimmed.contains("..")
-                || trimmed.contains('\\')
-                || trimmed.contains('\0')
-                || !trimmed.to_lowercase().ends_with(".md")
-            {
+            if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
                 continue;
             }
             if scan_for_secrets(&content).is_err() {
@@ -1054,6 +1075,17 @@ pub fn merge_remote_sync_bundle(
                 if meta.file_type().is_symlink() {
                     continue;
                 }
+            }
+            if trimmed == crate::specflow::SPECFLOW_STATE_REL_PATH {
+                let local_raw = std::fs::read_to_string(&target).ok();
+                if let Ok(Some(merged_json)) =
+                    crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &content)
+                {
+                    if write_checked_file(&target, &merged_json).is_ok() {
+                        merged_notes += 1;
+                    }
+                }
+                continue;
             }
             let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
                 Ok(mtime) => {
@@ -2156,6 +2188,139 @@ mod tests {
         assert_eq!(state.store.get_task("task_from_android").unwrap().title, "Ship serverless Google Drive sync");
         assert!(ws.join(".metrodeck/notes/mobile-note.md").is_file());
         assert!(!ws.join(".metrodeck/escape.md").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn specflow_state_and_boards_sync_with_revision_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sf-sync-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("workspaces").join("proj-sf");
+        std::fs::create_dir_all(ws.join(".metrodeck/notes/.specflow")).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let now = Utc::now();
+        let proj = Project {
+            id: "proj_sf".into(),
+            name: "SpecFlow Sync".into(),
+            description: "Tests SpecFlow sync".into(),
+            category: "dev".into(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: Some(ws.to_string_lossy().to_string()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj).unwrap();
+
+        // Populate local notes: .md, .board.json, .specflow/state.json (rev 5), and a disallowed dotfile
+        std::fs::write(ws.join(".metrodeck/notes/Spec.md"), "# Spec\n- [ ] Test").unwrap();
+        std::fs::write(
+            ws.join(".metrodeck/notes/Flow.board.json"),
+            r#"{"version":1,"nodes":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".metrodeck/notes/.specflow/state.json"),
+            r#"{"version":1,"schema_version":1,"min_reader_version":1,"revision":5,"updated_at":"2026-12-06T16:00:00Z","specs":{"Spec.md":{"status":"ready_review"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join(".metrodeck/notes/.env"), "SHOULD_NOT_SYNC=1").unwrap();
+
+        // 1. Portable tree export includes .md, .board.json, and .specflow/state.json (never .env)
+        let export_dir = tmp.join("portable_out");
+        export_portable_tree(&state, &export_dir).unwrap();
+        let exported_notes = export_dir.join("projects/proj_sf/notes");
+        assert!(exported_notes.join("Spec.md").is_file());
+        assert!(exported_notes.join("Flow.board.json").is_file());
+        assert!(exported_notes.join(".specflow/state.json").is_file());
+        assert!(!exported_notes.join(".env").exists());
+
+        // 2. SetupSyncBundle includes .md, .board.json, and .specflow/state.json (never .env)
+        let bundle = crate::account_sync::build_sync_bundle_pub(&state);
+        let bundled = &bundle.notes["proj_sf"];
+        assert!(bundled.contains_key("Spec.md"));
+        assert!(bundled.contains_key("Flow.board.json"));
+        assert!(bundled.contains_key(".specflow/state.json"));
+        assert!(!bundled.contains_key(".env"));
+
+        // 3. Merging an OLDER remote SpecFlow revision (rev 2) must NOT clobber local rev 5
+        let mut stale_notes = std::collections::BTreeMap::new();
+        let mut stale_proj = std::collections::BTreeMap::new();
+        stale_proj.insert(
+            ".specflow/state.json".into(),
+            r#"{"version":1,"schema_version":1,"min_reader_version":1,"revision":2,"updated_at":"2026-12-06T15:00:00Z","specs":{"Spec.md":{"status":"draft"}}}"#.into(),
+        );
+        stale_proj.insert(".specflow/other.json".into(), "{}".into());
+        stale_notes.insert("proj_sf".into(), stale_proj);
+
+        let stale_bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![],
+            notes: stale_notes,
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: std::collections::BTreeMap::new(),
+            exported_at: now + chrono::Duration::minutes(10),
+        };
+        let (_, _, _, merged_stale) = merge_remote_sync_bundle(&state, stale_bundle);
+        assert_eq!(merged_stale, 0);
+        assert!(!ws.join(".metrodeck/notes/.specflow/other.json").exists());
+
+        // 4. Merging a NEWER remote SpecFlow revision (rev 8) + new board succeeds
+        let mut newer_notes = std::collections::BTreeMap::new();
+        let mut newer_proj = std::collections::BTreeMap::new();
+        newer_proj.insert(
+            ".specflow/state.json".into(),
+            r#"{"version":1,"schema_version":1,"min_reader_version":1,"revision":8,"updated_at":"2026-12-06T17:00:00Z","specs":{"Spec.md":{"status":"completed"}}}"#.into(),
+        );
+        newer_proj.insert(
+            "Remote.board.json".into(),
+            r#"{"version":1,"nodes":[{"id":"n1"}]}"#.into(),
+        );
+        newer_notes.insert("proj_sf".into(), newer_proj);
+
+        let newer_bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![],
+            notes: newer_notes,
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: std::collections::BTreeMap::new(),
+            exported_at: now + chrono::Duration::minutes(20),
+        };
+        let (_, _, _, merged_newer) = merge_remote_sync_bundle(&state, newer_bundle);
+        assert_eq!(merged_newer, 2);
+        assert!(ws.join(".metrodeck/notes/Remote.board.json").is_file());
+        let final_sf = std::fs::read_to_string(ws.join(".metrodeck/notes/.specflow/state.json")).unwrap();
+        assert!(final_sf.contains("\"revision\": 8"));
+        assert!(final_sf.contains("\"status\": \"completed\""));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

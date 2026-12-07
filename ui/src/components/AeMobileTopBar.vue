@@ -13,7 +13,7 @@ import AeProjectGitFields, {
 } from '@/components/AeProjectGitFields.vue';
 
 const props = defineProps<{
-  area: 'dashboard' | 'work' | 'config';
+  area: 'dashboard' | 'work' | 'specflow' | 'config';
 }>();
 
 const emit = defineEmits<{
@@ -439,7 +439,15 @@ onBeforeUnmount(() => {
           <span class="mobile-brand__title">METRODECK</span>
           <span class="mobile-brand__sep">/</span>
           <span class="mobile-brand__mode">
-            {{ props.area === 'dashboard' ? 'Dashboard' : props.area === 'config' ? 'Config' : 'Work' }}
+            {{
+              props.area === 'dashboard'
+                ? 'Dashboard'
+                : props.area === 'specflow'
+                  ? 'SpecFlow'
+                  : props.area === 'config'
+                    ? 'Config'
+                    : 'Work'
+            }}
           </span>
         </span>
         <svg class="mobile-brand__swap" viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">

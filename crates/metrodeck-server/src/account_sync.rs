@@ -909,15 +909,25 @@ fn collect_project_notes_for_bundle(
             }
             if meta.is_dir() {
                 walk(base, &path, out);
-            } else if meta.is_file() && name_str.to_lowercase().ends_with(".md") {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    // Enforce secret-leak guard before adding any note to a cloud sync bundle.
-                    if text.len() <= 256 * 1024
-                        && crate::storage_sync::scan_for_secrets(&text).is_ok()
-                    {
-                        if let Ok(rel) = path.strip_prefix(base) {
-                            let rel_key = rel.to_string_lossy().replace('\\', "/");
-                            out.insert(rel_key, text);
+            } else if meta.is_file() {
+                let low = name_str.to_lowercase();
+                let max_bytes = if low.ends_with(".board.json") {
+                    512 * 1024
+                } else if low.ends_with(".md") {
+                    256 * 1024
+                } else {
+                    0
+                };
+                if max_bytes > 0 {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        // Enforce secret-leak guard before adding any note/board to a cloud sync bundle.
+                        if text.len() <= max_bytes
+                            && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                        {
+                            if let Ok(rel) = path.strip_prefix(base) {
+                                let rel_key = rel.to_string_lossy().replace('\\', "/");
+                                out.insert(rel_key, text);
+                            }
                         }
                     }
                 }
@@ -932,6 +942,27 @@ fn collect_project_notes_for_bundle(
             if notes_dir.is_dir() {
                 let mut proj_notes = std::collections::BTreeMap::new();
                 walk(&notes_dir, &notes_dir, &mut proj_notes);
+                // Explicitly include versioned SpecFlow state (`.specflow/state.json`) when secret-clean & non-symlink
+                let sf_dir = notes_dir.join(".specflow");
+                let sf_file = sf_dir.join("state.json");
+                let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let sf_file_ok = std::fs::symlink_metadata(&sf_file)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if sf_dir_ok && sf_file_ok {
+                    if let Ok(text) = std::fs::read_to_string(&sf_file) {
+                        if text.len() <= 512 * 1024
+                            && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                        {
+                            proj_notes.insert(
+                                crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(),
+                                text,
+                            );
+                        }
+                    }
+                }
                 if !proj_notes.is_empty() {
                     by_project.insert(proj.id.clone(), proj_notes);
                 }
