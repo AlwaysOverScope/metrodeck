@@ -1145,6 +1145,56 @@ pub fn merge_remote_sync_bundle(
 /// 1. Pull existing `metrodeck-portable-bundle.json` (if any) and LWW-merge remote changes
 ///    (e.g. projects/tasks/notes created on Android in Serverless Cloud Mode).
 /// 2. Rebuild canonical secret-free bundle and push back to Google Drive `appDataFolder`.
+/// Drive bundle ids from a `files.list` response, newest `modifiedTime` first (the list is
+/// requested in that order; sorting again keeps this correct if Google ignores `orderBy`).
+fn bundle_ids_newest_first(listing: &Value) -> Vec<String> {
+    let mut files: Vec<(String, String)> = listing
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|fs| {
+            fs.iter()
+                .filter_map(|f| {
+                    let id = f.get("id")?.as_str()?.to_string();
+                    let modified = f.get("modifiedTime").and_then(Value::as_str).unwrap_or("").to_string();
+                    Some((id, modified))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // RFC 3339 UTC timestamps from Drive sort correctly as strings.
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.dedup_by(|a, b| a.0 == b.0);
+    files.into_iter().map(|(id, _)| id).collect()
+}
+
+/// GET with one refresh-and-retry on 401. Network errors are returned, never swallowed.
+async fn drive_get_with_refresh(
+    state: &AppState,
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &mut String,
+) -> Result<reqwest::Response, String> {
+    let resp = client
+        .get(url)
+        .bearer_auth(access_token.as_str())
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(resp);
+    }
+    let Some(refreshed) = crate::account_sync::load_fresh_google_drive_token(state, true).await else {
+        return Ok(resp);
+    };
+    *access_token = refreshed;
+    client
+        .get(url)
+        .bearer_auth(access_token.as_str())
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())
+}
+
 async fn run_google_drive_sync(
     state: &AppState,
     cfg: &mut StorageBackendConfig,
@@ -1170,90 +1220,72 @@ async fn run_google_drive_sync(
     let client =
         crate::net_security::build_remote_http_client(std::time::Duration::from_secs(15))?;
 
-    // 1. Find existing file in hidden `appDataFolder` (with automatic 401 refresh_token retry!)
-    let mut file_id = if let Some(existing) = cfg.google_drive_file_id.clone() {
-        Some(existing)
-    } else {
-        let list_url = format!(
-            "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&fields=files(id,name,modifiedTime)"
+    // 1. List EVERY bundle in the hidden `appDataFolder`, newest first. If listing fails we stop:
+    //    creating a fresh bundle here would fork this device away from all the others.
+    let list_url = format!(
+        "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&orderBy=modifiedTime%20desc&fields=files(id,name,modifiedTime)"
+    );
+    let list_resp = drive_get_with_refresh(state, &client, &list_url, &mut access_token)
+        .await
+        .map_err(|e| format!("Google Drive list failed; sync aborted to avoid creating a duplicate bundle: {e}"))?;
+    if !list_resp.status().is_success() {
+        let st = list_resp.status();
+        return Err(format!(
+            "Google Drive list returned HTTP {st}; sync aborted to avoid creating a duplicate bundle"
+        ));
+    }
+    let listing: Value = list_resp
+        .json()
+        .await
+        .map_err(|e| format!("Google Drive list returned invalid JSON; sync aborted: {e}"))?;
+    let remote_ids = bundle_ids_newest_first(&listing);
+    if remote_ids.len() > 1 {
+        tracing::warn!(
+            count = remote_ids.len(),
+            "found several MetroDeck bundles in Google Drive appDataFolder; merging all into the newest"
         );
-        let mut resp = client
-            .get(&list_url)
-            .bearer_auth(&access_token)
-            .send()
-            .await
-            .map_err(|e| format!("Google Drive list failed: {e}"))?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(refreshed) =
-                crate::account_sync::load_fresh_google_drive_token(state, true).await
-            {
-                access_token = refreshed;
-                resp = client
-                    .get(&list_url)
-                    .bearer_auth(&access_token)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Google Drive list retry failed: {e}"))?;
-            }
-        }
-        if resp.status().is_success() {
-            resp.json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/files/0/id")
-                        .and_then(|id| id.as_str())
-                        .map(String::from)
-                })
-        } else {
-            None
-        }
-    };
+    }
 
-    // 1b. Bidirectional Pull & LWW Merge BEFORE pushing so Android/cloud edits are never overwritten!
-    if let Some(ref fid) = file_id.clone() {
+    // 1b. Pull & LWW-merge every bundle BEFORE pushing, so other devices' edits are never
+    //     overwritten. Any download failure aborts the push.
+    let mut file_id: Option<String> = None;
+    for fid in &remote_ids {
         let dl_url = format!("https://www.googleapis.com/drive/v3/files/{fid}?alt=media");
-        if let Ok(mut dl_resp) = client.get(&dl_url).bearer_auth(&access_token).send().await {
-            if dl_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-                if let Some(refreshed) =
-                    crate::account_sync::load_fresh_google_drive_token(state, true).await
-                {
-                    access_token = refreshed;
-                    if let Ok(retry_resp) =
-                        client.get(&dl_url).bearer_auth(&access_token).send().await
-                    {
-                        dl_resp = retry_resp;
-                    }
-                }
-            }
-            if dl_resp.status() == reqwest::StatusCode::NOT_FOUND {
-                // Stale file_id (deleted or different Google account); clear so step 2 creates fresh.
-                cfg.google_drive_file_id = None;
-                file_id = None;
-            } else if dl_resp.status().is_success() {
-                if let Ok(raw_bundle) = dl_resp.json::<Value>().await {
-                    match crate::account_sync::migrate_setup_sync_bundle(raw_bundle) {
-                        Ok((remote_bundle, from_ver)) => {
-                            let (mp, mt, mi, mn) = merge_remote_sync_bundle(state, remote_bundle);
-                            if mp > 0 || mt > 0 || mi > 0 || mn > 0 || from_ver < metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION {
-                                tracing::info!(
-                                    from_schema_version = from_ver,
-                                    merged_projects = mp,
-                                    merged_tasks = mt,
-                                    merged_infras = mi,
-                                    merged_notes = mn,
-                                    "merged remote changes from Google Drive appDataFolder"
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            return Err(format!("Google Drive bundle schema migration failed: {e}"));
-                        }
-                    }
-                }
-            }
+        let dl_resp = drive_get_with_refresh(state, &client, &dl_url, &mut access_token)
+            .await
+            .map_err(|e| format!("Google Drive download failed; sync aborted before pushing: {e}"))?;
+        if dl_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            continue; // deleted between list and download
+        }
+        if !dl_resp.status().is_success() {
+            let st = dl_resp.status();
+            return Err(format!(
+                "Google Drive download returned HTTP {st}; sync aborted before pushing"
+            ));
+        }
+        let raw_bundle: Value = dl_resp
+            .json()
+            .await
+            .map_err(|e| format!("Google Drive bundle is not valid JSON; sync aborted before pushing: {e}"))?;
+        let (remote_bundle, from_ver) = crate::account_sync::migrate_setup_sync_bundle(raw_bundle)
+            .map_err(|e| format!("Google Drive bundle schema migration failed: {e}"))?;
+        let (mp, mt, mi, mn) = merge_remote_sync_bundle(state, remote_bundle);
+        if mp > 0 || mt > 0 || mi > 0 || mn > 0 || from_ver < metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION {
+            tracing::info!(
+                file_id = %fid,
+                from_schema_version = from_ver,
+                merged_projects = mp,
+                merged_tasks = mt,
+                merged_infras = mi,
+                merged_notes = mn,
+                "merged remote changes from Google Drive appDataFolder"
+            );
+        }
+        if file_id.is_none() {
+            file_id = Some(fid.clone()); // newest surviving bundle receives the push
         }
     }
+    cfg.google_drive_file_id = file_id.clone();
 
     // Export updated local tree + canonical merged bundle JSON
     let files = export_portable_tree(state, &dir)?;
@@ -1390,7 +1422,7 @@ async fn restore_from_google_drive(
         fid
     } else {
         let list_url = format!(
-            "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&fields=files(id)"
+            "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&orderBy=modifiedTime%20desc&fields=files(id)"
         );
         let mut resp = client
             .get(&list_url)
@@ -2068,6 +2100,31 @@ pub async fn api_storage_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_bundles_are_picked_newest_first_and_deduplicated() {
+        let listing = serde_json::json!({ "files": [
+            { "id": "old-dec5", "modifiedTime": "2026-12-05T05:47:39.000Z" },
+            { "id": "new-dec6", "modifiedTime": "2026-12-06T21:37:31.000Z" },
+            { "id": "new-dec6", "modifiedTime": "2026-12-06T21:37:31.000Z" },
+            { "id": "no-time" },
+        ]});
+        assert_eq!(bundle_ids_newest_first(&listing), vec!["new-dec6", "old-dec5", "no-time"]);
+        assert!(bundle_ids_newest_first(&serde_json::json!({ "files": [] })).is_empty());
+        assert!(bundle_ids_newest_first(&serde_json::json!({ "error": "x" })).is_empty());
+    }
+
+    #[test]
+    fn drive_sync_never_forks_or_pushes_blind() {
+        // Invariants of run_google_drive_sync: a failed listing or download aborts the sync
+        // instead of creating a second bundle or pushing over unseen remote changes.
+        let src = include_str!("storage_sync.rs");
+        let body = &src[src.find("async fn run_google_drive_sync(").unwrap()..src.find("async fn restore_from_google_drive(").unwrap()];
+        assert!(body.contains("sync aborted to avoid creating a duplicate bundle"));
+        assert!(body.contains("sync aborted before pushing"));
+        assert!(body.contains("for fid in &remote_ids"), "every remote bundle must be merged");
+        assert!(!body.contains("if let Ok(mut dl_resp)"), "download errors must not be swallowed");
+    }
 
     #[test]
     fn secret_leak_guard_blocks_tokens_and_keys() {
