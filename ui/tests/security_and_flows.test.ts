@@ -475,6 +475,9 @@ test('ci-release.yml gates macOS Developer ID signing to tag and main release bu
     'signed macOS release build must trigger on push-to-main release bumps (is_release == true)'
   );
   assert.ok(yml.includes('Authority=Developer ID Application:'));
+  assert.ok(signedBlock.includes('xcrun notarytool submit "${DMG}"'), 'release DMG itself must be notarized');
+  assert.ok(signedBlock.includes('xcrun stapler staple "${DMG}"'), 'release DMG itself must be stapled');
+  assert.ok(yml.includes('xcrun stapler validate "${DMG}"'), 'CI must validate stapled DMG notarization ticket');
 });
 
 test('signOutAccount catches server 401/offline failures and always clears local auth/cloud credentials', () => {
