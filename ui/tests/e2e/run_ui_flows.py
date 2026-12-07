@@ -367,7 +367,7 @@ def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarn
         == before_projects
     ), "Empty project name must not create a project"
 
-    # Positive check: valid name creates project and updates tabs + backend
+    # Positive check: valid name creates project, opens it immediately as active tab, and persists in backend
     name_input.fill("E2E Flight Deck")
     submit_btn.click()
     expect(modal).not_to_be_visible(timeout=10_000)
@@ -375,11 +375,29 @@ def test_04_project_create_validation_switch_and_notepad(page: Page, h: FlowHarn
     projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
     created = next((p for p in projects if p.get("name") == "E2E Flight Deck"), None)
     assert created is not None, f"Project 'E2E Flight Deck' missing in backend: {projects}"
-    expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+    expect(page.locator(".chrome-tab--active").first).to_contain_text(
+        "E2E Flight Deck", timeout=10_000
+    )
 
     # Navigate to Notepad view and ensure it renders cleanly for the new project
     h.goto_hash(page, "/projects")
     expect(page.locator("body")).to_contain_text("E2E Flight Deck", timeout=10_000)
+
+    # Creating another project from a secondary Work view must also open it and switch to Workspace
+    new_proj_btn = page.locator("button[aria-label='New Project']").first
+    expect(new_proj_btn).to_be_visible(timeout=10_000)
+    new_proj_btn.click()
+    modal2 = page.locator("form.ae-modal").first
+    expect(modal2).to_be_visible(timeout=5_000)
+    modal2.locator("input[type='text']").first.fill("E2E Second Deck")
+    modal2.locator("button[type='submit']").first.click()
+    expect(modal2).not_to_be_visible(timeout=10_000)
+    expect(page.locator(".chrome-tab--active").first).to_contain_text(
+        "E2E Second Deck", timeout=10_000
+    )
+    assert page.url.endswith("#/") or page.url.endswith("#/work"), (
+        f"Creating a project should open it on Workspace, got {page.url}"
+    )
     h.assert_no_runtime_errors("project_create_and_notepad")
 
 
@@ -466,6 +484,22 @@ def test_07_updates_and_developer_mode_gate(page: Page, h: FlowHarness) -> None:
     expect(page.locator("a[href='#/developer'], .ae-nav-item:has-text('Developer Tools')")).to_have_count(0)
     # Compatibility Test Lab clutter must NOT appear on UpdatesView
     expect(page.locator("body")).not_to_contain_text("Run Isolated Self-Test")
+
+    # Release Channel switcher must only expose Alpha and Branch (no Stable/Beta/Nightly/Git Source)
+    alpha_btn = page.get_by_role("button", name="Alpha", exact=True).first
+    branch_btn = page.get_by_role("button", name="Branch", exact=True).first
+    expect(alpha_btn).to_be_visible(timeout=5_000)
+    expect(branch_btn).to_be_visible(timeout=5_000)
+    expect(page.get_by_role("button", name="Stable", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Beta", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Nightly", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Git Source", exact=True)).to_have_count(0)
+
+    # Clicking Branch reveals the isolated Branch Workspace switcher
+    branch_btn.click()
+    expect(page.locator(".branch-workspace-box")).to_be_visible(timeout=5_000)
+    alpha_btn.click()
+    expect(page.locator(".branch-workspace-box")).to_have_count(0)
 
     # Enable Developer Mode on UpdatesView -> Developer Tools appears in sidebar
     enable_btn = page.get_by_role("button", name="Enable", exact=True).first
@@ -1517,6 +1551,57 @@ def test_18_acp_mode_boolean_toggle_and_transport_handoff(page: Page, h: FlowHar
     h.assert_no_runtime_errors("acp_mode_boolean_toggle_and_transport_handoff")
 
 
+def test_20_config_sidebar_no_collapse_and_host_machine_modal(
+    page: Page, h: FlowHarness
+) -> None:
+    """Verify Configuration sidebar has no collapse button and Host This Machine opens as a real simplified modal."""
+    h.goto_hash(page, "/infra")
+    expect(page.locator(".ae-sidebar")).to_be_visible(timeout=10_000)
+
+    # 1. Configuration sidebar must stay expanded with no collapse button.
+    assert page.locator(".rail-toggle-btn").count() == 0, (
+        "Configuration sidebar must not render a collapse toggle button"
+    )
+    assert page.locator(".config-shell--collapsed").count() == 0, (
+        "Configuration shell must not be collapsible"
+    )
+    expect(page.locator(".ae-sidebar .nav-label").first).to_be_visible(timeout=5_000)
+
+    # 2. Clicking 'Host This Machine' must open a real teleported modal scrim (position: fixed) on document.body.
+    host_btn = page.get_by_role("button", name="Host This Machine").first
+    expect(host_btn).to_be_visible(timeout=10_000)
+    host_btn.click()
+
+    modal = page.locator("body > .ae-scrim .ae-modal.local-host-modal[role='dialog']")
+    expect(modal).to_be_visible(timeout=5_000)
+    expect(modal.get_by_role("heading", name="Host This Machine")).to_be_visible(timeout=5_000)
+
+    scrim_pos = page.locator("body > .ae-scrim").first.evaluate(
+        "el => window.getComputedStyle(el).position"
+    )
+    assert scrim_pos == "fixed", f"Expected teleported modal scrim position 'fixed', got {scrim_pos!r}"
+
+    # Simplified sections: Network & Access visible, Advanced paths disclosure collapsed by default.
+    expect(modal.get_by_text("Network", exact=True)).to_be_visible(timeout=3_000)
+    expect(modal.get_by_text("Access", exact=True)).to_be_visible(timeout=3_000)
+    advanced_details = modal.locator("details.host-disclosure--section")
+    expect(advanced_details).to_be_visible(timeout=3_000)
+    assert advanced_details.get_attribute("open") is None, (
+        "Advanced workspace/VM paths disclosure should be collapsed by default"
+    )
+
+    # 3. Escape closes the modal cleanly, and Close button closes it cleanly too.
+    page.keyboard.press("Escape")
+    expect(modal).to_be_hidden(timeout=5_000)
+
+    host_btn.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.get_by_role("button", name="Close").click()
+    expect(modal).to_be_hidden(timeout=5_000)
+
+    h.assert_no_runtime_errors("config_sidebar_no_collapse_and_host_machine_modal")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1537,6 +1622,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("17_tmux_theme_no_black_bar_and_desktop_cleanliness", test_17_tmux_theme_no_black_bar_and_desktop_cleanliness),
     ("18_acp_mode_boolean_toggle_and_transport_handoff", test_18_acp_mode_boolean_toggle_and_transport_handoff),
     ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
+    ("20_config_sidebar_no_collapse_and_host_machine_modal", test_20_config_sidebar_no_collapse_and_host_machine_modal),
 ]
 
 

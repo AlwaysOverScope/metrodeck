@@ -6,6 +6,7 @@
 
 // Core control-plane state, HTTP routing, authentication, compatibility, and self-updater
 pub mod auth;
+pub mod branch_runner;
 pub mod compat;
 pub mod net_security;
 pub mod routes;
@@ -30,6 +31,7 @@ pub mod extensions;
 pub mod git;
 pub mod notes;
 pub mod project_fs;
+pub mod specflow;
 
 // Provider integrations, host-side secrets, and multi-device encrypted sync
 pub mod account_sync;

@@ -1862,6 +1862,51 @@ pub(crate) fn local_daemon_http_url(state: &AppState) -> String {
     }
 }
 
+/// Resolve the on-disk executable path for `ae-daemon`/`metrodeck-daemon`, stripping any Linux
+/// `" (deleted)"` suffix left behind by atomic binary swaps.
+pub(crate) fn current_daemon_exe_path() -> String {
+    let raw = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ae-daemon".into());
+    raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_string()
+}
+
+/// Build the standard ACP `mcpServers` JSON array (used by `session/new` and `session/load`)
+/// so AGY and other Standard ACP runtimes always have MetroDeck's stdio MCP server connected.
+pub(crate) fn build_acp_mcp_servers_param(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Value {
+    let daemon_exe = current_daemon_exe_path();
+    let daemon_url = local_daemon_http_url(state);
+    let mcp_token = crate::mcp::sign_mcp_session_token(
+        state,
+        Some(&spec.entity_id),
+        spec.project_id.as_deref(),
+        Some(&spec.name),
+        &spec.role,
+    );
+    let mut env_list = vec![
+        json!({ "name": "AE_DAEMON_URL", "value": daemon_url }),
+        json!({ "name": "AE_AGENT_ID", "value": spec.entity_id }),
+        json!({ "name": "AE_AGENT_NAME", "value": spec.name }),
+        json!({ "name": "AE_AGENT_ROLE", "value": spec.role }),
+        json!({ "name": "AE_MCP_TOKEN", "value": mcp_token }),
+    ];
+    if let Some(ref pid) = spec.project_id {
+        env_list.push(json!({ "name": "AE_PROJECT_ID", "value": pid }));
+    }
+    json!([
+        {
+            "name": "metrodeck",
+            "command": daemon_exe,
+            "args": ["--mcp"],
+            "env": env_list,
+        }
+    ])
+}
+
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
@@ -1873,10 +1918,7 @@ pub(crate) fn seed_session_mcp_config(
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    let daemon_exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "ae-daemon".into());
+    let daemon_exe = current_daemon_exe_path();
     let daemon_url = local_daemon_http_url(state);
 
     let mcp_token = crate::mcp::sign_mcp_session_token(
@@ -1899,8 +1941,10 @@ pub(crate) fn seed_session_mcp_config(
 
     match spec.runtime {
         AgentRuntime::Claude => {
-            let claude_dir = env_map.get("CLAUDE_CONFIG_DIR")?;
-            let sessions_dir = Path::new(claude_dir).join("mcp-sessions");
+            let sessions_dir = env_map
+                .get("CLAUDE_CONFIG_DIR")
+                .map(|dir| Path::new(dir).join("mcp-sessions"))
+                .unwrap_or_else(|| state.config.credentials_dir.join("_mcp_sessions"));
             let _ = std::fs::create_dir_all(&sessions_dir);
             if crate::interop::is_cross_to_windows(spec.execution_target) {
                 if let Some(win_cfg) = crate::interop::write_windows_mcp_config_from_wsl(
@@ -1972,17 +2016,27 @@ pub(crate) fn seed_session_mcp_config(
             let _ = std::fs::create_dir_all(&codex_dir);
             let cfg_path = codex_dir.join("config.toml");
             let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-            if !existing.contains("[mcp_servers.metrodeck]") {
-                let mut next = existing;
-                if !next.is_empty() && !next.ends_with('\n') {
-                    next.push('\n');
+            let block = format!(
+                "[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
+                daemon_exe
+            );
+            let next = if let Some(start) = existing.find("[mcp_servers.metrodeck]") {
+                let tail = &existing[start + "[mcp_servers.metrodeck]".len()..];
+                let end_offset = tail
+                    .find("\n[")
+                    .map(|idx| start + "[mcp_servers.metrodeck]".len() + idx + 1)
+                    .unwrap_or(existing.len());
+                format!("{}{}{}", &existing[..start], block, &existing[end_offset..])
+            } else {
+                let mut out = existing;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
                 }
-                next.push_str(&format!(
-                    "\n[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
-                    daemon_exe
-                ));
-                let _ = std::fs::write(&cfg_path, next);
-            }
+                out.push('\n');
+                out.push_str(&block);
+                out
+            };
+            let _ = std::fs::write(&cfg_path, next);
             None
         }
         AgentRuntime::Custom(_) => None,
@@ -2138,6 +2192,26 @@ pub struct TmuxEnsureResult {
     pub mode: Option<String>,
 }
 
+/// Parse the first line of `tmux list-panes -t =<session> -F "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}"`.
+/// Returns `Some((is_dead_pane, pane_pid, pane_cmd))` ONLY if the reported `session_name` strictly
+/// matches `expected_session` (guards against tmux 3.2a returning exit 0 with empty fields or a
+/// bystander session when a target session does not exist).
+fn parse_tmux_pane_probe(stdout: &str, expected_session: &str) -> Option<(bool, u32, String)> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.split('\t');
+    let probed_session = parts.next()?.trim();
+    if probed_session != expected_session {
+        return None;
+    }
+    let is_dead_pane = parts.next().map(str::trim) == Some("1");
+    let pane_pid = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let pane_cmd = parts.next().map(str::trim).unwrap_or("").to_string();
+    Some((is_dead_pane, pane_pid, pane_cmd))
+}
+
 /// Ensure a persistent detached `tmux` session exists for `agent_id`.
 ///
 /// If the session does not yet exist (or died / was idle-reaped), rebuilds it using
@@ -2196,32 +2270,29 @@ pub async fn ensure_tmux_session_detailed(
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref());
 
-    // Single fast `display-message` probe replaces 3 sequential subprocesses
+    // Single fast `list-panes` probe replaces 3 sequential subprocesses
     // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).
+    // NOTE: Do NOT use `display-message -p -t =name` here — on tmux 3.2a (Ubuntu 22.04),
+    // `display-message` returns exit code 0 with empty `\t\t\t` when the target session does
+    // not exist as long as any other tmux session is running on the server! `list-panes` exits
+    // non-zero on missing targets AND we verify `#{session_name} == sess_name` strictly.
     let pane_probe = tmux_command_for(exec_target, exec_distro)
         .args([
-            "display-message",
-            "-p",
+            "list-panes",
             "-t",
             &exact_target,
-            "#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+            "-F",
+            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
         ])
         .output()
         .await;
-    let exists = pane_probe.as_ref().map(|o| o.status.success()).unwrap_or(false);
+    let probed = pane_probe
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_tmux_pane_probe(&String::from_utf8_lossy(&o.stdout), &sess_name));
 
-    if exists {
-        let probe_line = pane_probe
-            .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let mut probe_parts = probe_line.split('\t');
-        let is_dead_pane = probe_parts.next().map(str::trim) == Some("1");
-        let pane_pid = probe_parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let pane_cmd = probe_parts.next().map(str::trim).unwrap_or("");
+    if let Some((is_dead_pane, pane_pid, pane_cmd)) = probed {
+        let pane_cmd = pane_cmd.as_str();
 
         if is_dead_pane {
             mark_tmux_session_unconfigured(&sess_name);
@@ -4685,5 +4756,25 @@ esc to cancel            auto · Gemini";
             agy_working_pane,
             "Line 1\nLine 2"
         ));
+    }
+
+    #[test]
+    fn parse_tmux_pane_probe_rejects_empty_or_bystander_sessions() {
+        assert_eq!(
+            parse_tmux_pane_probe("ae-worker-1\t0\t4242\tclaude\n", "ae-worker-1"),
+            Some((false, 4242, "claude".into()))
+        );
+        assert_eq!(
+            parse_tmux_pane_probe("ae-worker-1\t1\t4242\tbash\n", "ae-worker-1"),
+            Some((true, 4242, "bash".into()))
+        );
+        // tmux 3.2a empty probe output when target session is missing
+        assert_eq!(parse_tmux_pane_probe("\t\t\t\n", "ae-worker-1"), None);
+        assert_eq!(parse_tmux_pane_probe("", "ae-worker-1"), None);
+        // Bystander session on the same tmux server must never match another agent's session
+        assert_eq!(
+            parse_tmux_pane_probe("hvctl-ci\t0\t1234\tsleep\n", "ae-worker-1"),
+            None
+        );
     }
 }

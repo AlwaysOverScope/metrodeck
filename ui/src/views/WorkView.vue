@@ -16,6 +16,22 @@ import {
   shouldAutoScrollOnUpdate,
   shouldIgnoreProgrammaticScrollEvent,
 } from '@/utils/chatScroll';
+import {
+  deduplicateSessionName,
+  nextIncrementedSessionName,
+} from '@/utils/sessionNaming';
+import {
+  buildQueuedPromptNormSet,
+  isDuplicateQueuedTranscriptMessage,
+  isLocalPendingRepresentedInQueue,
+  shouldOptimisticallyQueuePrompt,
+} from '@/utils/chatQueueDedup';
+import {
+  interruptTagLabel,
+  parseUserInterruptMarker,
+  type InterruptKind,
+} from '@/utils/chatInterrupted';
+import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
@@ -1813,9 +1829,11 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
   if (!list || list.length === 0) return;
   const now = Date.now();
   const userMsgs = messages.filter((m) => m.role === 'user');
+  const queuedNorms = buildQueuedPromptNormSet(app.agentQueues[agentId] ?? []);
   const remaining: LocalPendingPrompt[] = [];
   for (const item of list) {
     if (now - item.sentAt > 15000) continue;
+    if (isLocalPendingRepresentedInQueue(item.text, queuedNorms)) continue;
     const tailUsers = userMsgs.slice(Math.max(0, item.baseUserCount));
     const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
     if (!reflected) {
@@ -2214,32 +2232,25 @@ async function fetchLiveTranscript(
       const lastMsg = nextMsgs[nextMsgs.length - 1];
       const hasQueued = (app.agentQueues[agentId]?.length ?? 0) > 0;
       const stableCount = transcriptStablePolls.get(agentId) ?? 0;
-      const transcriptLooksFinished = Boolean(
-        lastMsg &&
-          lastMsg.role === 'assistant' &&
-          lastMsg.text?.trim() &&
-          !hasQueued &&
-          !data.interactive_prompt &&
-          stableCount >= 2
-      );
+      const statusPlan = reconcileChatAgentStatus({
+        serverStatus: data.status ?? null,
+        currentStatus: liveAg.status,
+        lastMessage: lastMsg ?? null,
+        hasQueued,
+        hasInteractivePrompt: Boolean(data.interactive_prompt),
+        stablePolls: stableCount,
+        settledFingerprintMatches: locallySettledIdleFp[agentId] === nextFp,
+      });
 
-      if (data.status && data.status !== 'working' && liveAg.status !== data.status) {
-        if (transcriptLooksFinished) {
-          locallySettledIdleFp[agentId] = nextFp;
-          suppressNextFinalizingByAgent.add(agentId);
-        }
-        liveAg.status = data.status;
-      } else if (transcriptLooksFinished && liveAg.status === 'working') {
+      if (statusPlan.clearSettledIdle) {
+        delete locallySettledIdleFp[agentId];
+        suppressNextFinalizingByAgent.delete(agentId);
+      } else if (statusPlan.markSettledIdle) {
         locallySettledIdleFp[agentId] = nextFp;
         suppressNextFinalizingByAgent.add(agentId);
-        liveAg.status = 'idle';
-      } else if (
-        data.status &&
-        !transcriptLooksFinished &&
-        liveAg.status !== data.status &&
-        !(data.status === 'working' && locallySettledIdleFp[agentId] === nextFp && !hasQueued)
-      ) {
-        liveAg.status = data.status;
+      }
+      if (statusPlan.nextStatus && liveAg.status !== statusPlan.nextStatus) {
+        liveAg.status = statusPlan.nextStatus as (typeof app.agents)[number]['status'];
       }
       if (liveCt) {
         const mapped = mapEntityStatusToClawtree(liveAg.status);
@@ -2418,6 +2429,7 @@ interface CorrelatedTurnItem {
   created_at?: string;
   queued?: boolean;
   images?: string[];
+  interruptedKind?: InterruptKind;
 }
 
 function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false): string {
@@ -2440,6 +2452,7 @@ function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false
 const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const items: CorrelatedTurnItem[] = [];
   let pending: CorrelatedTurnItem | null = null;
+  let pendingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null = null;
 
   const flushPending = () => {
     if (pending) {
@@ -2448,14 +2461,10 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
     }
   };
 
-  const activeQueueNorms = new Set<string>();
   const curEntityId = activeSession.value?.entityId;
-  if (curEntityId) {
-    for (const q of app.agentQueues[curEntityId] ?? []) {
-      const n = normalizePromptText(q.prompt);
-      if (n) activeQueueNorms.add(n);
-    }
-  }
+  const activeQueueNorms = buildQueuedPromptNormSet(
+    curEntityId ? app.agentQueues[curEntityId] ?? [] : []
+  );
   for (const e of app.outbox) {
     if (e.status === 'failed') continue;
     if (
@@ -2467,6 +2476,22 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       if (n) activeQueueNorms.add(n);
     }
   }
+
+  const flushPendingInterruptAsDivider = () => {
+    if (pendingInterrupt) {
+      items.push({
+        id: pendingInterrupt.id,
+        role: 'system',
+        text: interruptTagLabel(pendingInterrupt.kind, false),
+        calls: [],
+        thoughts: [],
+        notes: [],
+        created_at: pendingInterrupt.created_at,
+        interruptedKind: pendingInterrupt.kind,
+      });
+      pendingInterrupt = null;
+    }
+  };
 
   for (let i = 0; i < displayMessages.value.length; i++) {
     const msg = displayMessages.value[i];
@@ -2483,13 +2508,47 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       }
       // Keep queued prompts exclusively in the docked Queued Prompts tray (never duplicate in chat)
       if (
-        msg.role === 'user' &&
-        (msg.queued || msg.id.startsWith('pending-ev-')) &&
-        activeQueueNorms.has(normalizePromptText(msg.text || ''))
+        isDuplicateQueuedTranscriptMessage(msg, activeQueueNorms) ||
+        (msg.role === 'user' &&
+          msg.id.startsWith('pending-ev-') &&
+          activeQueueNorms.has(normalizePromptText(msg.text || '')))
       ) {
         continue;
       }
       flushPending();
+      if (msg.role === 'user') {
+        const parsedInt = parseUserInterruptMarker(msg.text || '');
+        if (parsedInt.isStandalone && parsedInt.kind) {
+          // Hold the interrupt marker: if a user message follows immediately, attach it
+          // as a compact tag inside that user bubble; otherwise render as a subtle divider.
+          if (pendingInterrupt) {
+            flushPendingInterruptAsDivider();
+          }
+          pendingInterrupt = {
+            id: msg.id,
+            kind: parsedInt.kind,
+            created_at: msg.created_at,
+          };
+          continue;
+        }
+        const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
+        pendingInterrupt = null;
+        items.push({
+          id: msg.id,
+          role: 'user',
+          text: parsedInt.cleanText,
+          calls: [],
+          thoughts: [],
+          notes: [],
+          model: msg.model,
+          created_at: msg.created_at,
+          queued: Boolean(msg.queued),
+          images: msg.images,
+          interruptedKind: attachedInterrupt,
+        });
+        continue;
+      }
+      flushPendingInterruptAsDivider();
       items.push({
         id: msg.id,
         role: msg.role,
@@ -2504,6 +2563,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       });
       continue;
     }
+
+    flushPendingInterruptAsDivider();
 
     const hasTools = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
     const hasThought = Boolean(msg.thinking && msg.thinking.trim());
@@ -2555,9 +2616,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   if (localList.length > 0) {
     const userMsgs = displayMessages.value.filter((m) => m.role === 'user');
     for (const lp of localList) {
+      if (isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms)) {
+        continue;
+      }
       const tailUsers = userMsgs.slice(Math.max(0, lp.baseUserCount));
       const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
       if (!reflected) {
+        const attachedInterrupt = pendingInterrupt?.kind;
+        pendingInterrupt = null;
         items.push({
           id: lp.id,
           role: 'user',
@@ -2567,10 +2633,13 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           notes: [],
           created_at: lp.createdAt,
           queued: false,
+          interruptedKind: attachedInterrupt,
         });
       }
     }
   }
+
+  flushPendingInterruptAsDivider();
 
   return items;
 });
@@ -3363,6 +3432,7 @@ const pendingPrompts = computed(() => {
   const localTexts = new Set(
     (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
   );
+  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
   const recentDeliveredTexts = new Set(
     displayMessages.value
       .slice(-6)
@@ -3375,7 +3445,7 @@ const pendingPrompts = computed(() => {
       if (e.command.action.type === 'prompt_agent' && s.entityId) {
         if (e.command.action.agent_id !== s.entityId) return false;
         const norm = normalizePromptText(e.command.action.request.prompt);
-        return !localTexts.has(norm) && !recentDeliveredTexts.has(norm);
+        return !localTexts.has(norm) && !queuedNorms.has(norm) && !recentDeliveredTexts.has(norm);
       }
       if (e.command.action.type === 'clawtree_send' && s.clawtreeName) {
         return e.command.action.to === s.clawtreeName;
@@ -5520,13 +5590,21 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
   const nextChain = prevChain
     .catch(() => {})
     .then(async () => {
+      const previousQueue = [...(app.agentQueues[entityId] ?? [])];
+      const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
+        // Move atomically out of the Queue Tray before rendering the optimistic user bubble
+        // so the message never appears in both Queued (N) and the chat stream simultaneously.
+        app.setAgentQueue(
+          entityId,
+          previousQueue.filter((q) => q.id !== item.id)
+        );
         const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
         if (!localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = [];
         }
         localPendingPrompts[entityId].push({
-          id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: localId,
           text: item.prompt,
           createdAt: new Date().toISOString(),
           sentAt: Date.now(),
@@ -5535,10 +5613,6 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
         scrollChatToBottom(true);
 
         if (item.id.startsWith('opt-q-')) {
-          app.setAgentQueue(
-            entityId,
-            (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
-          );
           const targetNorm = normalizePromptText(item.prompt);
           const matchingQueuedOutbox = app.outbox.find(
             (e) =>
@@ -5565,6 +5639,12 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           }
         }, 450);
       } catch (err) {
+        app.setAgentQueue(entityId, previousQueue);
+        if (localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+            (lp) => lp.id !== localId
+          );
+        }
         app.addToast(
           'danger',
           'Quick send failed',
@@ -5791,12 +5871,20 @@ async function sendPrompt(immediate = false) {
       app.syncState === 'reconnecting' ||
       app.syncState === 'ambiguous_retry';
     const isOfflineInfraTarget = Boolean(activeSessionOfflineInfra.value);
+    const liveAgentStatus = app.agents.find((a) => a.entity_id === targetId)?.status ?? null;
+    const willQueue = shouldOptimisticallyQueuePrompt({
+      isActivelyWorking: isWorking,
+      isOfflineInfra: isOfflineInfraTarget,
+      agentStatus: liveAgentStatus,
+      immediate,
+      isGoalCmd,
+    });
 
-    // Route ALL queued prompts (client offline, machine offline, or agent busy) strictly into the
-    // docked Queued Prompts tray — never posting them prematurely into the chat message stream.
+    // Route ALL queued prompts (client offline, machine offline, provisioning, or agent busy) strictly
+    // into the docked Queued Prompts tray — never posting them prematurely into the chat message stream.
     if (isClientDisconnected) {
       await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
-    } else if ((isWorking && !immediate && !isGoalCmd) || isOfflineInfraTarget) {
+    } else if (willQueue) {
       // Optimistically add directly into the docked Queue Tray above the composer (0ms feedback)
       const currentQueue = app.agentQueues[targetId] ?? [];
       const normText = normalizePromptText(text);
@@ -5829,11 +5917,12 @@ async function sendPrompt(immediate = false) {
       }, 450);
     } else {
       const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+      const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!localPendingPrompts[targetId]) {
         localPendingPrompts[targetId] = [];
       }
       localPendingPrompts[targetId].push({
-        id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: localId,
         text,
         createdAt: new Date().toISOString(),
         sentAt: Date.now(),
@@ -5841,11 +5930,24 @@ async function sendPrompt(immediate = false) {
       });
       scrollChatToBottom(true);
 
-      await app.promptAgent(targetId, {
+      const promptRes = await app.promptAgent(targetId, {
         prompt: text,
         source: 'workspace',
         metadata: immediate ? { immediate: 'true' } : undefined,
       });
+      // If the daemon queued this prompt (e.g., turn started right before send arrived),
+      // drop the optimistic chat bubble immediately so it only lives in Queued (N).
+      const serverResult = (promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined)?.result;
+      if (serverResult?.queued) {
+        if (localPendingPrompts[targetId]) {
+          localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
+            (lp) => lp.id !== localId
+          );
+        }
+        if (Array.isArray(serverResult.items)) {
+          app.setAgentQueue(targetId, serverResult.items);
+        }
+      }
       if (isGoalCmd) {
         void app.refreshAll(true);
       }
@@ -7693,15 +7795,25 @@ const allAiConnectedIntegrations = computed(() =>
   })
 );
 
+function existingProjectSessionNames(): string[] {
+  const pid = activeProject.value?.id ?? null;
+  const names: string[] = [];
+  for (const s of sessions.value) {
+    if (s.label) names.push(s.label);
+  }
+  for (const a of app.agents) {
+    if (pid && a.project_id !== pid) continue;
+    if (a.name) names.push(a.name);
+  }
+  return names;
+}
+
 function nextDefaultSessionName(): string {
-  const baseRaw = activeProject.value?.name?.trim() || 'session';
-  const slug = baseRaw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 20) || 'session';
-  const count = sessions.value.length + 1;
-  return `${slug}-${count}`;
+  return nextIncrementedSessionName(
+    activeProject.value?.name,
+    existingProjectSessionNames(),
+    'session'
+  );
 }
 
 function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
@@ -7822,7 +7934,10 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
   const runtime: AgentRuntime =
     rt === 'custom' ? { custom: spawnForm.customRuntime.trim() || 'shell' } : rt;
 
-  const chosenName = spawnForm.name.trim() || `${rt}-${sessions.value.length + 1}`;
+  const existingNames = existingProjectSessionNames();
+  const chosenName = spawnForm.name.trim()
+    ? deduplicateSessionName(spawnForm.name, existingNames)
+    : nextIncrementedSessionName(rt, existingNames, 'session');
   // Only apply an explicit account override if it's compatible with the chosen agent runtime
   const compatIds = new Set(integrationsForRuntime(rt).map((i) => i.id));
   const chosenIntegration =
@@ -7943,13 +8058,23 @@ async function submitProject() {
   createProjectError.value = null;
   try {
     const git = buildProjectGitSetup(projectGitForm.value);
-    await app.createProject({
+    const created = await app.createProject({
       name: projectForm.name.trim(),
       description: projectForm.description.trim(),
       workspace_seed: null,
       resources: [],
       git,
     });
+    const createdId = created && 'project' in created ? created.project?.id : null;
+    if (createdId) {
+      if (
+        settings.favoriteProjectIds.length > 0 &&
+        !settings.favoriteProjectIds.includes(createdId)
+      ) {
+        settings.setFavoriteProjectIds([...settings.favoriteProjectIds, createdId]);
+      }
+      app.setActiveProject(createdId);
+    }
     projectForm.name = '';
     projectForm.description = '';
     projectGitForm.value = createDefaultGitFormState('none');
@@ -9527,9 +9652,35 @@ async function quickApproveSessionReview(approvalId: string) {
               :class="`t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`"
               @contextmenu="openFeedTurnContextMenu($event, item)"
             >
+              <!-- Standalone Interrupted Event: compact non-bubble divider -->
+              <template v-if="item.role === 'system' && item.interruptedKind">
+                <div class="t3-interrupt-event" role="status">
+                  <span class="t3-interrupt-event__line" aria-hidden="true" />
+                  <span class="t3-interrupt-event__pill mono">
+                    <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+                      <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.2" />
+                      <rect x="4.25" y="4.25" width="3.5" height="3.5" rx="0.6" fill="currentColor" />
+                    </svg>
+                    <span>{{ item.text }}</span>
+                  </span>
+                  <span class="t3-interrupt-event__line" aria-hidden="true" />
+                </div>
+              </template>
+
               <!-- User Message: Clean right-aligned T3 Code pill -->
-              <template v-if="item.role === 'user'">
+              <template v-else-if="item.role === 'user'">
                 <div class="t3-user-bubble" :class="{ 't3-user-bubble--queued': item.queued }">
+                  <div
+                    v-if="item.interruptedKind"
+                    class="t3-bubble-interrupt-tag mono"
+                    title="This message interrupted the previous in-flight turn"
+                  >
+                    <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                      <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.25" />
+                      <rect x="4.3" y="4.3" width="3.4" height="3.4" rx="0.55" fill="currentColor" />
+                    </svg>
+                    <span>{{ interruptTagLabel(item.interruptedKind, true) }}</span>
+                  </div>
                   <div
                     v-if="parseUserMessageParts(item.text, item.images).images.length > 0"
                     class="t3-bubble-img-chips"
@@ -13894,6 +14045,49 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-primary);
 }
 
+.t3-bubble-interrupt-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  color: var(--ae-amber-text);
+  background: color-mix(in srgb, var(--ae-amber-bg) 70%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-amber-border) 75%, transparent);
+}
+
+.t3-interrupt-event {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 2px 0;
+}
+
+.t3-interrupt-event__line {
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--ae-amber-border) 42%, transparent);
+}
+
+.t3-interrupt-event__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--ae-amber-text);
+  background: color-mix(in srgb, var(--ae-amber-bg) 52%, var(--ae-bg-surface));
+  border: 1px solid color-mix(in srgb, var(--ae-amber-border) 62%, transparent);
+  white-space: nowrap;
+}
+
 .t3-turn-meta {
   font-size: 11.5px;
   color: var(--ae-text-muted);
@@ -14679,7 +14873,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-quick-send-btn:hover {
   background: var(--ae-accent-primary);
   border-color: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
 }
 
 .t3-send-btn {
@@ -14688,7 +14882,7 @@ async function quickApproveSessionReview(approvalId: string) {
   border-radius: 99px;
   border: none;
   background: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
   display: inline-flex;
   align-items: center;
   justify-content: center;

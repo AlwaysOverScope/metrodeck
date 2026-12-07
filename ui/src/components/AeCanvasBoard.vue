@@ -3795,7 +3795,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   border: none;
   border-radius: var(--ae-radius-full);
   background: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -4015,13 +4015,13 @@ const uid = Math.random().toString(36).slice(2, 7);
 
 .dock-tool--active {
   background: var(--ae-accent-primary);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
   box-shadow: var(--ae-accent-glow);
 }
 
 .dock-tool--active:hover {
   background: var(--ae-accent-primary-hover);
-  color: #ffffff;
+  color: var(--ae-text-inverse);
 }
 
 .dock-kbd {

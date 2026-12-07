@@ -35,6 +35,7 @@ import {
   collectInfraCandidates,
   DesktopNotSetUpError,
   isLocalhostUrl,
+  isSafeBearerEndpoint,
   raceInfraEndpoints,
 } from '@/services/endpointRace';
 import {
@@ -1092,10 +1093,11 @@ watch(
 
 const lastWorkPath = ref('/');
 const lastConfigPath = ref('/overview');
-const lastMainArea = ref<'work' | 'dashboard'>('work');
+const lastMainArea = ref<'work' | 'specflow' | 'dashboard'>('work');
 
 const activeArea = computed<FocusArea>(() => {
   if (route.meta.area === 'dashboard') return 'dashboard';
+  if (route.meta.area === 'specflow') return 'specflow';
   if (route.meta.area === 'config') return 'config';
   return 'work';
 });
@@ -1133,6 +1135,8 @@ function switchArea(target: FocusArea) {
   if (activeArea.value === 'work') {
     lastWorkPath.value = route.path;
     lastMainArea.value = 'work';
+  } else if (activeArea.value === 'specflow') {
+    lastMainArea.value = 'specflow';
   } else if (activeArea.value === 'dashboard') {
     lastMainArea.value = 'dashboard';
   } else if (activeArea.value === 'config') {
@@ -1142,6 +1146,9 @@ function switchArea(target: FocusArea) {
   if (target === 'dashboard') {
     lastMainArea.value = 'dashboard';
     void router.push('/dashboard');
+  } else if (target === 'specflow') {
+    lastMainArea.value = 'specflow';
+    void router.push('/specflow');
   } else if (target === 'work') {
     lastMainArea.value = 'work';
     void router.push(lastWorkPath.value || '/');
@@ -1153,8 +1160,12 @@ function switchArea(target: FocusArea) {
 function toggleBrandMode() {
   if (activeArea.value === 'config') {
     switchArea(lastMainArea.value);
+  } else if (activeArea.value === 'work') {
+    switchArea('specflow');
+  } else if (activeArea.value === 'specflow') {
+    switchArea('dashboard');
   } else {
-    switchArea(activeArea.value === 'dashboard' ? 'work' : 'dashboard');
+    switchArea('work');
   }
 }
 
@@ -1355,6 +1366,54 @@ const configHasAlert = computed(
 const hasLowBatteryEmergency = computed(() =>
   app.criticalUpsNodes.some((n) => (n.ups?.status ?? '').toUpperCase().includes('LB'))
 );
+
+const returningFromBranch = ref(false);
+
+// Bootstrap device-local Branch Preview context when opened via `/branch-ui/<slug>/#/?branch_server=...`
+watch(
+  () => [route.query.branch_server, route.query.branch_name, route.query.branch_mode] as const,
+  ([bServer, bName, bMode]) => {
+    const serverStr = typeof bServer === 'string' ? bServer.trim() : '';
+    const nameStr = typeof bName === 'string' ? bName.trim() : '';
+    const modeStr = typeof bMode === 'string' ? bMode.trim() : '';
+    if (!nameStr && !serverStr) return;
+    if (serverStr && isSafeBearerEndpoint(serverStr)) {
+      if (!settings.branchReturnServerUrl && settings.serverUrl !== serverStr) {
+        settings.branchReturnServerUrl = settings.serverUrl;
+      }
+      settings.setServerUrl(serverStr);
+    }
+    if (nameStr) {
+      settings.activeBranchName = nameStr;
+      settings.activeBranchMode = modeStr || 'ui_only';
+    }
+    const nextQuery = { ...route.query };
+    delete nextQuery.branch_server;
+    delete nextQuery.branch_name;
+    delete nextQuery.branch_mode;
+    void router.replace({ path: route.path, query: nextQuery });
+  },
+  { immediate: true }
+);
+
+async function handleReturnToAlphaFromBanner() {
+  if (returningFromBranch.value) return;
+  returningFromBranch.value = true;
+  try {
+    const restoreLive = Boolean(app.branchesOverview?.alpha_fallback_available);
+    await app.stopBranchAndReturnToAlpha(restoreLive);
+    // If we are running inside a browser `/branch-ui/<slug>/` preview tab, redirect cleanly to /updates
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/branch-ui/')) {
+      settings.activeBranchName = null;
+      settings.activeBranchMode = null;
+    }
+    void router.push('/updates');
+  } catch (err) {
+    app.addToast('danger', 'Could not return to Alpha', String(err));
+  } finally {
+    returningFromBranch.value = false;
+  }
+}
 function reopenOAuthBrowser() {
   const url = app.oauthFlow.authUrl;
   if (url) {
@@ -1433,6 +1492,33 @@ function cancelOAuthFlow() {
       </button>
     </div>
 
+    <!-- Device-local Branch Mode Strip (never synced to Android or other desktops) -->
+    <div v-if="settings.activeBranchName" class="branch-dev-banner" role="status">
+      <span class="mono branch-dev-banner__label">
+        <strong>BRANCH</strong> {{ settings.activeBranchName }}
+        <span class="ae-pill ae-pill--emerald mono" style="font-size: 10px; margin-left: 6px">
+          {{ settings.activeBranchMode || 'preview' }}
+        </span>
+      </span>
+      <div style="display: flex; align-items: center; gap: 6px">
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          @click="router.push('/updates')"
+        >
+          Manage
+        </button>
+        <button
+          type="button"
+          class="ae-btn ae-btn--sm"
+          :disabled="returningFromBranch"
+          @click="handleReturnToAlphaFromBanner"
+        >
+          {{ returningFromBranch ? 'Returning…' : 'Return to Alpha' }}
+        </button>
+      </div>
+    </div>
+
     <div class="app-viewport">
       <!-- Desktop first launch: install & start the bundled Core before showing the app -->
       <AeDesktopCoreSetup
@@ -1457,6 +1543,17 @@ function cancelOAuthFlow() {
       <template v-if="!showBootScreen && !showCoreSetup">
         <!-- DASHBOARD MODE: Standalone full-width IoT Wall-Panel Dashboard -->
         <main v-if="activeArea === 'dashboard'" class="ae-content ae-content--flush dashboard-shell">
+          <div class="flush-inner">
+            <RouterView v-slot="{ Component, route: viewRoute }">
+              <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+                <component :is="Component" :key="viewRoute.path" />
+              </Transition>
+            </RouterView>
+          </div>
+        </main>
+
+        <!-- SPECFLOW MODE: Standalone Spec-Driven Development & Agent Team Shell -->
+        <main v-else-if="activeArea === 'specflow'" class="ae-content ae-content--flush specflow-shell">
           <div class="flush-inner">
             <RouterView v-slot="{ Component, route: viewRoute }">
               <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
@@ -1575,33 +1672,12 @@ function cancelOAuthFlow() {
     </div>
 
     <!-- CONFIGURATION MODE: Clean UniFi Console Sidebar (System / Infra / Tools / Setup) -->
-    <div
-      v-else
-      class="config-shell"
-      :class="{ 'config-shell--collapsed': settings.sidebarCollapsed }"
-    >
+    <div v-else class="config-shell">
       <aside class="ae-sidebar" aria-label="Configuration Navigation">
         <div class="sidebar-top-row">
-          <span v-if="!settings.sidebarCollapsed" class="overline" style="padding-left: 8px">
+          <span class="overline" style="padding-left: 8px">
             Configuration
           </span>
-          <button
-            type="button"
-            class="rail-toggle-btn"
-            @click="settings.sidebarCollapsed = !settings.sidebarCollapsed"
-            :title="settings.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'"
-            aria-label="Toggle sidebar"
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
-              <path
-                :d="settings.sidebarCollapsed ? 'M6 3.5L10.5 8 6 12.5' : 'M10 3.5L5.5 8 10 12.5'"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </button>
         </div>
 
         <nav class="sidebar-nav">
@@ -1611,7 +1687,6 @@ function cancelOAuthFlow() {
             :to="item.path"
             class="nav-link"
             :class="{ 'nav-link--active': isNavItemActive(item.path) }"
-            :title="settings.sidebarCollapsed ? item.label : undefined"
             @pointerenter="prefetchRoutePath(item.path)"
             @click="beginNav(item.path)"
           >
@@ -1687,9 +1762,9 @@ function cancelOAuthFlow() {
               </svg>
             </span>
 
-            <span v-if="!settings.sidebarCollapsed" class="nav-label">{{ item.label }}</span>
+            <span class="nav-label">{{ item.label }}</span>
             <span
-              v-if="!settings.sidebarCollapsed && item.alert && item.badge > 0"
+              v-if="item.alert && item.badge > 0"
               class="nav-badge nav-badge--alert mono"
             >
               {{ item.badge }}
@@ -1727,6 +1802,7 @@ function cancelOAuthFlow() {
         !mobileKeyboardOpen &&
         route.path !== '/connect' &&
         route.path !== '/dashboard' &&
+        route.path !== '/specflow' &&
         route.path !== '/' &&
         route.path !== '/work' &&
         route.path !== '/terminals'
@@ -1987,8 +2063,9 @@ function cancelOAuthFlow() {
   flex-shrink: 0;
 }
 
-/* ---- DASHBOARD SHELL ---- */
-.dashboard-shell {
+/* ---- DASHBOARD & SPECFLOW SHELLS ---- */
+.dashboard-shell,
+.specflow-shell {
   flex: 1;
   min-height: 0;
 }
@@ -2129,10 +2206,6 @@ function cancelOAuthFlow() {
   grid-template-columns: 216px minmax(0, 1fr);
 }
 
-.config-shell--collapsed {
-  grid-template-columns: var(--ae-sidebar-collapsed) minmax(0, 1fr);
-}
-
 .ae-sidebar {
   background: var(--ae-bg-rail);
   border-right: 1px solid var(--ae-border-subtle);
@@ -2143,30 +2216,33 @@ function cancelOAuthFlow() {
   overflow-y: auto;
 }
 
+.branch-dev-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 14px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--ae-emerald-fg) 12%, var(--ae-bg-surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--ae-emerald-fg) 35%, transparent);
+  color: var(--ae-text-primary);
+  flex-shrink: 0;
+}
+
+.branch-dev-banner__label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sidebar-top-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 2px 2px 6px;
-}
-
-.rail-toggle-btn {
-  width: 26px;
-  height: 26px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ae-text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  margin-left: auto;
-}
-
-.rail-toggle-btn:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
 }
 
 .sidebar-nav {
@@ -2276,8 +2352,7 @@ function cancelOAuthFlow() {
 
 @media (max-width: 959px) {
   .work-shell,
-  .config-shell,
-  .config-shell--collapsed {
+  .config-shell {
     grid-template-columns: 1fr;
   }
 

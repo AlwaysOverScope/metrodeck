@@ -314,6 +314,7 @@ async fn teardown_project_resources(
         let _ = state.store.clear_agent_prompt_queue(aid);
 
         // Close any live ACP stdio child process so zero zombie ACP processes survive
+        engine::clear_acp_inflight_checkpoint(&state, aid);
         state.acp.close_session(aid).await;
 
         // Kill persistent tmux session(s) so zero zombie agent CLIs survive
@@ -1238,6 +1239,7 @@ pub async fn shutdown_agent(
     }
 
     // Close any live ACP session and kill any live persistent tmux session for this agent
+    engine::clear_acp_inflight_checkpoint(&state, &id);
     state.acp.close_session(&id).await;
     let sess_name = crate::tmux::tmux_session_name(&id, None);
     let _ = crate::tmux::tmux_command()
@@ -1305,7 +1307,11 @@ pub async fn fork_agent(
     } else {
         source.runtime.default_command().to_string()
     };
-    let display_name = format!("{base_name} (fork)");
+    let display_name = crate::engine::unique_session_name_for_project(
+        &state,
+        source.project_id.as_deref(),
+        &format!("{base_name} (fork)"),
+    );
     let new_entity_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork"), "agent");
     let new_sandbox_id = metrodeck_protocol::unique_id(&format!("{base_name}-fork-sbx"), "sbx");
 
@@ -2529,6 +2535,7 @@ pub async fn interrupt_agent(
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
 
     engine::cancel_watcher(&id);
+    engine::clear_acp_inflight_checkpoint(&state, &id);
     let sent_to_transport = if spec.transport == metrodeck_protocol::AgentTransport::Acp {
         state.acp.cancel_turn(&id).await.unwrap_or(false)
     } else {
@@ -2636,6 +2643,7 @@ pub async fn set_agent_transport(
                     .await;
             }
             metrodeck_protocol::AgentTransport::Tmux => {
+                engine::clear_acp_inflight_checkpoint(&state, &id);
                 state.acp.close_session(&id).await;
             }
         }

@@ -54,6 +54,30 @@ const PRESET_FALLBACKS: Record<ThemePresetId, PresetFallbackPalette> = {
     dark: { ...DEFAULT_DARK_TOKENS, bg: '#0D0F15', fg: '#F0F2F7' },
     light: { ...DEFAULT_LIGHT_TOKENS, bg: '#F4F5F9' },
   },
+  'neutral-studio': {
+    dark: {
+      ...DEFAULT_DARK_TOKENS,
+      bg: '#171717',
+      fg: '#ECECEC',
+      accent: '#EAEAEA',
+      accentSoft: 'rgba(255, 255, 255, 0.20)',
+      muted: '#8E8E8E',
+      green: '#4ADE80',
+      yellow: '#F0C451',
+      red: '#F87171',
+      cyan: '#7DD3FC',
+      violet: '#C4B5FD',
+    },
+    light: {
+      ...DEFAULT_LIGHT_TOKENS,
+      bg: '#F7F7F5',
+      fg: '#171717',
+      accent: '#171717',
+      accentSoft: 'rgba(0, 0, 0, 0.14)',
+      muted: '#737373',
+      cyan: '#0369A1',
+    },
+  },
   'obsidian-glass': {
     dark: {
       ...DEFAULT_DARK_TOKENS,

@@ -1,11 +1,15 @@
 import type {
   AccountProfileResponse,
+  ActivateBranchRequest,
+  ActiveBranchSession,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentSessionSpec,
   AgentTranscriptResponse,
   ApplyUpdateRequest,
   ApprovalItem,
+  BranchesOverviewResponse,
+  BranchJobStatus,
   BrowserPreviewTab,
   BuildVersionInfo,
   ClawtreeSendRequest,
@@ -80,9 +84,11 @@ import type {
   SetupTailscaleRequest,
   SetupTailscaleResponse,
   SimulateCompatibilityRequest,
+  SpawnAgentRequest,
   StartOAuthLinkRequest,
   StartProviderLoginRequest,
   StorageStatusResponse,
+  StopBranchRequest,
   SubmitCodeReviewRequest,
   SyncRequest,
   SyncResponse,
@@ -107,6 +113,14 @@ import type {
   VmTerminalSession,
   VsCodeStatusResponse,
 } from '@/types/protocol';
+import type {
+  SpecFlowCommentCard,
+  SpecFlowCommentMutationRequest,
+  SpecFlowDomainMemory,
+  SpecFlowMemorySaveRequest,
+  SpecFlowState,
+  SpecFlowStateResponse,
+} from '@/types/specflow';
 import { isSafeBearerEndpoint } from './endpointRace';
 
 export class ApiHttpError extends Error {
@@ -946,6 +960,51 @@ export class AeApiClient {
         project_id: projectId || null,
         path,
       }),
+    });
+  }
+
+  async getSpecFlowState(projectId?: string | null): Promise<SpecFlowStateResponse> {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return this.request<SpecFlowStateResponse>(`/api/v1/specflow/state${qs}`);
+  }
+
+  async putSpecFlowState(
+    state: SpecFlowState,
+    projectId?: string | null
+  ): Promise<SpecFlowStateResponse> {
+    return this.request<SpecFlowStateResponse>('/api/v1/specflow/state', {
+      method: 'PUT',
+      body: JSON.stringify({
+        project_id: projectId || null,
+        state,
+      }),
+    });
+  }
+
+  async mutateSpecFlowComment(
+    req: SpecFlowCommentMutationRequest
+  ): Promise<{ ok: boolean; comment: SpecFlowCommentCard }> {
+    return this.request<{ ok: boolean; comment: SpecFlowCommentCard }>('/api/v1/specflow/comments', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async saveSpecFlowMemory(
+    req: SpecFlowMemorySaveRequest
+  ): Promise<{ ok: boolean; memory: SpecFlowDomainMemory }> {
+    return this.request<{ ok: boolean; memory: SpecFlowDomainMemory }>('/api/v1/specflow/memory', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async spawnAgentDirect(
+    req: SpawnAgentRequest
+  ): Promise<{ agent: AgentSessionSpec; seq?: number }> {
+    return this.request<{ agent: AgentSessionSpec; seq?: number }>('/api/v1/agents', {
+      method: 'POST',
+      body: JSON.stringify(req),
     });
   }
 
@@ -2002,6 +2061,40 @@ export class AeApiClient {
     restart_required: boolean;
   }> {
     return this.request('/api/v1/system/update/rollback', { method: 'POST' });
+  }
+
+  async listBranches(refresh = false): Promise<BranchesOverviewResponse> {
+    const qs = refresh ? '?refresh=true' : '';
+    return this.request(`/api/v1/system/branches${qs}`);
+  }
+
+  async getBranchStatus(): Promise<{
+    ok: boolean;
+    is_sandbox_daemon: boolean;
+    sandbox_branch_name?: string | null;
+    alpha_fallback_available: boolean;
+    active?: ActiveBranchSession | null;
+    job: BranchJobStatus;
+  }> {
+    return this.request('/api/v1/system/branches/status');
+  }
+
+  async activateBranch(
+    req: ActivateBranchRequest
+  ): Promise<{ ok: boolean; job: BranchJobStatus }> {
+    return this.request('/api/v1/system/branches/activate', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async stopBranch(
+    req: StopBranchRequest = {}
+  ): Promise<{ ok: boolean; restored_live_alpha: boolean }> {
+    return this.request('/api/v1/system/branches/stop', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
   }
 
   async restartSystemDaemon(): Promise<{

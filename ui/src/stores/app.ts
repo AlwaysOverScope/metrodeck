@@ -11,11 +11,13 @@ import {
 } from '@/utils/syncReconcile';
 import type {
   AccountProfileResponse,
+  ActivateBranchRequest,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentRuntime,
   AgentSessionSpec,
   ApprovalItem,
+  BranchesOverviewResponse,
   BrowserPreviewTab,
   ClawtreeSendRequest,
   ClawtreeSendResponse,
@@ -1752,6 +1754,19 @@ export const useAppStore = defineStore('app', () => {
 
       overview.value = ov;
       projects.value = projList;
+      // If the active project was an optimistic offline creation that has now synced to the daemon,
+      // seamlessly hand off activeProjectId to the canonical server project ID so it stays open.
+      if (
+        settings.activeProjectId &&
+        pendingOfflineProjectCreations.has(settings.activeProjectId)
+      ) {
+        const expectedName = pendingOfflineProjectCreations.get(settings.activeProjectId)!;
+        const syncedMatch = projList.find((p) => p.name === expectedName);
+        if (syncedMatch) {
+          pendingOfflineProjectCreations.delete(settings.activeProjectId);
+          setActiveProject(syncedMatch.id);
+        }
+      }
       tasks.value = taskList;
       agents.value = mergedAgents;
       entities.value = entList;
@@ -1996,6 +2011,8 @@ export const useAppStore = defineStore('app', () => {
     return await syncEngine.enqueueCommand(action, summary);
   }
 
+  const pendingOfflineProjectCreations = new Map<string, string>();
+
   async function createProject(req: CreateProjectRequest) {
     // Serverless Cloud Sync Mode (Google Drive appDataFolder, zero core service needed)
     if (isCloudSyncMode.value) {
@@ -2021,26 +2038,42 @@ export const useAppStore = defineStore('app', () => {
         updated_at: now,
       };
       projects.value.unshift(proj);
-      settings.activeProjectId = id;
+      setActiveProject(id);
       void pushCloudBundleToDrive(true);
       addToast('success', `Project "${proj.name}" saved`, 'Synced to Google Drive');
       return { project: proj };
     }
 
-    // When creating a project hooked up to Git while online, call the direct endpoint
-    // so git clone / remote repo creation progress and any errors surface immediately.
-    if (req.git && !settings.simulatedOffline && syncState.value !== 'offline') {
-      const res = await api.createProjectDirect(req);
-      await refreshAll(true);
-      settings.activeProjectId = res.project.id;
-      addToast(
-        'success',
-        `Project "${res.project.name}" created`,
-        res.project.workspace_seed
-          ? `Git hooked up at ${res.project.workspace_seed}`
-          : 'Hooked up to Git.'
-      );
-      return res;
+    // Online: call POST /api/v1/projects directly so we receive the canonical project ID
+    // immediately (avoiding races with async outbox sync) and open the new project right away.
+    if (!settings.simulatedOffline && syncState.value !== 'offline') {
+      try {
+        const res = await api.createProjectDirect(req);
+        if (!projects.value.some((p) => p.id === res.project.id)) {
+          projects.value = [...projects.value, res.project];
+        }
+        setActiveProject(res.project.id);
+        await refreshAll(true);
+        setActiveProject(res.project.id);
+        if (req.git) {
+          addToast(
+            'success',
+            `Project "${res.project.name}" created`,
+            res.project.workspace_seed
+              ? `Git hooked up at ${res.project.workspace_seed}`
+              : 'Hooked up to Git.'
+          );
+        }
+        return res;
+      } catch (err) {
+        const isClientValidationErr =
+          err instanceof ApiHttpError && err.status >= 400 && err.status < 500 && err.status !== 408;
+        // Surface validation errors and Git setup failures directly; fall back to offline outbox
+        // only on genuine network/transport unavailability for plain project creation.
+        if (req.git || isClientValidationErr) {
+          throw err;
+        }
+      }
     }
 
     const now = new Date().toISOString();
@@ -2048,29 +2081,25 @@ export const useAppStore = defineStore('app', () => {
       { type: 'create_project', ...req },
       `Create project "${req.name}"`
     );
-    if (settings.simulatedOffline || syncState.value !== 'live_sse') {
-      const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
-      projects.value.unshift({
-        id: localId,
-        name: req.name,
-        description: req.description ?? '',
-        category: req.category ?? 'ops',
-        status: 'active',
-        workspace_seed: req.workspace_seed ?? null,
-        default_host_id: req.default_host_id ?? null,
-        allowed_capabilities: req.allowed_capabilities ?? [],
-        resources: req.resources ?? [],
-        metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
-        created_at: now,
-        updated_at: now,
-      });
-      settings.activeProjectId = localId;
-    } else {
-      await refreshAll(true);
-      const created = projects.value.find((p) => p.name === req.name);
-      if (created) settings.activeProjectId = created.id;
-    }
-    return entry;
+    const localId = `offline_${entry.command.command_id.slice(0, 8)}`;
+    const optimisticProject: Project = {
+      id: localId,
+      name: req.name,
+      description: req.description ?? '',
+      category: req.category ?? 'ops',
+      status: 'active',
+      workspace_seed: req.workspace_seed ?? null,
+      default_host_id: req.default_host_id ?? null,
+      allowed_capabilities: req.allowed_capabilities ?? [],
+      resources: req.resources ?? [],
+      metadata: { ...req.metadata, _optimistic_cmd: entry.command.command_id },
+      created_at: now,
+      updated_at: now,
+    };
+    projects.value.unshift(optimisticProject);
+    pendingOfflineProjectCreations.set(localId, req.name);
+    setActiveProject(localId);
+    return { project: optimisticProject, entry };
   }
 
   async function updateProject(
@@ -2329,6 +2358,44 @@ export const useAppStore = defineStore('app', () => {
       { type: 'spawn_agent', ...req },
       `Spawn ${typeof req.runtime === 'string' ? req.runtime : req.runtime.custom} agent "${req.name}"`
     );
+  }
+
+  async function spawnAgentDirect(req: SpawnAgentRequest): Promise<AgentSessionSpec> {
+    const resp = await api.spawnAgentDirect(req);
+    if (resp.agent && !agents.value.some((a) => a.entity_id === resp.agent.entity_id)) {
+      agents.value = [resp.agent, ...agents.value];
+    }
+    void refreshAll(true);
+    return resp.agent;
+  }
+
+  async function getSpecFlowState(projectId?: string | null) {
+    return api.getSpecFlowState(projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function putSpecFlowState(
+    sfState: import('@/types/specflow').SpecFlowState,
+    projectId?: string | null
+  ) {
+    return api.putSpecFlowState(sfState, projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function mutateSpecFlowComment(
+    req: import('@/types/specflow').SpecFlowCommentMutationRequest
+  ) {
+    return api.mutateSpecFlowComment({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
+  async function saveSpecFlowMemory(
+    req: import('@/types/specflow').SpecFlowMemorySaveRequest
+  ) {
+    return api.saveSpecFlowMemory({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
   }
 
   async function promptAgent(agentId: string, request: PromptAgentRequest) {
@@ -4590,6 +4657,8 @@ export const useAppStore = defineStore('app', () => {
 
   const systemUpdateStatus = ref<SystemUpdateStatusResponse | null>(null);
   const checkingUpdates = ref(false);
+  const branchesOverview = ref<BranchesOverviewResponse | null>(null);
+  const loadingBranches = ref(false);
 
   const daemonVersion = computed(
     () => systemUpdateStatus.value?.version_info.version ?? null
@@ -4697,6 +4766,106 @@ export const useAppStore = defineStore('app', () => {
       void refreshAll(true);
       void refreshUpdateStatus(true);
     }, 2200);
+    return res;
+  }
+
+  function buildUrlWithPort(baseUrl: string, port: number): string {
+    try {
+      const u = new URL(baseUrl);
+      u.port = String(port);
+      return u.origin;
+    } catch {
+      return `http://127.0.0.1:${port}`;
+    }
+  }
+
+  async function refreshBranches(refresh = false): Promise<BranchesOverviewResponse | null> {
+    loadingBranches.value = true;
+    try {
+      const res = await api.listBranches(refresh);
+      branchesOverview.value = res;
+      if (res.is_sandbox_daemon && res.sandbox_branch_name) {
+        settings.activeBranchName = res.sandbox_branch_name;
+        settings.activeBranchMode = 'sandbox';
+      } else if (res.active) {
+        settings.activeBranchName = res.active.branch;
+        settings.activeBranchMode = res.active.mode;
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      loadingBranches.value = false;
+    }
+  }
+
+  async function pollBranchStatus() {
+    try {
+      const res = await api.getBranchStatus();
+      if (branchesOverview.value) {
+        branchesOverview.value = {
+          ...branchesOverview.value,
+          is_sandbox_daemon: res.is_sandbox_daemon,
+          sandbox_branch_name: res.sandbox_branch_name,
+          alpha_fallback_available: res.alpha_fallback_available,
+          active: res.active ?? null,
+          job: res.job,
+        };
+      }
+      if (res.active) {
+        settings.activeBranchName = res.active.branch;
+        settings.activeBranchMode = res.active.mode;
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function activateBranch(req: ActivateBranchRequest) {
+    const res = await api.activateBranch(req);
+    if (branchesOverview.value) {
+      branchesOverview.value = {
+        ...branchesOverview.value,
+        job: res.job,
+      };
+    }
+    return res;
+  }
+
+  async function connectThisDesktopToSandbox(branchName: string, sandboxPort: number) {
+    const controlUrl = settings.branchReturnServerUrl || settings.serverUrl;
+    const sandboxUrl = buildUrlWithPort(controlUrl, sandboxPort);
+    if (!settings.branchReturnServerUrl) {
+      settings.branchReturnServerUrl = controlUrl;
+    }
+    settings.activeBranchName = branchName;
+    settings.activeBranchMode = 'sandbox';
+    settings.setServerUrl(sandboxUrl);
+    void syncEngine.forceReconnectNow();
+    await refreshAll(true);
+    await refreshBranches(false);
+  }
+
+  async function stopBranchAndReturnToAlpha(restoreLiveAlpha = false) {
+    const returnUrl = settings.branchReturnServerUrl;
+    if (returnUrl && returnUrl !== settings.serverUrl) {
+      settings.setServerUrl(returnUrl);
+      void syncEngine.forceReconnectNow();
+    }
+    const res = await api.stopBranch({ restore_live_alpha: restoreLiveAlpha });
+    settings.activeBranchName = null;
+    settings.activeBranchMode = null;
+    settings.branchReturnServerUrl = null;
+    try {
+      await saveUpdateConfig({ channel: 'alpha' });
+    } catch {
+      // non-fatal if daemon is mid-restart after restoring live Alpha
+    }
+    if (!res.restored_live_alpha) {
+      await refreshAll(true);
+      await refreshBranches(false);
+    }
     return res;
   }
 
@@ -5732,6 +5901,13 @@ export const useAppStore = defineStore('app', () => {
     applySystemUpdate,
     rollbackSystemUpdate,
     restartSystemDaemon,
+    branchesOverview,
+    loadingBranches,
+    refreshBranches,
+    pollBranchStatus,
+    activateBranch,
+    connectThisDesktopToSandbox,
+    stopBranchAndReturnToAlpha,
     refreshProjectSecrets,
     createProjectSecret,
     pushExternalSecret,
@@ -5784,5 +5960,10 @@ export const useAppStore = defineStore('app', () => {
     hydrateFromCloudBundle,
     syncFromGoogleDrive,
     pushCloudBundleToDrive,
+    spawnAgentDirect,
+    getSpecFlowState,
+    putSpecFlowState,
+    mutateSpecFlowComment,
+    saveSpecFlowMemory,
   };
 });

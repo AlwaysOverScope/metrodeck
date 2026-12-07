@@ -357,11 +357,176 @@ pub fn create_task(state: &AppState, req: CreateTaskRequest) -> Result<(TaskItem
 /// (either reusing an existing shared sandbox pod or provisioning a new isolated one).
 ///
 /// Injects ONLY isolated credentials from an authenticated `metrodeck` AI Provider
+/// Resolve a non-clashing session display name against `existing_names` (case-insensitive).
+///
+/// - Unique names are returned trimmed as-is.
+/// - Colliding names increment monotonically past the highest existing number for the same base
+///   rather than colliding when earlier sessions are deleted (e.g. `proj-1`, `proj-3` -> `proj-4`;
+///   `foo (fork)` -> `foo (fork 2)`; `MetroDeck Orchestrator` -> `MetroDeck Orchestrator 2`).
+pub fn deduplicate_session_name(requested: &str, existing_names: &[String]) -> String {
+    let trimmed = requested.trim();
+    let candidate = if trimmed.is_empty() {
+        "session-1"
+    } else {
+        trimmed
+    };
+
+    let taken: std::collections::HashSet<String> = existing_names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+
+    if !taken.contains(&candidate.to_ascii_lowercase()) {
+        return candidate.to_string();
+    }
+
+    // Case A: Fork suffix — `<base> (fork)` or `<base> (fork <N>)`
+    if let Some((base, parsed_n)) = parse_fork_suffix(candidate) {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_fork_suffix(existing.trim()) {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1).max(2);
+        loop {
+            let attempt = format!("{base} (fork {next})");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case B: Dash-number suffix — `<base>-<N>` (e.g., `metrodeck-2`, `claude-1`)
+    if let Some((base, parsed_n)) = parse_numeric_suffix(candidate, '-') {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), '-') {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1);
+        loop {
+            let attempt = format!("{base}-{next}");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case C: Space-number suffix — `<base> <N>` (e.g., `Local Workspace 2`, `Worker 3`)
+    if let Some((base, parsed_n)) = parse_numeric_suffix(candidate, ' ') {
+        let base_lower = base.to_ascii_lowercase();
+        let mut max_n = parsed_n;
+        for existing in existing_names {
+            if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), ' ') {
+                if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                    max_n = ex_n;
+                }
+            }
+        }
+        let mut next = max_n.saturating_add(1);
+        loop {
+            let attempt = format!("{base} {next}");
+            if !taken.contains(&attempt.to_ascii_lowercase()) {
+                return attempt;
+            }
+            next = next.saturating_add(1);
+        }
+    }
+
+    // Case D: Plain base name with no numeric suffix — preserve separator style.
+    let sep = if candidate.contains(' ') { ' ' } else { '-' };
+    let base_lower = candidate.to_ascii_lowercase();
+    let mut max_n: u64 = 1;
+    for existing in existing_names {
+        if let Some((ex_base, ex_n)) = parse_numeric_suffix(existing.trim(), sep) {
+            if ex_base.to_ascii_lowercase() == base_lower && ex_n > max_n {
+                max_n = ex_n;
+            }
+        }
+    }
+    let mut next = max_n.saturating_add(1);
+    loop {
+        let attempt = format!("{candidate}{sep}{next}");
+        if !taken.contains(&attempt.to_ascii_lowercase()) {
+            return attempt;
+        }
+        next = next.saturating_add(1);
+    }
+}
+
+fn parse_numeric_suffix(s: &str, sep: char) -> Option<(&str, u64)> {
+    let idx = s.rfind(sep)?;
+    let prefix = s[..idx].trim_end();
+    let suffix = &s[idx + sep.len_utf8()..];
+    if prefix.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = suffix.parse::<u64>().ok()?;
+    Some((prefix, num))
+}
+
+fn parse_fork_suffix(s: &str) -> Option<(&str, u64)> {
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(" (fork)") {
+        let base = s[..s.len() - " (fork)".len()].trim_end();
+        if !base.is_empty() {
+            return Some((base, 1));
+        }
+    }
+    if lower.ends_with(')') {
+        if let Some(open_idx) = lower.rfind(" (fork ") {
+            let base = s[..open_idx].trim_end();
+            let num_part = &s[open_idx + " (fork ".len()..s.len() - 1];
+            if !base.is_empty()
+                && !num_part.is_empty()
+                && num_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(num) = num_part.parse::<u64>() {
+                    return Some((base, num));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deduplicate a session display name against all existing sessions in the same project scope.
+pub fn unique_session_name_for_project(
+    state: &AppState,
+    project_id: Option<&str>,
+    requested: &str,
+) -> String {
+    let existing: Vec<String> = state
+        .store
+        .list_agent_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| match project_id {
+            Some(pid) => s.project_id.as_deref() == Some(pid),
+            None => s.project_id.is_none(),
+        })
+        .map(|s| s.name)
+        .collect();
+    deduplicate_session_name(requested, &existing)
+}
+
 /// Integration (never the host OS user's personal `~/.claude`, `~/.gemini`, or shell env).
 pub async fn spawn_agent(
     state: &AppState,
-    req: SpawnAgentRequest,
+    mut req: SpawnAgentRequest,
 ) -> Result<(AgentSessionSpec, i64), String> {
+    req.name = unique_session_name_for_project(state, req.project_id.as_deref(), &req.name);
     let entity_id = metrodeck_protocol::unique_id(&req.name, "agent");
 
     // Resolve optional project record for default workspace_seed and preferred Git integration.
@@ -1744,6 +1909,7 @@ pub async fn prompt_agent(
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     if interrupt_first {
         cancel_watcher(agent_id);
+        clear_acp_inflight_checkpoint(state, agent_id);
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
             let _ = state.acp.cancel_turn(agent_id).await;
         } else {
@@ -2145,25 +2311,92 @@ fn line_looks_busy_chrome(line: &str) -> bool {
         || line_has_busy_spinner_verb(line, &lower)
 }
 
+fn is_checklist_step_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("steps (")
+        || lower.starts_with("steps:")
+        || lower.starts_with("tasks (")
+        || lower.starts_with("plan (")
+        || lower.contains("ctrl+t")
+    {
+        return true;
+    }
+    t.starts_with("✓ ")
+        || t.starts_with("✔ ")
+        || t.starts_with("☑ ")
+        || t.starts_with("○ ")
+        || t.starts_with("☐ ")
+        || t.starts_with("● ")
+        || t.starts_with("◐ ")
+        || t.starts_with("◑ ")
+        || t.starts_with("◒ ")
+        || t.starts_with("◓ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("▶ ")
+        || t.starts_with("✗ ")
+        || t.starts_with("✕ ")
+        || t.starts_with("⊘ ")
+        || t.starts_with("– ")
+        || t.starts_with("- [x] ")
+        || t.starts_with("- [X] ")
+        || t.starts_with("- [ ] ")
+        || t.starts_with("- [-] ")
+        || t.chars()
+            .next()
+            .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+}
+
+fn is_active_checklist_step_line(line: &str, has_sibling_checklist_steps: bool) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    if t.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)) {
+        return true;
+    }
+    if t.starts_with("◐ ")
+        || t.starts_with("◑ ")
+        || t.starts_with("◒ ")
+        || t.starts_with("◓ ")
+        || t.starts_with("▸ ")
+        || t.starts_with("▶ ")
+    {
+        return true;
+    }
+    if has_sibling_checklist_steps && (t.starts_with("● ") || t.starts_with("- [-] ")) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    has_sibling_checklist_steps && (lower.contains("(in progress)") || lower.ends_with("…"))
+}
+
 pub(crate) fn pane_looks_busy(pane: &str) -> bool {
     let bottom_up: Vec<&str> = pane
         .lines()
         .rev()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .take(16)
+        .take(32)
         .collect();
     if bottom_up.is_empty() {
         return false;
     }
 
-    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, restrict busy-chrome
-    // detection to the footer below it and at most 2 non-divider lines immediately above it.
-    // This prevents completed assistant output higher up the pane (which may mention words like
-    // "working...", "Esc to interrupt", or "ctrl+b") from keeping the session stuck in Working.
+    // If the CLI input prompt (`❯` / `›` / `>`) is visible near the bottom, inspect:
+    //   1. The footer & dock at or below the prompt (`esc to cancel`, spinners, etc.).
+    //   2. Any live AGY steps checklist block immediately above the prompt (up to 16 lines),
+    //      detecting active/in-progress steps AND walking past the checklist so spinners/tool
+    //      chrome sitting above a multi-step checklist are never hidden.
+    //   3. At most 2 non-divider lines immediately above the prompt (or above the checklist).
+    // This keeps AGY live steps accurately detected while preventing completed assistant prose
+    // higher up the pane from keeping the session stuck in Working.
     if let Some(prompt_idx) = bottom_up
         .iter()
-        .take(10)
+        .take(12)
         .position(|l| is_tui_prompt_line(l))
     {
         if bottom_up[..=prompt_idx]
@@ -2172,17 +2405,59 @@ pub(crate) fn pane_looks_busy(pane: &str) -> bool {
         {
             return true;
         }
-        let above_prompt = bottom_up[(prompt_idx + 1)..]
+        let non_dividers_above: Vec<&str> = bottom_up[(prompt_idx + 1)..]
             .iter()
             .copied()
             .filter(|l| !is_box_divider_line(l))
-            .take(2);
-        return above_prompt.into_iter().any(line_looks_busy_chrome);
+            .collect();
+
+        // Detect an AGY live steps checklist block sitting immediately above the prompt.
+        let mut checklist_len = 0usize;
+        for line in non_dividers_above.iter().take(16) {
+            if is_checklist_step_line(line) {
+                checklist_len += 1;
+            } else {
+                break;
+            }
+        }
+
+        if checklist_len >= 2 {
+            let checklist_slice = &non_dividers_above[..checklist_len];
+            let has_step_siblings = checklist_slice.iter().any(|l| {
+                let t = l.trim_start();
+                t.starts_with("✓ ")
+                    || t.starts_with("✔ ")
+                    || t.starts_with("☑ ")
+                    || t.starts_with("○ ")
+                    || t.starts_with("☐ ")
+                    || t.starts_with("- [x] ")
+                    || t.starts_with("- [ ] ")
+            });
+            if checklist_slice
+                .iter()
+                .any(|l| is_active_checklist_step_line(l, has_step_siblings))
+            {
+                return true;
+            }
+            // Also inspect the 2 non-divider lines right above the checklist for spinners / busy chrome.
+            if non_dividers_above[checklist_len..]
+                .iter()
+                .take(2)
+                .any(|l| line_looks_busy_chrome(l))
+            {
+                return true;
+            }
+        }
+
+        return non_dividers_above
+            .iter()
+            .take(2)
+            .any(|l| line_looks_busy_chrome(l));
     }
 
     bottom_up
         .iter()
-        .take(6)
+        .take(8)
         .any(|line| line_looks_busy_chrome(line))
 }
 
@@ -2277,6 +2552,28 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
             );
             return (EntityStatus::Working, None);
+        }
+
+        // Also check structured AGY/Claude JSONL turn state: if the session is actively awaiting
+        // a tool result or streaming a step written within the last 25s, promote back to Working
+        // even if tmux was mid-redraw or showing a tall steps checklist.
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(state, spec) {
+            if ct.awaiting_tool_result && ct.mtime_age_ms < 25_000 {
+                let mut updated = spec.clone();
+                updated.status = EntityStatus::Working;
+                updated.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "status": EntityStatus::Working, "reconciled_from_jsonl": true }),
+                );
+                return (EntityStatus::Working, None);
+            }
         }
 
         if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
@@ -2519,7 +2816,15 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
         let jsonl_quiet = match runtime_turn {
             None => true,
-            Some(ref ct) => (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500) || ct.mtime_age_ms >= 5000,
+            Some(ref ct) => {
+                if ct.awaiting_tool_result {
+                    // Long-running tool calls / steps can stay quiet in JSONL for >5s; only
+                    // treat an unanswered tool_use as abandoned after 30s of silence + idle pane.
+                    ct.mtime_age_ms >= 30_000
+                } else {
+                    ct.mtime_age_ms >= 1500
+                }
+            }
         };
         if jsonl_quiet {
             // If runnable queued prompts were stranded without an active watcher (e.g. after a
@@ -2741,11 +3046,235 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
     });
 }
 
+const ACP_INFLIGHT_MAX_RESUME_ATTEMPTS: u32 = 2;
+const ACP_INFLIGHT_MAX_AGE_SECS: i64 = 30 * 60;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AcpInflightCheckpoint {
+    agent_id: String,
+    prompt: String,
+    started_at: chrono::DateTime<Utc>,
+    #[serde(default)]
+    resume_attempts: u32,
+}
+
+fn acp_inflight_dir(state: &AppState) -> std::path::PathBuf {
+    state.config.credentials_dir.join("_acp_inflight")
+}
+
+fn acp_inflight_path(state: &AppState, agent_id: &str) -> std::path::PathBuf {
+    let safe_id: String = agent_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    acp_inflight_dir(state).join(format!("{safe_id}.json"))
+}
+
+fn save_acp_inflight_checkpoint(
+    state: &AppState,
+    agent_id: &str,
+    original_prompt: &str,
+    resume_attempts: u32,
+) {
+    let dir = acp_inflight_dir(state);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let cp = AcpInflightCheckpoint {
+        agent_id: agent_id.to_string(),
+        prompt: original_prompt.to_string(),
+        started_at: Utc::now(),
+        resume_attempts,
+    };
+    let path = acp_inflight_path(state, agent_id);
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(body) = serde_json::to_string_pretty(&cp) {
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Remove any persisted in-flight ACP turn checkpoint (called on turn completion,
+/// explicit user interrupt/cancel, transport switch, or session teardown).
+pub fn clear_acp_inflight_checkpoint(state: &AppState, agent_id: &str) {
+    let path = acp_inflight_path(state, agent_id);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn build_acp_resume_prompt(original_prompt: &str, has_conversation: bool) -> String {
+    if has_conversation {
+        format!(
+            "[System: MetroDeck daemon restarted while you were working on the previous request. \
+Inspect your current workspace/git status and continue finishing the task without redoing completed work.\n\
+Original request:\n{original_prompt}]"
+        )
+    } else {
+        original_prompt.to_string()
+    }
+}
+
+/// On daemon startup, automatically resume any ACP turns that were actively mid-flight when the
+/// daemon restarted (as well as any queued follow-up prompts waiting on an ACP session).
+/// Bounded by `ACP_INFLIGHT_MAX_RESUME_ATTEMPTS` and `ACP_INFLIGHT_MAX_AGE_SECS` to avoid crash loops.
+pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
+    if !state.config.enable_local_agent_exec {
+        return 0;
+    }
+
+    let mut resumed_agents = std::collections::HashSet::<String>::new();
+    let dir = acp_inflight_dir(&state);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let now = Utc::now();
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let Ok(cp) = serde_json::from_str::<AcpInflightCheckpoint>(&raw) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+
+            let age_secs = now.signed_duration_since(cp.started_at).num_seconds();
+            if cp.resume_attempts >= ACP_INFLIGHT_MAX_RESUME_ATTEMPTS
+                || age_secs > ACP_INFLIGHT_MAX_AGE_SECS
+                || cp.prompt.trim().is_empty()
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+
+            let Ok(mut spec) = state.store.get_agent_session(&cp.agent_id) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if spec.transport != metrodeck_protocol::AgentTransport::Acp
+                || spec.status == EntityStatus::Stopped
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+
+            let next_attempts = cp.resume_attempts + 1;
+            let has_conv = spec
+                .conversation_id
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let resume_prompt = build_acp_resume_prompt(&cp.prompt, has_conv);
+
+            save_acp_inflight_checkpoint(&state, &cp.agent_id, &cp.prompt, next_attempts);
+            spec.status = EntityStatus::Working;
+            spec.updated_at = Utc::now();
+            let _ = state.store.upsert_agent_session(spec.clone());
+            let _ = state
+                .store
+                .update_entity_status(&cp.agent_id, EntityStatus::Working);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(cp.agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": cp.agent_id,
+                    "status": EntityStatus::Working,
+                    "transport": "acp",
+                    "resumed_after_restart": true,
+                    "resume_attempt": next_attempts,
+                }),
+            );
+            let _ = state.store.append_event(
+                "agent.output",
+                Some(cp.agent_id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "agent_id": cp.agent_id,
+                    "output": "Daemon restarted mid-turn — automatically resuming interrupted ACP task…",
+                    "ok": true,
+                    "mode": "acp",
+                    "resumed_after_restart": true,
+                }),
+            );
+
+            tracing::info!(
+                agent_id = %cp.agent_id,
+                attempt = next_attempts,
+                has_conversation = has_conv,
+                "Resuming interrupted ACP turn after daemon restart"
+            );
+
+            resumed_agents.insert(cp.agent_id.clone());
+            let bg_state = state.clone();
+            let aid = cp.agent_id.clone();
+            let orig = cp.prompt.clone();
+            tokio::spawn(async move {
+                let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
+                run_acp_agent_turn_inner(bg_state, aid, resume_prompt, orig, next_attempts).await;
+            });
+        }
+    }
+
+    // Also kick off any ACP sessions that have queued follow-up prompts waiting after restart
+    if let Ok(all_specs) = state.store.list_agent_sessions() {
+        for mut spec in all_specs {
+            if spec.transport != metrodeck_protocol::AgentTransport::Acp
+                || spec.status == EntityStatus::Stopped
+                || resumed_agents.contains(&spec.entity_id)
+            {
+                continue;
+            }
+            if let Some((next_item, remaining)) =
+                pop_next_runnable_queued_prompt(&state, &spec.entity_id)
+            {
+                let _ = emit_queue_updated(
+                    &state,
+                    &spec.entity_id,
+                    spec.project_id.clone(),
+                    &remaining,
+                );
+                spec.status = EntityStatus::Working;
+                spec.updated_at = Utc::now();
+                let _ = state.store.upsert_agent_session(spec.clone());
+                let _ = state
+                    .store
+                    .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                resumed_agents.insert(spec.entity_id.clone());
+                let bg_state = state.clone();
+                let aid = spec.entity_id.clone();
+                let p = next_item.prompt;
+                tokio::spawn(async move {
+                    let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
+                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0).await;
+                });
+            }
+        }
+    }
+
+    resumed_agents.len()
+}
+
 async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    run_acp_agent_turn_inner(state, agent_id, initial_prompt.clone(), initial_prompt, 0).await;
+}
+
+async fn run_acp_agent_turn_inner(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_original_prompt: String,
+    initial_resume_attempts: u32,
+) {
     let mut prompt = initial_prompt;
+    let mut original_prompt = initial_original_prompt;
+    let mut resume_attempts = initial_resume_attempts;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
+            clear_acp_inflight_checkpoint(&state, &agent_id);
             return;
         };
         let gen_id = {
@@ -2755,6 +3284,8 @@ async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: S
             *entry
         };
 
+        save_acp_inflight_checkpoint(&state, &agent_id, &original_prompt, resume_attempts);
+
         let started = std::time::Instant::now();
         let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
         let duration_seconds = started.elapsed().as_secs_f64();
@@ -2762,6 +3293,7 @@ async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: S
         if current_watcher_gen(&agent_id) != gen_id {
             return;
         }
+        clear_acp_inflight_checkpoint(&state, &agent_id);
 
         let (reply_text, ok, stop_reason) = match acp_res {
             Ok((text, reason)) => (text, true, reason),
@@ -2868,7 +3400,9 @@ async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: S
                         "dequeued_id": next_item.id,
                     }),
                 );
-                prompt = next_item.prompt;
+                prompt = next_item.prompt.clone();
+                original_prompt = next_item.prompt;
+                resume_attempts = 0;
                 continue;
             }
         }
@@ -3037,9 +3571,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 let jsonl_active =
                     ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use");
                 if jsonl_active {
-                    if idle_prompt_now && ct.mtime_age_ms >= 3500 {
+                    if idle_prompt_now && ct.mtime_age_ms >= 15_000 {
                         stable_ticks += 1;
-                        if stable_ticks >= 4 {
+                        if stable_ticks >= 6 {
                             break;
                         }
                         continue;
@@ -5303,6 +5837,59 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
         assert!(pane_looks_busy(agy_busy));
         assert!(!pane_looks_idle_prompt(agy_busy));
     }
+
+    #[test]
+    fn pane_busy_detects_agy_live_steps_checklist_and_spinner_above_checklist() {
+        // AGY working through a multi-step checklist above `> Type your message` where the
+        // active step + Braille spinner sit > 2 lines above the prompt.
+        let agy_steps_active = "\
+● RunCommand(cargo test --workspace)
+⣻  Running unit tests... 4s
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Inspect codebase and locate bug
+  ✓ Implement backend fix
+  ● Run Rust and frontend test suites
+  ○ Push branch and open pull request
+  ○ Merge PR into main
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ctrl+t hide steps                            auto · Gemini 4 Neon · high
+";
+        assert!(pane_looks_busy(agy_steps_active));
+        assert!(!pane_looks_idle_prompt(agy_steps_active));
+
+        // Even without a visible spinner above, an in-progress step inside a live checklist
+        // (with pending/done sibling steps) must still report busy.
+        let agy_steps_only_in_progress = "\
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Fetch origin/main
+  ◐ Apply edits and run verification
+  ○ Open pull request
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              auto · Gemini 4 Neon · high
+";
+        assert!(pane_looks_busy(agy_steps_only_in_progress));
+        assert!(!pane_looks_idle_prompt(agy_steps_only_in_progress));
+
+        // Once ALL checklist steps are done and no spinner/esc-to-cancel is shown, pane is idle.
+        let agy_steps_all_done = "\
+All steps complete.
+──────────────────────────────────────────────────────────────────────────────
+  ✓ Fetch origin/main
+  ✓ Apply edits and run verification
+  ✓ Open pull request
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              auto · Gemini 4 Neon · high
+";
+        assert!(!pane_looks_busy(agy_steps_all_done));
+        assert!(pane_looks_idle_prompt(agy_steps_all_done));
+    }
+
     #[test]
     fn suggestion_write_target_blocks_git_dir_absolute_traversal_and_symlinks() {
         let tmp = std::env::temp_dir().join(format!("ae-sugg-sec-{}", Uuid::now_v7()));
@@ -5729,6 +6316,270 @@ esc to cancel                                auto · Gemini 4 Neon · high · 5 
             "late answer from another PC must never dispatch a second prompt"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deduplicate_session_name_increments_without_clashing() {
+        let s = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // Unique name is preserved as-is
+        assert_eq!(deduplicate_session_name("metrodeck-1", &s(&[])), "metrodeck-1");
+        assert_eq!(
+            deduplicate_session_name("metrodeck-2", &s(&["metrodeck-1"])),
+            "metrodeck-2"
+        );
+
+        // Gap from deleting an earlier session (e.g. metrodeck-2 deleted while metrodeck-3 exists)
+        // must increment past the highest number rather than clashing on metrodeck-3.
+        assert_eq!(
+            deduplicate_session_name("metrodeck-3", &s(&["metrodeck-1", "metrodeck-3"])),
+            "metrodeck-4"
+        );
+        // Case-insensitive collision
+        assert_eq!(
+            deduplicate_session_name("MetroDeck-2", &s(&["metrodeck-2"])),
+            "MetroDeck-3"
+        );
+
+        // Fork suffix increments cleanly
+        assert_eq!(
+            deduplicate_session_name("worker (fork)", &s(&["worker", "worker (fork)"])),
+            "worker (fork 2)"
+        );
+        assert_eq!(
+            deduplicate_session_name(
+                "worker (fork)",
+                &s(&["worker (fork)", "worker (fork 2)"])
+            ),
+            "worker (fork 3)"
+        );
+
+        // Plain names preserve separator style (space vs dash)
+        assert_eq!(
+            deduplicate_session_name("MetroDeck Orchestrator", &s(&["MetroDeck Orchestrator"])),
+            "MetroDeck Orchestrator 2"
+        );
+        assert_eq!(
+            deduplicate_session_name(
+                "Local Workspace",
+                &s(&["Local Workspace", "Local Workspace 2"])
+            ),
+            "Local Workspace 3"
+        );
+        assert_eq!(
+            deduplicate_session_name("frontend", &s(&["frontend", "frontend-2"])),
+            "frontend-3"
+        );
+
+        // Space-numbered suffix increments monotonically
+        assert_eq!(
+            deduplicate_session_name("Worker 2", &s(&["Worker 1", "Worker 2", "Worker 5"])),
+            "Worker 6"
+        );
+    }
+
+    #[test]
+    fn unique_session_name_for_project_scopes_dedup_per_project() {
+        let tmp = std::env::temp_dir().join(format!("ae-eng-name-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Insert `metrodeck-1` and `metrodeck-3` in proj_a (simulating metrodeck-2 deleted).
+        for (id, name) in [("a1", "metrodeck-1"), ("a3", "metrodeck-3")] {
+            state
+                .store
+                .upsert_agent_session(AgentSessionSpec {
+                    entity_id: id.into(),
+                    name: name.into(),
+                    runtime: AgentRuntime::Claude,
+                    transport: Default::default(),
+                    role: "worker".into(),
+                    host_id: "local-default".into(),
+                    infra_id: None,
+                    environment_id: None,
+                    sandbox_id: format!("{id}-sbx"),
+                    lockai_session_id: None,
+                    conversation_id: None,
+                    project_id: Some("proj_a".into()),
+                    integration_id: None,
+                    clawtree_session: None,
+                    execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    yolo: false,
+                    permission_mode: None,
+                    active_goal: None,
+                    status: EntityStatus::Active,
+                    updated_at: Utc::now(),
+                })
+                .unwrap();
+        }
+
+        // Same project requesting `metrodeck-3` increments to `metrodeck-4`
+        assert_eq!(
+            unique_session_name_for_project(&state, Some("proj_a"), "metrodeck-3"),
+            "metrodeck-4"
+        );
+        // Different project can still start at `metrodeck-1`
+        assert_eq!(
+            unique_session_name_for_project(&state, Some("proj_b"), "metrodeck-1"),
+            "metrodeck-1"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_interrupted_turn_resumes_after_restart_and_respects_attempt_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-acp-resume-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prompt_capture_file = tmp.join("captured_prompt.txt");
+
+        // Mock Standard ACP stdio server that captures the received prompt text and finishes cleanly
+        let mock_bin = tmp.join("mock-acp-resume.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+capture_path = {:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method in ("session/new", "session/load"):
+        sid = msg.get("params", {{}}).get("sessionId") or "conv-resumed-1"
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid}}}}), flush=True)
+    elif method == "session/prompt":
+        blocks = msg.get("params", {{}}).get("prompt", [])
+        text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        with open(capture_path, "w") as f:
+            f.write(text)
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Resumed and finished!"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+"#,
+            prompt_capture_file.to_string_lossy()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        std::fs::create_dir_all(&cfg.credentials_dir).unwrap();
+        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
+        cfg.enable_local_agent_exec = true;
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let now = Utc::now();
+        let agent_id = "acp-resume-worker-1".to_string();
+        let spec = metrodeck_protocol::AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "ACP Resume Worker".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: Some("conv-existing-42".into()),
+            project_id: None,
+            integration_id: None,
+            clawtree_session: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: true,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Working,
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+        let _ = state.store.upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+            id: Some(agent_id.clone()),
+            kind: metrodeck_protocol::EntityKind::Agent,
+            name: "ACP Resume Worker".into(),
+            parent_id: None,
+            status: EntityStatus::Working,
+            labels: Default::default(),
+            attributes: json!({}),
+        });
+
+        // Simulate an in-flight checkpoint left on disk before daemon restart
+        save_acp_inflight_checkpoint(&state, &agent_id, "Finish refactoring the widget", 0);
+        // Also write an exhausted checkpoint (resume_attempts = 2) that MUST NOT resume
+        save_acp_inflight_checkpoint(
+            &state,
+            "acp-exhausted-agent",
+            "Do not crash loop",
+            ACP_INFLIGHT_MAX_RESUME_ATTEMPTS,
+        );
+
+        let resumed_count = resume_interrupted_acp_turns(state.clone());
+        assert_eq!(resumed_count, 1, "only valid interrupted ACP turn should resume");
+        assert!(
+            !acp_inflight_path(&state, "acp-exhausted-agent").exists(),
+            "exhausted checkpoint must be purged"
+        );
+
+        // Wait for background resumed turn to finish
+        for _ in 0..80 {
+            if !acp_inflight_path(&state, &agent_id).exists()
+                && state
+                    .store
+                    .get_agent_session(&agent_id)
+                    .map(|s| s.status == EntityStatus::Idle)
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let (evts, _, _) = state.store.list_events_after(0, 50).unwrap();
+        assert!(
+            !acp_inflight_path(&state, &agent_id).exists(),
+            "checkpoint must be cleared after resumed turn finishes; events={evts:?}"
+        );
+        let final_spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(final_spec.status, EntityStatus::Idle);
+        let received = std::fs::read_to_string(&prompt_capture_file).expect("captured prompt");
+        assert!(
+            received.contains("Finish refactoring the widget"),
+            "resumed prompt should preserve original request, got: {received}"
+        );
+        assert!(
+            received.contains("continue finishing the task"),
+            "resumed prompt should include continuation guidance when conversation_id exists"
+        );
+
+        state.acp.close_session(&agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
