@@ -2451,6 +2451,51 @@ export interface BitwardenStatusResponse {
   detail?: string | null;
   updated_at?: string | null;
   native_sdk?: boolean;
+  /** Present after configure: whether every stored Bitwarden reference resolves on this host. */
+  access_check?: SecretAccessCheckResponse;
+}
+
+/** Vault backend family used by the bulk secret-access check. */
+export type SecretAccessBackend =
+  | 'bitwarden'
+  | 'one_password'
+  | 'hashicorp_vault'
+  | 'infisical'
+  | 'host_env'
+  | 'local_vault'
+  | 'unknown';
+
+export interface SecretAccessCheckItem {
+  kind: 'project_secret' | 'integration';
+  id: string;
+  name: string;
+  backend: SecretAccessBackend;
+  /** External pointer such as `bws://…` or `op://…` (never a secret value). */
+  reference?: string;
+  ok: boolean;
+  error?: string;
+  hint?: string;
+}
+
+/** `POST /api/v1/secrets/verify-all` — resolved values are never returned. */
+export interface SecretAccessCheckResponse {
+  ok: boolean;
+  checked: number;
+  passed: number;
+  failed: number;
+  by_backend: Record<string, { checked: number; failed: number }>;
+  /** Failures first. */
+  items: SecretAccessCheckItem[];
+  message: string;
+}
+
+/** Per-device switch for carrying CLI OAuth sessions in the E2EE vault (default: off). */
+export type CliSessionProvider = 'anthropic' | 'openai' | 'gemini' | 'github' | 'gitlab';
+
+export interface CliSessionSyncPolicy {
+  sync_cli_sessions: boolean;
+  per_provider: Partial<Record<CliSessionProvider, boolean>>;
+  updated_at?: string | null;
 }
 
 export interface ConfigureBitwardenRequest {
