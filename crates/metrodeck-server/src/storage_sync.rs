@@ -213,6 +213,9 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
 
     // Export secret-free AI & Git Integration stubs (keeps external_secret_ref URI like op://, bw://, vault://;
     // raw tokens stay strictly inside local host vault or optional E2EE `vault.enc`).
+    // CLI OAuth sessions are deliberately never synced: provider terms treat them as personal,
+    // per-device credentials and refresh tokens rotate. Other devices get the stub only and are
+    // asked to sign in themselves (see ui/src/utils/linkedAccounts.ts).
     let integrations = state.store.list_provider_integrations().unwrap_or_default();
     let integrations_root = target_dir.join("integrations");
     for intg in &integrations {

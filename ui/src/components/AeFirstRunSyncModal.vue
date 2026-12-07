@@ -3,11 +3,18 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
-import type { AiProviderKind, SecretSource, SyncIdentityProvider } from '@/types/protocol';
+import type {
+  AiProviderKind,
+  SecretAccessBackend,
+  SecretAccessCheckResponse,
+  SecretSource,
+  SyncIdentityProvider,
+} from '@/types/protocol';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { isTauriRuntime } from '@/services/tauriBridge';
 import AeBrandLogo from './AeBrandLogo.vue';
+import { accountsLinkedElsewhere, linkedElsewhereHeadline } from '@/utils/linkedAccounts';
 
 const isAndroid = isAndroidNativeApp();
 
@@ -24,7 +31,7 @@ const app = useAppStore();
 const settings = useSettingsStore();
 const router = useRouter();
 
-type ModalStep = 'datastore' | 'setup' | 'waiting' | 'secrets' | 'ai';
+type ModalStep = 'datastore' | 'setup' | 'waiting' | 'secrets' | 'relink' | 'ai';
 
 const step = ref<ModalStep>('datastore');
 const selectedProvider = ref<SyncIdentityProvider | null>(null);
@@ -45,6 +52,10 @@ const vaultPassphrase = ref('');
 const bwsExpanded = ref(false);
 const showAllVaultChoices = ref(false);
 const selectedVaultNotice = ref<string | null>(null);
+// Result of resolving every stored secret after a vault is connected (failures block auto-advance).
+const accessCheck = ref<SecretAccessCheckResponse | null>(null);
+const accessCheckBackend = ref<SecretAccessBackend | null>(null);
+const accessCheckFailures = computed(() => accessCheck.value?.items.filter((i) => !i.ok) ?? []);
 
 const oauthForm = reactive({
   client_id: '',
@@ -155,6 +166,11 @@ interface AiProviderCardSpec {
   accountLabel?: string | null;
 }
 
+// Accounts synced from another device that are not signed in here. Their OAuth sessions are
+// never copied between devices (see utils/linkedAccounts.ts for why), so the user must sign in
+// to each one on this device.
+const linkedElsewhere = computed(() => accountsLinkedElsewhere(app.integrations));
+
 function findProviderIntegration(kind: AiProviderKind) {
   return app.integrations.find(
     (i) => i.provider === kind && i.status === 'connected'
@@ -219,14 +235,64 @@ function advanceToSecretsStep() {
   step.value = 'secrets';
 }
 
-function advanceToAiStep() {
+/**
+ * Resolve every stored secret for the vault just connected. Advance only when all of them are
+ * readable on this host; otherwise keep the user on this step with the failures listed.
+ */
+async function verifyAccessThenAdvance(backend: SecretAccessBackend | null) {
+  accessCheckBackend.value = backend;
+  try {
+    const res = await app.verifyAllSecrets(backend);
+    accessCheck.value = res;
+    if (res.ok) advanceToAiStep();
+  } catch (err) {
+    // An older daemon without the check endpoint must not block onboarding.
+    accessCheck.value = null;
+    advanceToAiStep();
+    void err;
+  }
+}
+
+async function recheckAccess() {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await verifyAccessThenAdvance(accessCheckBackend.value);
+  } finally {
+    busy.value = false;
+  }
+}
+
+function continueDespiteAccessFailures() {
+  accessCheck.value = null;
+  advanceToAiStep();
+}
+
+async function advanceToAiStep() {
   localError.value = null;
+  // Restored accounts must be signed in again on this device before onboarding ends.
+  await app.refreshIntegrations().catch(() => {});
+  if (linkedElsewhere.value.length > 0) {
+    step.value = 'relink';
+    return;
+  }
   if (isExistingAccountSignIn.value) {
     emit('close');
     return;
   }
   step.value = 'ai';
-  void app.refreshIntegrations().catch(() => {});
+}
+
+async function goSignInLinkedAccounts() {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await ensureOnboardingMarkedComplete();
+    emit('close');
+    await router.push({ path: '/integrations', query: { relink: '1' } });
+  } finally {
+    busy.value = false;
+  }
 }
 
 let oauthStartFingerprint = '';
@@ -601,7 +667,7 @@ async function submitConnectBitwarden() {
       bwsAccessToken.value = '';
       await app.refreshProjectSecrets().catch(() => {});
       await app.refreshBitwardenStatus().catch(() => null);
-      advanceToAiStep();
+      await verifyAccessThenAdvance('bitwarden');
     } catch (err) {
       localError.value = err instanceof Error ? err.message : String(err);
     } finally {
@@ -631,7 +697,7 @@ async function submitConnectBitwarden() {
     bwVaultSecret.value = '';
     await app.refreshProjectSecrets().catch(() => {});
     await app.refreshBitwardenStatus().catch(() => null);
-    advanceToAiStep();
+    await verifyAccessThenAdvance('bitwarden');
   } catch (err) {
     localError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -651,7 +717,7 @@ async function submitUnlockE2eeVault() {
   try {
     await app.importE2eeVault(pass);
     vaultPassphrase.value = '';
-    advanceToAiStep();
+    await verifyAccessThenAdvance('local_vault');
   } catch (err) {
     localError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -669,7 +735,7 @@ async function pickVaultProvider(vault: SecretSource) {
       busy.value = true;
       try {
         await app.setDefaultSecretVault('bitwarden').catch(() => {});
-        advanceToAiStep();
+        await verifyAccessThenAdvance('bitwarden');
       } finally {
         busy.value = false;
       }
@@ -682,7 +748,7 @@ async function pickVaultProvider(vault: SecretSource) {
   busy.value = true;
   try {
     await app.setDefaultSecretVault(vault).catch(() => {});
-    advanceToAiStep();
+    await verifyAccessThenAdvance(vault as SecretAccessBackend);
   } catch (err) {
     localError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -777,6 +843,10 @@ async function finishStartWorkingLocally() {
                 stroke-linejoin="round"
               />
             </svg>
+            <svg v-else-if="step === 'relink'" viewBox="0 0 24 24" width="20" height="20" fill="none">
+              <rect x="4" y="11" width="16" height="9" rx="2" stroke="currentColor" stroke-width="1.6" />
+              <path d="M8 11V8a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
             <svg v-else-if="step === 'ai'" viewBox="0 0 24 24" width="20" height="20" fill="none">
               <path
                 d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6 6l2.8 2.8M15.2 15.2 18 18M18 6l-2.8 2.8M8.8 15.2 6 18"
@@ -795,9 +865,11 @@ async function finishStartWorkingLocally() {
                 ? detectedSyncedVault
                   ? `Unlock ${vaultDisplayName(detectedSyncedVault)}`
                   : 'Choose Secrets Manager'
-                : step === 'ai'
-                  ? 'Connect an AI Provider'
-                  : 'Welcome to MetroDeck'
+                : step === 'relink'
+                  ? linkedElsewhereHeadline(linkedElsewhere.length)
+                  : step === 'ai'
+                    ? 'Connect an AI Provider'
+                    : 'Welcome to MetroDeck'
             }}
           </h1>
           <p class="login-subtitle">
@@ -808,9 +880,11 @@ async function finishStartWorkingLocally() {
                   : detectedSyncedVault === 'local_e2ee'
                     ? missingLocalVaultNotice
                     : 'Choose where SSH keys, API tokens, and project secrets are stored.'
-                : step === 'ai'
-                  ? 'Jump into a coding agent now, or start working locally right away.'
-                  : 'Choose where your workspace lives.'
+                : step === 'relink'
+                  ? 'Sign-ins stay on the device where they were made, so sign in to each account on this device to use it here.'
+                  : step === 'ai'
+                    ? 'Jump into a coding agent now, or start working locally right away.'
+                    : 'Choose where your workspace lives.'
             }}
           </p>
         </div>
@@ -1060,10 +1134,38 @@ async function finishStartWorkingLocally() {
 
         <!-- ==================== STEP 2: SECRETS MANAGER ==================== -->
         <div v-else-if="step === 'secrets'" class="login-stack">
+          <div v-if="accessCheck && !accessCheck.ok" class="access-check" role="alert">
+            <p class="access-check__title">{{ accessCheck.message }}</p>
+            <p class="access-check__sub">
+              The vault connected, but these secrets can't be read on this device yet:
+            </p>
+            <ul class="access-check__list">
+              <li v-for="item in accessCheckFailures" :key="item.kind + item.id">
+                <span class="access-check__name">{{ item.name }}</span>
+                <span v-if="item.reference" class="access-check__ref">{{ item.reference }}</span>
+                <span v-if="item.hint" class="access-check__hint">{{ item.hint }}</span>
+                <span v-if="item.error" class="access-check__err">{{ item.error }}</span>
+              </li>
+            </ul>
+            <div class="access-check__actions">
+              <button type="button" class="login-btn login-btn--primary" :disabled="busy" @click="recheckAccess">
+                {{ busy ? 'Checking…' : 'Check again' }}
+              </button>
+              <button
+                type="button"
+                class="login-quiet-btn"
+                :disabled="busy"
+                @click="continueDespiteAccessFailures"
+              >
+                Continue anyway
+              </button>
+            </div>
+          </div>
           <!-- Auto-Detected Synced Vault: Bitwarden -->
           <template v-if="detectedSyncedVault === 'bitwarden'">
             <div v-if="bwConnected" class="secrets-note secrets-note--ok">
-              <span>Bitwarden vault is connected and verified on this device.</span>
+              <span v-if="accessCheck && !accessCheck.ok">Bitwarden is connected, but some secrets aren't accessible.</span>
+              <span v-else>Bitwarden vault is connected on this device.</span>
             </div>
             <form v-else class="login-form" @submit.prevent="submitConnectBitwarden">
               <div class="mode-toggle" role="tablist" aria-label="Bitwarden mode">
@@ -1364,6 +1466,23 @@ async function finishStartWorkingLocally() {
         </div>
 
         <!-- ==================== STEP 3: AI PROVIDER ==================== -->
+        <div v-else-if="step === 'relink'" class="login-stack">
+          <ul class="relink-list">
+            <li v-for="acct in linkedElsewhere" :key="acct.id" class="relink-list__item">
+              <span class="relink-list__name">{{ acct.name }}</span>
+              <span v-if="acct.account_label" class="relink-list__label">{{ acct.account_label }}</span>
+            </li>
+          </ul>
+          <button
+            type="button"
+            class="login-btn login-btn--primary"
+            :disabled="busy"
+            @click="goSignInLinkedAccounts"
+          >
+            {{ busy ? 'Opening…' : 'Sign in on this device' }}
+          </button>
+        </div>
+
         <div v-else-if="step === 'ai'" class="login-stack">
           <button
             v-for="p in aiProviders"
@@ -2073,6 +2192,79 @@ async function finishStartWorkingLocally() {
     opacity: 1;
     transform: scale(1.15);
   }
+}
+
+.relink-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.relink-list__item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-default);
+}
+.relink-list__name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.relink-list__label {
+  font-size: 11.5px;
+  color: var(--ae-text-muted);
+}
+
+.access-check {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--ae-rose-bg);
+  border: 1px solid var(--ae-rose-border);
+  color: var(--ae-rose-fg);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.access-check__title {
+  margin: 0;
+  font-weight: 600;
+}
+.access-check__sub {
+  margin: 0;
+}
+.access-check__list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.access-check__list li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.access-check__name {
+  font-weight: 600;
+}
+.access-check__ref,
+.access-check__err {
+  font-family: var(--ae-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  opacity: 0.85;
+  word-break: break-all;
+}
+.access-check__actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
 }
 
 .login-error {
