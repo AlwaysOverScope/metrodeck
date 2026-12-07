@@ -442,57 +442,7 @@ pub async fn api_agent_transcript(
             .map(|s| s.messages.clone())
             .unwrap_or_default();
 
-        // If the live ACP handle has messages (including active streaming turns), prefer live
-        // streaming tail when disk hasn't flushed yet, or combine historical disk messages with
-        // newer live ACP messages cleanly.
-        let mut messages = if disk_messages.is_empty() {
-            live_messages
-        } else if live_messages.is_empty() {
-            disk_messages
-        } else {
-            // Keep disk messages up to the last user turn that already appears in disk, and
-            // append any active/unflushed live ACP tail (streaming assistant text / tool calls).
-            let mut merged = disk_messages;
-            let last_disk_user = merged
-                .iter()
-                .rev()
-                .find(|m| m.role == "user")
-                .map(|m| m.text.trim().to_string());
-            let last_live_user = live_messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "user")
-                .map(|m| m.text.trim().to_string());
-            if last_live_user != last_disk_user {
-                // New turn started in ACP that hasn't hit disk JSONL yet: append its user + assistant.
-                if let Some(u_idx) = live_messages.iter().rposition(|m| m.role == "user") {
-                    merged.extend_from_slice(&live_messages[u_idx..]);
-                }
-            } else if let Some(last_live) = live_messages.last() {
-                if last_live.role == "assistant"
-                    && (!last_live.text.is_empty()
-                        || last_live.thinking.is_some()
-                        || !last_live.tool_calls.is_empty())
-                {
-                    let disk_has_assistant_after_user = merged
-                        .last()
-                        .map(|m| m.role == "assistant")
-                        .unwrap_or(false);
-                    if disk_has_assistant_after_user {
-                        if let Some(last_disk) = merged.last_mut() {
-                            if last_live.text.len() > last_disk.text.len()
-                                || last_live.tool_calls.len() > last_disk.tool_calls.len()
-                            {
-                                *last_disk = last_live.clone();
-                            }
-                        }
-                    } else {
-                        merged.push(last_live.clone());
-                    }
-                }
-            }
-            merged
-        };
+        let mut messages = merge_acp_disk_and_live_messages(disk_messages, live_messages);
 
         overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
 
@@ -2430,9 +2380,176 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
     out
 }
 
+/// Merge the canonical on-disk runtime transcript with the live in-memory ACP stream.
+///
+/// The two sources describe the same turns at different granularity: the live ACP handle
+/// accumulates an entire turn into ONE assistant message, while the on-disk JSONL splits that
+/// same turn into one message per content-block group (text, tool_use, post-tool text, ...).
+/// Overlaying the live aggregate onto the disk tail therefore rendered every assistant text
+/// block emitted *before* a tool call twice.
+///
+/// Instead, pick a single owner per turn: live is authoritative from the first turn it owns
+/// onward (it is the streaming source of truth), disk is authoritative for everything before.
+/// The cut point is found by timestamp when both sides carry one — robust to repeated identical
+/// prompts — and falls back to matching the anchoring user turn's text.
+pub(crate) fn merge_acp_disk_and_live_messages(
+    disk: Vec<TranscriptMessage>,
+    live: Vec<TranscriptMessage>,
+) -> Vec<TranscriptMessage> {
+    if live.is_empty() {
+        return disk;
+    }
+    if disk.is_empty() {
+        return live;
+    }
+
+    let parse_ts = |m: &TranscriptMessage| -> Option<chrono::DateTime<chrono::Utc>> {
+        m.created_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+    };
+
+    // Anchor on the first turn the live ACP session owns.
+    let anchor = live.iter().find(|m| m.role == "user").or_else(|| live.first());
+    let Some(anchor) = anchor else {
+        return disk;
+    };
+
+    let cut = parse_ts(anchor)
+        .and_then(|anchor_ts| {
+            // Keep every disk message written before the live session's first message. Disk
+            // entries for the same turn are flushed at or after we recorded it in memory.
+            disk.iter()
+                .position(|m| parse_ts(m).map(|ts| ts >= anchor_ts).unwrap_or(false))
+        })
+        .or_else(|| {
+            let anchor_text = anchor.text.trim();
+            if anchor_text.is_empty() {
+                return None;
+            }
+            disk.iter()
+                .rposition(|m| m.role == anchor.role && m.text.trim() == anchor_text)
+        });
+
+    let mut merged = match cut {
+        Some(idx) => disk[..idx].to_vec(),
+        None => disk,
+    };
+    merged.extend(live);
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn msg(role: &str, text: &str, ts: &str) -> TranscriptMessage {
+        TranscriptMessage {
+            id: format!("{role}-{text}-{ts}"),
+            role: role.into(),
+            text: text.into(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            model: None,
+            created_at: Some(ts.into()),
+            queued: false,
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn acp_merge_never_duplicates_assistant_text_emitted_before_a_tool_call() {
+        // Disk splits the turn: pre-tool text lands in its own assistant message.
+        let disk = vec![
+            msg("user", "so whats next?", "2026-12-06T14:18:00Z"),
+            msg("assistant", "Next is the ACP guard.", "2026-12-06T14:18:01Z"),
+            msg("assistant", "Confirmed the chain.", "2026-12-06T14:18:09Z"),
+        ];
+        // Live accumulates the whole turn into one assistant message.
+        let live = vec![
+            msg("user", "so whats next?", "2026-12-06T14:18:00Z"),
+            msg(
+                "assistant",
+                "Next is the ACP guard.Confirmed the chain.",
+                "2026-12-06T14:18:00Z",
+            ),
+        ];
+
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(merged.len(), 2, "merged: {merged:#?}");
+        assert_eq!(merged[0].role, "user");
+        assert_eq!(merged[1].text, "Next is the ACP guard.Confirmed the chain.");
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|m| m.text.contains("Next is the ACP guard."))
+                .count(),
+            1,
+            "pre-tool assistant text must appear exactly once"
+        );
+    }
+
+    #[test]
+    fn acp_merge_keeps_history_before_the_live_session_and_handles_repeated_prompts() {
+        let disk = vec![
+            msg("user", "continue", "2026-12-06T10:00:00Z"),
+            msg("assistant", "first answer", "2026-12-06T10:00:01Z"),
+            msg("user", "continue", "2026-12-06T14:00:00Z"),
+            msg("assistant", "second answer", "2026-12-06T14:00:01Z"),
+        ];
+        let live = vec![
+            msg("user", "continue", "2026-12-06T14:00:00Z"),
+            msg("assistant", "second answer streamed", "2026-12-06T14:00:00Z"),
+        ];
+
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(merged.len(), 4, "merged: {merged:#?}");
+        assert_eq!(merged[1].text, "first answer");
+        assert_eq!(merged[3].text, "second answer streamed");
+        assert_eq!(
+            merged.iter().filter(|m| m.role == "user").count(),
+            2,
+            "the repeated prompt must not be duplicated"
+        );
+    }
+
+    #[test]
+    fn acp_merge_falls_back_to_text_anchor_without_timestamps() {
+        let mut disk = vec![
+            msg("user", "hello", "2026-12-06T09:00:00Z"),
+            msg("assistant", "hi", "2026-12-06T09:00:01Z"),
+        ];
+        for m in disk.iter_mut() {
+            m.created_at = None;
+        }
+        let mut live = vec![
+            msg("user", "hello", "2026-12-06T09:00:00Z"),
+            msg("assistant", "hi there", "2026-12-06T09:00:00Z"),
+        ];
+        for m in live.iter_mut() {
+            m.created_at = None;
+        }
+
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(merged.len(), 2, "merged: {merged:#?}");
+        assert_eq!(merged[1].text, "hi there");
+    }
+
+    #[test]
+    fn acp_merge_passes_through_when_either_side_is_empty() {
+        let disk = vec![msg("user", "only disk", "2026-12-06T09:00:00Z")];
+        let live = vec![msg("user", "only live", "2026-12-06T09:00:00Z")];
+
+        assert_eq!(
+            merge_acp_disk_and_live_messages(disk.clone(), Vec::new()).len(),
+            1
+        );
+        assert_eq!(
+            merge_acp_disk_and_live_messages(Vec::new(), live.clone())[0].text,
+            "only live"
+        );
+    }
 
     #[test]
     fn extracts_clean_agy_user_request_without_metadata() {
