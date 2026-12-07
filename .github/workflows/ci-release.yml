@@ -670,18 +670,19 @@ jobs:
           MD_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           MD_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          set -euo pipefail
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             npm run tauri:build -- --bundles deb,appimage
           elif [[ "${RUNNER_OS}" == "Windows" ]]; then
             npm run tauri:build -- --no-bundle
           else
-            if [[ -n "${MD_APPLE_CERTIFICATE}" && -n "${MD_APPLE_SIGNING_IDENTITY}" ]]; then
+            if [[ -n "${MD_APPLE_CERTIFICATE:-}" && -n "${MD_APPLE_SIGNING_IDENTITY:-}" ]]; then
               echo "Signing with Developer ID"
               touch /tmp/md_apple_signed
               export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
-              export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD}"
+              export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD:-}"
               export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
-              if [[ -n "${MD_APPLE_ID}" && -n "${MD_APPLE_PASSWORD}" && -n "${MD_APPLE_TEAM_ID}" ]]; then
+              if [[ -n "${MD_APPLE_ID:-}" && -n "${MD_APPLE_PASSWORD:-}" && -n "${MD_APPLE_TEAM_ID:-}" ]]; then
                 echo "Notarization enabled"
                 touch /tmp/md_apple_notarized
                 export APPLE_ID="${MD_APPLE_ID}"
@@ -694,6 +695,20 @@ jobs:
               echo "::warning::Apple signing secrets not set; building ad-hoc signed app (users must use Open Anyway)"
             fi
             npm run tauri:build -- --bundles dmg
+            # Tauri notarizes and staples the inner .app, then wraps and codesigns the .dmg
+            # without notarizing/stapling the .dmg itself. macOS Gatekeeper checks the .dmg's
+            # own notarization ticket when downloaded via a browser ("Apple could not verify/scan"),
+            # so submit and staple the final .dmg as well.
+            if [[ -f /tmp/md_apple_notarized ]]; then
+              DMG="$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n1)"
+              echo "Notarizing & stapling DMG $(basename "${DMG}")"
+              xcrun notarytool submit "${DMG}" \
+                --apple-id "${MD_APPLE_ID}" \
+                --password "${MD_APPLE_PASSWORD}" \
+                --team-id "${MD_APPLE_TEAM_ID}" \
+                --wait
+              xcrun stapler staple "${DMG}"
+            fi
           fi
         shell: bash
 
@@ -735,6 +750,12 @@ jobs:
           # Verify the app inside the shipped DMG (Tauri removes the
           # intermediate .app when only the dmg bundle is requested).
           DMG="$(ls ui/src-tauri/target/release/bundle/dmg/*.dmg | head -n1)"
+          if [[ -f /tmp/md_apple_notarized ]]; then
+            echo "Verifying DMG signature & notarization ticket for $(basename "${DMG}")"
+            codesign --verify --strict --verbose=2 "${DMG}"
+            xcrun stapler validate "${DMG}"
+            spctl -a -vvv -t open --context context:primary-signature "${DMG}"
+          fi
           MNT="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -mountpoint "${MNT}" "${DMG}" >/dev/null
           trap 'hdiutil detach "${MNT}" >/dev/null 2>&1 || true' EXIT
