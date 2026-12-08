@@ -522,6 +522,17 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                                 .and_then(|v| v.as_str())
                                 .map(String::from),
                             from_orchestrator_id: req.requester_entity_id.clone(),
+                            worktree_mode: match req.args.get("worktree_mode").and_then(|v| v.as_str()) {
+                                Some(s) if s.eq_ignore_ascii_case("shared") => {
+                                    metrodeck_protocol::WorktreeMode::Shared
+                                }
+                                _ => metrodeck_protocol::WorktreeMode::Isolated,
+                            },
+                            shared_worktree_agent_id: req
+                                .args
+                                .get("shared_worktree_agent_id")
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
                         },
                     )
                     .await
