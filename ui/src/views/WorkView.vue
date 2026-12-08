@@ -2898,42 +2898,65 @@ function cancelBottomSettle() {
   bottomSettleRafId = null;
 }
 
-function settleStreamToBottom(key: string | null, deadlineMs = 900) {
+function settleStreamToBottom(key: string | null) {
   if (!key || typeof requestAnimationFrame !== 'function') return;
   cancelBottomSettle();
-  const startedAt = nowMonotonicMs();
-  let lastHeight = -1;
-  let stableFrames = 0;
-
-  const step = () => {
+  bottomSettleRafId = requestAnimationFrame(() => {
     bottomSettleRafId = null;
-    // Any of these means the user moved on (or took over) — stop fighting them.
     if (selectedKey.value !== key) return;
-    if (!isWorkViewActive.value || workMode.value !== 'chat') return;
-    if (activeVmTerminal.value || activeBrowserTab.value) return;
-    if (isStreamTouching || !isUserNearBottom.value) return;
-    if (pendingScrollRestoreKey) return;
-
-    const el = streamEl.value;
-    if (!isStreamDomLive(el)) return;
-
-    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (maxScroll - el.scrollTop > 1) {
-      applyProgrammaticScroll(el, maxScroll, true, key, true);
-    }
-
-    if (el.scrollHeight === lastHeight) {
-      stableFrames += 1;
-    } else {
-      stableFrames = 0;
-      lastHeight = el.scrollHeight;
-    }
-    if (stableFrames >= 3 || nowMonotonicMs() - startedAt > deadlineMs) return;
-    bottomSettleRafId = requestAnimationFrame(step);
-  };
-
-  bottomSettleRafId = requestAnimationFrame(step);
+    pinStreamToBottomIfFollowing();
+  });
 }
+
+/**
+ * Re-pin to the newest message, if that is still where the reader is meant to be.
+ *
+ * Every guard here is a reason to leave the scroll position alone: the user moved to another
+ * session, took the keyboard elsewhere, is dragging, scrolled up, or a restore is mid-flight.
+ */
+function pinStreamToBottomIfFollowing() {
+  if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+  if (activeVmTerminal.value || activeBrowserTab.value) return;
+  if (isStreamTouching || !isUserNearBottom.value) return;
+  if (pendingScrollRestoreKey) return;
+
+  const el = streamEl.value;
+  if (!isStreamDomLive(el)) return;
+
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (maxScroll - el.scrollTop <= 1) return;
+  applyProgrammaticScroll(el, maxScroll, true, selectedKey.value, true);
+}
+
+/**
+ * Keep the view glued to the newest message while the feed is still growing.
+ *
+ * The time-boxed loop this replaces could not win against `content-visibility: auto` on
+ * `.t3-turn`. Offscreen turns report `contain-intrinsic-size` (96px) until the browser actually
+ * renders them, so a fresh session's `scrollHeight` is a large underestimate — 75 turns guess
+ * ~7200px where the truth may be 30000px. Scrolling to that guessed bottom renders the turns
+ * around it, their real heights land, `scrollHeight` jumps, and the bottom moves further away.
+ * Each pass only renders about a viewport's worth, so a long transcript needs many passes and
+ * the old 900ms budget ran out partway — leaving the reader stranded near the top. That is why
+ * it only happened "sometimes": short sessions converged, long ones did not.
+ *
+ * Driving this off the observed size instead means it re-pins exactly as many times as the
+ * content actually grows, with no deadline to lose to. Pinning changes `scrollTop`, never the
+ * content box, so this cannot feed itself — only genuine growth schedules another pass.
+ */
+const streamFeedEl = ref<HTMLElement | null>(null);
+let streamResizeObserver: ResizeObserver | null = null;
+
+function observeStreamFeed(el: HTMLElement | null) {
+  streamResizeObserver?.disconnect();
+  if (!el || typeof ResizeObserver === 'undefined') return;
+  streamResizeObserver = new ResizeObserver(() => pinStreamToBottomIfFollowing());
+  streamResizeObserver.observe(el);
+}
+
+// The feed element is swapped out whenever the stage shows the skeleton or the welcome card,
+// so follow the ref rather than observing once on mount.
+watch(streamFeedEl, (el) => observeStreamFeed(el), { immediate: true });
 
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
@@ -4538,6 +4561,8 @@ onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  streamResizeObserver?.disconnect();
+  streamResizeObserver = null;
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   stopRailResize();
@@ -10159,7 +10184,7 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
             </div>
 
-          <div v-else class="stream-feed">
+          <div v-else ref="streamFeedEl" class="stream-feed">
             <div v-if="activeTranscriptPagination.hasMore" class="t3-load-older-bar">
               <button
                 type="button"
