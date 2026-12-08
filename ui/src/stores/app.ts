@@ -561,6 +561,9 @@ export const useAppStore = defineStore('app', () => {
   const outbox = ref<OutboxEntry[]>([]);
   const recentAcks = ref<CommandAck[]>([]);
   const outboxDrawerOpen = ref<boolean>(false);
+  // Lives here rather than in App.vue so views can tell the palette owns the keyboard — WorkView
+  // needs it to stop Escape from interrupting a running turn while the palette is being dismissed.
+  const commandPaletteOpen = ref<boolean>(false);
 
   // Runtime & UI chrome
   const platform = ref<PlatformInfo | null>(null);
@@ -5785,6 +5788,7 @@ export const useAppStore = defineStore('app', () => {
     outbox,
     recentAcks,
     outboxDrawerOpen,
+    commandPaletteOpen,
     // Runtime/UI
     platform,
     loading,
