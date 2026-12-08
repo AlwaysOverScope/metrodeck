@@ -8208,13 +8208,12 @@ async function quickSpawn(rt: 'agy' | 'claude' | 'codex' | 'custom', spicy = fal
   if (spawningRuntime.value) return;
   prepareSpawnDefaults();
   selectedSpawnRuntime.value = rt;
-  const restoreProfile = spawnForm.security_profile;
-  if (spicy) spawnForm.security_profile = 'spicy';
-  try {
-    await spawnWithRuntime(rt);
-  } finally {
-    if (spicy) spawnForm.security_profile = restoreProfile;
-  }
+  // Passed as an override rather than written into `spawnForm`: that field is watched and
+  // persisted to localStorage on change, so assigning 'spicy' there would save it as the new
+  // default the moment it was set. Restoring it afterwards is not enough — if WorkView unmounts
+  // mid-spawn (navigate away right after pressing the key) the restoring write never runs and
+  // every later session silently starts unrestricted.
+  await spawnWithRuntime(rt, spicy ? 'spicy' : undefined);
 }
 
 /** Move the selection through the rail in the order it is drawn. */
@@ -8228,7 +8227,10 @@ function stepSession(delta: 1 | -1) {
   selectSession(list[next].key);
 }
 
-async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
+async function spawnWithRuntime(
+  rt: 'agy' | 'claude' | 'codex' | 'custom',
+  profileOverride?: SecurityProfileId
+) {
   if (spawningRuntime.value) return;
 
   const target = selectedSpawnTarget.value;
@@ -8298,7 +8300,11 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
         ? spawnForm.agy_effort.trim() || null
         : null;
 
-  const permissionMode = selectedSecurityProfile.value.permissionMode;
+  // An override applies to this spawn only and never reaches `spawnForm`, whose
+  // `security_profile` is watched and persisted — see `quickSpawn`.
+  const permissionMode = (
+    profileOverride ? securityProfile(profileOverride) : selectedSecurityProfile.value
+  ).permissionMode;
   const spawnPayload = {
     name: chosenName,
     runtime,
