@@ -6029,6 +6029,33 @@ const isSessionActivelyWorking = computed(() => {
   return true;
 });
 
+/**
+ * The agent's own turn is over, but agents or shells it launched are still running.
+ *
+ * Deliberately NOT folded into `isSessionActivelyWorking`: the two answer different questions.
+ * ClawTree draws this state with its own muted spinner yet treats the session as ready for a
+ * message — the CLI is sitting at its input prompt, so a follow-up goes straight in rather than
+ * queueing behind a turn that already finished.
+ */
+const isSessionAwaitingBackgroundWork = computed(() => {
+  const s = activeSession.value;
+  if (!s || s.status !== 'waiting_on_subagents') return false;
+  // A stale `waiting_on_subagents` whose background list has since come back empty is just idle.
+  const bg = s.entityId ? bgActivityByAgent[s.entityId] : undefined;
+  return !bg || bg.active_count > 0;
+});
+
+/** Anything that should keep a spinner on screen: the agent's own turn, or work it awaits. */
+const isSessionRunning = computed(
+  () => isSessionActivelyWorking.value || isSessionAwaitingBackgroundWork.value
+);
+
+/** How many background shells / subagents the active session is still waiting on. */
+const awaitingBackgroundCount = computed(() => {
+  const id = activeSession.value?.entityId;
+  return id ? (bgActivityByAgent[id]?.active_count ?? 0) : 0;
+});
+
 function statusDotClass(st: ClawtreeStatus, completed = false) {
   if (st === 'needs_input') return 'sdot--amber sdot--pulse';
   if (st === 'working') return 'sdot--blue sdot--working';
@@ -9794,7 +9821,7 @@ async function quickApproveSessionReview(approvalId: string) {
               v-else-if="
                 feedItems.length === 0 &&
                 pendingPrompts.length === 0 &&
-                !isSessionActivelyWorking
+                !isSessionRunning
               "
               class="stream-welcome"
             >
@@ -10051,11 +10078,27 @@ async function quickApproveSessionReview(approvalId: string) {
               </template>
             </div>
 
-            <div v-if="isSessionActivelyWorking" class="t3-working-row">
-              <span class="sdot sdot--blue sdot--working" />
-              <span>{{ activeSession.runtime }} is working…</span>
+            <div
+              v-if="isSessionRunning"
+              class="t3-working-row"
+              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork }"
+            >
+              <span
+                class="sdot"
+                :class="
+                  isSessionAwaitingBackgroundWork
+                    ? 'sdot--violet sdot--pulse'
+                    : 'sdot--blue sdot--working'
+                "
+              />
+              <span v-if="isSessionAwaitingBackgroundWork">
+                Waiting on
+                {{ awaitingBackgroundCount > 0 ? awaitingBackgroundCount : '' }}
+                background {{ awaitingBackgroundCount === 1 ? 'job' : 'jobs' }}…
+              </span>
+              <span v-else>{{ activeSession.runtime }} is working…</span>
               <button
-                v-if="activeSession.entityId"
+                v-if="activeSession.entityId && !isSessionAwaitingBackgroundWork"
                 type="button"
                 class="t3-interrupt-link"
                 :disabled="interrupting"
@@ -10063,6 +10106,15 @@ async function quickApproveSessionReview(approvalId: string) {
                 @click="interruptActiveSession()"
               >
                 {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
+              </button>
+              <button
+                v-else-if="activeSession.entityId"
+                type="button"
+                class="t3-interrupt-link"
+                title="Show background shells & subagents"
+                @click="showBgPanel = true; void fetchBackgroundActivity(activeSession.entityId, false)"
+              >
+                View
               </button>
             </div>
             <div
@@ -14849,6 +14901,12 @@ async function quickApproveSessionReview(approvalId: string) {
   padding: 2px 13px;
   font-size: 12px;
   color: var(--ae-text-muted);
+}
+
+/* The agent's own turn is done — only work it launched is still out. Muted so a glance tells
+   "the agent is doing this itself" apart from "the agent is waiting on something". */
+.t3-working-row--awaiting {
+  opacity: 0.88;
 }
 
 .t3-interrupt-link {

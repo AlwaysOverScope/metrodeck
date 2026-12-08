@@ -2549,6 +2549,50 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             if settling {
                 return (spec.status, snap.interactive_prompt);
             }
+
+            // An ACP turn ending is not the same as the work being over: Claude Code returns
+            // from a turn with sub-agents and backgrounded shells still running, and the ACP
+            // stream has no event for them — `turn/completed` arrives and the manager drops
+            // straight to `Idle`. Their JSONL transcripts and any child sessions do know,
+            // and both of those sources are transport-independent, so consult them before
+            // accepting `Idle`. Scoped to the busy -> idle transition (and to polling an
+            // already-awaiting session) so a genuinely idle ACP session stays cheap.
+            let was_busy = matches!(
+                spec.status,
+                EntityStatus::Working | EntityStatus::WaitingOnSubagents
+            );
+            if live_status == EntityStatus::Idle
+                && was_busy
+                && snap.interactive_prompt.is_none()
+            {
+                let act =
+                    crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
+                let next_status = if act.active_count > 0 {
+                    EntityStatus::WaitingOnSubagents
+                } else {
+                    EntityStatus::Idle
+                };
+                if next_status != spec.status {
+                    let mut updated = spec.clone();
+                    updated.status = next_status;
+                    updated.updated_at = Utc::now();
+                    let _ = state.store.upsert_agent_session(updated);
+                    let _ = state
+                        .store
+                        .update_entity_status(&spec.entity_id, next_status);
+                    let _ = state.store.append_event(
+                        "agent.status_changed",
+                        Some(spec.entity_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "status": next_status,
+                            "transport": "acp",
+                            "background_active_count": act.active_count,
+                        }),
+                    );
+                }
+                return (next_status, None);
+            }
             return (live_status, snap.interactive_prompt);
         }
         // No live ACP child owns this agent (e.g. the daemon restarted, or the session was
@@ -2659,7 +2703,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
 
         if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
             let (_, _, bg_total) = crate::tmux::parse_tui_background_dock(&pane);
-            if bg_total > 0 {
+            // The footer counters AGY draws are often absent on Claude Code, which signals
+            // in-flight agents through dock rows / "waiting for N background agents" instead.
+            if bg_total > 0 || crate::tmux::pane_has_running_subagents(&pane) {
                 let mut updated = spec.clone();
                 updated.status = EntityStatus::WaitingOnSubagents;
                 updated.updated_at = Utc::now();
@@ -2800,6 +2846,14 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         }
         let act = crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
         if act.active_count > 0 {
+            return (EntityStatus::WaitingOnSubagents, None);
+        }
+        // `collect_agent_background_activity` sees OS shells and child sessions; Claude Code's
+        // own in-flight agents only ever show up on screen, so check the pane too before healing.
+        if pane_opt
+            .as_deref()
+            .is_some_and(crate::tmux::pane_has_running_subagents)
+        {
             return (EntityStatus::WaitingOnSubagents, None);
         }
         let (next_status, live_prompt) = match pane_opt.as_deref() {
@@ -2949,7 +3003,8 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 }
             }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
-                && crate::tmux::parse_tui_background_dock(&pane).2 > 0;
+                && (crate::tmux::parse_tui_background_dock(&pane).2 > 0
+                    || crate::tmux::pane_has_running_subagents(&pane));
             let next_status = if has_dock_bg {
                 EntityStatus::WaitingOnSubagents
             } else {
