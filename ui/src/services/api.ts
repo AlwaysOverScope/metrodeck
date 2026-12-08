@@ -1493,6 +1493,15 @@ export class AeApiClient {
     project: Project;
     mode: 'direct' | 'branch_approval';
     updated_sessions: number;
+    branch_transition?: {
+      action: 'isolated' | 'returned' | 'kept' | 'skipped' | string;
+      previous_branch?: string | null;
+      current_branch?: string | null;
+      base_branch?: string | null;
+      deleted_empty_branch?: boolean;
+      unmerged_commits_on_previous?: number | null;
+      notice?: string | null;
+    };
     seq: number;
   }> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/pipeline-mode`, {

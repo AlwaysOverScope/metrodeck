@@ -2197,6 +2197,54 @@ fn is_turn_watcher_active(agent_id: &str) -> bool {
     guard.get(agent_id).copied().unwrap_or(0) > 0
 }
 
+pub fn is_agent_turn_active(agent_id: &str) -> bool {
+    is_turn_watcher_active(agent_id)
+}
+
+fn pending_pipeline_notices() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static NOTICES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    NOTICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Queue a one-shot system notice delivered at the start of the agent's next turn so a running or
+/// resumed conversation immediately knows the project's Git Pipeline mode and active branch changed.
+pub fn record_pending_pipeline_mode_notice(
+    agent_id: &str,
+    mode: &str,
+    current_branch: Option<&str>,
+    base_branch: Option<&str>,
+) {
+    let branch_ctx = match (current_branch, base_branch) {
+        (Some(cur), Some(base)) if cur != base => {
+            format!(" Active branch: '{cur}' (base: '{base}').")
+        }
+        (Some(cur), _) => format!(" Active branch: '{cur}'."),
+        _ => String::new(),
+    };
+    let notice = if mode == crate::code_review::PIPELINE_MODE_DIRECT {
+        format!(
+            "[MetroDeck System Notice: Project Git Pipeline was switched to DIRECT mode (AE_GIT_PIPELINE_MODE=direct).{branch_ctx} Direct commits and `git push` are now enabled — do not call `submit_code_review` unless the operator asks for a PR.]"
+        )
+    } else {
+        format!(
+            "[MetroDeck System Notice: Project Git Pipeline was switched to PR (Approval) mode (AE_GIT_PIPELINE_MODE=branch_approval).{branch_ctx} Direct `git push` and direct commits on protected branches are blocked — work on a feature branch and call `submit_code_review` when ready.]"
+        )
+    };
+    let mut guard = pending_pipeline_notices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(agent_id.to_string(), notice);
+}
+
+fn take_pending_pipeline_mode_notice(agent_id: &str) -> Option<String> {
+    let mut guard = pending_pipeline_notices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(agent_id)
+}
+
 struct ActiveWatcherGuard {
     agent_id: String,
 }
@@ -3388,8 +3436,16 @@ async fn run_acp_agent_turn_inner(
 
         save_acp_inflight_checkpoint(&state, &agent_id, &original_prompt, resume_attempts);
 
+        let effective_prompt = if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
+            // Ensure the ACP child picks up the fresh AE_GIT_PIPELINE_MODE env & dynamic MCP instructions.
+            state.acp.close_session(&agent_id).await;
+            format!("{notice}\n\n{prompt}")
+        } else {
+            prompt.clone()
+        };
+
         let started = std::time::Instant::now();
-        let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
+        let acp_res = state.acp.run_prompt(&state, &agent_id, &effective_prompt).await;
         let duration_seconds = started.elapsed().as_secs_f64();
 
         if current_watcher_gen(&agent_id) != gen_id {
@@ -3553,8 +3609,14 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             *entry
         };
 
+        let effective_prompt = if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
+            format!("{notice}\n\n{prompt}")
+        } else {
+            prompt.clone()
+        };
+
         let started = std::time::Instant::now();
-        let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &prompt).await {
+        let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await {
             Ok(res) => Ok(res),
             Err(first_err) => {
                 // Retry once after a brief beat in case tmux was mid-recreation.
