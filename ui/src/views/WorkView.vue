@@ -533,6 +533,30 @@ const activeProject = computed(() => app.activeProject);
 const bgActivityByAgent = reactive<Record<string, AgentBackgroundActivity>>({});
 
 // Project-scoped sessions (all sessions linked to activeProject; if no projects exist, show unscoped)
+/**
+ * Stable rail ordering.
+ *
+ * The rail used to sort by status, so a session hopped to the top the moment it started working
+ * or asked for input — and back down when it went idle. Rows moved under the pointer and the list
+ * never looked the same twice. Instead, every session keeps the slot it first appeared in; status
+ * is still obvious from the dot and the state label, which don't require moving anything.
+ *
+ * Ranks are never reclaimed: a session that briefly vanishes during a sync blip returns to its
+ * own slot rather than being shoved to the bottom.
+ */
+const sessionOrderRank = new Map<string, number>();
+let nextSessionOrderRank = 0;
+
+function rememberSessionOrder(key: string): void {
+  if (!sessionOrderRank.has(key)) {
+    sessionOrderRank.set(key, nextSessionOrderRank++);
+  }
+}
+
+function sessionOrderOf(key: string): number {
+  return sessionOrderRank.get(key) ?? Number.MAX_SAFE_INTEGER;
+}
+
 const sessions = computed<UnifiedSession[]>(() => {
   const pid = activeProject.value?.id ?? null;
   const out: UnifiedSession[] = [];
@@ -608,12 +632,18 @@ const sessions = computed<UnifiedSession[]>(() => {
     });
   }
 
-  const order: ClawtreeStatus[] = ['needs_input', 'working', 'waiting_on_subagents', 'idle'];
+  // Claim slots in a deterministic pass (never inside the comparator, whose call order the
+  // engine is free to choose) so first-seen order is reproducible.
+  for (const s of out) {
+    rememberSessionOrder(s.key);
+  }
+
   return out.sort((a, b) => {
+    // Orchestrators stay pinned above workers — a role never changes, so this can't cause a jump.
     const aOrch = app.isOrchestratorRole(a.role);
     const bOrch = app.isOrchestratorRole(b.role);
     if (aOrch !== bOrch) return aOrch ? -1 : 1;
-    return order.indexOf(a.status) - order.indexOf(b.status);
+    return sessionOrderOf(a.key) - sessionOrderOf(b.key);
   });
 });
 
@@ -14564,7 +14594,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--agent {
   align-items: stretch;
-  gap: 8px;
+  gap: 12px;
 }
 
 .t3-agent-head {
@@ -14658,19 +14688,19 @@ async function quickApproveSessionReview(approvalId: string) {
 /* ---- T3 Code Minimal Collapsible Work Log ---- */
 .t3-worklog {
   margin-left: 13px;
-  padding: 6px 10px;
+  padding: 9px 12px;
   border-radius: 9px;
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   max-width: 100%;
 }
 
 .t3-worklog--with-text {
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 
 .t3-worklog-trigger {
@@ -14761,7 +14791,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -14769,7 +14799,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-item {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -14781,7 +14811,7 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-flex;
   align-items: baseline;
   gap: 8px;
-  padding: 4px 8px;
+  padding: 6px 9px;
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
   background: var(--ae-bg-elevated);
