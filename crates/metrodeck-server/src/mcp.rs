@@ -355,13 +355,17 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_write",
-            "description": "Update or create a Markdown spec note in the project's .metrodeck/notes/ vault (automatically versioned and attributed to this session).",
+            "description": "Update or create a Markdown spec note in the project's .metrodeck/notes/ vault (automatically versioned and attributed to this session). This REPLACES the whole file, so pass `base_version` from the `notes_read` you composed your content from: the write is then rejected if the user edited the note in the meantime, instead of silently discarding what they typed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "content": { "type": "string" },
                     "summary": { "type": "string" },
+                    "base_version": {
+                        "type": "integer",
+                        "description": "`version_count` from the `notes_read` this content was based on. Write fails with a conflict if the note has changed since; re-read, merge, retry."
+                    },
                     "project_id": { "type": "string" }
                 },
                 "required": ["path", "content"]
@@ -1467,6 +1471,10 @@ async fn execute_mcp_tool_direct(
                         .get("summary")
                         .and_then(|v| v.as_str())
                         .map(String::from),
+                    base_version: args
+                        .get("base_version")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
                 },
             ) {
                 Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),

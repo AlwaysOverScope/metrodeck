@@ -957,6 +957,12 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           const file = await app.notesReadFile(activeSpecPath.value, projectId.value);
           if (file.content !== activeContent.value && !contentDirty.value) {
             activeContent.value = file.content;
+            // An agent write is not a user edit. Without this its text comes back as
+            // "[ADDED/EDITED]" in the next Explore diff, so the sweep re-reads the agent's own
+            // output and reports on itself instead of on anything the user changed.
+            if (file.latest_author_kind === 'session') {
+              ensureSpecMeta(activeSpecPath.value).last_explored_content = file.content;
+            }
           }
         }
       } catch {
