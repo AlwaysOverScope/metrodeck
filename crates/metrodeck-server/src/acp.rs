@@ -2611,10 +2611,16 @@ async fn build_acp_spawn_config(
         .project_id
         .as_deref()
         .and_then(|pid| state.store.get_project(pid).ok());
-    let cwd = linked_project
-        .as_ref()
-        .and_then(|p| p.workspace_seed.clone())
+    let cwd = spec
+        .worktree_path
+        .clone()
         .filter(|p| Path::new(p).is_dir())
+        .or_else(|| {
+            linked_project
+                .as_ref()
+                .and_then(|p| p.workspace_seed.clone())
+                .filter(|p| Path::new(p).is_dir())
+        })
         .or_else(|| {
             state
                 .store
@@ -2698,6 +2704,16 @@ async fn build_acp_spawn_config(
     env_map.insert("AE_AGENT_ROLE".into(), spec.role.clone());
     env_map.insert("AE_MCP_TOKEN".into(), mcp_session_token);
     env_map.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
+    env_map.insert(
+        "AE_WORKTREE_MODE".into(),
+        spec.worktree_mode.as_str().to_string(),
+    );
+    if let Some(ref wt_path) = spec.worktree_path {
+        env_map.insert("AE_WORKTREE_PATH".into(), wt_path.clone());
+    }
+    if let Some(ref wt_branch) = spec.worktree_branch {
+        env_map.insert("AE_WORKTREE_BRANCH".into(), wt_branch.clone());
+    }
     env_map.insert("AE_REAL_GIT".into(), real_git_bin);
     if let Some(ref mode_file) = pipeline_mode_file {
         env_map.insert(
@@ -2891,6 +2907,10 @@ mod tests {
             integration_id: None,
             mcp_ids: Vec::new(),
             clawtree_session: Some(agent_id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: SessionExecutionTarget::Native,
             execution_distro: None,
             model: None,

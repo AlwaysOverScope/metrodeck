@@ -126,6 +126,8 @@ export interface InteractivePromptInfo {
 
 export type AgentTransport = 'tmux' | 'acp';
 
+export type WorktreeMode = 'isolated' | 'shared';
+
 export interface AgentSessionSpec {
   entity_id: string;
   name?: string;
@@ -140,6 +142,10 @@ export interface AgentSessionSpec {
   integration_id?: string | null;
   mcp_ids?: string[];
   clawtree_session?: string | null;
+  worktree_mode?: WorktreeMode;
+  worktree_path?: string | null;
+  worktree_branch?: string | null;
+  shared_worktree_agent_id?: string | null;
   infra_id?: string | null;
   environment_id?: string | null;
   execution_target?: SessionExecutionTarget;
@@ -172,6 +178,9 @@ export interface SpawnAgentRequest {
   model?: string | null;
   effort?: string | null;
   transport?: AgentTransport;
+  worktree_mode?: WorktreeMode;
+  worktree_branch?: string | null;
+  shared_worktree_agent_id?: string | null;
 }
 
 export interface PromptAgentRequest {
