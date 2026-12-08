@@ -4111,7 +4111,10 @@ function onKeyDown(e: KeyboardEvent) {
     !showVoicePopover.value &&
     !showRenameModal.value &&
     !showNotesDrawer.value &&
-    !inspectingResource.value
+    !inspectingResource.value &&
+    // This handler is capture-phase, so without this an Escape meant to dismiss the command
+    // palette would kill a running turn on its way there.
+    !app.commandPaletteOpen
   ) {
     e.preventDefault();
     void interruptActiveSession(activeSession.value.entityId);
@@ -4217,7 +4220,8 @@ function isTypingTarget(target: EventTarget | null): boolean {
 /** Any modal/drawer owns the keyboard while it is up. */
 function anyOverlayOpen(): boolean {
   return Boolean(
-    showSpawnModal.value ||
+    app.commandPaletteOpen ||
+      showSpawnModal.value ||
       showProjectModal.value ||
       showResourceModal.value ||
       showHookGitModal.value ||
