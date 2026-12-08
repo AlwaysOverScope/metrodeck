@@ -315,6 +315,15 @@ pub fn mcp_tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional first prompt to immediately feed into the newly spawned session."
                     },
+                    "worktree_mode": {
+                        "type": "string",
+                        "enum": ["isolated", "shared"],
+                        "description": "Git worktree isolation mode. Defaults to 'isolated' (dedicated per-session git worktree & branch so parallel agents don't collide). Set 'shared' only when the user explicitly asks agents to collaborate in one shared worktree."
+                    },
+                    "shared_worktree_agent_id": {
+                        "type": "string",
+                        "description": "Optional teammate agent entity_id whose worktree this worker should share (implies worktree_mode='shared')."
+                    },
                     "project_id": {
                         "type": "string",
                         "description": "Optional project_id override."
@@ -1401,6 +1410,16 @@ async fn execute_mcp_tool_direct(
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     from_orchestrator_id: ctx.agent_id.clone(),
+                    worktree_mode: match args.get("worktree_mode").and_then(|v| v.as_str()) {
+                        Some(s) if s.eq_ignore_ascii_case("shared") => {
+                            metrodeck_protocol::WorktreeMode::Shared
+                        }
+                        _ => metrodeck_protocol::WorktreeMode::Isolated,
+                    },
+                    shared_worktree_agent_id: args
+                        .get("shared_worktree_agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
                 };
                 match orchestrator_spawn_worker(state, &pid, req).await {
                     Ok((spec, _)) => mcp_tool_ok(json!({ "worker": spec })),
@@ -3609,6 +3628,10 @@ mod tests {
             integration_id: None,
             mcp_ids: Vec::new(),
             clawtree_session: Some("agt_mcp_requester".into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
             model: None,

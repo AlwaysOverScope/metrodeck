@@ -914,6 +914,59 @@ pub async fn spawn_agent(
         metrodeck_protocol::AgentTransport::Tmux
     };
 
+    // Opinionated per-session Git worktree isolation:
+    // - By default (`WorktreeMode::Isolated`), each local session in a Git repo gets its own
+    //   sibling worktree + feature branch so parallel agents never clobber `main` or each other.
+    // - If the user explicitly specifies `shared_worktree_agent_id`, join that teammate's worktree.
+    // - If the user explicitly specifies `WorktreeMode::Shared`, run in the project's shared folder.
+    let mut resolved_worktree_mode = req.worktree_mode;
+    let mut resolved_worktree_path: Option<String> = None;
+    let mut resolved_worktree_branch: Option<String> = None;
+    let mut resolved_shared_agent_id = req
+        .shared_worktree_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if !is_remote_target {
+        if let Some(ref peer_id) = resolved_shared_agent_id {
+            resolved_worktree_mode = metrodeck_protocol::WorktreeMode::Shared;
+            if let Ok(peer_spec) = state.store.get_agent_session(peer_id) {
+                resolved_worktree_path = peer_spec.worktree_path.clone();
+                resolved_worktree_branch = peer_spec.worktree_branch.clone();
+            } else {
+                resolved_shared_agent_id = None;
+            }
+        } else if resolved_worktree_mode == metrodeck_protocol::WorktreeMode::Isolated {
+            if let Some(ref proj) = linked_project {
+                match crate::code_review::provision_session_worktree(
+                    proj,
+                    &req.name,
+                    req.worktree_branch.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some((wt_path, wt_branch))) => {
+                        resolved_worktree_path = Some(wt_path.to_string_lossy().into_owned());
+                        resolved_worktree_branch = Some(wt_branch);
+                    }
+                    Ok(None) => {
+                        // Non-git or unborn repo: fall back cleanly to project workspace_seed
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            agent_id = %entity_id,
+                            project_id = %proj.id,
+                            error = %e,
+                            "could not provision isolated session worktree; falling back to project workspace"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let spec = AgentSessionSpec {
         entity_id: entity_id.clone(),
         name: req.name.clone(),
@@ -930,6 +983,10 @@ pub async fn spawn_agent(
         integration_id: resolved_integration_id,
         mcp_ids: req.mcp_ids.clone(),
         clawtree_session: Some(entity_id.clone()),
+        worktree_mode: resolved_worktree_mode,
+        worktree_path: resolved_worktree_path,
+        worktree_branch: resolved_worktree_branch,
+        shared_worktree_agent_id: resolved_shared_agent_id,
         execution_target: req.execution_target,
         execution_distro: req.execution_distro.clone(),
         model: req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
@@ -6214,6 +6271,10 @@ All steps complete.
             status: EntityStatus::Working,
             conversation_id: Some("conv-acp-status".into()),
             clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             lockai_session_id: None,
             integration_id: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
@@ -6292,6 +6353,10 @@ All steps complete.
             status: EntityStatus::Working, // Even stale Working with no active watcher must NOT strand in queue!
             conversation_id: None,
             clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             lockai_session_id: None,
             integration_id: None,
             mcp_ids: Vec::new(),
@@ -6432,6 +6497,10 @@ All steps complete.
                 integration_id: None,
                 mcp_ids: Vec::new(),
                 clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 model: None,
@@ -6562,6 +6631,10 @@ All steps complete.
                 status: EntityStatus::NeedsInput,
                 conversation_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 lockai_session_id: None,
                 integration_id: None,
                 mcp_ids: Vec::new(),
@@ -6753,6 +6826,10 @@ All steps complete.
                     project_id: Some("proj_a".into()),
                     integration_id: None,
                     clawtree_session: None,
+                    worktree_mode: Default::default(),
+                    worktree_path: None,
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
                     execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                     execution_distro: None,
                     model: None,
@@ -6853,6 +6930,10 @@ for line in sys.stdin:
             project_id: None,
             integration_id: None,
             clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
             model: None,
@@ -6959,6 +7040,10 @@ for line in sys.stdin:
                     project_id: None,
                     integration_id: None,
                     clawtree_session: None,
+                    worktree_mode: Default::default(),
+                    worktree_path: None,
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
                     execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                     execution_distro: None,
                     model: None,
@@ -7056,6 +7141,10 @@ for line in sys.stdin:
                 project_id: None,
                 integration_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 model: None,
