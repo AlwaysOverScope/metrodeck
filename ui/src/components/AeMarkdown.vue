@@ -286,9 +286,44 @@ function isTableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
+/**
+ * Rendered HTML shared across every `AeMarkdown` instance, keyed by source text.
+ *
+ * `renderMarkdownSource` below is a pure function of `props.text` — it reads no other prop and
+ * no reactive state — so the same input always yields the same markup. Without this, switching
+ * to a session re-parsed every message in its window from scratch, which is the bulk of what
+ * made a switch feel heavy. A per-instance `computed` cannot help there: the instances are new.
+ *
+ * Bounded and evicted oldest-first (Map preserves insertion order) so a long session cannot
+ * grow this without limit.
+ */
+const RENDER_CACHE_LIMIT = 400;
+const renderCache = new Map<string, string>();
+
+function cachedRender(src: string): string {
+  const hit = renderCache.get(src);
+  if (hit !== undefined) {
+    // Refresh recency so hot messages survive eviction.
+    renderCache.delete(src);
+    renderCache.set(src, hit);
+    return hit;
+  }
+  const html = renderMarkdownSource(src);
+  renderCache.set(src, html);
+  if (renderCache.size > RENDER_CACHE_LIMIT) {
+    const oldest = renderCache.keys().next().value;
+    if (oldest !== undefined) renderCache.delete(oldest);
+  }
+  return html;
+}
+
 const renderedHtml = computed(() => {
   const src = (props.text || '').replace(/\r\n/g, '\n');
   if (!src.trim()) return '';
+  return cachedRender(src);
+});
+
+function renderMarkdownSource(src: string): string {
 
   const lines = src.split('\n');
   const html: string[] = [];
@@ -568,7 +603,7 @@ const renderedHtml = computed(() => {
   closeLists();
 
   return html.join('');
-});
+}
 
 watch(renderedHtml, () => {
   void nextTick(updateTableOverflowFlags);

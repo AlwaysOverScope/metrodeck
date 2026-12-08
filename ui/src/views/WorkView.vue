@@ -2062,6 +2062,91 @@ function isSessionPreviewLoading(s: UnifiedSession): boolean {
   return true;
 }
 
+/**
+ * Everything the rail needs to draw one session row, computed once per data change.
+ *
+ * The template used to call ~25 helpers per row per render — `sessionEnvBadge` five times,
+ * `queuedCountForAgent` four, `sessionPendingReviewCount` three — and several of those scan
+ * `managedInfras`, `outbox` or `approvals` end to end. Because WorkView re-renders on every
+ * keystroke (the composer binds `promptText`) and on every transcript poll, that was hundreds
+ * of array walks a second with nothing to show for them.
+ *
+ * Draft text is deliberately NOT in here: it changes on every keypress, and folding it in would
+ * invalidate the whole map exactly as often as the old code recomputed it. The template reads
+ * `sessionDraftPreview()` separately, which is a single property read.
+ */
+interface SessionRowView {
+  completed: boolean;
+  dotClass: string;
+  stateLabel: string;
+  stateClass: string;
+  tooltip: string;
+  isOrchestrator: boolean;
+  isDefaultTarget: boolean;
+  envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
+  queuedCount: number;
+  reviewCount: number;
+  preview: { role: string; snippet: string } | null;
+  previewLoading: boolean;
+  skeletonWidth: string;
+  timing: SessionResponseTiming | null;
+}
+
+function sessionRowStateLabel(s: UnifiedSession, completed: boolean): string {
+  if (s.pending) return 'starting';
+  if (s.status === 'working') return 'working';
+  if (s.status === 'needs_input') return 'input';
+  if (s.status === 'waiting_on_subagents') return 'waiting';
+  return completed ? 'done' : s.runtime;
+}
+
+const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
+  const defaultTargetId = projectDefaultSessionId.value;
+  const out = new Map<string, SessionRowView>();
+  for (const s of sessions.value) {
+    const completed = isCompleted(s);
+    out.set(s.key, {
+      completed,
+      dotClass: statusDotClass(s.status, completed),
+      stateLabel: sessionRowStateLabel(s, completed),
+      stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
+      tooltip: sessionRowTooltip(s),
+      isOrchestrator: app.isOrchestratorRole(s.role),
+      isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
+      envBadge: sessionEnvBadge(s),
+      queuedCount: app.queuedCountForAgent(s.entityId),
+      reviewCount: sessionPendingReviewCount(s.entityId),
+      preview: sessionPreviewFor(s),
+      previewLoading: isSessionPreviewLoading(s),
+      skeletonWidth: sessionSkeletonWidth(s.key),
+      timing: sessionLastResponseTiming(s),
+    });
+  }
+  return out;
+});
+
+const FALLBACK_ROW_VIEW: SessionRowView = {
+  completed: false,
+  dotClass: 'sdot--idle',
+  stateLabel: '',
+  stateClass: 'state-text--idle',
+  tooltip: '',
+  isOrchestrator: false,
+  isDefaultTarget: false,
+  envBadge: null,
+  queuedCount: 0,
+  reviewCount: 0,
+  preview: null,
+  previewLoading: false,
+  skeletonWidth: '64%',
+  timing: null,
+};
+
+/** O(1) lookup — safe to call several times while rendering a row. */
+function rowView(key: string): SessionRowView {
+  return sessionRowViews.value.get(key) ?? FALLBACK_ROW_VIEW;
+}
+
 async function prefetchSessionPreviews() {
   const targets = sessions.value
     .filter((s) => s.entityId && s.entityId !== activeSession.value?.entityId)
@@ -4321,10 +4406,6 @@ onUnmounted(() => {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
-  if (draftPreviewTimer) {
-    clearTimeout(draftPreviewTimer);
-    draftPreviewTimer = null;
-  }
   clearHeaderLongPress();
   activeTranscriptAbort?.abort();
   activeTranscriptAbort = null;
@@ -4344,53 +4425,38 @@ function lsDraftKey(sessionKey: string): string {
 }
 
 /**
- * Reactive mirror of `draftCache`, used for the unsent-draft line in the session rail.
- * `draftCache` itself stays a plain object so keystrokes don't re-render every row; this copy
- * is updated on a short debounce, which reads as instant but costs one render per pause.
+ * Draft text mirrored out of `draftCache` for the session rail's second line.
+ *
+ * Written straight through on every keystroke. An earlier debounce here was pointless: the
+ * composer binds `promptText` with `v-model`, so WorkView's render function already reruns on
+ * every keypress — delaying this write saved no work and only made the rail lag the caret.
+ *
+ * Mutated in place rather than replaced. `ref` wraps the object in a reactive proxy, so a
+ * single-key write is enough to refresh the rail without allocating a copy per keystroke.
  */
 const draftPreviewByKey = ref<Record<string, string>>({});
-let draftPreviewTimer: ReturnType<typeof setTimeout> | null = null;
 
-function applyDraftPreview(sessionKey: string, text: string) {
+function setDraftPreview(sessionKey: string, text: string) {
   const trimmed = text.trim();
   const current = draftPreviewByKey.value[sessionKey] ?? '';
   if (current === trimmed) return;
-  const next = { ...draftPreviewByKey.value };
   if (trimmed) {
-    next[sessionKey] = trimmed;
+    draftPreviewByKey.value[sessionKey] = trimmed;
   } else {
-    delete next[sessionKey];
+    delete draftPreviewByKey.value[sessionKey];
   }
-  draftPreviewByKey.value = next;
-}
-
-function setDraftPreview(sessionKey: string, text: string, immediate = false) {
-  if (draftPreviewTimer) {
-    clearTimeout(draftPreviewTimer);
-    draftPreviewTimer = null;
-  }
-  if (immediate) {
-    applyDraftPreview(sessionKey, text);
-    return;
-  }
-  draftPreviewTimer = setTimeout(() => {
-    draftPreviewTimer = null;
-    applyDraftPreview(sessionKey, text);
-  }, 140);
 }
 
 /** Surface drafts saved by an earlier visit so their sessions show them before being opened. */
 function hydrateDraftPreviewsFromStorage() {
   try {
-    const next: Record<string, string> = { ...draftPreviewByKey.value };
     for (let i = 0; i < localStorage.length; i += 1) {
       const lsKey = localStorage.key(i);
       if (!lsKey?.startsWith(DRAFT_LS_PREFIX)) continue;
       const sessionKey = lsKey.slice(DRAFT_LS_PREFIX.length);
       const text = (localStorage.getItem(lsKey) ?? '').trim();
-      if (sessionKey && text) next[sessionKey] = text;
+      if (sessionKey && text) draftPreviewByKey.value[sessionKey] = text;
     }
-    draftPreviewByKey.value = next;
   } catch {
     // ignore storage errors
   }
@@ -4408,7 +4474,7 @@ function readSyncDraft(sessionKey: string): string | undefined {
     const raw = localStorage.getItem(lsDraftKey(sessionKey));
     if (raw !== null) {
       draftCache[sessionKey] = raw;
-      setDraftPreview(sessionKey, raw, true);
+      setDraftPreview(sessionKey, raw);
       return raw;
     }
   } catch {
@@ -4424,7 +4490,7 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
     draftTimer = null;
   }
   draftCache[sessionKey] = text;
-  setDraftPreview(sessionKey, text, true);
+  setDraftPreview(sessionKey, text);
   try {
     if (text) {
       localStorage.setItem(lsDraftKey(sessionKey), text);
@@ -4459,7 +4525,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
-  setDraftPreview(nextKey, syncDraft ?? '', true);
+  setDraftPreview(nextKey, syncDraft ?? '');
   void nextTick(() => autoResizeComposer());
 
   if (syncDraft === undefined) {
@@ -4467,7 +4533,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
     if (seq !== draftLoadSeq || selectedKey.value !== nextKey) return;
     if (loaded && promptText.value === '') {
       draftCache[nextKey] = loaded;
-      setDraftPreview(nextKey, loaded, true);
+      setDraftPreview(nextKey, loaded);
       try {
         localStorage.setItem(lsDraftKey(nextKey), loaded);
       } catch {
@@ -4489,19 +4555,23 @@ watch(promptText, (val) => {
   const sessionKey = selectedKey.value;
   draftCache[sessionKey] = val;
   setDraftPreview(sessionKey, val);
-  try {
-    if (val) {
-      localStorage.setItem(lsDraftKey(sessionKey), val);
-    } else {
-      localStorage.removeItem(lsDraftKey(sessionKey));
-    }
-  } catch {
-    // ignore
-  }
+  // `draftCache` and the rail are already up to date; the two persisted mirrors are only there
+  // to survive a reload, so they are debounced together. localStorage in particular is a
+  // synchronous, disk-backed write — doing it per keystroke janked the caret on long drafts.
+  // `flushDraftSync` still writes both immediately on session switch, send, and unmount.
   const idbKey = `work:${sessionKey}`;
   if (draftTimer) clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
     draftTimer = null;
+    try {
+      if (val) {
+        localStorage.setItem(lsDraftKey(sessionKey), val);
+      } else {
+        localStorage.removeItem(lsDraftKey(sessionKey));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
     void durableStorage.saveDraft(idbKey, val);
   }, 200);
 });
@@ -6017,7 +6087,14 @@ function projectSessionCount(projectId: string): number {
 const isSessionActivelyWorking = computed(() => {
   const s = activeSession.value;
   if (!s || s.status !== 'working') return false;
-  if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return false;
+  // An empty feed deliberately does NOT suppress this. It used to, and that produced the exact
+  // case it was meant to avoid: a session that is genuinely working but has not produced output
+  // yet — switched into before its transcript loaded, or spawned with an `initial_prompt` whose
+  // first tool call runs for a while — rendered the idle welcome card with no indicator at all.
+  // The gate was also self-defeating: the welcome card hides itself when `isSessionRunning`, so
+  // an empty feed forced this to false, which forced the welcome card back on. "We don't know
+  // yet" is already handled by `isSessionTranscriptLoading`, which owns the skeleton branch
+  // ahead of both.
   if (
     s.entityId &&
     locallySettledIdleFp[s.entityId] &&
@@ -6027,6 +6104,33 @@ const isSessionActivelyWorking = computed(() => {
     return false;
   }
   return true;
+});
+
+/**
+ * The agent's own turn is over, but agents or shells it launched are still running.
+ *
+ * Deliberately NOT folded into `isSessionActivelyWorking`: the two answer different questions.
+ * ClawTree draws this state with its own muted spinner yet treats the session as ready for a
+ * message — the CLI is sitting at its input prompt, so a follow-up goes straight in rather than
+ * queueing behind a turn that already finished.
+ */
+const isSessionAwaitingBackgroundWork = computed(() => {
+  const s = activeSession.value;
+  if (!s || s.status !== 'waiting_on_subagents') return false;
+  // A stale `waiting_on_subagents` whose background list has since come back empty is just idle.
+  const bg = s.entityId ? bgActivityByAgent[s.entityId] : undefined;
+  return !bg || bg.active_count > 0;
+});
+
+/** Anything that should keep a spinner on screen: the agent's own turn, or work it awaits. */
+const isSessionRunning = computed(
+  () => isSessionActivelyWorking.value || isSessionAwaitingBackgroundWork.value
+);
+
+/** How many background shells / subagents the active session is still waiting on. */
+const awaitingBackgroundCount = computed(() => {
+  const id = activeSession.value?.entityId;
+  return id ? (bgActivityByAgent[id]?.active_count ?? 0) : 0;
 });
 
 function statusDotClass(st: ClawtreeStatus, completed = false) {
@@ -8652,43 +8756,43 @@ async function quickApproveSessionReview(approvalId: string) {
                   class="session-row"
                   :class="{
                     'session-row--active': !activeVmTerminal && !activeBrowserTab && selectedKey === s.key,
-                    'session-row--completed': isCompleted(s),
-                    'session-row--orchestrator': app.isOrchestratorRole(s.role),
+                    'session-row--completed': rowView(s.key).completed,
+                    'session-row--orchestrator': rowView(s.key).isOrchestrator,
                   }"
-                  :title="sessionRowTooltip(s)"
+                  :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key)"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                 >
                   <div class="session-row__top">
-                    <span class="sdot" :class="statusDotClass(s.status, isCompleted(s))" />
+                    <span class="sdot" :class="rowView(s.key).dotClass" />
                     <span class="session-row__name">{{ s.label }}</span>
                     <span
-                      v-if="app.isOrchestratorRole(s.role)"
+                      v-if="rowView(s.key).isOrchestrator"
                       class="orch-badge mono"
                       title="Project Orchestrator"
                     >
                       orch
                     </span>
                     <span
-                      v-else-if="s.entityId && s.entityId === projectDefaultSessionId"
+                      v-else-if="rowView(s.key).isDefaultTarget"
                       class="default-target-badge mono"
                       title="Default quick-send session"
                     >
                       def
                     </span>
                     <span
-                      v-if="sessionEnvBadge(s) && !(folder.kind === 'vm' && sessionEnvBadge(s)?.tone === 'vm')"
+                      v-if="rowView(s.key).envBadge && !(folder.kind === 'vm' && rowView(s.key).envBadge?.tone === 'vm')"
                       class="env-badge mono"
-                      :class="`env-badge--${sessionEnvBadge(s)?.tone}`"
-                      :title="sessionEnvBadge(s)?.title"
+                      :class="`env-badge--${rowView(s.key).envBadge?.tone}`"
+                      :title="rowView(s.key).envBadge?.title"
                     >
-                      {{ sessionEnvBadge(s)?.label }}
+                      {{ rowView(s.key).envBadge?.label }}
                     </span>
                     <span
-                      v-if="app.queuedCountForAgent(s.entityId) > 0"
+                      v-if="rowView(s.key).queuedCount > 0"
                       class="queue-pill-mini mono"
-                      :title="`${app.queuedCountForAgent(s.entityId)} queued message(s)`"
-                      :aria-label="`${app.queuedCountForAgent(s.entityId)} queued messages`"
+                      :title="`${rowView(s.key).queuedCount} queued message(s)`"
+                      :aria-label="`${rowView(s.key).queuedCount} queued messages`"
                     >
                       <svg viewBox="0 0 12 12" width="9" height="9" fill="none" aria-hidden="true">
                         <path
@@ -8698,32 +8802,17 @@ async function quickApproveSessionReview(approvalId: string) {
                           stroke-linecap="round"
                         />
                       </svg>
-                      <span>{{ app.queuedCountForAgent(s.entityId) }}</span>
+                      <span>{{ rowView(s.key).queuedCount }}</span>
                     </span>
                     <span
-                      v-if="sessionPendingReviewCount(s.entityId) > 0"
+                      v-if="rowView(s.key).reviewCount > 0"
                       class="review-pill-mini mono"
-                      :title="`${sessionPendingReviewCount(s.entityId)} pending code review(s)`"
+                      :title="`${rowView(s.key).reviewCount} pending code review(s)`"
                     >
-                      PR {{ sessionPendingReviewCount(s.entityId) }}
+                      PR {{ rowView(s.key).reviewCount }}
                     </span>
-                    <span
-                      class="session-row__state mono"
-                      :class="isCompleted(s) ? 'state-text--completed' : `state-text--${s.status}`"
-                    >
-                      {{
-                        s.pending
-                          ? 'starting'
-                          : s.status === 'working'
-                            ? 'working'
-                            : s.status === 'needs_input'
-                              ? 'input'
-                              : s.status === 'waiting_on_subagents'
-                                ? 'waiting'
-                                : isCompleted(s)
-                                  ? 'done'
-                                  : s.runtime
-                      }}
+                    <span class="session-row__state mono" :class="rowView(s.key).stateClass">
+                      {{ rowView(s.key).stateLabel }}
                     </span>
                   </div>
                   <div class="session-row__preview">
@@ -8736,22 +8825,19 @@ async function quickApproveSessionReview(approvalId: string) {
                         {{ sessionDraftPreview(s) }}
                       </span>
                     </template>
-                    <template v-else-if="sessionPreviewFor(s)">
-                      <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
-                      <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
+                    <template v-else-if="rowView(s.key).preview">
+                      <span v-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
+                      <span class="session-row__preview-text">{{ rowView(s.key).preview?.snippet }}</span>
                     </template>
                     <span
-                      v-else-if="isSessionPreviewLoading(s)"
+                      v-else-if="rowView(s.key).previewLoading"
                       class="session-row__skeleton"
-                      :style="{ width: sessionSkeletonWidth(s.key) }"
+                      :style="{ width: rowView(s.key).skeletonWidth }"
                       aria-hidden="true"
                     />
                     <span v-else class="session-row__preview-empty">No messages yet</span>
-                    <span
-                      v-if="sessionLastResponseTiming(s)"
-                      class="session-row__timing mono"
-                    >
-                      {{ sessionLastResponseTiming(s)!.hoverShort }}
+                    <span v-if="rowView(s.key).timing" class="session-row__timing mono">
+                      {{ rowView(s.key).timing!.hoverShort }}
                     </span>
                   </div>
                 </button>
@@ -9794,7 +9880,7 @@ async function quickApproveSessionReview(approvalId: string) {
               v-else-if="
                 feedItems.length === 0 &&
                 pendingPrompts.length === 0 &&
-                !isSessionActivelyWorking
+                !isSessionRunning
               "
               class="stream-welcome"
             >
@@ -10051,11 +10137,27 @@ async function quickApproveSessionReview(approvalId: string) {
               </template>
             </div>
 
-            <div v-if="isSessionActivelyWorking" class="t3-working-row">
-              <span class="sdot sdot--blue sdot--working" />
-              <span>{{ activeSession.runtime }} is working…</span>
+            <div
+              v-if="isSessionRunning"
+              class="t3-working-row"
+              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork }"
+            >
+              <span
+                class="sdot"
+                :class="
+                  isSessionAwaitingBackgroundWork
+                    ? 'sdot--violet sdot--pulse'
+                    : 'sdot--blue sdot--working'
+                "
+              />
+              <span v-if="isSessionAwaitingBackgroundWork">
+                Waiting on
+                {{ awaitingBackgroundCount > 0 ? awaitingBackgroundCount : '' }}
+                background {{ awaitingBackgroundCount === 1 ? 'job' : 'jobs' }}…
+              </span>
+              <span v-else>{{ activeSession.runtime }} is working…</span>
               <button
-                v-if="activeSession.entityId"
+                v-if="activeSession.entityId && !isSessionAwaitingBackgroundWork"
                 type="button"
                 class="t3-interrupt-link"
                 :disabled="interrupting"
@@ -10063,6 +10165,15 @@ async function quickApproveSessionReview(approvalId: string) {
                 @click="interruptActiveSession()"
               >
                 {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
+              </button>
+              <button
+                v-else-if="activeSession.entityId"
+                type="button"
+                class="t3-interrupt-link"
+                title="Show background shells & subagents"
+                @click="showBgPanel = true; void fetchBackgroundActivity(activeSession.entityId, false)"
+              >
+                View
               </button>
             </div>
             <div
@@ -14849,6 +14960,12 @@ async function quickApproveSessionReview(approvalId: string) {
   padding: 2px 13px;
   font-size: 12px;
   color: var(--ae-text-muted);
+}
+
+/* The agent's own turn is done — only work it launched is still out. Muted so a glance tells
+   "the agent is doing this itself" apart from "the agent is waiting on something". */
+.t3-working-row--awaiting {
+  opacity: 0.88;
 }
 
 .t3-interrupt-link {
