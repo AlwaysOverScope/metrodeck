@@ -15,6 +15,7 @@ import AeAuthProgressOverlay from '@/components/AeAuthProgressOverlay.vue';
 import AeBootScreen from '@/components/AeBootScreen.vue';
 import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
 import AeContextMenu from '@/components/AeContextMenu.vue';
+import AeCommandPalette from '@/components/AeCommandPalette.vue';
 import AeProjectDeleteModal from '@/components/AeProjectDeleteModal.vue';
 import { isTauriRuntime as isTauriShell, onCoreStatusChanged } from '@/services/tauriBridge';
 import MobileConnectView from '@/views/MobileConnectView.vue';
@@ -102,6 +103,15 @@ function handleGlobalZoomKeydown(ev: KeyboardEvent) {
   if (!ev.shiftKey && (ev.key === '.' || ev.code === 'Period')) {
     ev.preventDefault();
     app.outboxDrawerOpen = !app.outboxDrawerOpen;
+    return;
+  }
+
+  // Command palette. Matched on `code` as well as `key` so it still fires on layouts where
+  // the modifier rewrites the character (and on Dvorak, where KeyK is not 'k').
+  if (!ev.shiftKey && (ev.key === 'k' || ev.key === 'K' || ev.code === 'KeyK')) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    app.commandPaletteOpen = !app.commandPaletteOpen;
     return;
   }
 
@@ -1819,6 +1829,9 @@ function cancelOAuthFlow() {
 
     <!-- Outbox Slide-Over Drawer -->
     <AeOutboxDrawer />
+
+    <!-- Command Palette (Cmd/Ctrl + K) -->
+    <AeCommandPalette :open="app.commandPaletteOpen" @close="app.commandPaletteOpen = false" />
 
     <!-- Global Right-Click Context Menu & Zero-Zombie Project Delete Modal -->
     <AeContextMenu />
