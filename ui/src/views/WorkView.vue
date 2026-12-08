@@ -6087,7 +6087,14 @@ function projectSessionCount(projectId: string): number {
 const isSessionActivelyWorking = computed(() => {
   const s = activeSession.value;
   if (!s || s.status !== 'working') return false;
-  if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return false;
+  // An empty feed deliberately does NOT suppress this. It used to, and that produced the exact
+  // case it was meant to avoid: a session that is genuinely working but has not produced output
+  // yet — switched into before its transcript loaded, or spawned with an `initial_prompt` whose
+  // first tool call runs for a while — rendered the idle welcome card with no indicator at all.
+  // The gate was also self-defeating: the welcome card hides itself when `isSessionRunning`, so
+  // an empty feed forced this to false, which forced the welcome card back on. "We don't know
+  // yet" is already handled by `isSessionTranscriptLoading`, which owns the skeleton branch
+  // ahead of both.
   if (
     s.entityId &&
     locallySettledIdleFp[s.entityId] &&
