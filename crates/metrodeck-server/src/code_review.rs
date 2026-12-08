@@ -169,14 +169,60 @@ fi
 
 exec "$REAL_GIT" "$@"
 "#;
-    std::fs::write(&shim_path, script)
-        .map_err(|e| format!("write git shim {}: {e}", shim_path.display()))?;
+    // This path is on the PATH of every agent shell, so it may be mid-`exec` at any moment and
+    // is rewritten on every agent spawn. Writing it in place would truncate a live binary:
+    // a concurrent exec can fail with ETXTBSY, or read a PARTIAL script — and a partial script
+    // may not contain the push guard below, letting a `git push` slip past branch approval.
+    // Write a private temp file, make it executable, then rename it over the live path: rename
+    // is atomic, so an exec sees either the old complete shim or the new one, never a torn one.
+    if shim_is_current(&shim_path, script) {
+        return Ok(bin_dir);
+    }
+    let tmp_path = bin_dir.join(format!(
+        ".git.{}.{}.tmp",
+        std::process::id(),
+        SHIM_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp_path, script)
+        .map_err(|e| format!("write git shim {}: {e}", tmp_path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755));
+        if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("chmod git shim {}: {e}", tmp_path.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &shim_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("install git shim {}: {e}", shim_path.display()));
     }
     Ok(bin_dir)
+}
+
+static SHIM_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True when the installed shim already matches `script` and is executable, so the common case
+/// (the shim is rewritten on every agent spawn) does no filesystem churn at all.
+fn shim_is_current(shim_path: &Path, script: &str) -> bool {
+    let Ok(existing) = std::fs::read_to_string(shim_path) else {
+        return false;
+    };
+    if existing != script {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::metadata(shim_path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1778,6 +1824,8 @@ pub async fn api_set_project_pipeline_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use crate::state::AppConfig;
     use metrodeck_protocol::{DecideApprovalRequest, ProjectStatus};
     use metrodeck_store::Store;
@@ -1797,6 +1845,68 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn git_shim_survives_being_rewritten_while_it_is_executing() {
+        // The shim sits on every agent shell's PATH and is rewritten on every agent spawn, so
+        // rewrites race with execs. Writing it in place truncates a live binary: the exec fails
+        // with ETXTBSY/EACCES, or reads a partial script that no longer contains the push guard.
+        let dir = TestDir::new("shim-race");
+        let bin_dir = ensure_git_pipeline_shim(dir.path()).unwrap();
+        let shim_git = bin_dir.join("git");
+        let mode_file =
+            write_pipeline_mode_file(dir.path(), "proj_race", PIPELINE_MODE_BRANCH_APPROVAL)
+                .unwrap();
+        let real_git = find_real_git_binary();
+
+        let rewriter_root = dir.path().to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let rewriter = std::thread::spawn(move || {
+            while !stop_writer.load(Ordering::Relaxed) {
+                let _ = ensure_git_pipeline_shim(&rewriter_root);
+            }
+        });
+
+        let mut failures = Vec::new();
+        for _ in 0..60 {
+            match Command::new(&shim_git)
+                .args(["push", "origin", "main"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+                .output()
+                .await
+            {
+                Err(e) => failures.push(format!("spawn failed: {e}")),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if out.status.success() || !stderr.contains("submit_code_review") {
+                        failures.push(format!(
+                            "push guard missing (status {:?}): {}",
+                            out.status.code(),
+                            stderr.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = rewriter.join();
+
+        assert!(
+            failures.is_empty(),
+            "shim must stay executable and complete while being rewritten: {:?}",
+            &failures[..failures.len().min(3)]
+        );
+        // The atomic install must not leave temp files on the PATH dir.
+        let strays: Vec<_> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "git")
+            .collect();
+        assert!(strays.is_empty(), "left temp files behind: {strays:?}");
     }
 
     #[tokio::test]
