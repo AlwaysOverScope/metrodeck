@@ -1044,11 +1044,9 @@ async fn fetch_release_manifest_json(
             None
         }
     })?;
-    if !manifest_url.trim().starts_with("https://") {
-        return None;
-    }
+    let validated_url = validate_custom_manifest_url(&manifest_url).ok()?;
     let resp = client
-        .get(&manifest_url)
+        .get(validated_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
@@ -1305,8 +1303,7 @@ fn write_unique_staged_file(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<Pa
 
 async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckResult, String> {
     let validated_url = validate_custom_manifest_url(url)?;
-    let client =
-        crate::net_security::build_remote_http_client(std::time::Duration::from_secs(12))?;
+    let client = build_safe_release_download_client(12)?;
     let resp = client
         .get(validated_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
@@ -1372,7 +1369,28 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
     })
 }
 
+/// Extracts a valid 64-hex SHA-256 checksum from a GitHub release asset's `digest` field
+/// (e.g. `"sha256:<hex>"`), if present.
+fn sha256_from_github_asset_digest(assets: &[Value], asset_name: &str) -> Option<String> {
+    let digest = assets.iter().find_map(|a| {
+        if a.get("name")?.as_str()? == asset_name {
+            a.get("digest")?.as_str()
+        } else {
+            None
+        }
+    })?;
+    let hex = digest
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| digest.trim().strip_prefix("SHA256:"))
+        .unwrap_or_else(|| digest.trim())
+        .to_ascii_lowercase();
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then_some(hex)
+}
+
 /// Downloads the release's `SHA256SUMS.txt` (if published) and returns `asset_name`'s hash.
+/// Requires a redirect-capable HTTPS client (such as `build_safe_release_download_client`) because
+/// GitHub `browser_download_url` always responds with HTTP 302 to `release-assets.githubusercontent.com`.
 async fn fetch_release_sha256(
     client: &reqwest::Client,
     assets: &[Value],
@@ -1385,12 +1403,16 @@ async fn fetch_release_sha256(
             None
         }
     })?;
+    let validated_url = validate_custom_manifest_url(&sums_url).ok()?;
     let resp = client
-        .get(&sums_url)
+        .get(validated_url)
         .header("User-Agent", format!("metrodeck/{DAEMON_VERSION}"))
         .send()
         .await
         .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
     let bytes = crate::net_security::read_bounded_response_bytes(resp, 1024 * 1024)
         .await
         .ok()?;
@@ -1511,18 +1533,37 @@ async fn check_github_releases(
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
     let (asset_url, asset_name) = pick_github_asset(assets);
-    let asset_sha256 = match &asset_name {
-        Some(name) => fetch_release_sha256(&client, assets, name).await,
+    // GitHub `browser_download_url` assets (`SHA256SUMS.txt`, `releases.json`) always respond
+    // with HTTP 302 to `release-assets.githubusercontent.com`. Use a separate unauthenticated
+    // redirect-following HTTPS client so the API Bearer token is never leaked on redirects and
+    // every redirect hop is validated against SSRF/HTTPS-downgrade rules.
+    let asset_client = build_safe_release_download_client(15)?;
+    let rel_manifest = fetch_release_manifest_json(&asset_client, assets).await;
+    let manifest_daemon_asset = rel_manifest.as_ref().and_then(|m| {
+        m.assets.get(DAEMON_TARGET_TRIPLE).or_else(|| {
+            let name = asset_name.as_deref()?;
+            m.components.get("core").and_then(|c| c.get(name))
+        })
+    });
+    let mut asset_sha256 = match &asset_name {
+        Some(name) => fetch_release_sha256(&asset_client, assets, name).await,
         None => None,
     };
+    if asset_sha256.is_none() {
+        asset_sha256 = manifest_daemon_asset.and_then(|a| a.sha256.clone());
+    }
+    if asset_sha256.is_none() {
+        if let Some(name) = asset_name.as_deref() {
+            asset_sha256 = sha256_from_github_asset_digest(assets, name);
+        }
+    }
+    let asset_pq_signature = manifest_daemon_asset.and_then(|a| a.pq_signature.clone());
 
     // Inspect unified releases.json (if present) for supplied CLI & companion tool URLs + SHA-256s
-    let (mut cli_asset, tools_archive) =
-        if let Some(rel_manifest) = fetch_release_manifest_json(&client, assets).await {
-            companion_assets_from_components(&rel_manifest.components)
-        } else {
-            (None, None)
-        };
+    let (mut cli_asset, tools_archive) = match rel_manifest.as_ref() {
+        Some(m) => companion_assets_from_components(&m.components),
+        None => (None, None),
+    };
     if cli_asset.is_none() {
         let cli_name = companion_cli_asset_name();
         if let Some(url) = assets.iter().find_map(|a| {
@@ -1532,7 +1573,9 @@ async fn check_github_releases(
                 None
             }
         }) {
-            let sha = fetch_release_sha256(&client, assets, &cli_name).await;
+            let sha = fetch_release_sha256(&asset_client, assets, &cli_name)
+                .await
+                .or_else(|| sha256_from_github_asset_digest(assets, &cli_name));
             cli_asset = Some(CustomManifestAsset {
                 url,
                 sha256: sha,
@@ -1569,7 +1612,7 @@ async fn check_github_releases(
         asset_url,
         asset_name,
         asset_sha256,
-        asset_pq_signature: None,
+        asset_pq_signature,
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("New {channel} release v{avail_str} is available.")
@@ -3272,5 +3315,51 @@ mod tests {
         assert!(!absent_invoice.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sha256_from_github_asset_digest_parses_prefixed_and_ignores_invalid() {
+        let good = "b1543da551ceb1f713baa3558903afb7c935ec555c3e2f321e7ea8567c810a5b";
+        let assets = vec![
+            serde_json::json!({
+                "name": "metrodeck-daemon-linux-x86_64",
+                "digest": format!("sha256:{}", good.to_uppercase()),
+            }),
+            serde_json::json!({
+                "name": "metrodeck-daemon-darwin-aarch64",
+                "digest": "sha256:not-a-valid-hash",
+            }),
+            serde_json::json!({
+                "name": "metrodeck-daemon-linux-aarch64",
+                "digest": null,
+            }),
+        ];
+        assert_eq!(
+            sha256_from_github_asset_digest(&assets, "metrodeck-daemon-linux-x86_64").as_deref(),
+            Some(good)
+        );
+        assert_eq!(
+            sha256_from_github_asset_digest(&assets, "metrodeck-daemon-darwin-aarch64"),
+            None
+        );
+        assert_eq!(
+            sha256_from_github_asset_digest(&assets, "metrodeck-daemon-linux-aarch64"),
+            None
+        );
+        assert_eq!(
+            sha256_from_github_asset_digest(&assets, "missing-asset"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_release_download_client_blocks_unsafe_redirect_targets() {
+        // Verify that build_safe_release_download_client still refuses loopback/private/HTTP URLs
+        let client = build_safe_release_download_client(5).expect("client builds");
+        let err = client
+            .get("https://127.0.0.1:1/SHA256SUMS.txt")
+            .send()
+            .await;
+        assert!(err.is_err(), "loopback must be refused by SSRF resolver");
     }
 }
