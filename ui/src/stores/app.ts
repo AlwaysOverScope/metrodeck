@@ -3594,12 +3594,25 @@ export const useAppStore = defineStore('app', () => {
     }
     const label =
       mode === 'branch_approval' ? 'Branch → Approval Pipeline' : 'Direct Git Push';
+    const bt = res.branch_transition;
+    const parts: string[] = [];
+    if (bt?.notice) {
+      parts.push(bt.notice);
+    } else if (bt?.action === 'isolated' && bt.current_branch) {
+      parts.push(`Isolated on branch ${bt.current_branch}`);
+    } else if (bt?.action === 'returned' && bt.current_branch) {
+      parts.push(`Returned to branch ${bt.current_branch}`);
+    }
+    if (res.updated_sessions > 0) {
+      parts.push(`Updated ${res.updated_sessions} session(s)`);
+    }
+    if (parts.length === 0) {
+      parts.push('Applied to this project and all sessions.');
+    }
     addToast(
       mode === 'branch_approval' ? 'info' : 'warning',
       `Pipeline mode: ${label}`,
-      res.updated_sessions > 0
-        ? `Live-updated ${res.updated_sessions} active session(s).`
-        : 'Applied to this project and all sessions.'
+      parts.join(' · ')
     );
     return res;
   }
