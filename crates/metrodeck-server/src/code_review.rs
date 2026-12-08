@@ -591,6 +591,199 @@ fn sanitize_branch_slug(raw: &str) -> String {
     out.trim_matches(|c| c == '-' || c == '/').chars().take(48).collect()
 }
 
+/// Locate the existing git worktree directory that currently has `target_branch` checked out,
+/// if any (so merging from a linked feature worktree into `main` merges inside `main`'s worktree
+/// instead of failing with `fatal: 'main' is already used by worktree`).
+async fn find_worktree_for_branch(repo: &Path, target_branch: &str) -> Option<PathBuf> {
+    let raw = run_git(repo, &["worktree", "list", "--porcelain"])
+        .await
+        .ok()?;
+    let target_ref = format!("refs/heads/{target_branch}");
+    let mut current_wt: Option<PathBuf> = None;
+    for line in raw.lines() {
+        if let Some(path_str) = line.strip_prefix("worktree ") {
+            current_wt = Some(PathBuf::from(path_str.trim()));
+        } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+            if branch_ref.trim() == target_ref {
+                if let Some(ref wt) = current_wt {
+                    if wt.is_dir() {
+                        return Some(wt.clone());
+                    }
+                }
+            }
+        } else if line.trim().is_empty() {
+            current_wt = None;
+        }
+    }
+    None
+}
+
+/// Opinionated per-session git worktree provisioning:
+/// When a project has a local Git repository (especially Clawtree `.bare` GitHub/GitLab clones),
+/// automatically create a dedicated sibling worktree + branch (`ae/<slug>-<short>`) for each
+/// newly spawned agent session so parallel agents never clobber `main` or each other's files.
+///
+/// Returns `Ok(None)` cleanly if the project has no local git repo or an unborn repo (0 commits).
+pub async fn provision_session_worktree(
+    project: &Project,
+    session_name: &str,
+    explicit_branch: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let Ok(repo) = resolve_repo_for_project(project, None).await else {
+        return Ok(None);
+    };
+    // Unborn repo (0 commits) cannot spawn linked worktrees off HEAD yet — fall back gracefully.
+    if run_git(&repo, &["rev-parse", "--verify", "HEAD"]).await.is_err() {
+        return Ok(None);
+    }
+
+    let cur_branch = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".into());
+    let base_branch = detect_base_branch(&repo, None, &cur_branch).await;
+    let start_ref = if git_ref_exists(&repo, &format!("refs/heads/{base_branch}")).await {
+        base_branch.clone()
+    } else if git_ref_exists(&repo, &format!("refs/remotes/origin/{base_branch}")).await {
+        format!("origin/{base_branch}")
+    } else {
+        "HEAD".to_string()
+    };
+
+    let short = &Uuid::new_v4().simple().to_string()[..6];
+    let slug = {
+        let s = sanitize_branch_slug(session_name).replace('/', "-");
+        let trimmed = s.trim_matches('-');
+        if trimmed.is_empty() {
+            "session".to_string()
+        } else {
+            trimmed.chars().take(32).collect()
+        }
+    };
+
+    let mut branch = if let Some(exp) = explicit_branch
+        .map(sanitize_branch_slug)
+        .filter(|s| !s.is_empty())
+    {
+        if PROTECTED_BRANCHES.contains(&exp.as_str()) {
+            format!("ae/{slug}-{short}")
+        } else {
+            exp
+        }
+    } else {
+        format!("ae/{slug}-{short}")
+    };
+    if git_ref_exists(&repo, &format!("refs/heads/{branch}")).await {
+        let extra = &Uuid::new_v4().simple().to_string()[..4];
+        branch = format!("{branch}-{extra}");
+    }
+    crate::git::validate_git_ref_or_remote(&branch, "branch")?;
+
+    let folder_name = format!("wt-{slug}-{short}");
+    let wt_path = if let Some(parent) = repo.parent() {
+        if parent.join(".bare").is_dir() && parent.join(".git").is_file() {
+            // Clawtree `.bare` layout: sibling worktree right beside `main/`
+            parent.join(&folder_name)
+        } else {
+            let repo_name = repo
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo");
+            let wt_root = parent.join(".metrodeck-worktrees").join(repo_name);
+            let _ = std::fs::create_dir_all(&wt_root);
+            wt_root.join(&folder_name)
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", &branch, &wt_str, &start_ref],
+    )
+    .await?;
+
+    let canon = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+    Ok(Some((canon, branch)))
+}
+
+/// Safely prune an isolated session worktree when the session is deleted, ONLY if:
+/// 1. The session owned an isolated worktree (not `Shared`),
+/// 2. No other active session shares that worktree path,
+/// 3. The path is a linked git worktree (`.git` file, never a primary `.git/` repo), and
+/// 4. The working tree is completely clean (never destroys uncommitted user/agent edits).
+/// Branches with commits ahead of `base_branch` are preserved safely in git history.
+pub async fn cleanup_session_worktree(
+    spec: &metrodeck_protocol::AgentSessionSpec,
+    all_sessions: &[metrodeck_protocol::AgentSessionSpec],
+) {
+    if spec.worktree_mode != metrodeck_protocol::WorktreeMode::Isolated {
+        return;
+    }
+    let Some(ref wt_str) = spec.worktree_path else {
+        return;
+    };
+    let wt_path = PathBuf::from(wt_str);
+    if !wt_path.is_dir() || !wt_path.join(".git").is_file() {
+        return;
+    }
+    // Never remove if another active session shares this worktree
+    let shared_elsewhere = all_sessions.iter().any(|other| {
+        other.entity_id != spec.entity_id
+            && (other.worktree_path.as_deref() == Some(wt_str.as_str())
+                || other.shared_worktree_agent_id.as_deref() == Some(spec.entity_id.as_str()))
+    });
+    if shared_elsewhere {
+        return;
+    }
+    // Never remove dirty worktrees with uncommitted edits
+    let dirty = !run_git(&wt_path, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    if dirty {
+        return;
+    }
+
+    let common_dir = run_git(&wt_path, &["rev-parse", "--git-common-dir"])
+        .await
+        .ok()
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_relative() { wt_path.join(p) } else { p }
+        });
+    let current_branch = run_git(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD");
+    let base_branch = detect_base_branch(&wt_path, None, current_branch.as_deref().unwrap_or("main")).await;
+    let ahead = run_git(
+        &wt_path,
+        &["rev-list", "--count", &format!("{base_branch}..HEAD")],
+    )
+    .await
+    .ok()
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .unwrap_or(1);
+
+    let Some(common_repo) = common_dir.filter(|p| p.exists()) else {
+        return;
+    };
+    if run_git(&common_repo, &["worktree", "remove", wt_str])
+        .await
+        .is_ok()
+    {
+        if ahead == 0 {
+            if let Some(br) = current_branch.filter(|b| b.starts_with("ae/")) {
+                let _ = run_git(&common_repo, &["branch", "-d", &br]).await;
+            }
+        }
+    }
+}
+
 /// Core branch → commit → diff → approval pipeline.
 pub async fn submit_code_review(
     state: &AppState,
@@ -616,7 +809,26 @@ pub async fn submit_code_review(
         .get_project(&project_id)
         .map_err(|e| format!("project '{project_id}' not found: {e}"))?;
 
-    let repo = resolve_repo_for_project(&project, req.repo_subpath.as_deref()).await?;
+    let repo = if req
+        .repo_subpath
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        if let Some(wt) = agent_spec
+            .as_ref()
+            .and_then(|a| a.worktree_path.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() && is_git_worktree_dir(p))
+        {
+            std::fs::canonicalize(&wt).unwrap_or(wt)
+        } else {
+            resolve_repo_for_project(&project, None).await?
+        }
+    } else {
+        resolve_repo_for_project(&project, req.repo_subpath.as_deref()).await?
+    };
     let repo_str = repo.to_string_lossy().into_owned();
     let repo_name = repo
         .file_name()
@@ -1493,20 +1705,42 @@ pub async fn execute_approved_code_review(
             pushed = true;
         }
         "merge_and_push" => {
-            run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
-            merged = true;
-            if remote_url.is_some() {
-                run_git_with_creds(repo, &["push", "--", "origin", base_branch], git_bundle.as_ref())
+            if let Some(base_wt) = find_worktree_for_branch(repo, base_branch).await {
+                run_git(&base_wt, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+                merged = true;
+                if remote_url.is_some() {
+                    run_git_with_creds(
+                        &base_wt,
+                        &["push", "--", "origin", base_branch],
+                        git_bundle.as_ref(),
+                    )
                     .await?;
-                pushed = true;
+                    pushed = true;
+                }
+            } else {
+                run_git(repo, &["checkout", base_branch]).await?;
+                run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+                merged = true;
+                if remote_url.is_some() {
+                    run_git_with_creds(
+                        repo,
+                        &["push", "--", "origin", base_branch],
+                        git_bundle.as_ref(),
+                    )
+                    .await?;
+                    pushed = true;
+                }
             }
         }
         "merge_local" => {
-            run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+            if let Some(base_wt) = find_worktree_for_branch(repo, base_branch).await {
+                run_git(&base_wt, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+            } else {
+                run_git(repo, &["checkout", base_branch]).await?;
+                run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+            }
             merged = true;
         }
         _ => {}
@@ -2009,10 +2243,14 @@ pub async fn api_set_project_pipeline_mode(
             }
             // Queue a 1-line context notice for the agent's next turn so resumed conversations
             // immediately know the mode & active branch changed.
+            let session_branch = sess
+                .worktree_branch
+                .as_deref()
+                .or(branch_transition.current_branch.as_deref());
             crate::engine::record_pending_pipeline_mode_notice(
                 &sess.entity_id,
                 normalized,
-                branch_transition.current_branch.as_deref(),
+                session_branch,
                 branch_transition.base_branch.as_deref(),
             );
 
@@ -2711,6 +2949,10 @@ mod tests {
                 project_id: Some(project.id.clone()),
                 integration_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 model: None,
@@ -2829,5 +3071,217 @@ mod tests {
             git_ref_exists(&repo_dir, &format!("refs/heads/{committed_br}")).await,
             "branch with unmerged commits must be preserved safely"
         );
+    }
+
+    #[tokio::test]
+    async fn agents_default_to_separate_git_worktrees_support_opt_in_sharing_and_merge_cleanly() {
+        let dir = TestDir::new("per-session-wt");
+        let bare_root = dir.path().join("my-github-repo");
+        let bare_dir = bare_root.join(".bare");
+        let main_wt = bare_root.join("main");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+
+        // Construct a real Clawtree `.bare` + `main/` worktree repository
+        run_git(&bare_dir, &["init", "--bare", "-b", "main"]).await.unwrap();
+        std::fs::write(bare_root.join(".git"), "gitdir: ./.bare\n").unwrap();
+        // Seed initial commit via a temp clone or direct worktree
+        let seed_dir = dir.path().join("seed");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        run_git(&seed_dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&seed_dir, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&seed_dir, &["config", "user.email", "test@example.com"]).await.unwrap();
+        std::fs::write(seed_dir.join("README.md"), "# Repo\n").unwrap();
+        run_git(&seed_dir, &["add", "-A"]).await.unwrap();
+        run_git(&seed_dir, &["commit", "-m", "initial commit"]).await.unwrap();
+        run_git(&seed_dir, &["remote", "add", "origin", bare_dir.to_str().unwrap()])
+            .await
+            .unwrap();
+        run_git(&seed_dir, &["push", "origin", "main"]).await.unwrap();
+        run_git(
+            &bare_root,
+            &["worktree", "add", main_wt.to_str().unwrap(), "main"],
+        )
+        .await
+        .unwrap();
+        run_git(&main_wt, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&main_wt, &["config", "user.email", "test@example.com"]).await.unwrap();
+
+        let cfg = AppConfig {
+            db_path: dir.path().join("ae.db"),
+            credentials_dir: dir.path().join("creds"),
+            workspaces_dir: dir.path().join("ws"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        let now = Utc::now();
+        let (project, _) = state
+            .store
+            .create_project(Project {
+                id: format!("proj_{}", Uuid::now_v7().simple()),
+                name: "GitHub Worktrees Demo".into(),
+                description: String::new(),
+                category: "dev".into(),
+                status: ProjectStatus::Active,
+                workspace_seed: Some(main_wt.to_string_lossy().into_owned()),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 1. Spawn two default agents -> MUST each get their own sibling worktree & branch!
+        let (a1, _) = crate::engine::spawn_agent(
+            &state,
+            metrodeck_protocol::SpawnAgentRequest {
+                name: "Backend Worker".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                transport: Default::default(),
+                worktree_mode: Default::default(),
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+            },
+        )
+        .await
+        .expect("spawn a1");
+
+        let (a2, _) = crate::engine::spawn_agent(
+            &state,
+            metrodeck_protocol::SpawnAgentRequest {
+                name: "UI Worker".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Agy,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                transport: Default::default(),
+                worktree_mode: Default::default(),
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+            },
+        )
+        .await
+        .expect("spawn a2");
+
+        assert_eq!(a1.worktree_mode, metrodeck_protocol::WorktreeMode::Isolated);
+        assert_eq!(a2.worktree_mode, metrodeck_protocol::WorktreeMode::Isolated);
+        let wt1 = PathBuf::from(a1.worktree_path.as_deref().expect("a1 has worktree"));
+        let wt2 = PathBuf::from(a2.worktree_path.as_deref().expect("a2 has worktree"));
+        assert!(wt1.is_dir() && wt2.is_dir());
+        assert_ne!(wt1, wt2, "parallel agents must get separate worktrees by default");
+        assert_ne!(a1.worktree_branch, a2.worktree_branch);
+        // Sibling inside `.bare` root!
+        assert_eq!(
+            wt1.parent().unwrap(),
+            std::fs::canonicalize(&bare_root).unwrap()
+        );
+
+        // 2. Explicit opt-in: spawn a3 sharing a1's worktree!
+        let (a3, _) = crate::engine::spawn_agent(
+            &state,
+            metrodeck_protocol::SpawnAgentRequest {
+                name: "Pair Partner".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Codex,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                transport: Default::default(),
+                worktree_mode: metrodeck_protocol::WorktreeMode::Shared,
+                worktree_branch: None,
+                shared_worktree_agent_id: Some(a1.entity_id.clone()),
+            },
+        )
+        .await
+        .expect("spawn a3");
+        assert_eq!(a3.worktree_mode, metrodeck_protocol::WorktreeMode::Shared);
+        assert_eq!(a3.worktree_path, a1.worktree_path);
+        assert_eq!(a3.worktree_branch, a1.worktree_branch);
+
+        // 3. Agent 1 edits its own worktree and calls submit_code_review -> MUST review wt1 and merge into main_wt cleanly!
+        std::fs::write(wt1.join("backend.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        let (review, _) = submit_code_review(
+            &state,
+            SubmitCodeReviewRequest {
+                project_id: Some(project.id.clone()),
+                agent_id: Some(a1.entity_id.clone()),
+                title: Some("Add backend helper".into()),
+                summary: Some("From isolated worktree".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("submit_code_review from isolated worktree succeeds");
+        assert_eq!(
+            review.preview["branch"].as_str(),
+            a1.worktree_branch.as_deref()
+        );
+
+        let (decided, _) = crate::engine::decide_approval(
+            &state,
+            &review.id,
+            DecideApprovalRequest {
+                approve: true,
+                note: None,
+                decided_by: Some("operator".into()),
+                override_args: Some(json!({ "action": "merge_local" })),
+            },
+        )
+        .await
+        .expect("merge_local from linked worktree into main worktree succeeds");
+        assert_eq!(decided.status, ApprovalStatus::Fulfilled);
+        assert!(
+            main_wt.join("backend.rs").is_file(),
+            "merged file must appear in main worktree"
+        );
+
+        // 4. Deleting a2 (clean, unshared) cleans up wt2; deleting a1 (still shared with a3) MUST keep wt1!
+        let all = state.store.list_agent_sessions().unwrap();
+        cleanup_session_worktree(&a2, &all).await;
+        assert!(!wt2.exists(), "clean unshared isolated worktree should be pruned");
+        cleanup_session_worktree(&a1, &all).await;
+        assert!(wt1.exists(), "worktree shared with active teammate must NOT be deleted");
     }
 }

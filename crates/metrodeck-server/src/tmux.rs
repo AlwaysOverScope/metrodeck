@@ -2556,10 +2556,16 @@ pub async fn ensure_tmux_session_detailed(
         .project_id
         .as_deref()
         .and_then(|pid| state.store.get_project(pid).ok());
-    let cwd = linked_project
-        .as_ref()
-        .and_then(|p| p.workspace_seed.clone())
-        .filter(|p| Path::new(p).is_dir());
+    let cwd = spec
+        .worktree_path
+        .clone()
+        .filter(|p| Path::new(p).is_dir())
+        .or_else(|| {
+            linked_project
+                .as_ref()
+                .and_then(|p| p.workspace_seed.clone())
+                .filter(|p| Path::new(p).is_dir())
+        });
     let preferred_git_int = linked_project
         .as_ref()
         .and_then(|p| p.metadata.get("git_integration_id").map(|s| s.as_str()));
@@ -2670,6 +2676,16 @@ pub async fn ensure_tmux_session_detailed(
         merged.insert("AE_AGENT_ROLE".into(), spec.role.clone());
         merged.insert("AE_MCP_TOKEN".into(), mcp_session_token.clone());
         merged.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
+        merged.insert(
+            "AE_WORKTREE_MODE".into(),
+            spec.worktree_mode.as_str().to_string(),
+        );
+        if let Some(ref wt_path) = spec.worktree_path {
+            merged.insert("AE_WORKTREE_PATH".into(), wt_path.clone());
+        }
+        if let Some(ref wt_branch) = spec.worktree_branch {
+            merged.insert("AE_WORKTREE_BRANCH".into(), wt_branch.clone());
+        }
         merged.insert("AE_REAL_GIT".into(), real_git_bin.clone());
         if let Some(ref mode_file) = pipeline_mode_file {
             merged.insert(

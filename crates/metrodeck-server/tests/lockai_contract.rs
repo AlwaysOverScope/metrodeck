@@ -529,6 +529,9 @@ async fn lockai_sandbox_spawn_session_and_prompt_contract() {
         execution_target: Default::default(),
         execution_distro: None,
         transport: Default::default(),
+        worktree_mode: Default::default(),
+        worktree_branch: None,
+        shared_worktree_agent_id: None,
     };
     let (st_spawn, spawn_val) = json_req(
         &app,
@@ -744,6 +747,9 @@ async fn lockai_spi_request_approve_and_deny_e2e_contract() {
         execution_target: Default::default(),
         execution_distro: None,
         transport: Default::default(),
+        worktree_mode: Default::default(),
+        worktree_branch: None,
+        shared_worktree_agent_id: None,
     };
     let (st_spawn, spawn_val) = json_req(
         &app,
