@@ -21,6 +21,18 @@ const query = ref('');
 const selectedIndex = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
 
+/**
+ * Start a session from anywhere in the app.
+ *
+ * Routed through the Workspace's `?quickSpawn=` deep link rather than a direct call or a window
+ * event: the palette can be open on any route, and WorkView may not be mounted yet. Its
+ * deep-link watcher is `immediate`, so it picks the request up whenever the view appears —
+ * there is no mount race to lose the request to, and no retry that could spawn twice.
+ */
+function startSessionFromPalette(runtime: 'claude' | 'agy' | 'codex') {
+  return router.push({ path: '/', query: { quickSpawn: runtime } });
+}
+
 interface PaletteCommand {
   id: string;
   group: string;
@@ -34,40 +46,131 @@ interface PaletteCommand {
 const allCommands = computed<PaletteCommand[]>(() => {
   const cmds: PaletteCommand[] = [
     // Navigation
+    // Start a session. Mirrors the C / A / X hotkeys and reaches the same defaults, for when
+    // you cannot remember the letter or are not on the Workspace to press it.
+    {
+      id: 'act-spawn-claude',
+      group: 'Start a session',
+      label: 'Start Claude Code',
+      subtitle: 'Your last machine and security profile',
+      shortcut: 'C',
+      tone: 'amber',
+      run: () => startSessionFromPalette('claude'),
+    },
+    {
+      id: 'act-spawn-agy',
+      group: 'Start a session',
+      label: 'Start Gemini AGY',
+      subtitle: 'Your last machine and security profile',
+      shortcut: 'A',
+      tone: 'blue',
+      run: () => startSessionFromPalette('agy'),
+    },
+    {
+      id: 'act-spawn-codex',
+      group: 'Start a session',
+      label: 'Start Codex',
+      subtitle: 'Your last machine and security profile',
+      shortcut: 'X',
+      tone: 'emerald',
+      run: () => startSessionFromPalette('codex'),
+    },
+
+    {
+      id: 'nav-work',
+      group: 'Navigate',
+      label: 'Workspace',
+      subtitle: `${app.agents.length} running sessions`,
+      tone: 'blue',
+      run: () => router.push('/'),
+    },
     {
       id: 'nav-overview',
       group: 'Navigate',
       label: 'Overview',
       subtitle: 'Mission Control summary & active work',
-      shortcut: 'G O',
       tone: 'blue',
-      run: () => router.push('/'),
+      run: () => router.push('/overview'),
+    },
+    {
+      id: 'nav-dashboard',
+      group: 'Navigate',
+      label: 'Dashboard',
+      subtitle: 'Full-width wall-panel view',
+      tone: 'blue',
+      run: () => router.push('/dashboard'),
     },
     {
       id: 'nav-approvals',
       group: 'Navigate',
       label: 'Approvals Inbox',
       subtitle: `${app.pendingApprovals.length} pending review`,
-      shortcut: 'G A',
       tone: app.pendingApprovals.length > 0 ? 'amber' : 'neutral',
       run: () => router.push('/approvals'),
     },
     {
-      id: 'nav-agents',
+      id: 'nav-code',
       group: 'Navigate',
-      label: 'Agents & Clawtree',
-      subtitle: `${app.agents.length} running agent shells`,
-      shortcut: 'G E',
+      label: 'Code & Reviews',
+      subtitle: 'Diffs, PR reviews & integrated editor',
       tone: 'blue',
-      run: () => router.push('/agents'),
+      run: () => router.push('/code'),
     },
     {
-      id: 'nav-clawtree',
+      id: 'nav-git',
       group: 'Navigate',
-      label: 'Clawtree Board',
-      subtitle: `${app.clawtreeSessions.length} sessions`,
+      label: 'Git & Resources',
+      subtitle: 'Repos, branches & linked resources',
       tone: 'blue',
-      run: () => router.push({ path: '/agents', query: { view: 'clawtree' } }),
+      run: () => router.push('/git'),
+    },
+    {
+      id: 'nav-config-agents',
+      group: 'Navigate',
+      label: 'Agents Configuration',
+      subtitle: 'Runtimes, models & per-agent defaults',
+      tone: 'neutral',
+      run: () => router.push('/config/agents'),
+    },
+    {
+      id: 'nav-integrations',
+      group: 'Navigate',
+      label: 'Integrations & Accounts',
+      subtitle: 'Provider sign-ins & credentials',
+      tone: 'neutral',
+      run: () => router.push('/integrations'),
+    },
+    {
+      id: 'nav-usage',
+      group: 'Navigate',
+      label: 'Limits & Spend',
+      subtitle: 'Session limits and API cost',
+      tone: 'neutral',
+      run: () => router.push('/usage'),
+    },
+    {
+      id: 'nav-appearance',
+      group: 'Navigate',
+      label: 'Appearance',
+      subtitle: 'Theme presets, fonts & density',
+      tone: 'neutral',
+      run: () => router.push('/appearance'),
+    },
+    {
+      id: 'nav-updates',
+      group: 'Navigate',
+      label: 'Versioning & Updates',
+      subtitle: 'Release channel & extension compatibility',
+      tone: 'neutral',
+      run: () => router.push('/updates'),
+    },
+    {
+      id: 'nav-settings',
+      group: 'Navigate',
+      label: 'Settings',
+      subtitle: 'Daemon connection & sync',
+      tone: 'neutral',
+      run: () => router.push('/settings'),
     },
     {
       id: 'nav-projects',
@@ -214,15 +317,16 @@ const allCommands = computed<PaletteCommand[]>(() => {
     });
   }
 
-  // Dynamic live agents
-  for (const ag of app.agents.slice(0, 6)) {
+  // Dynamic live agents. `/agents` is a redirect to the Workspace and loses which session you
+  // picked, so these deep-link to the session itself.
+  for (const ag of app.agents.slice(0, 8)) {
     cmds.push({
       id: `agent-${ag.entity_id}`,
-      group: 'Agents',
-      label: ag.clawtree_session || ag.entity_id,
+      group: 'Jump to session',
+      label: ag.name?.trim() || ag.clawtree_session || ag.entity_id,
       subtitle: `${formatKind(ag.runtime)} · ${ag.status}`,
       tone: ag.status === 'needs_input' ? 'amber' : 'blue',
-      run: () => router.push('/agents'),
+      run: () => router.push({ path: '/', query: { session: ag.entity_id } }),
     });
   }
 
