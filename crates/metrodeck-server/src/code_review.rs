@@ -2315,6 +2315,27 @@ mod tests {
         }
     }
 
+    /// Spawn the shim, retrying briefly on ETXTBSY.
+    ///
+    /// Tests write the shim and exec it concurrently. Installing it atomically (temp file +
+    /// rename) stops a torn read, but it cannot close the fork/exec window: a process that
+    /// forks while the temp file is open for writing inherits that descriptor, and the
+    /// descriptor follows the inode through the rename, so an exec of the final path can still
+    /// fail with "Text file busy". It is transient by nature, so retry rather than fail.
+    async fn run_shim(cmd: &mut Command) -> std::process::Output {
+        for attempt in 0..40 {
+            match cmd.output().await {
+                Ok(out) => return out,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt + 1).min(5)))
+                        .await;
+                }
+                Err(e) => panic!("spawning git shim failed: {e}"),
+            }
+        }
+        panic!("git shim stayed ETXTBSY for ~1s; that is no longer a transient race");
+    }
+
     #[tokio::test]
     async fn git_shim_survives_being_rewritten_while_it_is_executing() {
         // The shim sits on every agent shell's PATH and is rewritten on every agent spawn, so
@@ -2388,50 +2409,50 @@ mod tests {
         let real_git = find_real_git_binary();
 
         // 1. In branch_approval mode, `git push` must be blocked with guidance.
-        let blocked = Command::new(&shim_git)
-            .args(["push", "origin", "main"])
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_GIT_PIPELINE_MODE", "direct")
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let blocked = run_shim(
+            Command::new(&shim_git)
+                .args(["push", "origin", "main"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_GIT_PIPELINE_MODE", "direct")
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         assert!(!blocked.status.success());
         let stderr = String::from_utf8_lossy(&blocked.stderr);
         assert!(stderr.contains("submit_code_review"), "stderr was: {stderr}");
 
         // 2. Global flags before `push` (e.g. `git -C /tmp push`) are also caught.
-        let blocked_flag = Command::new(&shim_git)
-            .args(["-C", dir.path().to_str().unwrap(), "push"])
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let blocked_flag = run_shim(
+            Command::new(&shim_git)
+                .args(["-C", dir.path().to_str().unwrap(), "push"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         assert!(!blocked_flag.status.success());
         assert!(String::from_utf8_lossy(&blocked_flag.stderr).contains("Branch Approval"));
 
         // 3. Non-push commands like `--version` pass through to real git.
-        let version = Command::new(&shim_git)
-            .arg("--version")
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let version = run_shim(
+            Command::new(&shim_git)
+                .arg("--version")
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         assert!(version.status.success());
         assert!(String::from_utf8_lossy(&version.stdout).contains("git version"));
 
         // 4. Live-flipping mode file to `direct` immediately unblocks the shim without restart.
         write_pipeline_mode_file(dir.path(), "proj_test", PIPELINE_MODE_DIRECT).unwrap();
-        let unblocked = Command::new(&shim_git)
-            .args(["push", "--help"])
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_GIT_PIPELINE_MODE", PIPELINE_MODE_BRANCH_APPROVAL)
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let unblocked = run_shim(
+            Command::new(&shim_git)
+                .args(["push", "--help"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_GIT_PIPELINE_MODE", PIPELINE_MODE_BRANCH_APPROVAL)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         let unblocked_stderr = String::from_utf8_lossy(&unblocked.stderr);
         assert!(!unblocked_stderr.contains("[metrodeck pipeline]"));
     }
@@ -2577,14 +2598,14 @@ mod tests {
         let bin_dir = ensure_git_pipeline_shim(dir.path()).unwrap();
         let shim_git = bin_dir.join("git");
         let real_git = find_real_git_binary();
-        let blocked = Command::new(&shim_git)
-            .args(["push", "origin", "main"])
-            .env_remove("AE_GIT_PIPELINE_MODE")
-            .env_remove("AE_PIPELINE_MODE_FILE")
-            .env("AE_REAL_GIT", &real_git)
-            .output()
-            .await
-            .unwrap();
+        let blocked = run_shim(
+            Command::new(&shim_git)
+                .args(["push", "origin", "main"])
+                .env_remove("AE_GIT_PIPELINE_MODE")
+                .env_remove("AE_PIPELINE_MODE_FILE")
+                .env("AE_REAL_GIT", &real_git),
+        )
+        .await;
         assert!(!blocked.status.success(), "shim must block `git push` by default");
         assert!(
             String::from_utf8_lossy(&blocked.stderr).contains("Branch Approval"),
@@ -2839,13 +2860,13 @@ mod tests {
         // 1. In PR (branch_approval) mode, `git commit` directly on `main` MUST be blocked.
         std::fs::write(repo_dir.join("a.txt"), "v2\n").unwrap();
         run_git(&repo_dir, &["add", "-A"]).await.unwrap();
-        let blocked = Command::new(&shim_git)
-            .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "direct on main"])
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let blocked = run_shim(
+            Command::new(&shim_git)
+                .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "direct on main"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         assert!(!blocked.status.success(), "commit on main must be blocked in PR mode");
         let stderr = String::from_utf8_lossy(&blocked.stderr);
         assert!(
@@ -2855,13 +2876,13 @@ mod tests {
 
         // 2. Switching to a feature branch allows `git commit` via the shim in PR mode.
         run_git(&repo_dir, &["checkout", "-b", "ae/feature-ok"]).await.unwrap();
-        let feat_commit = Command::new(&shim_git)
-            .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "on feature branch"])
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let feat_commit = run_shim(
+            Command::new(&shim_git)
+                .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "on feature branch"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         assert!(
             feat_commit.status.success(),
             "commit on feature branch should succeed in PR mode: {}",
@@ -2873,14 +2894,14 @@ mod tests {
         write_pipeline_mode_file(dir.path(), "proj_guard", PIPELINE_MODE_DIRECT).unwrap();
         std::fs::write(repo_dir.join("a.txt"), "v3 direct\n").unwrap();
         run_git(&repo_dir, &["add", "-A"]).await.unwrap();
-        let direct_commit = Command::new(&shim_git)
-            .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "direct allowed"])
-            .env("AE_REAL_GIT", &real_git)
-            .env("AE_GIT_PIPELINE_MODE", PIPELINE_MODE_BRANCH_APPROVAL)
-            .env("AE_PIPELINE_MODE_FILE", &mode_file)
-            .output()
-            .await
-            .unwrap();
+        let direct_commit = run_shim(
+            Command::new(&shim_git)
+                .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "direct allowed"])
+                .env("AE_REAL_GIT", &real_git)
+                .env("AE_GIT_PIPELINE_MODE", PIPELINE_MODE_BRANCH_APPROVAL)
+                .env("AE_PIPELINE_MODE_FILE", &mode_file)
+        )
+        .await;
         assert!(
             direct_commit.status.success(),
             "commit on main must succeed after flipping to direct: {}",

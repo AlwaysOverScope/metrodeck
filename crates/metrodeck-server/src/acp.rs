@@ -143,15 +143,32 @@ impl AcpSessionHandle {
         let mut line = serde_json::to_string(value).map_err(|e| format!("encode rpc: {e}"))?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("write ACP stdin: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush ACP stdin: {e}"))?;
+        // A write failure here almost always means the child has already died (EPIPE). The
+        // errno alone ("Broken pipe") says nothing about why, so attach whatever the child
+        // printed on its way out — that is the part an operator can act on.
+        if let Err(e) = stdin.write_all(line.as_bytes()).await {
+            return Err(format!("write ACP stdin: {e}{}", self.stderr_detail().await));
+        }
+        if let Err(e) = stdin.flush().await {
+            return Err(format!("flush ACP stdin: {e}{}", self.stderr_detail().await));
+        }
         Ok(())
+    }
+
+    /// Trailing stderr from the child, formatted for appending to an error message.
+    ///
+    /// stderr is drained by a separate task, so at the moment a write fails the child may have
+    /// died without its last line having been read yet. Wait briefly for the drain to catch up
+    /// rather than reporting a bare errno — this runs only on the error path.
+    async fn stderr_detail(&self) -> String {
+        for _ in 0..10 {
+            let tail = self.stderr_tail.lock().await.trim().to_string();
+            if !tail.is_empty() {
+                return format!(": {tail}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        String::new()
     }
 
     async fn call_rpc(
@@ -394,13 +411,31 @@ impl AcpManager {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "failed to spawn `{}` ({}) in ACP mode: {e}",
-                spawn_cfg.bin,
-                spawn_cfg.protocol.as_str()
-            )
-        })?;
+        // ETXTBSY is transient: MetroDeck writes helper executables (the git pipeline shim,
+        // runtime wrappers) while agents are spawning, and a process that forked while one was
+        // open for writing holds that descriptor until it execs. Retry briefly rather than
+        // failing a whole session on a race that clears itself in milliseconds.
+        let mut child = {
+            let mut attempt = 0;
+            loop {
+                match cmd.spawn() {
+                    Ok(child) => break child,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 25 =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to spawn `{}` ({}) in ACP mode: {e}",
+                            spawn_cfg.bin,
+                            spawn_cfg.protocol.as_str()
+                        ))
+                    }
+                }
+            }
+        };
         let stdin = child
             .stdin
             .take()
