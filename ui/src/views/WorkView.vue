@@ -2062,6 +2062,91 @@ function isSessionPreviewLoading(s: UnifiedSession): boolean {
   return true;
 }
 
+/**
+ * Everything the rail needs to draw one session row, computed once per data change.
+ *
+ * The template used to call ~25 helpers per row per render — `sessionEnvBadge` five times,
+ * `queuedCountForAgent` four, `sessionPendingReviewCount` three — and several of those scan
+ * `managedInfras`, `outbox` or `approvals` end to end. Because WorkView re-renders on every
+ * keystroke (the composer binds `promptText`) and on every transcript poll, that was hundreds
+ * of array walks a second with nothing to show for them.
+ *
+ * Draft text is deliberately NOT in here: it changes on every keypress, and folding it in would
+ * invalidate the whole map exactly as often as the old code recomputed it. The template reads
+ * `sessionDraftPreview()` separately, which is a single property read.
+ */
+interface SessionRowView {
+  completed: boolean;
+  dotClass: string;
+  stateLabel: string;
+  stateClass: string;
+  tooltip: string;
+  isOrchestrator: boolean;
+  isDefaultTarget: boolean;
+  envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
+  queuedCount: number;
+  reviewCount: number;
+  preview: { role: string; snippet: string } | null;
+  previewLoading: boolean;
+  skeletonWidth: string;
+  timing: SessionResponseTiming | null;
+}
+
+function sessionRowStateLabel(s: UnifiedSession, completed: boolean): string {
+  if (s.pending) return 'starting';
+  if (s.status === 'working') return 'working';
+  if (s.status === 'needs_input') return 'input';
+  if (s.status === 'waiting_on_subagents') return 'waiting';
+  return completed ? 'done' : s.runtime;
+}
+
+const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
+  const defaultTargetId = projectDefaultSessionId.value;
+  const out = new Map<string, SessionRowView>();
+  for (const s of sessions.value) {
+    const completed = isCompleted(s);
+    out.set(s.key, {
+      completed,
+      dotClass: statusDotClass(s.status, completed),
+      stateLabel: sessionRowStateLabel(s, completed),
+      stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
+      tooltip: sessionRowTooltip(s),
+      isOrchestrator: app.isOrchestratorRole(s.role),
+      isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
+      envBadge: sessionEnvBadge(s),
+      queuedCount: app.queuedCountForAgent(s.entityId),
+      reviewCount: sessionPendingReviewCount(s.entityId),
+      preview: sessionPreviewFor(s),
+      previewLoading: isSessionPreviewLoading(s),
+      skeletonWidth: sessionSkeletonWidth(s.key),
+      timing: sessionLastResponseTiming(s),
+    });
+  }
+  return out;
+});
+
+const FALLBACK_ROW_VIEW: SessionRowView = {
+  completed: false,
+  dotClass: 'sdot--idle',
+  stateLabel: '',
+  stateClass: 'state-text--idle',
+  tooltip: '',
+  isOrchestrator: false,
+  isDefaultTarget: false,
+  envBadge: null,
+  queuedCount: 0,
+  reviewCount: 0,
+  preview: null,
+  previewLoading: false,
+  skeletonWidth: '64%',
+  timing: null,
+};
+
+/** O(1) lookup — safe to call several times while rendering a row. */
+function rowView(key: string): SessionRowView {
+  return sessionRowViews.value.get(key) ?? FALLBACK_ROW_VIEW;
+}
+
 async function prefetchSessionPreviews() {
   const targets = sessions.value
     .filter((s) => s.entityId && s.entityId !== activeSession.value?.entityId)
@@ -8664,43 +8749,43 @@ async function quickApproveSessionReview(approvalId: string) {
                   class="session-row"
                   :class="{
                     'session-row--active': !activeVmTerminal && !activeBrowserTab && selectedKey === s.key,
-                    'session-row--completed': isCompleted(s),
-                    'session-row--orchestrator': app.isOrchestratorRole(s.role),
+                    'session-row--completed': rowView(s.key).completed,
+                    'session-row--orchestrator': rowView(s.key).isOrchestrator,
                   }"
-                  :title="sessionRowTooltip(s)"
+                  :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key)"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                 >
                   <div class="session-row__top">
-                    <span class="sdot" :class="statusDotClass(s.status, isCompleted(s))" />
+                    <span class="sdot" :class="rowView(s.key).dotClass" />
                     <span class="session-row__name">{{ s.label }}</span>
                     <span
-                      v-if="app.isOrchestratorRole(s.role)"
+                      v-if="rowView(s.key).isOrchestrator"
                       class="orch-badge mono"
                       title="Project Orchestrator"
                     >
                       orch
                     </span>
                     <span
-                      v-else-if="s.entityId && s.entityId === projectDefaultSessionId"
+                      v-else-if="rowView(s.key).isDefaultTarget"
                       class="default-target-badge mono"
                       title="Default quick-send session"
                     >
                       def
                     </span>
                     <span
-                      v-if="sessionEnvBadge(s) && !(folder.kind === 'vm' && sessionEnvBadge(s)?.tone === 'vm')"
+                      v-if="rowView(s.key).envBadge && !(folder.kind === 'vm' && rowView(s.key).envBadge?.tone === 'vm')"
                       class="env-badge mono"
-                      :class="`env-badge--${sessionEnvBadge(s)?.tone}`"
-                      :title="sessionEnvBadge(s)?.title"
+                      :class="`env-badge--${rowView(s.key).envBadge?.tone}`"
+                      :title="rowView(s.key).envBadge?.title"
                     >
-                      {{ sessionEnvBadge(s)?.label }}
+                      {{ rowView(s.key).envBadge?.label }}
                     </span>
                     <span
-                      v-if="app.queuedCountForAgent(s.entityId) > 0"
+                      v-if="rowView(s.key).queuedCount > 0"
                       class="queue-pill-mini mono"
-                      :title="`${app.queuedCountForAgent(s.entityId)} queued message(s)`"
-                      :aria-label="`${app.queuedCountForAgent(s.entityId)} queued messages`"
+                      :title="`${rowView(s.key).queuedCount} queued message(s)`"
+                      :aria-label="`${rowView(s.key).queuedCount} queued messages`"
                     >
                       <svg viewBox="0 0 12 12" width="9" height="9" fill="none" aria-hidden="true">
                         <path
@@ -8710,32 +8795,17 @@ async function quickApproveSessionReview(approvalId: string) {
                           stroke-linecap="round"
                         />
                       </svg>
-                      <span>{{ app.queuedCountForAgent(s.entityId) }}</span>
+                      <span>{{ rowView(s.key).queuedCount }}</span>
                     </span>
                     <span
-                      v-if="sessionPendingReviewCount(s.entityId) > 0"
+                      v-if="rowView(s.key).reviewCount > 0"
                       class="review-pill-mini mono"
-                      :title="`${sessionPendingReviewCount(s.entityId)} pending code review(s)`"
+                      :title="`${rowView(s.key).reviewCount} pending code review(s)`"
                     >
-                      PR {{ sessionPendingReviewCount(s.entityId) }}
+                      PR {{ rowView(s.key).reviewCount }}
                     </span>
-                    <span
-                      class="session-row__state mono"
-                      :class="isCompleted(s) ? 'state-text--completed' : `state-text--${s.status}`"
-                    >
-                      {{
-                        s.pending
-                          ? 'starting'
-                          : s.status === 'working'
-                            ? 'working'
-                            : s.status === 'needs_input'
-                              ? 'input'
-                              : s.status === 'waiting_on_subagents'
-                                ? 'waiting'
-                                : isCompleted(s)
-                                  ? 'done'
-                                  : s.runtime
-                      }}
+                    <span class="session-row__state mono" :class="rowView(s.key).stateClass">
+                      {{ rowView(s.key).stateLabel }}
                     </span>
                   </div>
                   <div class="session-row__preview">
@@ -8748,22 +8818,19 @@ async function quickApproveSessionReview(approvalId: string) {
                         {{ sessionDraftPreview(s) }}
                       </span>
                     </template>
-                    <template v-else-if="sessionPreviewFor(s)">
-                      <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
-                      <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
+                    <template v-else-if="rowView(s.key).preview">
+                      <span v-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
+                      <span class="session-row__preview-text">{{ rowView(s.key).preview?.snippet }}</span>
                     </template>
                     <span
-                      v-else-if="isSessionPreviewLoading(s)"
+                      v-else-if="rowView(s.key).previewLoading"
                       class="session-row__skeleton"
-                      :style="{ width: sessionSkeletonWidth(s.key) }"
+                      :style="{ width: rowView(s.key).skeletonWidth }"
                       aria-hidden="true"
                     />
                     <span v-else class="session-row__preview-empty">No messages yet</span>
-                    <span
-                      v-if="sessionLastResponseTiming(s)"
-                      class="session-row__timing mono"
-                    >
-                      {{ sessionLastResponseTiming(s)!.hoverShort }}
+                    <span v-if="rowView(s.key).timing" class="session-row__timing mono">
+                      {{ rowView(s.key).timing!.hoverShort }}
                     </span>
                   </div>
                 </button>
