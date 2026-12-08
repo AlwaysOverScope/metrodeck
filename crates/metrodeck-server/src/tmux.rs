@@ -3997,6 +3997,90 @@ fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
 /// Parse live TUI background tasks/shells and subagents rendered in the bottom dock below the
 /// bare input prompt (`>` / `❯`) and summarized in the footer (`N subagent(s)`, `N task(s)`,
 /// `N background task(s)`, `N local shell(s)`).
+/// How far up from the bottom of the pane the CLI's status bar / agent dock can reach.
+const BOTTOM_SCAN_LINES: usize = 12;
+
+/// `❯ ` / `› ` / `> ` — the CLI's interactive input prompt.
+fn starts_with_tui_prompt(line: &str) -> bool {
+    let t = line.trim_start_matches(['│', '┃', ' ']).trim_start();
+    t.starts_with('❯') || t.starts_with('›') || t.starts_with('>')
+}
+
+/// `● Agent(Checking PathService…)` / `● Task(…)` — the transcript entry Claude Code writes
+/// for a spawned sub-agent.
+fn is_agent_tool_line(line: &str) -> bool {
+    let t = line.trim().trim_start_matches('●').trim_start();
+    t.starts_with("Agent(") || t.starts_with("Task(")
+}
+
+/// `✳ Waiting for 3 background agents to finish` — Claude Code has said its piece and is now
+/// blocked on agents it launched. The turn is very much still open, so this must not be
+/// mistaken for a turn summary.
+fn is_awaiting_agents_line(line: &str) -> bool {
+    let t = line.trim().trim_start_matches(|c: char| !c.is_alphabetic());
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("waiting for") && lower.contains("agent") && lower.contains("to finish")
+}
+
+/// Whether Claude Code still has sub-agents or background agents in flight.
+///
+/// Ported from ClawTree's `content_has_running_subagents` (github.com/Sorrer/ClawTree,
+/// `src/session/mod.rs`), which carries hard-won knowledge of how the CLI renders this across
+/// releases. `parse_tui_background_dock` only reads the footer's `N subagent(s)` / `N task(s)`
+/// counters, which AGY draws but Claude Code often does not — so on Claude a turn that was
+/// merely waiting on background agents looked idle. The independent signals:
+///
+/// - one `◯ general-purpose  Sleep 50s probe agent · since 1:12 AM` row per running agent in
+///   the panel under the bottom bar. A finished agent's row disappears while the bar's
+///   `← 2 agents` counter stays, which is exactly why the counter is not trusted here;
+/// - the bar's transient `· /tasks to see subagents` hint, shown only while agents run (the
+///   `/tasks` panel may sit below the bar and push it up, so scan the whole bottom block);
+/// - `✳ Waiting for 3 background agents to finish` above the input box — background agents
+///   (the `↓ to manage` kind) get no bar hint at all, so this is their only signal;
+/// - a `● Agent(…)` / `● Task(…)` transcript entry whose result line still reads `⎿  Running…`;
+///   Claude Code rewrites it in place to `⎿  Done (…)` once the agent returns.
+///
+/// `⎿  Running in the background` belongs to a backgrounded Bash tool rather than an agent,
+/// which is why the parent tool line has to match as well.
+pub fn pane_has_running_subagents(pane_text: &str) -> bool {
+    let bottom: Vec<&str> = pane_text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(BOTTOM_SCAN_LINES)
+        .collect();
+
+    // Agent dock rows / `/tasks` hint, scanning up until the input box or a rule ends the block.
+    let bar_hint = bottom
+        .iter()
+        .take_while(|l| {
+            let t = l.trim();
+            !is_tui_rule_line(t) && !starts_with_tui_prompt(t)
+        })
+        .any(|line| {
+            let t = line.trim_start_matches(['│', '┃', ' ']).trim_start();
+            t.starts_with('\u{25ef}') || t.to_ascii_lowercase().contains("to see subagents")
+        });
+    if bar_hint {
+        return true;
+    }
+
+    if bottom.iter().any(|l| is_awaiting_agents_line(l)) {
+        return true;
+    }
+
+    let lines: Vec<&str> = pane_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    lines.windows(2).any(|w| {
+        is_agent_tool_line(w[0]) && {
+            let result = w[1].trim().trim_start_matches('\u{23bf}').trim();
+            result.starts_with("Running")
+        }
+    })
+}
+
 pub fn parse_tui_background_dock(
     pane_text: &str,
 ) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>, usize) {
@@ -4947,5 +5031,115 @@ esc to cancel            auto · Gemini";
             parse_tmux_pane_probe("hvctl-ci\t0\t1234\tsleep\n", "ae-worker-1"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod running_subagent_tests {
+    use super::pane_has_running_subagents;
+
+    /// Claude Code's agent dock: one `◯` row per agent still running under the bottom bar.
+    #[test]
+    fn dock_rows_under_the_bar_mean_agents_are_running() {
+        let pane = "\
+● Analysing the request…
+
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts                              ← 2 agents
+  ◯ general-purpose  Sleep 50s probe agent · since 1:12 AM
+  ◯ general-purpose  Scan the repo · since 1:13 AM";
+        assert!(pane_has_running_subagents(pane));
+    }
+
+    /// The bar's `/tasks` hint only appears while sub-agents are in flight.
+    #[test]
+    fn tasks_hint_in_the_bar_means_agents_are_running() {
+        let pane = "\
+● Working through it…
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts · /tasks to see subagents";
+        assert!(pane_has_running_subagents(pane));
+    }
+
+    /// Background agents draw no bar hint at all — this line is their only signal, and it sits
+    /// above the input box rather than below it.
+    #[test]
+    fn waiting_for_background_agents_line_counts() {
+        let pane = "\
+● Kicked off the migration.
+
+✳ Waiting for 3 background agents to finish
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(pane_has_running_subagents(pane));
+    }
+
+    /// A transcript `● Agent(…)` entry is only live while its result line still says `Running`.
+    #[test]
+    fn agent_tool_line_is_live_until_its_result_says_done() {
+        let running = "\
+● Agent(Checking PathService)
+  ⎿  Running…
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯";
+        assert!(pane_has_running_subagents(running));
+
+        let done = "\
+● Agent(Checking PathService)
+  ⎿  Done (3 tool uses · 12.4k tokens · 48s)
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯";
+        assert!(!pane_has_running_subagents(done));
+    }
+
+    /// `Running in the background` under a Bash tool is a backgrounded shell, not an agent —
+    /// the parent tool line has to match too, which is why this must not trip the detector.
+    #[test]
+    fn backgrounded_bash_is_not_a_subagent() {
+        let pane = "\
+● Bash(npm run dev)
+  ⎿  Running in the background (pid 4821)
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(!pane_has_running_subagents(pane));
+    }
+
+    /// A plain finished turn sitting at the prompt must stay idle.
+    #[test]
+    fn idle_prompt_has_no_running_subagents() {
+        let pane = "\
+● Done — the build passes.
+
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts                                    auto · Opus";
+        assert!(!pane_has_running_subagents(pane));
+    }
+
+    /// Scrolled-up history must not resurrect a long-finished agent: the dock scan stops at the
+    /// input box, and an old `Agent(…)` entry upstream already reads `Done`.
+    #[test]
+    fn scrolled_history_does_not_false_positive() {
+        let pane = "\
+● Agent(Earlier run)
+  ⎿  Done (2 tool uses · 5.1k tokens · 9s)
+● Then I fixed the test.
+● And updated the docs.
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(!pane_has_running_subagents(pane));
     }
 }
