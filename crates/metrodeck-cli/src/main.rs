@@ -713,6 +713,9 @@ async fn main() -> Result<()> {
                     model: None,
                     effort: None,
                     transport: Default::default(),
+                    worktree_mode: Default::default(),
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
                 }),
             )
             .await?;
