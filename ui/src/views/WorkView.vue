@@ -1438,6 +1438,7 @@ onUnmounted(() => {
 // Support deep-linking from Ops Dashboard & Project VMs Manager:
 //   /?project=<id>&agent=<entityId>&mode=chat|tmux
 //   /?project=<id>&newSessionHost=<hostOrInfraId>
+//   /?quickSpawn=claude|agy|codex[&spicy=1]
 //   /?project=<id>&terminal=<terminalId>
 //   /?project=<id>&openVmTerminal=<hostOrInfraId>
 watch(
@@ -1449,9 +1450,21 @@ watch(
       route.query.newSessionHost,
       route.query.terminal,
       route.query.openVmTerminal,
+      route.query.quickSpawn,
+      route.query.spicy,
       sessions.value,
     ] as const,
-  ([qProject, qAgent, qMode, qNewSessionHost, qTerminal, qOpenVmTerminal, list]) => {
+  ([
+    qProject,
+    qAgent,
+    qMode,
+    qNewSessionHost,
+    qTerminal,
+    qOpenVmTerminal,
+    qQuickSpawn,
+    qSpicy,
+    list,
+  ]) => {
     const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
     const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
     const newSessionHost =
@@ -1460,8 +1473,22 @@ watch(
     const openVmTerminalHost =
       typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
     const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
+    const quickSpawnRt =
+      qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
+        ? qQuickSpawn
+        : null;
 
-    if (!projId && !agentId && !mode && !newSessionHost && !termId && !openVmTerminalHost) return;
+    if (
+      !projId &&
+      !agentId &&
+      !mode &&
+      !newSessionHost &&
+      !termId &&
+      !openVmTerminalHost &&
+      !quickSpawnRt
+    ) {
+      return;
+    }
 
     if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
       app.setActiveProject(projId);
@@ -1470,6 +1497,14 @@ watch(
 
     if (mode) {
       workMode.value = mode;
+    }
+
+    // Lets the command palette start a session without needing WorkView to already be mounted —
+    // the watcher fires whenever this view appears, so there is no race to lose the request to.
+    if (quickSpawnRt) {
+      void router.replace({ path: route.path, query: {} });
+      void quickSpawn(quickSpawnRt, qSpicy === '1');
+      return;
     }
 
     if (newSessionHost) {
@@ -4207,6 +4242,7 @@ const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
   { keys: 'Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
   { keys: 'N', label: 'New session panel (pick machine, security…)' },
   { keys: '', label: 'Move around' },
+  { keys: 'Ctrl / ⌘ + K', label: 'Command palette — search everything' },
   { keys: 'Alt + ↑ / ↓', label: 'Previous / next session (works while typing)' },
   { keys: 'J / K', label: 'Next / previous session' },
   { keys: 'Ctrl + \\', label: 'Toggle the session rail' },
