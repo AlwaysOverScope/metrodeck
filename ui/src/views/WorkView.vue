@@ -4007,6 +4007,12 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  if (e.key === 'Escape' && showHotkeyHelp.value) {
+    e.preventDefault();
+    showHotkeyHelp.value = false;
+    return;
+  }
+
   if (e.key === 'Escape' && (sessionCtxMenu.value || vmTermCtxMenu.value || vmFolderCtxMenu.value)) {
     e.preventDefault();
     closeSessionContextMenu();
@@ -4083,6 +4089,68 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  // --- Session hotkeys ---
+  // Alt-chords work even mid-sentence, because switching sessions while composing is the one
+  // thing you want constantly. Everything else is a bare key and only fires when you are not
+  // typing, which is how ClawTree's sidebar keys feel without stealing characters here.
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'arrowdown' || k === 'j') {
+      e.preventDefault();
+      stepSession(1);
+      return;
+    }
+    if (k === 'arrowup' || k === 'k') {
+      e.preventDefault();
+      stepSession(-1);
+      return;
+    }
+  }
+
+  if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (anyOverlayOpen()) return;
+
+  switch (e.key) {
+    case 'c':
+    case 'C':
+      e.preventDefault();
+      void quickSpawn('claude', e.shiftKey);
+      return;
+    case 'a':
+    case 'A':
+      e.preventDefault();
+      void quickSpawn('agy', e.shiftKey);
+      return;
+    case 'x':
+    case 'X':
+      e.preventDefault();
+      void quickSpawn('codex', e.shiftKey);
+      return;
+    case 'n':
+      e.preventDefault();
+      openSpawnModal();
+      return;
+    case 'r':
+      if (!activeSession.value?.entityId) return;
+      e.preventDefault();
+      openRenameModal(activeSession.value);
+      return;
+    case 'j':
+      e.preventDefault();
+      stepSession(1);
+      return;
+    case 'k':
+      e.preventDefault();
+      stepSession(-1);
+      return;
+    case '?':
+      e.preventDefault();
+      showHotkeyHelp.value = !showHotkeyHelp.value;
+      return;
+    default:
+      break;
+  }
+
   if (isVoiceExtensionEnabled.value && activeSession.value && matchesHotkeyDown(e, settings.voiceHotkey)) {
     e.preventDefault();
     e.stopPropagation();
@@ -4100,6 +4168,54 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
 }
+
+const showHotkeyHelp = ref(false);
+
+/** Bare keys must never steal a character from a field the user is typing into. */
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  if (el.isContentEditable) return true;
+  return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+}
+
+/** Any modal/drawer owns the keyboard while it is up. */
+function anyOverlayOpen(): boolean {
+  return Boolean(
+    showSpawnModal.value ||
+      showProjectModal.value ||
+      showResourceModal.value ||
+      showHookGitModal.value ||
+      showRenameModal.value ||
+      showSecurityModal.value ||
+      showVoicePopover.value ||
+      showNotesDrawer.value ||
+      lightboxImageUrl.value ||
+      inspectingResource.value ||
+      sessionCtxMenu.value ||
+      vmTermCtxMenu.value ||
+      vmFolderCtxMenu.value
+  );
+}
+
+/** Rows for the `?` cheat sheet. An empty `keys` marks a section heading. */
+const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
+  { keys: '', label: 'Start a session' },
+  { keys: 'C', label: 'Claude Code' },
+  { keys: 'A', label: 'Gemini AGY' },
+  { keys: 'X', label: 'Codex' },
+  { keys: 'Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
+  { keys: 'N', label: 'New session panel (pick machine, security…)' },
+  { keys: '', label: 'Move around' },
+  { keys: 'Alt + ↑ / ↓', label: 'Previous / next session (works while typing)' },
+  { keys: 'J / K', label: 'Next / previous session' },
+  { keys: 'Ctrl + \\', label: 'Toggle the session rail' },
+  { keys: '', label: 'This session' },
+  { keys: 'R', label: 'Rename' },
+  { keys: 'Esc', label: 'Interrupt the current turn' },
+  { keys: 'Enter', label: 'Send  ·  Ctrl + Enter sends past a running turn' },
+  { keys: '?', label: 'Show or hide this list' },
+];
 
 function onKeyUp(e: KeyboardEvent) {
   if (!isWorkViewActive.value) return;
@@ -8011,7 +8127,14 @@ function nextDefaultSessionName(): string {
   );
 }
 
-function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
+/**
+ * Populate `spawnForm` with the defaults a new session would start from: last-used agent and
+ * security profile, the project's preferred machine, and a workspace seed resolved for it.
+ *
+ * Split out of `openSpawnModal` so a keyboard quick-spawn can reuse exactly the same resolution
+ * without ever showing the panel — that one-keypress path is the whole point.
+ */
+function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string) {
   spawnForm.name = nextDefaultSessionName();
   spawnForm.role = 'worker';
   spawnForm.integration_id = '';
@@ -8080,6 +8203,11 @@ function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
   spawnForm.initial_prompt = '';
   spawnForm.customRuntime = '';
   spawnForm.security_profile = loadPreferredSecurityProfile();
+  // Reset alongside the other per-spawn fields (#39 added it but left it out). It is held only
+  // in memory with no preference key behind it, so without this a one-off "shared" pick in the
+  // panel silently carried into the next spawn — including a keyboard one, where there is no UI
+  // to notice it in.
+  spawnForm.worktree_choice = 'isolated';
   spawnForm.execution_target = 'native';
   spawnForm.execution_distro = usableWslDistros.value[0] ?? '';
   if (!hostEnv.value) {
@@ -8100,10 +8228,47 @@ function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
   }
   showSpawnOptions.value = false;
   spawningRuntime.value = null;
+}
+
+function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
+  prepareSpawnDefaults(seedOverride, targetKeyOverride);
   showSpawnModal.value = true;
 }
 
-async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
+/**
+ * Start a session in one keypress, with no panel: last-used machine and security profile,
+ * chosen agent, go. `spicy` overrides the profile for the throwaway-sandbox case.
+ *
+ * Deliberately does not touch the stored security preference — a one-off Spicy run should not
+ * silently become the default for every session you start afterwards.
+ */
+async function quickSpawn(rt: 'agy' | 'claude' | 'codex' | 'custom', spicy = false) {
+  if (spawningRuntime.value) return;
+  prepareSpawnDefaults();
+  selectedSpawnRuntime.value = rt;
+  // Passed as an override rather than written into `spawnForm`: that field is watched and
+  // persisted to localStorage on change, so assigning 'spicy' there would save it as the new
+  // default the moment it was set. Restoring it afterwards is not enough — if WorkView unmounts
+  // mid-spawn (navigate away right after pressing the key) the restoring write never runs and
+  // every later session silently starts unrestricted.
+  await spawnWithRuntime(rt, spicy ? 'spicy' : undefined);
+}
+
+/** Move the selection through the rail in the order it is drawn. */
+function stepSession(delta: 1 | -1) {
+  const list = sessions.value;
+  if (list.length === 0) return;
+  const cur = list.findIndex((x) => x.key === selectedKey.value);
+  // No current selection: enter from whichever end the user is moving towards.
+  const next = cur === -1 ? (delta > 0 ? 0 : list.length - 1) : cur + delta;
+  if (next < 0 || next >= list.length) return;
+  selectSession(list[next].key);
+}
+
+async function spawnWithRuntime(
+  rt: 'agy' | 'claude' | 'codex' | 'custom',
+  profileOverride?: SecurityProfileId
+) {
   if (spawningRuntime.value) return;
 
   const target = selectedSpawnTarget.value;
@@ -8173,7 +8338,11 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
         ? spawnForm.agy_effort.trim() || null
         : null;
 
-  const permissionMode = selectedSecurityProfile.value.permissionMode;
+  // An override applies to this spawn only and never reaches `spawnForm`, whose
+  // `security_profile` is watched and persisted — see `quickSpawn`.
+  const permissionMode = (
+    profileOverride ? securityProfile(profileOverride) : selectedSecurityProfile.value
+  ).permissionMode;
   const isSharedWithAgent = spawnForm.worktree_choice.startsWith('agent:');
   const sharedAgentId = isSharedWithAgent
     ? spawnForm.worktree_choice.slice('agent:'.length)
@@ -12257,6 +12426,41 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
         </form>
+      </div>
+    </Teleport>
+
+    <!-- Hotkey cheat sheet (?) -->
+    <Teleport to="body">
+      <div v-if="showHotkeyHelp" class="ae-scrim" @click.self="showHotkeyHelp = false">
+        <div class="ae-modal hk-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+          <div class="spawn-head">
+            <h2 class="spawn-head__title">Keyboard shortcuts</h2>
+            <button
+              type="button"
+              class="spawn-head__close"
+              aria-label="Close"
+              @click="showHotkeyHelp = false"
+            >
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+          <dl class="hk-list">
+            <template v-for="(row, i) in HOTKEY_HELP_ROWS" :key="i">
+              <div v-if="!row.keys" class="hk-section">{{ row.label }}</div>
+              <div v-else class="hk-row">
+                <dt class="hk-keys mono">{{ row.keys }}</dt>
+                <dd class="hk-label">{{ row.label }}</dd>
+              </div>
+            </template>
+          </dl>
+
+          <p class="hk-foot">
+            Letter keys work whenever you are not typing in a field.
+          </p>
+        </div>
       </div>
     </Teleport>
 
@@ -17667,6 +17871,66 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 11px;
   line-height: 1.45;
   color: var(--ae-amber-fg);
+}
+
+.hk-modal {
+  max-width: 440px;
+  width: min(440px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hk-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hk-section {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+  margin-top: 10px;
+  margin-bottom: 4px;
+}
+
+.hk-section:first-child {
+  margin-top: 0;
+}
+
+.hk-row {
+  display: grid;
+  grid-template-columns: 148px 1fr;
+  align-items: baseline;
+  gap: 12px;
+  padding: 3px 0;
+}
+
+.hk-keys {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ae-text-primary);
+  white-space: nowrap;
+}
+
+.hk-label {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ae-text-secondary);
+}
+
+.hk-foot {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  border-top: 1px solid var(--ae-border-subtle);
+  padding-top: 10px;
 }
 
 .sec-modal {
