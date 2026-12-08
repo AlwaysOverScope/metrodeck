@@ -92,8 +92,6 @@ function flashZoomHud() {
   }, 1150);
 }
 
-const commandPaletteOpen = ref(false);
-
 function handleGlobalZoomKeydown(ev: KeyboardEvent) {
   if (isAndroidNativeApp() || ev.altKey) return;
   const isMac =
@@ -113,7 +111,7 @@ function handleGlobalZoomKeydown(ev: KeyboardEvent) {
   if (!ev.shiftKey && (ev.key === 'k' || ev.key === 'K' || ev.code === 'KeyK')) {
     ev.preventDefault();
     ev.stopPropagation();
-    commandPaletteOpen.value = !commandPaletteOpen.value;
+    app.commandPaletteOpen = !app.commandPaletteOpen;
     return;
   }
 
@@ -1833,7 +1831,7 @@ function cancelOAuthFlow() {
     <AeOutboxDrawer />
 
     <!-- Command Palette (Cmd/Ctrl + K) -->
-    <AeCommandPalette :open="commandPaletteOpen" @close="commandPaletteOpen = false" />
+    <AeCommandPalette :open="app.commandPaletteOpen" @close="app.commandPaletteOpen = false" />
 
     <!-- Global Right-Click Context Menu & Zero-Zombie Project Delete Modal -->
     <AeContextMenu />
