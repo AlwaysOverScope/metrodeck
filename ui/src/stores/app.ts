@@ -1642,16 +1642,23 @@ export const useAppStore = defineStore('app', () => {
       );
       if (byTs) return byTs.id;
     }
+    if (curUrl && isLocalhostUrl(curUrl) && syncState.value === 'live_sse') {
+      return null;
+    }
     return lastConnectedInfraId.value;
   }
 
   function persistWorkspaceOfflineSnapshotNow() {
     const connectedId = resolveConnectedInfraId();
-    if (settings.serverUrl && !isLocalhostUrl(settings.serverUrl)) {
-      lastConnectedServerUrl.value = settings.serverUrl;
+    if (settings.serverUrl) {
+      if (!isLocalhostUrl(settings.serverUrl) || syncState.value === 'live_sse') {
+        lastConnectedServerUrl.value = settings.serverUrl;
+      }
     }
     if (connectedId) {
       lastConnectedInfraId.value = connectedId;
+    } else if (settings.serverUrl && isLocalhostUrl(settings.serverUrl) && syncState.value === 'live_sse') {
+      lastConnectedInfraId.value = null;
     }
     void durableStorage.saveWorkspaceSnapshot({
       savedAt: new Date().toISOString(),

@@ -7055,11 +7055,19 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
 
   // Detect when the UI is connected to (or showing offline cached state from) a remote managed
   // machine (e.g. homelab). Sessions native to that daemon have infraId = null / hostId =
-  // 'local-default', so they MUST stay under that VM/machine's folder both online AND offline!
+  // 'local-default', so they MUST stay under that VM/machine's folder both online AND offline,
+  // while a live localhost daemon keeps its own dedicated machine folder!
+  const isOfflineNow =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
   const effectiveServerUrl = (
-    (!isLocalhostUrl(settings.serverUrl) && settings.serverUrl) ||
-    app.lastConnectedServerUrl ||
-    settings.serverUrl
+    isOfflineNow
+      ? (!isLocalhostUrl(settings.serverUrl) && settings.serverUrl) ||
+        app.lastConnectedServerUrl ||
+        settings.serverUrl
+      : settings.serverUrl || app.lastConnectedServerUrl
   )
     .trim()
     .replace(/\/+$/, '')
@@ -7081,14 +7089,12 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     managedInfras: app.managedInfras,
     infraLiveEndpoints: app.infraLiveEndpoints,
     isLocalhost: isLocalhostUrl,
+    isOffline: isOfflineNow,
   });
 
   const seededVmFolderIds = folders.filter((f) => f.kind === 'vm').map((f) => f.hostId);
-  const isOfflineNow =
-    isClientOffline() ||
-    app.syncState === 'offline' ||
-    app.syncState === 'reconnecting' ||
-    app.syncState === 'ambiguous_retry';
+  const localMachineFolderName =
+    app.localInfra?.tailscale?.dns_name?.split('.')[0]?.trim() || 'Local PC';
 
   const ensureNativeDaemonFolder = () => {
     const fallbackVmId = resolveFallbackVmFolderId({
@@ -7118,7 +7124,7 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     if (isRemoteServer && serverHostname) {
       return ensureFolder('local-workspace', serverHostname, 'local', 'vm');
     }
-    return ensureFolder('local-workspace', 'Local', 'local', 'local');
+    return ensureFolder('local-workspace', localMachineFolderName, 'local', 'local');
   };
 
   // 2. Group all project agentic sessions into their matching VM folder (or connected machine)
@@ -7188,44 +7194,63 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
   const seenInfraIds = new Set<string>();
   const out: SpawnTargetOption[] = [];
 
-  // Android cannot run local agent CLIs (Claude/Codex/Gemini) locally — only include
-  // the desktop daemon target on desktop, or on mobile when actively connected to a PC daemon
-  // that isn't already represented in managedInfras (like Homelab Daemon).
+  // Only offer the active daemon as a "Local PC" target when actually connected to localhost.
+  // When pointed at a remote daemon (e.g. homelab), avoid showing a misleading "Local PC" entry
+  // that would silently spawn on the remote server instead of the user's own PC!
   const serverUrlNormalized = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
-  const serverMatchesManagedInfra = app.managedInfras.some(
-    (m) =>
-      m.mode !== 'local_hosted' &&
-      m.id !== 'local-pc' &&
-      (m.endpoint.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized ||
-        (m.endpoints ?? []).some(
-          (e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized
-        ))
-  );
-  const hasDesktopDaemon =
-    !isAndroidMobile.value ||
-    (app.syncState === 'live_sse' &&
-      Boolean(hostEnv.value?.daemon_os) &&
-      !serverMatchesManagedInfra);
+  const isConnectedToRemoteServer =
+    Boolean(serverUrlNormalized) && !isLocalhostUrl(serverUrlNormalized);
+  const connectedRemoteForSpawn = resolveConnectedRemoteInfra({
+    serverUrl: settings.serverUrl,
+    lastConnectedServerUrl: app.lastConnectedServerUrl,
+    lastConnectedInfraId: app.lastConnectedInfraId,
+    localInfraNodeName: app.localInfra?.tailscale?.dns_name?.split('.')[0] ?? null,
+    managedInfras: app.managedInfras,
+    infraLiveEndpoints: app.infraLiveEndpoints,
+    isLocalhost: isLocalhostUrl,
+    isOffline: false,
+  });
+  const serverMatchesManagedInfra =
+    Boolean(connectedRemoteForSpawn) ||
+    app.managedInfras.some(
+      (m) =>
+        m.mode !== 'local_hosted' &&
+        m.id !== 'local-pc' &&
+        (m.endpoint.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized ||
+          (m.endpoints ?? []).some(
+            (e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized
+          ))
+    );
+  const showLocalDaemonTarget = !isAndroidMobile.value && !isConnectedToRemoteServer;
+  const showUnlistedRemoteHostTarget =
+    isConnectedToRemoteServer &&
+    !serverMatchesManagedInfra &&
+    (!isAndroidMobile.value || (app.syncState === 'live_sse' && Boolean(hostEnv.value?.daemon_os)));
 
-  if (hasDesktopDaemon) {
-    const localDetail =
-      hostEnv.value?.daemon_os === 'wsl'
+  if (showLocalDaemonTarget || showUnlistedRemoteHostTarget) {
+    const localMachineLabel =
+      app.localInfra?.tailscale?.dns_name?.split('.')[0]?.trim() || 'Local PC';
+    const remoteHostLabel = shortHostFromEndpoint(settings.serverUrl) || 'Host Daemon';
+    const localDetail = isConnectedToRemoteServer
+      ? 'Connected Daemon'
+      : hostEnv.value?.daemon_os === 'wsl'
         ? `WSL${hostEnv.value.current_wsl_distro ? ` · ${hostEnv.value.current_wsl_distro}` : ''}`
         : hostEnv.value?.daemon_os === 'windows'
           ? 'Windows'
-          : isAndroidMobile.value
-            ? 'Remote Daemon'
+          : hostEnv.value?.daemon_os === 'macos'
+            ? 'macOS'
             : 'Local Daemon';
     out.push({
       key: 'local',
       kind: 'local',
       targetRole: 'local',
       id: 'local-pc',
-      label: isAndroidMobile.value ? 'Host Daemon' : 'Local PC',
+      label: isConnectedToRemoteServer ? remoteHostLabel : localMachineLabel,
       detail: localDetail,
       isOffline: false,
       isDefault:
         !isAndroidMobile.value &&
+        !isConnectedToRemoteServer &&
         (!proj?.default_infra_id || proj.default_infra_id === 'local-pc'),
     });
   }

@@ -8,6 +8,8 @@ export interface ConnectedInfraMatchInput {
   managedInfras: ManagedInfraSpec[];
   infraLiveEndpoints: Record<string, { url: string; online: boolean }>;
   isLocalhost: (url: string) => boolean;
+  /** When explicitly `false` and `serverUrl` is localhost, ignore stale remote `lastConnected*` fallbacks. */
+  isOffline?: boolean;
 }
 
 function normalizeUrl(url?: string | null): string {
@@ -34,35 +36,41 @@ export function resolveConnectedRemoteInfra(
   const candidates = input.managedInfras.filter((m) => m.id !== 'local-pc');
   if (candidates.length === 0) return null;
 
-  const urlCandidates = [
-    normalizeUrl(input.serverUrl),
-    normalizeUrl(input.lastConnectedServerUrl),
-  ].filter((u) => Boolean(u) && !input.isLocalhost(u));
+  const activeUrl = normalizeUrl(input.serverUrl);
+  const isLiveLocalhost =
+    input.isOffline === false && Boolean(activeUrl) && input.isLocalhost(activeUrl);
 
-  // 1. Exact URL or hostname match against active or last-connected remote daemon URL
-  for (const targetUrl of urlCandidates) {
-    const targetHost = extractHost(targetUrl);
-    const byUrl = candidates.find((m) => {
-      const mUrls = [
-        m.endpoint,
-        ...(m.endpoints ?? []).map((e) => e.url),
-        input.infraLiveEndpoints[m.id]?.url ?? '',
-      ]
-        .map(normalizeUrl)
-        .filter(Boolean);
-      if (mUrls.includes(targetUrl)) return true;
-      if (targetHost) {
-        return mUrls.some((u) => extractHost(u) === targetHost);
-      }
-      return false;
-    });
-    if (byUrl) return byUrl;
-  }
+  if (!isLiveLocalhost) {
+    const urlCandidates = [
+      activeUrl,
+      normalizeUrl(input.lastConnectedServerUrl),
+    ].filter((u) => Boolean(u) && !input.isLocalhost(u));
 
-  // 2. Last known connected infra ID persisted in WorkspaceOfflineSnapshot
-  if (input.lastConnectedInfraId && input.lastConnectedInfraId !== 'local-pc') {
-    const byId = candidates.find((m) => m.id === input.lastConnectedInfraId);
-    if (byId) return byId;
+    // 1. Exact URL or hostname match against active or last-connected remote daemon URL
+    for (const targetUrl of urlCandidates) {
+      const targetHost = extractHost(targetUrl);
+      const byUrl = candidates.find((m) => {
+        const mUrls = [
+          m.endpoint,
+          ...(m.endpoints ?? []).map((e) => e.url),
+          input.infraLiveEndpoints[m.id]?.url ?? '',
+        ]
+          .map(normalizeUrl)
+          .filter(Boolean);
+        if (mUrls.includes(targetUrl)) return true;
+        if (targetHost) {
+          return mUrls.some((u) => extractHost(u) === targetHost);
+        }
+        return false;
+      });
+      if (byUrl) return byUrl;
+    }
+
+    // 2. Last known connected infra ID persisted in WorkspaceOfflineSnapshot
+    if (input.lastConnectedInfraId && input.lastConnectedInfraId !== 'local-pc') {
+      const byId = candidates.find((m) => m.id === input.lastConnectedInfraId);
+      if (byId) return byId;
+    }
   }
 
   // 3. Match daemon's reported `localInfra.node_name` against managed infras
