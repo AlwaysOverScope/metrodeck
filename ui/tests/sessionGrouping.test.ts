@@ -70,6 +70,38 @@ test('resolveConnectedRemoteInfra matches offline using lastConnectedInfraId and
   assert.equal(matchedByNodeName?.id, 'homelab-5ee2ef81');
 });
 
+test('resolveConnectedRemoteInfra does not hijack a live localhost daemon with stale remote homelab state', () => {
+  const homelab = makeInfra();
+
+  // When online (`isOffline: false`) on a local PC daemon (127.0.0.1:8420), stale
+  // lastConnectedServerUrl / lastConnectedInfraId from an earlier homelab session must NOT
+  // collapse local PC sessions into the homelab folder!
+  const matchedOnlineLocalhost = resolveConnectedRemoteInfra({
+    serverUrl: 'http://127.0.0.1:8420',
+    lastConnectedServerUrl: 'https://sorrerserver.tailaec756.ts.net:8420',
+    lastConnectedInfraId: 'homelab-5ee2ef81',
+    localInfraNodeName: 'home-pc',
+    managedInfras: [homelab],
+    infraLiveEndpoints: {},
+    isLocalhost,
+    isOffline: false,
+  });
+  assert.equal(matchedOnlineLocalhost, null);
+
+  // When online on a remote server URL (homelab), it still matches homelab cleanly
+  const matchedOnlineRemote = resolveConnectedRemoteInfra({
+    serverUrl: 'https://sorrerserver.tailaec756.ts.net:8420',
+    lastConnectedServerUrl: 'http://127.0.0.1:8420',
+    lastConnectedInfraId: null,
+    localInfraNodeName: null,
+    managedInfras: [homelab],
+    infraLiveEndpoints: {},
+    isLocalhost,
+    isOffline: false,
+  });
+  assert.equal(matchedOnlineRemote?.id, 'homelab-5ee2ef81');
+});
+
 test('resolveFallbackVmFolderId keeps offline and mobile agents inside their VM instead of Local', () => {
   // Desktop offline with project default VM
   assert.equal(
