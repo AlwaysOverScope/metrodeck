@@ -4321,10 +4321,6 @@ onUnmounted(() => {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
-  if (draftPreviewTimer) {
-    clearTimeout(draftPreviewTimer);
-    draftPreviewTimer = null;
-  }
   clearHeaderLongPress();
   activeTranscriptAbort?.abort();
   activeTranscriptAbort = null;
@@ -4344,53 +4340,38 @@ function lsDraftKey(sessionKey: string): string {
 }
 
 /**
- * Reactive mirror of `draftCache`, used for the unsent-draft line in the session rail.
- * `draftCache` itself stays a plain object so keystrokes don't re-render every row; this copy
- * is updated on a short debounce, which reads as instant but costs one render per pause.
+ * Draft text mirrored out of `draftCache` for the session rail's second line.
+ *
+ * Written straight through on every keystroke. An earlier debounce here was pointless: the
+ * composer binds `promptText` with `v-model`, so WorkView's render function already reruns on
+ * every keypress — delaying this write saved no work and only made the rail lag the caret.
+ *
+ * Mutated in place rather than replaced. `ref` wraps the object in a reactive proxy, so a
+ * single-key write is enough to refresh the rail without allocating a copy per keystroke.
  */
 const draftPreviewByKey = ref<Record<string, string>>({});
-let draftPreviewTimer: ReturnType<typeof setTimeout> | null = null;
 
-function applyDraftPreview(sessionKey: string, text: string) {
+function setDraftPreview(sessionKey: string, text: string) {
   const trimmed = text.trim();
   const current = draftPreviewByKey.value[sessionKey] ?? '';
   if (current === trimmed) return;
-  const next = { ...draftPreviewByKey.value };
   if (trimmed) {
-    next[sessionKey] = trimmed;
+    draftPreviewByKey.value[sessionKey] = trimmed;
   } else {
-    delete next[sessionKey];
+    delete draftPreviewByKey.value[sessionKey];
   }
-  draftPreviewByKey.value = next;
-}
-
-function setDraftPreview(sessionKey: string, text: string, immediate = false) {
-  if (draftPreviewTimer) {
-    clearTimeout(draftPreviewTimer);
-    draftPreviewTimer = null;
-  }
-  if (immediate) {
-    applyDraftPreview(sessionKey, text);
-    return;
-  }
-  draftPreviewTimer = setTimeout(() => {
-    draftPreviewTimer = null;
-    applyDraftPreview(sessionKey, text);
-  }, 140);
 }
 
 /** Surface drafts saved by an earlier visit so their sessions show them before being opened. */
 function hydrateDraftPreviewsFromStorage() {
   try {
-    const next: Record<string, string> = { ...draftPreviewByKey.value };
     for (let i = 0; i < localStorage.length; i += 1) {
       const lsKey = localStorage.key(i);
       if (!lsKey?.startsWith(DRAFT_LS_PREFIX)) continue;
       const sessionKey = lsKey.slice(DRAFT_LS_PREFIX.length);
       const text = (localStorage.getItem(lsKey) ?? '').trim();
-      if (sessionKey && text) next[sessionKey] = text;
+      if (sessionKey && text) draftPreviewByKey.value[sessionKey] = text;
     }
-    draftPreviewByKey.value = next;
   } catch {
     // ignore storage errors
   }
@@ -4408,7 +4389,7 @@ function readSyncDraft(sessionKey: string): string | undefined {
     const raw = localStorage.getItem(lsDraftKey(sessionKey));
     if (raw !== null) {
       draftCache[sessionKey] = raw;
-      setDraftPreview(sessionKey, raw, true);
+      setDraftPreview(sessionKey, raw);
       return raw;
     }
   } catch {
@@ -4424,7 +4405,7 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
     draftTimer = null;
   }
   draftCache[sessionKey] = text;
-  setDraftPreview(sessionKey, text, true);
+  setDraftPreview(sessionKey, text);
   try {
     if (text) {
       localStorage.setItem(lsDraftKey(sessionKey), text);
@@ -4459,7 +4440,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
-  setDraftPreview(nextKey, syncDraft ?? '', true);
+  setDraftPreview(nextKey, syncDraft ?? '');
   void nextTick(() => autoResizeComposer());
 
   if (syncDraft === undefined) {
@@ -4467,7 +4448,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
     if (seq !== draftLoadSeq || selectedKey.value !== nextKey) return;
     if (loaded && promptText.value === '') {
       draftCache[nextKey] = loaded;
-      setDraftPreview(nextKey, loaded, true);
+      setDraftPreview(nextKey, loaded);
       try {
         localStorage.setItem(lsDraftKey(nextKey), loaded);
       } catch {
@@ -4489,19 +4470,23 @@ watch(promptText, (val) => {
   const sessionKey = selectedKey.value;
   draftCache[sessionKey] = val;
   setDraftPreview(sessionKey, val);
-  try {
-    if (val) {
-      localStorage.setItem(lsDraftKey(sessionKey), val);
-    } else {
-      localStorage.removeItem(lsDraftKey(sessionKey));
-    }
-  } catch {
-    // ignore
-  }
+  // `draftCache` and the rail are already up to date; the two persisted mirrors are only there
+  // to survive a reload, so they are debounced together. localStorage in particular is a
+  // synchronous, disk-backed write — doing it per keystroke janked the caret on long drafts.
+  // `flushDraftSync` still writes both immediately on session switch, send, and unmount.
   const idbKey = `work:${sessionKey}`;
   if (draftTimer) clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
     draftTimer = null;
+    try {
+      if (val) {
+        localStorage.setItem(lsDraftKey(sessionKey), val);
+      } else {
+        localStorage.removeItem(lsDraftKey(sessionKey));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
     void durableStorage.saveDraft(idbKey, val);
   }, 200);
 });
