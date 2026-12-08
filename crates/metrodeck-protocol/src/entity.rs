@@ -307,6 +307,30 @@ impl AgentTransport {
     }
 }
 
+/// How an agent session isolates its Git working tree inside a repository project.
+///
+/// - `Isolated` (opinionated default): MetroDeck automatically provisions a dedicated per-session
+///   git worktree and feature branch (`ae/<session>-<hash>`) so agents never clobber `main` or
+///   each other's edits. Non-git projects fall back cleanly to the project directory.
+/// - `Shared`: The user explicitly opted into sharing a single worktree — either the project's
+///   primary workspace (`main/`) or another session's worktree (`shared_worktree_agent_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeMode {
+    #[default]
+    Isolated,
+    Shared,
+}
+
+impl WorktreeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorktreeMode::Isolated => "isolated",
+            WorktreeMode::Shared => "shared",
+        }
+    }
+}
+
 /// Metadata describing an active or managed AI Agent shell entity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSessionSpec {
@@ -342,6 +366,18 @@ pub struct AgentSessionSpec {
     pub mcp_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clawtree_session: Option<String>,
+    /// Git worktree isolation policy for this session (`isolated` default, or `shared`).
+    #[serde(default)]
+    pub worktree_mode: WorktreeMode,
+    /// Concrete local git worktree path provisioned for or shared by this session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Git branch checked out for this session's worktree, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    /// When `worktree_mode == Shared`, optional teammate agent ID whose worktree is shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_worktree_agent_id: Option<String>,
     /// Cross-boundary execution target (`native`, `windows`, or `wsl`).
     #[serde(default)]
     pub execution_target: SessionExecutionTarget,
@@ -418,6 +454,15 @@ pub struct SpawnAgentRequest {
     /// Optional agent execution transport (`tmux` default, or `acp` for AGY ACP mode).
     #[serde(default)]
     pub transport: AgentTransport,
+    /// Git worktree isolation mode (`isolated` default for Git repos, or `shared`).
+    #[serde(default)]
+    pub worktree_mode: WorktreeMode,
+    /// Optional explicit branch name when provisioning an isolated worktree.
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// Optional teammate agent entity_id whose worktree this session should share (implies `Shared`).
+    #[serde(default)]
+    pub shared_worktree_agent_id: Option<String>,
 }
 
 fn default_role() -> String {

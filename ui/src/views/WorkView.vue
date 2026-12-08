@@ -6455,6 +6455,7 @@ const spawnForm = reactive({
   target_key: 'local',
   sandbox_id: '',
   workspace_seed: '',
+  worktree_choice: 'isolated',
   initial_prompt: '',
   security_profile: DEFAULT_SECURITY_PROFILE as SecurityProfileId,
   execution_target: 'native' as SessionExecutionTarget,
@@ -8048,12 +8049,44 @@ const selectedSpawnRuntimeTitle = computed(
 const spawnOptionsSummary = computed(() => {
   const parts: string[] = [];
   if (spawnForm.name.trim()) parts.push(spawnForm.name.trim());
+  if (spawnForm.worktree_choice === 'shared') {
+    parts.push('shared folder');
+  } else if (spawnForm.worktree_choice.startsWith('agent:')) {
+    const peerId = spawnForm.worktree_choice.slice('agent:'.length);
+    const peer = app.agents.find((a) => a.entity_id === peerId);
+    parts.push(`shared w/ ${peer?.name || peerId.slice(0, 8)}`);
+  } else {
+    parts.push('own worktree');
+  }
   if (spawnSeedShortLabel.value) parts.push(spawnSeedShortLabel.value);
   const effort = spawnForm.claude_effort || spawnForm.agy_effort;
   if (effort) parts.push(effort);
   if (spawnForm.initial_prompt.trim()) parts.push('prompt');
   if (settings.useAcpMode) parts.push('acp');
   return parts.join(' · ');
+});
+
+const shareableWorktreeSessions = computed(() => {
+  const pid = activeProject.value?.id;
+  return app.agents.filter(
+    (a) => (!pid || a.project_id === pid) && Boolean(a.worktree_path)
+  );
+});
+
+const activeSessionWorktreeInfo = computed<{
+  branch: string;
+  path: string;
+  shared: boolean;
+} | null>(() => {
+  const eid = activeSession.value?.entityId;
+  if (!eid) return null;
+  const spec = app.agents.find((a) => a.entity_id === eid);
+  if (!spec?.worktree_path && !spec?.worktree_branch) return null;
+  return {
+    branch: spec.worktree_branch || 'worktree',
+    path: spec.worktree_path || '',
+    shared: spec.worktree_mode === 'shared',
+  };
 });
 
 function integrationsForRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
@@ -8170,6 +8203,11 @@ function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string)
   spawnForm.initial_prompt = '';
   spawnForm.customRuntime = '';
   spawnForm.security_profile = loadPreferredSecurityProfile();
+  // Reset alongside the other per-spawn fields (#39 added it but left it out). It is held only
+  // in memory with no preference key behind it, so without this a one-off "shared" pick in the
+  // panel silently carried into the next spawn — including a keyboard one, where there is no UI
+  // to notice it in.
+  spawnForm.worktree_choice = 'isolated';
   spawnForm.execution_target = 'native';
   spawnForm.execution_distro = usableWslDistros.value[0] ?? '';
   if (!hostEnv.value) {
@@ -8305,6 +8343,13 @@ async function spawnWithRuntime(
   const permissionMode = (
     profileOverride ? securityProfile(profileOverride) : selectedSecurityProfile.value
   ).permissionMode;
+  const isSharedWithAgent = spawnForm.worktree_choice.startsWith('agent:');
+  const sharedAgentId = isSharedWithAgent
+    ? spawnForm.worktree_choice.slice('agent:'.length)
+    : null;
+  const worktreeMode =
+    spawnForm.worktree_choice === 'shared' || isSharedWithAgent ? 'shared' : 'isolated';
+
   const spawnPayload = {
     name: chosenName,
     runtime,
@@ -8327,6 +8372,8 @@ async function spawnWithRuntime(
     model: chosenModel,
     effort: chosenEffort,
     transport: (settings.useAcpMode ? 'acp' : 'tmux') as 'acp' | 'tmux',
+    worktree_mode: worktreeMode as 'isolated' | 'shared',
+    shared_worktree_agent_id: sharedAgentId,
   };
 
   // Register the session in the rail and focus it *before* the round-trip so the click feels
@@ -9381,6 +9428,22 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-mode-swap-dot" />
             <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
           </button>
+
+          <!-- Active session worktree badge -->
+          <span
+            v-if="activeSessionWorktreeInfo"
+            class="stage-worktree-pill mono stage-desktop-only"
+            :class="{ 'stage-worktree-pill--shared': activeSessionWorktreeInfo.shared }"
+            :title="`${activeSessionWorktreeInfo.shared ? 'Shared worktree' : 'Isolated git worktree'}: ${activeSessionWorktreeInfo.path}`"
+          >
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+              <circle cx="4.5" cy="3.8" r="1.5" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="4.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="11.5" cy="6.2" r="1.5" stroke="currentColor" stroke-width="1.3" />
+              <path d="M4.5 5.3v5.4M6 11.4c2.8-.6 5.5-1.5 5.5-3.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+            </svg>
+            <span class="stage-worktree-pill__branch">{{ activeSessionWorktreeInfo.branch }}</span>
+          </span>
 
           <!-- Compact MCPs quick-manage button for active session -->
           <button
@@ -12138,6 +12201,24 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
 
               <div class="ae-field">
+                <label class="ae-label">Git Worktree</label>
+                <select v-model="spawnForm.worktree_choice" class="ae-input">
+                  <option value="isolated">Own worktree &amp; branch (isolated — recommended)</option>
+                  <option value="shared">Shared project folder (work directly in main)</option>
+                  <option
+                    v-for="peer in shareableWorktreeSessions"
+                    :key="peer.entity_id"
+                    :value="`agent:${peer.entity_id}`"
+                  >
+                    Share worktree with {{ peer.name || peer.entity_id }} ({{ peer.worktree_branch || 'worktree' }})
+                  </option>
+                </select>
+                <span class="muted" style="font-size: 11px">
+                  Git repos default to a separate per-session worktree so parallel agents don't collide. Pick Shared only when collaborating in one worktree.
+                </span>
+              </div>
+
+              <div class="ae-field">
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
                   <label class="ae-label" style="margin: 0">MCP Servers</label>
                   <button
@@ -12886,6 +12967,30 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-direction: column;
   min-height: 0;
   background: var(--ae-bg-canvas);
+}
+
+.stage-worktree-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 170px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-accent-primary, #60a5fa);
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.stage-worktree-pill--shared {
+  color: var(--ae-amber-fg, #fbbf24);
+}
+
+.stage-worktree-pill__branch {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage-mcp-btn {
