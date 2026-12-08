@@ -14569,7 +14569,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--agent {
   align-items: stretch;
-  gap: 8px;
+  gap: 12px;
 }
 
 .t3-agent-head {
@@ -14663,19 +14663,19 @@ async function quickApproveSessionReview(approvalId: string) {
 /* ---- T3 Code Minimal Collapsible Work Log ---- */
 .t3-worklog {
   margin-left: 13px;
-  padding: 6px 10px;
+  padding: 9px 12px;
   border-radius: 9px;
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   max-width: 100%;
 }
 
 .t3-worklog--with-text {
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 
 .t3-worklog-trigger {
@@ -14766,7 +14766,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -14774,7 +14774,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-item {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -14786,7 +14786,7 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-flex;
   align-items: baseline;
   gap: 8px;
-  padding: 4px 8px;
+  padding: 6px 9px;
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
   background: var(--ae-bg-elevated);
