@@ -21,6 +21,11 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import {
+  applyPendingSpawnRename,
+  reconcilePendingSpawnList,
+  type PendingSpawnEntry,
+} from '@/utils/pendingSpawn';
+import {
   buildQueuedPromptNormSet,
   isDuplicateQueuedTranscriptMessage,
   isLocalPendingRepresentedInQueue,
@@ -118,33 +123,22 @@ interface UnifiedSession {
   pending?: boolean;
 }
 
-/**
- * A session the user has asked for but the daemon has not confirmed yet. It is rendered in the
- * rail immediately so creating a session feels instant, then swapped for the real one.
- */
-interface PendingSpawn {
-  key: string;
-  label: string;
-  runtime: string;
-  projectId: string | null;
-  infraId: string | null;
-  hostId?: string;
-  sandboxId?: string;
-  createdAt: number;
-  /** Agent IDs that already existed, so an unnamed new arrival can still be matched. */
-  knownAgentIds: Set<string>;
-}
+type PendingSpawn = PendingSpawnEntry;
 
 const pendingSpawns = ref<PendingSpawn[]>([]);
+/** Maps recently resolved pending placeholder keys to their live daemon entity_id. */
+const resolvedPendingAgentIds = new Map<string, string>();
 /** Give up on a placeholder after this long and tell the user rather than spinning forever. */
 const PENDING_SPAWN_TIMEOUT_MS = 90_000;
 const PENDING_SPAWN_REFRESH_DELAYS_MS = [120, 600, 1600, 4000];
 
 function registerPendingSpawn(
-  init: Omit<PendingSpawn, 'key' | 'createdAt' | 'knownAgentIds'>
+  init: Omit<PendingSpawn, 'key' | 'createdAt' | 'knownAgentIds' | 'requestedLabel' | 'pendingRename'>
 ): PendingSpawn {
   const entry: PendingSpawn = {
     ...init,
+    requestedLabel: init.label,
+    pendingRename: null,
     key: `pending:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     createdAt: Date.now(),
     knownAgentIds: new Set(app.agents.map((a) => a.entity_id)),
@@ -416,7 +410,33 @@ async function submitRenameSession() {
   const s = renameTargetSession.value;
   const nextName = renameDraft.value.trim();
   if (!s || !nextName || renamingSession.value) return;
-  if (!s.entityId) {
+
+  // If the session is still spinning up, apply the rename immediately to the optimistic
+  // placeholder and persist it automatically the moment the daemon reports the live entity_id.
+  if (s.pending || (!s.entityId && s.key.startsWith('pending:'))) {
+    const res = applyPendingSpawnRename(pendingSpawns.value, s.key, nextName);
+    if (res.updated) {
+      pendingSpawns.value = res.list;
+      showRenameModal.value = false;
+      renameTargetSession.value = null;
+      app.addToast('success', 'Session renamed', nextName);
+      return;
+    }
+    const resolvedId = resolvedPendingAgentIds.get(s.key);
+    if (!resolvedId) {
+      app.addToast('warning', 'Session still starting', 'Try renaming again once it appears.');
+      return;
+    }
+    renameTargetSession.value = {
+      ...s,
+      key: `agent:${resolvedId}`,
+      entityId: resolvedId,
+      pending: false,
+    };
+  }
+
+  const targetEntityId = renameTargetSession.value?.entityId;
+  if (!targetEntityId) {
     app.addToast('danger', 'Rename unavailable', 'External sessions cannot be renamed from MetroDeck.');
     return;
   }
@@ -426,7 +446,7 @@ async function submitRenameSession() {
   }
   renamingSession.value = true;
   try {
-    const saved = await app.renameAgent(s.entityId, nextName);
+    const saved = await app.renameAgent(targetEntityId, nextName);
     const displayName = saved?.name || nextName;
     showRenameModal.value = false;
     renameTargetSession.value = null;
@@ -1370,38 +1390,52 @@ watch(
  */
 function reconcilePendingSpawns() {
   if (pendingSpawns.value.length === 0) return;
-  const now = Date.now();
-  const remaining: PendingSpawn[] = [];
-  // Two placeholders can share a name, so never let them resolve to the same session.
-  const claimed = new Set<string>();
-  let changed = false;
+  const { remaining, resolved, expired, changed } = reconcilePendingSpawnList(
+    pendingSpawns.value,
+    app.agents,
+    Date.now(),
+    PENDING_SPAWN_TIMEOUT_MS
+  );
 
-  for (const p of pendingSpawns.value) {
-    const sameProject = app.agents.filter(
-      (a) => (a.project_id ?? null) === p.projectId && !claimed.has(a.entity_id)
+  for (const { pending: p, agent: match, deferredRename } of resolved) {
+    resolvedPendingAgentIds.set(p.key, match.entity_id);
+    const liveKey = `agent:${match.entity_id}`;
+    if (selectedKey.value === p.key) {
+      selectedKey.value = liveKey;
+    }
+    if (renameTargetSession.value?.key === p.key) {
+      renameTargetSession.value = {
+        ...renameTargetSession.value,
+        key: liveKey,
+        entityId: match.entity_id,
+        pending: false,
+      };
+    }
+    if (deferredRename) {
+      const previousServerName = match.name;
+      // Apply optimistically right away so swapping placeholder -> real session never flickers.
+      match.name = deferredRename;
+      void app.renameAgent(match.entity_id, deferredRename).catch((err) => {
+        const live = app.agents.find((a) => a.entity_id === match.entity_id);
+        if (live && live.name === deferredRename) {
+          live.name = previousServerName;
+        }
+        app.addToast(
+          'warning',
+          'Could not save rename',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    }
+  }
+
+  for (const p of expired) {
+    if (selectedKey.value === p.key) selectedKey.value = null;
+    app.addToast(
+      'warning',
+      'Session did not start',
+      `"${p.label}" never reported in — check the target machine.`
     );
-    const match =
-      sameProject.find((a) => (a.name ?? '').trim() === p.label) ??
-      sameProject.find((a) => !p.knownAgentIds.has(a.entity_id));
-    if (match) {
-      claimed.add(match.entity_id);
-      changed = true;
-      if (selectedKey.value === p.key) {
-        selectedKey.value = `agent:${match.entity_id}`;
-      }
-      continue;
-    }
-    if (now - p.createdAt > PENDING_SPAWN_TIMEOUT_MS) {
-      changed = true;
-      if (selectedKey.value === p.key) selectedKey.value = null;
-      app.addToast(
-        'warning',
-        'Session did not start',
-        `"${p.label}" never reported in — check the target machine.`
-      );
-      continue;
-    }
-    remaining.push(p);
   }
 
   if (changed) {
@@ -4192,7 +4226,7 @@ function onKeyDown(e: KeyboardEvent) {
       openSpawnModal();
       return;
     case 'r':
-      if (!activeSession.value?.entityId) return;
+      if (!activeSession.value || (!activeSession.value.entityId && !activeSession.value.pending)) return;
       e.preventDefault();
       openRenameModal(activeSession.value);
       return;
