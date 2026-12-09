@@ -36,6 +36,11 @@ import {
   parseUserInterruptMarker,
   type InterruptKind,
 } from '@/utils/chatInterrupted';
+import {
+  formatPromptPreview,
+  parsePromptMessage,
+  type SpecialChatMessage,
+} from '@/utils/specialChatMessages';
 import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
@@ -84,6 +89,7 @@ import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
 import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
 import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
+import AeSpecialMessageCard from '@/components/AeSpecialMessageCard.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 import AeMcpEditorModal from '@/components/AeMcpEditorModal.vue';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
@@ -1196,23 +1202,36 @@ function openFeedTurnContextMenu(
     images?: string[];
     calls?: unknown[];
     thoughts?: unknown[];
+    specialMessage?: SpecialChatMessage;
   }
 ) {
   const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
   if (sel) return;
-  const cleanText =
-    item.role === 'user' ? parseUserMessageParts(item.text, item.images).text : item.text;
+  const isSpecial = Boolean(item.specialMessage);
+  const cleanText = isSpecial
+    ? item.specialMessage!.body || item.text
+    : item.role === 'user'
+      ? parseUserMessageParts(item.text, item.images).text
+      : item.text;
   const items: ContextMenuItem[] = [];
 
   if (cleanText) {
     items.push({
       id: 'copy-msg',
-      label: item.role === 'user' ? 'Copy Message' : 'Copy Response',
+      label: isSpecial
+        ? `Copy ${item.specialMessage!.badge}`
+        : item.role === 'user'
+          ? 'Copy Message'
+          : 'Copy Response',
       icon: 'copy',
       action: () =>
-        void copyTextWithToast(cleanText, item.role === 'user' ? 'Message' : 'Response', app.addToast),
+        void copyTextWithToast(
+          cleanText,
+          isSpecial ? item.specialMessage!.badge : item.role === 'user' ? 'Message' : 'Response',
+          app.addToast
+        ),
     });
-    if (item.role === 'user') {
+    if (item.role === 'user' && !isSpecial) {
       items.push({
         id: 'reuse-prompt',
         label: 'Reuse in Composer',
@@ -1276,7 +1295,11 @@ function openFeedTurnContextMenu(
 
   if (items.length === 0) return;
   openContextMenu(ev, {
-    title: item.role === 'user' ? 'Message' : activeSession.value?.runtime || 'Assistant',
+    title: isSpecial
+      ? item.specialMessage!.badge
+      : item.role === 'user'
+        ? 'Message'
+        : activeSession.value?.runtime || 'Assistant',
     items,
   });
 }
@@ -1821,7 +1844,9 @@ const isUserNearBottom = ref(true);
 const unseenMessagesCount = ref(0);
 const expandedToolKey = ref<string | null>(null);
 const expandedActivityIds = ref<Set<string>>(new Set());
-const sessionPreviews = reactive<Record<string, { role: string; snippet: string }>>({});
+const sessionPreviews = reactive<
+  Record<string, { role: string; snippet: string; prefix?: string }>
+>({});
 let transcriptTimer: ReturnType<typeof setTimeout> | null = null;
 let activeTranscriptAbort: AbortController | null = null;
 const inFlightPrefetches = new Set<string>();
@@ -1966,12 +1991,23 @@ function fingerprintTranscript(
 
 function extractLastBlockPreview(
   messages: TranscriptMessage[]
-): { role: string; snippet: string } | null {
+): { role: string; snippet: string; prefix?: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role === 'system') continue;
     const raw = (m.text || '').trim();
     if (!raw) continue;
+    if (m.role === 'user') {
+      const formatted = formatPromptPreview(raw);
+      if (formatted.text) {
+        return {
+          role: formatted.isSpecial ? 'special' : 'user',
+          prefix: formatted.prefix,
+          snippet: formatted.text.slice(0, 140),
+        };
+      }
+      continue;
+    }
     const firstLines = raw
       .split(/\r?\n/)
       .map((l) => l.replace(/^[#>*\-\s`]+/, '').trim())
@@ -1985,7 +2021,9 @@ function extractLastBlockPreview(
   return null;
 }
 
-function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string } | null {
+function sessionPreviewFor(
+  s: UnifiedSession
+): { role: string; snippet: string; prefix?: string } | null {
   const key = s.entityId || s.key;
   if (sessionPreviews[key]) return sessionPreviews[key];
   // Instant fallback from local durable eventLog before transcript fetch completes
@@ -2003,6 +2041,16 @@ function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string }
       (s.clawtreeName && ev.entity_id === s.clawtreeName);
     if (!matches) continue;
     const f = formatEventLine(ev);
+    if (f.kind === 'user' && f.text) {
+      const formatted = formatPromptPreview(f.text);
+      if (formatted.text) {
+        return {
+          role: formatted.isSpecial ? 'special' : 'user',
+          prefix: formatted.prefix,
+          snippet: formatted.text.slice(0, 140),
+        };
+      }
+    }
     const firstLines = (f.text || '')
       .split(/\r?\n/)
       .map((l) => l.replace(/^[#>*\-\s`]+/, '').trim())
@@ -2155,7 +2203,7 @@ interface SessionRowView {
   envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
   queuedCount: number;
   reviewCount: number;
-  preview: { role: string; snippet: string } | null;
+  preview: { role: string; snippet: string; prefix?: string } | null;
   previewLoading: boolean;
   skeletonWidth: string;
   timing: SessionResponseTiming | null;
@@ -2616,6 +2664,8 @@ interface CorrelatedTurnItem {
   queued?: boolean;
   images?: string[];
   interruptedKind?: InterruptKind;
+  specialMessage?: SpecialChatMessage;
+  systemNotice?: string;
 }
 
 function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false): string {
@@ -2719,10 +2769,11 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         }
         const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
         pendingInterrupt = null;
+        const parsedPrompt = parsePromptMessage(parsedInt.cleanText);
         items.push({
           id: msg.id,
           role: 'user',
-          text: parsedInt.cleanText,
+          text: parsedPrompt.cleanText,
           calls: [],
           thoughts: [],
           notes: [],
@@ -2731,6 +2782,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           queued: Boolean(msg.queued),
           images: msg.images,
           interruptedKind: attachedInterrupt,
+          specialMessage: parsedPrompt.special ?? undefined,
+          systemNotice: parsedPrompt.systemNotice ?? undefined,
         });
         continue;
       }
@@ -9167,7 +9220,13 @@ async function quickApproveSessionReview(approvalId: string) {
                       </span>
                     </template>
                     <template v-else-if="rowView(s.key).preview">
-                      <span v-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
+                      <span
+                        v-if="rowView(s.key).preview?.role === 'special' && rowView(s.key).preview?.prefix"
+                        class="preview-special"
+                      >
+                        {{ rowView(s.key).preview?.prefix }}:
+                      </span>
+                      <span v-else-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
                       <span class="session-row__preview-text">{{ rowView(s.key).preview?.snippet }}</span>
                     </template>
                     <span
@@ -10275,7 +10334,11 @@ async function quickApproveSessionReview(approvalId: string) {
               v-for="(item, itemIdx) in feedItems"
               :key="item.id"
               class="t3-turn"
-              :class="`t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`"
+              :class="
+                item.specialMessage
+                  ? 't3-turn--special'
+                  : `t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`
+              "
               @contextmenu="openFeedTurnContextMenu($event, item)"
             >
               <!-- Standalone Interrupted Event: compact non-bubble divider -->
@@ -10293,8 +10356,31 @@ async function quickApproveSessionReview(approvalId: string) {
                 </div>
               </template>
 
+              <!-- Non-User / Special Message (Code Review, Agent Message, Approval, Goal, System Notice) -->
+              <template v-else-if="item.specialMessage">
+                <div v-if="item.systemNotice" class="t3-attached-notice" role="status">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
+                    <path d="M8 5.2v.4M8 7.4v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                  <span>{{ item.systemNotice }}</span>
+                </div>
+                <AeSpecialMessageCard
+                  :message="item.specialMessage"
+                  :timestamp="item.created_at ? formatTime(item.created_at) : null"
+                  :queued="item.queued"
+                />
+              </template>
+
               <!-- User Message: Clean right-aligned T3 Code pill -->
               <template v-else-if="item.role === 'user'">
+                <div v-if="item.systemNotice" class="t3-attached-notice" role="status">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
+                    <path d="M8 5.2v.4M8 7.4v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                  <span>{{ item.systemNotice }}</span>
+                </div>
                 <div class="t3-user-bubble" :class="{ 't3-user-bubble--queued': item.queued }">
                   <div
                     v-if="item.interruptedKind"
@@ -15059,6 +15145,37 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--user {
   align-items: flex-end;
+}
+
+.t3-turn--special {
+  align-items: stretch;
+}
+
+.t3-attached-notice {
+  align-self: stretch;
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.t3-attached-notice svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.preview-special {
+  color: var(--ae-violet-fg, #a78bfa);
+  font-weight: 600;
+  margin-right: 3px;
+  flex-shrink: 0;
 }
 
 .t3-user-bubble {

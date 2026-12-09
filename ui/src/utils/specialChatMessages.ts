@@ -1,0 +1,364 @@
+/**
+ * Classify and parse non-user / automated prompt messages in an agent transcript
+ * (Code Reviews, inter-agent messages, Inbox Q&A answers, Access/Compute/Extension approvals,
+ * Autonomous /goal prompts, Project Orchestrator bootstraps, and MetroDeck system notices)
+ * so WorkView can render them as structured, visually distinct cards instead of user bubbles.
+ */
+
+export type SpecialMessageKind =
+  | 'code_review'
+  | 'agent_message'
+  | 'approval_answer'
+  | 'access_granted'
+  | 'goal'
+  | 'orchestrator'
+  | 'system';
+
+export type SpecialMessageTone =
+  | 'emerald'
+  | 'amber'
+  | 'rose'
+  | 'violet'
+  | 'cyan'
+  | 'indigo'
+  | 'slate';
+
+export interface SpecialChatMessage {
+  kind: SpecialMessageKind;
+  tone: SpecialMessageTone;
+  badge: string;
+  subBadge?: string;
+  title?: string;
+  meta?: string;
+  body: string;
+  /** Compact prefix used in sidebar session previews instead of "You:". */
+  previewPrefix: string;
+  /** True for long automated bootstrap/system blocks that benefit from a compact collapsed default. */
+  collapsible?: boolean;
+}
+
+export interface ParsedPromptMessage {
+  /** Non-null when a leading `[MetroDeck System Notice: ...]` was prepended to a real user prompt. */
+  systemNotice: string | null;
+  /** Non-null when the entire message is a special non-user message (review, agent, system, etc.). */
+  special: SpecialChatMessage | null;
+  /** Clean text (with any leading prepended system notice stripped for user messages). */
+  cleanText: string;
+}
+
+const LEADING_SYSTEM_NOTICE_RE =
+  /^\[MetroDeck System Notice:\s*([^\]]+)\]\s*(?:\r?\n\s*\r?\n)?([\s\S]*)$/i;
+
+function stripTrailingInstruction(text: string): string {
+  return text
+    .replace(
+      /\n\nPlease (?:address this feedback|act on the operator's note|resolve this issue)[\s\S]*$/i,
+      ''
+    )
+    .replace(/\s+Review is complete — continue with any remaining tasks[\s\S]*$/i, '')
+    .trim();
+}
+
+function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
+  if (!trimmed) return null;
+
+  // 1. Code Review — APPROVED (current & legacy formats)
+  const crApproved = trimmed.match(
+    /^\[MetroDeck Code Review APPROVED\]\s+"([^"]+)"\s+on branch '([^']+)'\s+\(([^)]+)\)\.?\s*([\s\S]*)$/i
+  );
+  if (crApproved) {
+    const [, title, branch, outcome, rest] = crApproved;
+    const noteMatch = rest.match(/Operator note:\s*\n([\s\S]*?)(?:\n\nPlease act on|$)/i);
+    const note = noteMatch ? noteMatch[1].trim() : '';
+    const body = note ? `${outcome}\n\n${note}` : outcome;
+    return {
+      kind: 'code_review',
+      tone: 'emerald',
+      badge: 'Code Review',
+      subBadge: 'Approved',
+      title,
+      meta: branch,
+      body,
+      previewPrefix: 'Review',
+    };
+  }
+  const crApprovedLegacy = trimmed.match(
+    /^\[MetroDeck Code Review APPROVED\]\s+Branch '([^']+)'\s+\(([^)]+)\)\s*([\s\S]*)$/i
+  );
+  if (crApprovedLegacy) {
+    const [, branch, title, rest] = crApprovedLegacy;
+    return {
+      kind: 'code_review',
+      tone: 'emerald',
+      badge: 'Code Review',
+      subBadge: 'Approved',
+      title,
+      meta: branch,
+      body: rest.trim() || 'Approved and completed.',
+      previewPrefix: 'Review',
+    };
+  }
+
+  // 2. Code Review — Approval Execution Failed
+  const crFailed = trimmed.match(
+    /^\[MetroDeck Code Review\s*[—–-]\s*Approval Execution Failed\]\s+"([^"]+)"\s+on branch '([^']+)'\s*(?:->|→)\s*'([^']+)'[^:]*:\s*([\s\S]*)$/i
+  );
+  if (crFailed) {
+    const [, title, branch, baseBranch, rest] = crFailed;
+    return {
+      kind: 'code_review',
+      tone: 'rose',
+      badge: 'Code Review',
+      subBadge: 'Execution Failed',
+      title,
+      meta: `${branch} → ${baseBranch}`,
+      body: stripTrailingInstruction(rest.trim()) || rest.trim(),
+      previewPrefix: 'Review',
+    };
+  }
+
+  // 3. Code Review — Changes Requested (current & legacy formats)
+  const crChanges = trimmed.match(
+    /^\[MetroDeck Code Review\s*[—–-]\s*Changes Requested\]\s+"([^"]+)"\s+on branch '([^']+)'\s*(?:->|→)\s*'([^']+)'(?:\s+needs changes:\s*|\s+)([\s\S]*)$/i
+  );
+  if (crChanges) {
+    const [, title, branch, baseBranch, rest] = crChanges;
+    const cleaned = stripTrailingInstruction(rest.trim());
+    return {
+      kind: 'code_review',
+      tone: 'amber',
+      badge: 'Code Review',
+      subBadge: 'Changes Requested',
+      title,
+      meta: `${branch} → ${baseBranch}`,
+      body: cleaned || rest.trim(),
+      previewPrefix: 'Review',
+    };
+  }
+  const crChangesLegacy = trimmed.match(
+    /^\[MetroDeck Code Review\s*[—–-]\s*Changes Requested on branch '([^']+)'\]:\s*([\s\S]*)$/i
+  );
+  if (crChangesLegacy) {
+    const [, branch, rest] = crChangesLegacy;
+    return {
+      kind: 'code_review',
+      tone: 'amber',
+      badge: 'Code Review',
+      subBadge: 'Changes Requested',
+      meta: branch,
+      body: rest.replace(/\.\s*Please update branch[\s\S]*$/i, '').trim() || rest.trim(),
+      previewPrefix: 'Review',
+    };
+  }
+
+  // 4. Inter-Agent Message (`[From <name> (<role>)]: <msg>` or `[From <name>]: <msg>`)
+  const fromAgent = trimmed.match(/^\[From ([^\]()]+?)(?:\s+\(([^)]+)\))?\]:\s*([\s\S]+)$/);
+  if (fromAgent) {
+    const [, senderName, senderRole, body] = fromAgent;
+    return {
+      kind: 'agent_message',
+      tone: 'violet',
+      badge: 'From Agent',
+      title: senderName.trim(),
+      subBadge: senderRole?.trim() || undefined,
+      body: body.trim(),
+      previewPrefix: senderName.trim(),
+    };
+  }
+
+  // 5. Inbox Q&A Answer (`[User answered your question "<q>"]: <ans>`)
+  const qaAnswer = trimmed.match(/^\[User answered your question "([^"]+)"\]:\s*([\s\S]+)$/);
+  if (qaAnswer) {
+    const [, question, rawAns] = qaAnswer;
+    const declined = /^\[User declined to answer\]/i.test(rawAns.trim());
+    const cleanedAns = declined
+      ? rawAns.replace(/^\[User declined to answer\]\s*/i, '').replace(/^\((.*)\)$/, '$1').trim() ||
+        'Declined to answer'
+      : rawAns.trim();
+    return {
+      kind: 'approval_answer',
+      tone: declined ? 'slate' : 'cyan',
+      badge: 'Inbox Answer',
+      subBadge: declined ? 'Declined' : 'Answered',
+      title: question,
+      body: cleanedAns,
+      previewPrefix: 'Answer',
+    };
+  }
+
+  // 6. Access / Compute / Suggestion / Extension Approvals
+  const accessGranted = trimmed.match(
+    /^\[MetroDeck (Access Granted|Compute Access Granted|Suggestion Approved|Extension Installed)\]\s*([\s\S]+)$/
+  );
+  if (accessGranted) {
+    const [, label, body] = accessGranted;
+    return {
+      kind: 'access_granted',
+      tone: 'emerald',
+      badge: label,
+      body: body.trim(),
+      previewPrefix: label === 'Compute Access Granted' ? 'Compute' : 'Approved',
+    };
+  }
+
+  // 7. Autonomous /goal activation & continuation
+  const goalActivated = trimmed.match(/^\[Autonomous \/goal mode activated\]\s*\n([\s\S]+)$/);
+  if (goalActivated) {
+    const rest = goalActivated[1].trim();
+    const objMatch = rest.match(/^Objective:\s*(.+)$/m);
+    const critMatch = rest.match(/^Completion criteria:\s*(.+)$/m);
+    return {
+      kind: 'goal',
+      tone: 'indigo',
+      badge: 'Autonomous Goal',
+      subBadge: 'Started',
+      title: objMatch ? objMatch[1].trim() : undefined,
+      body: critMatch ? `Completion criteria: ${critMatch[1].trim()}` : objMatch ? '' : rest,
+      previewPrefix: 'Goal',
+    };
+  }
+  const goalCont = trimmed.match(
+    /^Continue working toward your active \/goal \(iteration (\d+\/\d+)\):\s*([\s\S]+)$/
+  );
+  if (goalCont) {
+    const [, iter, rest] = goalCont;
+    const cleaned = rest
+      .replace(/\s*Verify every deliverable with real evidence;[\s\S]*$/i, '')
+      .trim();
+    return {
+      kind: 'goal',
+      tone: 'indigo',
+      badge: 'Autonomous Goal',
+      subBadge: `Iteration ${iter}`,
+      body: cleaned || rest.trim(),
+      previewPrefix: 'Goal',
+    };
+  }
+
+  // 8. Project Orchestrator bootstrap prompt
+  const orch = trimmed.match(
+    /^\[MetroDeck Project Orchestrator(?:\s*[—–-]\s*([^\]]+))?\]\s*([\s\S]*)$/
+  );
+  if (orch) {
+    const [, projName, rest] = orch;
+    const body = rest.trim();
+    return {
+      kind: 'orchestrator',
+      tone: 'violet',
+      badge: 'Orchestrator',
+      title: projName?.trim() || 'Project Orchestrator',
+      body: body || 'Orchestrator session initialized.',
+      previewPrefix: 'Orchestrator',
+      collapsible: body.length > 260,
+    };
+  }
+
+  // 9. Daemon restart auto-resume / System notices
+  const sysRestart = trimmed.match(/^\[System:\s*([\s\S]+?)\]\s*([\s\S]*)$/);
+  if (sysRestart) {
+    const [, headerNote, rest] = sysRestart;
+    const isRestart = /daemon restarted/i.test(headerNote);
+    return {
+      kind: 'system',
+      tone: 'slate',
+      badge: isRestart ? 'Auto-Resumed' : 'System',
+      body: rest.trim() ? `${headerNote.trim()}\n\n${rest.trim()}` : headerNote.trim(),
+      previewPrefix: isRestart ? 'Resumed' : 'System',
+      collapsible: (headerNote.length + rest.length) > 320,
+    };
+  }
+
+  // 10. Generic `[MetroDeck ...]` system/automation event fallback
+  const genericMd = trimmed.match(/^\[MetroDeck\s+([^\]]+)\]\s*([\s\S]*)$/);
+  if (genericMd) {
+    const [, badge, rest] = genericMd;
+    return {
+      kind: 'system',
+      tone: 'slate',
+      badge: badge.trim(),
+      body: rest.trim() || badge.trim(),
+      previewPrefix: 'System',
+      collapsible: rest.trim().length > 320,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Parse a transcript message with `role === 'user'` to separate:
+ * - Prepended `[MetroDeck System Notice: ...]` banners attached to a real user prompt, and
+ * - Standalone non-user messages (code reviews, inter-agent messages, approvals, goals, system notices).
+ */
+export function parsePromptMessage(rawText: string): ParsedPromptMessage {
+  const input = rawText ?? '';
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { systemNotice: null, special: null, cleanText: input };
+  }
+
+  // Check if a `[MetroDeck System Notice: ...]` was prepended onto a real prompt
+  const noticeMatch = trimmed.match(LEADING_SYSTEM_NOTICE_RE);
+  if (noticeMatch) {
+    const noticeText = noticeMatch[1].trim();
+    const remainder = noticeMatch[2].trim();
+    if (!remainder) {
+      return {
+        systemNotice: null,
+        special: {
+          kind: 'system',
+          tone: 'slate',
+          badge: 'System Notice',
+          body: noticeText,
+          previewPrefix: 'System',
+        },
+        cleanText: noticeText,
+      };
+    }
+    const innerSpecial = parseSpecialOnly(remainder);
+    return {
+      systemNotice: noticeText,
+      special: innerSpecial,
+      cleanText: remainder,
+    };
+  }
+
+  const special = parseSpecialOnly(trimmed);
+  if (special) {
+    return {
+      systemNotice: null,
+      special,
+      cleanText: trimmed,
+    };
+  }
+
+  return {
+    systemNotice: null,
+    special: null,
+    cleanText: input,
+  };
+}
+
+/**
+ * Format a compact sidebar preview for a message whose raw role is `'user'`.
+ */
+export function formatPromptPreview(rawText: string): { prefix: string; text: string; isSpecial: boolean } {
+  const parsed = parsePromptMessage(rawText);
+  if (parsed.special) {
+    const headline = parsed.special.title
+      ? parsed.special.body
+        ? `${parsed.special.title} — ${parsed.special.body}`
+        : parsed.special.title
+      : parsed.special.body;
+    return {
+      prefix: parsed.special.previewPrefix,
+      text: headline.replace(/\s+/g, ' ').trim(),
+      isSpecial: true,
+    };
+  }
+  return {
+    prefix: 'You',
+    text: parsed.cleanText.replace(/\s+/g, ' ').trim(),
+    isSpecial: false,
+  };
+}
