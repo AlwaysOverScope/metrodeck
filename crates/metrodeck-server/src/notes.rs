@@ -138,6 +138,12 @@ pub struct WriteNoteRequest {
     pub runtime: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    /// Version this write was composed from, as returned by `read_note`.
+    ///
+    /// When set, the write is rejected if the note has changed since — without it a caller
+    /// that read, thought, then wrote silently destroys anything typed in between.
+    #[serde(default)]
+    pub base_version: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -925,6 +931,25 @@ pub fn read_note(
     })
 }
 
+/// Reject a write composed from a stale revision.
+///
+/// `base_version` is opt-in: callers that do not pass one keep the previous last-write-wins
+/// behaviour. Callers that do pass one (agents, which read, think for a while, then write a
+/// whole file) get told to re-read instead of silently discarding whatever the user typed in
+/// the meantime.
+fn check_base_version(rel_str: &str, current: usize, base: Option<usize>) -> Result<(), String> {
+    let Some(base) = base else {
+        return Ok(());
+    };
+    if current == base {
+        return Ok(());
+    }
+    Err(format!(
+        "conflict: `{rel_str}` is at version {current} but this write was composed from version \
+         {base}. Re-read the note, merge your change into the current content, and write again."
+    ))
+}
+
 pub fn write_note_with_meta(
     state: &AppState,
     req: &WriteNoteRequest,
@@ -954,6 +979,12 @@ pub fn write_note_with_meta(
             sync_external_disk_change(&canon_root, &rel_str, &prev_disk);
         }
     }
+
+    // Optimistic concurrency: a caller that read, thought, then wrote must not clobber edits
+    // made in between. Opt-in so existing callers keep working, but once a `base_version` is
+    // supplied a stale write fails loudly instead of silently losing the other author's text.
+    let current_version = load_versions(&canon_root, &rel_str).len();
+    check_base_version(&rel_str, current_version, req.base_version)?;
 
     fs::write(&full, &req.content).map_err(|e| format!("write note: {e}"))?;
     let canonical = fs::canonicalize(&full).unwrap_or(full);
@@ -1013,6 +1044,7 @@ pub fn write_note(
             session_id: None,
             runtime: None,
             summary: None,
+                        base_version: None,
         },
     )
 }
@@ -1444,6 +1476,7 @@ pub fn check_note_item(
                 if req.checked { "Checked" } else { "Unchecked" },
                 req.needle.trim()
             )),
+            base_version: None,
         },
     )
 }
@@ -2028,6 +2061,7 @@ pub async fn api_sync_notes_google_drive(
                                 session_id: None,
                                 runtime: None,
                                 summary: Some("Synced from Google Drive".into()),
+                        base_version: None,
                             },
                         ) {
                             Ok(saved) => pulled.push(saved.rel_path),
@@ -2064,6 +2098,24 @@ pub async fn api_sync_notes_google_drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_writes_are_rejected_so_concurrent_edits_are_never_silently_lost() {
+        // No base_version: legacy callers keep working (last write wins).
+        assert!(check_base_version("Spec.md", 7, None).is_ok());
+        // Composed from the current version: safe to apply.
+        assert!(check_base_version("Spec.md", 7, Some(7)).is_ok());
+
+        // Composed from an older version — someone edited in between. This is the case that
+        // destroyed the user's bullets: an agent read v2, thought, then wrote over v3.
+        let err = check_base_version("Bug Fixes.md", 3, Some(2)).unwrap_err();
+        assert!(err.contains("conflict"), "err was: {err}");
+        assert!(err.contains("version 3") || err.contains("at version 3"), "err was: {err}");
+        assert!(err.contains("Re-read"), "error must tell the caller what to do: {err}");
+
+        // A base ahead of current is equally wrong and must not be waved through.
+        assert!(check_base_version("Spec.md", 3, Some(5)).is_err());
+    }
 
     #[test]
     fn computes_clean_line_diff_for_checkbox_flip() {

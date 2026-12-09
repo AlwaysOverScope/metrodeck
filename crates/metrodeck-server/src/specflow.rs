@@ -953,6 +953,11 @@ pub fn write_specflow_context(
             session_id: req.session_id.clone(),
             runtime: None,
             summary: req.summary.clone(),
+            // Unguarded for now, matching this path's previous behaviour. `.context` writes have
+            // the same exposure as spec writes — an agent composing one while the user types can
+            // replace what they wrote — so this should carry the caller's base version once the
+            // `.context` API threads one through.
+            base_version: None,
         },
     )?;
 
