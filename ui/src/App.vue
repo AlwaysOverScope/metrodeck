@@ -691,6 +691,11 @@ onMounted(async () => {
                   );
                 }
                 const preferTailscale = isAndroidNativeApp();
+                const keepDesktopLocalDaemon =
+                  isTauriShell() &&
+                  !isAndroidNativeApp() &&
+                  isLocalhostUrl(settings.serverUrl) &&
+                  (await app.checkDaemonHealth('http://127.0.0.1:8420')).ok;
                 for (const infra of infras) {
                   const candidates = collectInfraCandidates(infra).filter(
                     (c) => c.kind !== 'localhost'
@@ -713,9 +718,12 @@ onMounted(async () => {
                       attachedKind = race.kind;
                       attachedMs = race.latencyMs;
                     }
-                    // Only point settings.serverUrl at a core ae-daemon (/api/v1/*), never standalone ae-infra (:8430)
+                    // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430),
+                    // and never hijack Desktop Tauri off a healthy local daemon (127.0.0.1:8420).
                     if (race.isDaemon && !attachedDaemonName) {
-                      settings.setServerUrl(race.url);
+                      if (!keepDesktopLocalDaemon) {
+                        settings.setServerUrl(race.url);
+                      }
                       attachedDaemonName = infra.name;
                       saveInfraProfile({
                         name: infra.name,
