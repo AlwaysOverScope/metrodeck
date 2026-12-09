@@ -22,7 +22,7 @@ const sf = useSpecFlowStore();
 
 const sidebarMode = ref<'specs' | 'agents'>('specs');
 const mobileSidebarOpen = ref(false);
-const activeSubView = ref<'doc' | 'activity'>('doc');
+const activeSubView = ref<'doc' | 'context' | 'activity'>('doc');
 const rawSourceMode = ref(false);
 const activeCommentId = ref<string | null>(null);
 const fullscreenCommentId = ref<string | null>(null);
@@ -70,6 +70,8 @@ const newAgentModal = ref<{
 } | null>(null);
 
 const activeSpecPath = computed(() => sf.activeSpecPath);
+const activeContextPath = computed(() => sf.activeContextPath);
+const activeHasContext = computed(() => sf.hasContextForSpec(activeSpecPath.value));
 const activeIsBoard = computed(() => sf.isBoardPath(activeSpecPath.value));
 const activeMeta = computed(() =>
   activeSpecPath.value ? sf.getSpecMeta(activeSpecPath.value) : null
@@ -207,10 +209,19 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown);
   sf.stopBackgroundSync();
   void sf.flushActiveContent();
+  void sf.flushActiveContext();
 });
 
 function handleSelectSpec(relPath: string) {
   sidebarMode.value = 'specs';
+  fullscreenCommentId.value = null;
+  mobileSidebarOpen.value = false;
+  void sf.openSpec(relPath);
+}
+
+function handleSelectSpecContext(relPath: string) {
+  sidebarMode.value = 'specs';
+  activeSubView.value = 'context';
   fullscreenCommentId.value = null;
   mobileSidebarOpen.value = false;
   void sf.openSpec(relPath);
@@ -488,6 +499,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         :selected-agent-id="selectedAgent?.entity_id ?? null"
         :active-drawer="activeDrawer"
         @select-spec="handleSelectSpec"
+        @select-spec-context="handleSelectSpecContext"
         @select-spec-activity="handleSelectSpecActivity"
         @select-agent="handleSelectAgent"
         @open-quick-ask="quickAskOpen = true"
@@ -660,10 +672,10 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 <span class="sf-crumb__title">{{ activeBreadcrumb.title }}</span>
               </div>
 
-              <span v-if="sf.savingFile" class="sf-saving-tag">Saving…</span>
+              <span v-if="sf.savingFile || sf.savingContext" class="sf-saving-tag">Saving…</span>
             </div>
 
-            <!-- Center: Clean 2-Way Toggle (Note|Activity or Canvas|Activity) -->
+            <!-- Center: Clean 3-Way Toggle (Note/Canvas | Context | Activity) -->
             <div v-if="activeSpecPath" class="sf-topbar__center">
               <div class="sf-view-toggle" role="tablist">
                 <button
@@ -675,6 +687,22 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                   @click="activeSubView = 'doc'"
                 >
                   {{ activeIsBoard ? 'Canvas' : 'Note' }}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="sf-view-toggle__btn"
+                  :class="{ 'is-active': activeSubView === 'context' }"
+                  :aria-selected="activeSubView === 'context'"
+                  :title="activeContextPath ? `Twin agent brain-dump file (${activeContextPath})` : 'Twin .context file'"
+                  @click="activeSubView = 'context'"
+                >
+                  Context
+                  <span
+                    v-if="activeHasContext"
+                    class="sf-view-dot sf-view-dot--ctx"
+                    title="Has agent context notes"
+                  />
                 </button>
                 <button
                   type="button"
@@ -771,7 +799,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     Auto-Routing Preferences
                   </button>
                   <button
-                    v-if="!activeIsBoard"
+                    v-if="!activeIsBoard || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="
@@ -780,6 +808,17 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     "
                   >
                     {{ rawSourceMode ? 'Switch to Live Editor' : 'View Raw Markdown' }}
+                  </button>
+                  <button
+                    v-if="activeHasContext"
+                    type="button"
+                    class="sf-pop-item"
+                    @click="
+                      overflowOpen = false;
+                      void sf.clearActiveContext();
+                    "
+                  >
+                    Clear Twin .context
                   </button>
                   <button
                     type="button"
@@ -917,7 +956,50 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               :spec-path="activeSpecPath"
               @open-agent="handleSelectAgent"
               @open-comment-fullscreen="(id) => (fullscreenCommentId = id)"
+              @open-context="activeSubView = 'context'"
             />
+
+            <div v-else-if="activeSubView === 'context'" class="sf-context-stage">
+              <div class="sf-context-banner">
+                <div class="sf-context-banner__info">
+                  <span class="sf-context-badge mono">.context</span>
+                  <span class="sf-context-banner__path mono">{{ activeContextPath }}</span>
+                  <span class="sf-context-banner__hint">
+                    Agent exploration &amp; brain-dump layer — keeps {{ activeBreadcrumb.title }} clean.
+                  </span>
+                </div>
+                <div class="sf-context-banner__acts">
+                  <button
+                    type="button"
+                    class="sf-strip-btn"
+                    @click="activeSubView = 'doc'"
+                  >
+                    Back to {{ activeIsBoard ? 'Canvas' : 'Spec' }}
+                  </button>
+                  <button
+                    v-if="sf.activeContextContent.trim().length > 0"
+                    type="button"
+                    class="sf-strip-btn"
+                    @click="sf.clearActiveContext()"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+              <SfSpecEditor
+                :title="`${activeBreadcrumb.title} — Context`"
+                :subtitle="activeContextPath ? `Twin layer · ${activeContextPath}` : ''"
+                placeholder="Agents dump exploration notes, codebase traces, test logs, and progress context here so your spec stays clean. Click here to add manual context or run Explore…"
+                :model-value="sf.activeContextContent"
+                :raw-source-mode="rawSourceMode"
+                :comments="[]"
+                :active-comment-id="null"
+                :comments-enabled="false"
+                @update:model-value="sf.updateActiveContext"
+                @send-bottom-prompt="handleBottomNotePrompt"
+                @open-wikilink="handleOpenWikilink"
+              />
+            </div>
 
             <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
               <AeCanvasBoard
@@ -1780,6 +1862,67 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   height: 6px;
   border-radius: 50%;
   background: var(--ae-amber-fg, #f59e0b);
+}
+
+.sf-view-dot--ctx {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ae-accent-primary, #8b7dff);
+}
+
+.sf-context-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.sf-context-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 6%, var(--ae-bg-elevated, #10121a));
+  flex-wrap: wrap;
+}
+
+.sf-context-banner__info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.sf-context-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 18%, transparent);
+  color: var(--ae-accent-primary, #a5b4fc);
+  border: 1px solid color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 36%, transparent);
+}
+
+.sf-context-banner__path {
+  font-size: 11.5px;
+  color: var(--ae-text-secondary, #c2c9d6);
+}
+
+.sf-context-banner__hint {
+  font-size: 12px;
+  color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-context-banner__acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .sf-explore-btn {

@@ -911,7 +911,7 @@ fn collect_project_notes_for_bundle(
                 walk(base, &path, out);
             } else if meta.is_file() {
                 let low = name_str.to_lowercase();
-                let max_bytes = if low.ends_with(".board.json") {
+                let max_bytes = if low.ends_with(".board.json") || low.ends_with(".context") {
                     512 * 1024
                 } else if low.ends_with(".md") {
                     256 * 1024

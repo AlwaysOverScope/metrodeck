@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeSpecDiff,
+  contextPathForSpec,
   doesCommentMatchBlock,
   extractChecklistGroups,
+  findTwinSpecForContext,
   isCommentAttachedToDoc,
+  isContextPath,
 } from '../src/utils/specflow.ts';
 import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
 
@@ -104,4 +107,22 @@ test('comment anchor matching supports exact quotes, fuzzy edits near line_hint,
   // General comments (no quote) are always attached
   const general = makeComment(null, null);
   assert.equal(isCommentAttachedToDoc(general, doc), true);
+});
+
+test('twin .context path helpers pair specs, boards, and nested folders consistently', () => {
+  assert.equal(isContextPath('Auth.context'), true);
+  assert.equal(isContextPath('Backend/Auth.CONTEXT'), true);
+  assert.equal(isContextPath('Auth.md'), false);
+  assert.equal(isContextPath(null), false);
+
+  assert.equal(contextPathForSpec('Auth.md'), 'Auth.context');
+  assert.equal(contextPathForSpec('Backend/Auth.md'), 'Backend/Auth.context');
+  assert.equal(contextPathForSpec('Arch/Flow.board.json'), 'Arch/Flow.context');
+  assert.equal(contextPathForSpec('Notes/Draft.txt'), 'Notes/Draft.context');
+  assert.equal(contextPathForSpec('Auth.context'), 'Auth.context');
+
+  const files = ['Auth.md', 'Auth.context', 'Arch/Flow.board.json', 'Arch/Flow.context', 'Orphan.context'];
+  assert.equal(findTwinSpecForContext('Auth.context', files), 'Auth.md');
+  assert.equal(findTwinSpecForContext('Arch/Flow.context', files), 'Arch/Flow.board.json');
+  assert.equal(findTwinSpecForContext('Orphan.context', files), null);
 });
