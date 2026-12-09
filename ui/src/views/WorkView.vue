@@ -22,6 +22,10 @@ import {
 } from '@/utils/sessionNaming';
 import {
   applyPendingSpawnRename,
+  attachPendingSpawnCommandId,
+  consumeDirectPendingSpawn,
+  dropPendingSpawnByCommandId,
+  markPendingSpawnForDelete,
   reconcilePendingSpawnList,
   type PendingSpawnEntry,
 } from '@/utils/pendingSpawn';
@@ -138,19 +142,71 @@ interface UnifiedSession {
 type PendingSpawn = PendingSpawnEntry;
 
 const pendingSpawns = ref<PendingSpawn[]>([]);
+/** Live agent IDs currently shutting down (or auto-deleting after an early cancel) so they vanish immediately with zero flicker. */
+const deletingAgentIds = ref<Set<string>>(new Set());
 /** Maps recently resolved pending placeholder keys to their live daemon entity_id. */
 const resolvedPendingAgentIds = new Map<string, string>();
 /** Give up on a placeholder after this long and tell the user rather than spinning forever. */
 const PENDING_SPAWN_TIMEOUT_MS = 90_000;
 const PENDING_SPAWN_REFRESH_DELAYS_MS = [120, 600, 1600, 4000];
 
+function addDeletingAgentId(agentId: string) {
+  if (deletingAgentIds.value.has(agentId)) return;
+  const next = new Set(deletingAgentIds.value);
+  next.add(agentId);
+  deletingAgentIds.value = next;
+}
+
+function removeDeletingAgentId(agentId: string) {
+  if (!deletingAgentIds.value.has(agentId)) return;
+  const next = new Set(deletingAgentIds.value);
+  next.delete(agentId);
+  deletingAgentIds.value = next;
+}
+
+function isOfflineNetworkError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    err.name === 'TypeError' ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed')
+  );
+}
+
+async function autoShutdownCancelledAgent(agentId: string) {
+  addDeletingAgentId(agentId);
+  if (selectedKey.value === `agent:${agentId}`) {
+    selectedKey.value = sessions.value.find((item) => item.entityId !== agentId)?.key ?? null;
+  }
+  try {
+    await app.shutdownAgent(agentId, { silent: true });
+  } catch (err) {
+    app.addToast(
+      'warning',
+      'Could not clean up cancelled session',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    removeDeletingAgentId(agentId);
+  }
+}
+
 function registerPendingSpawn(
-  init: Omit<PendingSpawn, 'key' | 'createdAt' | 'knownAgentIds' | 'requestedLabel' | 'pendingRename'>
+  init: Omit<
+    PendingSpawn,
+    'key' | 'createdAt' | 'knownAgentIds' | 'requestedLabel' | 'pendingRename' | 'markedForDelete' | 'commandId'
+  >
 ): PendingSpawn {
   const entry: PendingSpawn = {
     ...init,
     requestedLabel: init.label,
     pendingRename: null,
+    markedForDelete: false,
+    commandId: null,
     key: `pending:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     createdAt: Date.now(),
     knownAgentIds: new Set(app.agents.map((a) => a.entity_id)),
@@ -161,9 +217,10 @@ function registerPendingSpawn(
 
 function dropPendingSpawn(key: string) {
   if (!pendingSpawns.value.some((p) => p.key === key)) return;
+  const wasSelected = selectedKey.value === key;
   pendingSpawns.value = pendingSpawns.value.filter((p) => p.key !== key);
-  if (selectedKey.value === key) {
-    selectedKey.value = null;
+  if (wasSelected) {
+    selectedKey.value = sessions.value.find((item) => item.key !== key)?.key ?? null;
   }
 }
 
@@ -264,7 +321,7 @@ async function ctxForkSession() {
   try {
     const forked = await app.forkAgent(s.entityId);
     closeSessionContextMenu();
-    selectSession(`agent:${forked.entity_id}`);
+    selectSession(`agent:${forked.entity_id}`, { focusComposer: true });
   } catch (err) {
     app.addToast('danger', 'Fork failed', String(err));
   } finally {
@@ -367,8 +424,8 @@ function ctxOpenMode(mode: 'chat' | 'tmux') {
   const s = sessionCtxMenu.value?.session;
   closeSessionContextMenu();
   if (!s) return;
-  selectSession(s.key);
   workMode.value = mode;
+  selectSession(s.key, { focusComposer: mode === 'chat' });
 }
 
 async function ctxCopyText(label: string, text: string) {
@@ -388,21 +445,77 @@ function ctxOpenAgentsConfig() {
   void router.push('/config/agents');
 }
 
-async function ctxShutdownSession() {
-  const s = sessionCtxMenu.value?.session;
-  if (!s?.entityId || ctxBusyShutdown.value) return;
+async function deleteOrCancelSession(s: UnifiedSession) {
+  if (ctxBusyShutdown.value) return;
+
+  // Allow reactive deletion while a session is still spinning up: remove it from the rail
+  // immediately, cancel any unsent outbox command, and automatically shut down the live
+  // session if the in-flight daemon spawn finishes moments later.
+  if (s.pending || (!s.entityId && s.key.startsWith('pending:'))) {
+    closeSessionContextMenu();
+    const resolvedId = resolvedPendingAgentIds.get(s.key);
+    if (resolvedId) {
+      addDeletingAgentId(resolvedId);
+      if (selectedKey.value === s.key || selectedKey.value === `agent:${resolvedId}`) {
+        selectedKey.value =
+          sessions.value.find((item) => item.key !== s.key && item.entityId !== resolvedId)?.key ??
+          null;
+      }
+      ctxBusyShutdown.value = true;
+      try {
+        await app.shutdownAgent(resolvedId);
+      } catch (err) {
+        app.addToast('danger', 'Shutdown failed', String(err));
+      } finally {
+        removeDeletingAgentId(resolvedId);
+        ctxBusyShutdown.value = false;
+      }
+      return;
+    }
+
+    const res = markPendingSpawnForDelete(pendingSpawns.value, s.key);
+    if (res.updated) {
+      pendingSpawns.value = res.list;
+      if (selectedKey.value === s.key) {
+        selectedKey.value = sessions.value.find((item) => item.key !== s.key)?.key ?? null;
+      }
+      if (renameTargetSession.value?.key === s.key) {
+        showRenameModal.value = false;
+        renameTargetSession.value = null;
+      }
+      if (res.entry?.commandId) {
+        const cancelled = await app.cancelQueuedOutboxCommand(res.entry.commandId);
+        if (cancelled) {
+          dropPendingSpawn(s.key);
+        }
+      }
+      app.addToast('info', 'Session marked for deletion', s.label);
+    }
+    return;
+  }
+
+  if (!s.entityId) return;
+  const targetId = s.entityId;
+  addDeletingAgentId(targetId);
+  if (selectedKey.value === s.key) {
+    selectedKey.value = sessions.value.find((item) => item.key !== s.key)?.key ?? null;
+  }
+  closeSessionContextMenu();
   ctxBusyShutdown.value = true;
   try {
-    await app.shutdownAgent(s.entityId);
-    if (selectedKey.value === s.key) {
-      selectedKey.value = sessions.value.find((item) => item.key !== s.key)?.key ?? null;
-    }
-    closeSessionContextMenu();
+    await app.shutdownAgent(targetId);
   } catch (err) {
     app.addToast('danger', 'Shutdown failed', String(err));
   } finally {
+    removeDeletingAgentId(targetId);
     ctxBusyShutdown.value = false;
   }
+}
+
+async function ctxShutdownSession() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s) return;
+  await deleteOrCancelSession(s);
 }
 
 function openRenameModal(session?: UnifiedSession) {
@@ -533,7 +646,7 @@ async function submitSecurityChange() {
   }
 }
 
-function selectSession(key: string) {
+function selectSession(key: string, opts?: { focusComposer?: boolean }) {
   const prevKey = selectedKey.value;
   const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
   const switchingSession = prevKey !== key;
@@ -556,6 +669,9 @@ function selectSession(key: string) {
   }
   if (typeof window !== 'undefined' && window.innerWidth <= 820) {
     railOpen.value = false;
+  }
+  if (opts?.focusComposer) {
+    focusComposerInput();
   }
 }
 
@@ -596,6 +712,7 @@ const sessions = computed<UnifiedSession[]>(() => {
   const seenClawtreeKeys = new Set<string>();
 
   for (const a of app.agents) {
+    if (deletingAgentIds.value.has(a.entity_id)) continue;
     if (pid && a.project_id !== pid) continue;
     const ct = app.clawtreeSessions.find((c) => c.entity_id === a.entity_id);
     const displayLabel = a.name?.trim() || ct?.nickname || a.clawtree_session || a.entity_id;
@@ -633,6 +750,7 @@ const sessions = computed<UnifiedSession[]>(() => {
   }
 
   for (const c of app.clawtreeSessions) {
+    if (c.entity_id && deletingAgentIds.value.has(c.entity_id)) continue;
     if (c.entity_id && seenEntityIds.has(c.entity_id)) continue;
     if (seenClawtreeKeys.has(c.name)) continue;
     if (pid && c.project_id !== pid) continue;
@@ -650,6 +768,7 @@ const sessions = computed<UnifiedSession[]>(() => {
 
   // Sessions the user just asked for — rendered as soon as "Start" is pressed.
   for (const p of pendingSpawns.value) {
+    if (p.markedForDelete) continue;
     if (p.projectId !== pid) continue;
     out.push({
       key: p.key,
@@ -716,22 +835,30 @@ const activeProjectIntegrationIds = computed<string[]>(() => {
 
 const selectedKey = ref<string | null>(null);
 const workMode = ref<'chat' | 'tmux'>('chat');
+const selectedTerminalId = ref<string | null>(null);
+const selectedBrowserTabId = ref<string | null>(null);
 
 // Honor `?session=<entity_id>` when jumping directly from a Scratchpad bubble or Runs rail
+function applySessionQueryDeepLink() {
+  const sessionParam = route.query.session;
+  const targetId = typeof sessionParam === 'string' ? sessionParam.trim() : '';
+  if (!targetId) return;
+  const match = sessions.value.find(
+    (s) => s.entityId === targetId || s.key === `agent:${targetId}` || s.clawtreeName === targetId
+  );
+  if (match) {
+    selectSession(match.key);
+  }
+}
+
 watch(
   () => [route.query.session, sessions.value.length] as const,
-  ([sessionParam]) => {
-    const targetId = typeof sessionParam === 'string' ? sessionParam.trim() : '';
-    if (!targetId) return;
-    const match = sessions.value.find(
-      (s) => s.entityId === targetId || s.key === `agent:${targetId}` || s.clawtreeName === targetId
-    );
-    if (match) {
-      selectSession(match.key);
-    }
-  },
-  { immediate: true }
+  () => applySessionQueryDeepLink()
 );
+
+onMounted(() => {
+  applySessionQueryDeepLink();
+});
 const railOpen = ref(typeof window === 'undefined' ? true : window.innerWidth > 820);
 const RAIL_WIDTH_STORAGE_KEY = 'ae.work.railWidth';
 const RAIL_DEFAULT_WIDTH = 252;
@@ -868,6 +995,19 @@ function autoResizeComposer() {
   if (!el) return;
   el.style.height = 'auto';
   el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+}
+
+function focusComposerInput() {
+  if (isAndroidMobile.value || workMode.value !== 'chat') return;
+  void nextTick(() => {
+    const el = composerEl.value;
+    if (!el || workMode.value !== 'chat' || activeVmTerminal.value || activeBrowserTab.value) {
+      return;
+    }
+    el.focus({ preventScroll: true });
+    const len = el.value.length;
+    el.setSelectionRange(len, len);
+  });
 }
 
 function onComposerFocus() {
@@ -1347,13 +1487,50 @@ watch(
   { immediate: true }
 );
 
+function applyResolvedPendingSpawn(
+  p: PendingSpawn,
+  match: { entity_id: string; name?: string | null },
+  deferredRename: string | null
+) {
+  resolvedPendingAgentIds.set(p.key, match.entity_id);
+  const liveKey = `agent:${match.entity_id}`;
+  if (selectedKey.value === p.key) {
+    selectedKey.value = liveKey;
+  }
+  if (renameTargetSession.value?.key === p.key) {
+    renameTargetSession.value = {
+      ...renameTargetSession.value,
+      key: liveKey,
+      entityId: match.entity_id,
+      pending: false,
+    };
+  }
+  if (deferredRename) {
+    const previousServerName = match.name ?? '';
+    // Apply optimistically right away so swapping placeholder -> real session never flickers.
+    match.name = deferredRename;
+    void app.renameAgent(match.entity_id, deferredRename).catch((err) => {
+      const live = app.agents.find((a) => a.entity_id === match.entity_id);
+      if (live && live.name === deferredRename) {
+        live.name = previousServerName;
+      }
+      app.addToast(
+        'warning',
+        'Could not save rename',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }
+}
+
 /**
  * Swap each optimistic placeholder for the real session once the daemon reports it, carrying the
  * user's selection across so the chat they are already looking at becomes the live one.
+ * Also auto-shuts down any session whose placeholder was marked for deletion while spinning up.
  */
 function reconcilePendingSpawns() {
   if (pendingSpawns.value.length === 0) return;
-  const { remaining, resolved, expired, changed } = reconcilePendingSpawnList(
+  const { remaining, resolved, autoDelete, expired, changed } = reconcilePendingSpawnList(
     pendingSpawns.value,
     app.agents,
     Date.now(),
@@ -1361,39 +1538,17 @@ function reconcilePendingSpawns() {
   );
 
   for (const { pending: p, agent: match, deferredRename } of resolved) {
-    resolvedPendingAgentIds.set(p.key, match.entity_id);
-    const liveKey = `agent:${match.entity_id}`;
-    if (selectedKey.value === p.key) {
-      selectedKey.value = liveKey;
-    }
-    if (renameTargetSession.value?.key === p.key) {
-      renameTargetSession.value = {
-        ...renameTargetSession.value,
-        key: liveKey,
-        entityId: match.entity_id,
-        pending: false,
-      };
-    }
-    if (deferredRename) {
-      const previousServerName = match.name;
-      // Apply optimistically right away so swapping placeholder -> real session never flickers.
-      match.name = deferredRename;
-      void app.renameAgent(match.entity_id, deferredRename).catch((err) => {
-        const live = app.agents.find((a) => a.entity_id === match.entity_id);
-        if (live && live.name === deferredRename) {
-          live.name = previousServerName;
-        }
-        app.addToast(
-          'warning',
-          'Could not save rename',
-          err instanceof Error ? err.message : String(err)
-        );
-      });
-    }
+    applyResolvedPendingSpawn(p, match, deferredRename);
+  }
+
+  for (const { agent: match } of autoDelete) {
+    void autoShutdownCancelledAgent(match.entity_id);
   }
 
   for (const p of expired) {
-    if (selectedKey.value === p.key) selectedKey.value = null;
+    if (selectedKey.value === p.key) {
+      selectedKey.value = sessions.value.find((item) => item.key !== p.key)?.key ?? null;
+    }
     app.addToast(
       'warning',
       'Session did not start',
@@ -1404,6 +1559,22 @@ function reconcilePendingSpawns() {
   if (changed) {
     pendingSpawns.value = remaining;
   }
+}
+
+function handleCommandAckFailed(event: Event) {
+  const detail = (event as CustomEvent<{ commandId?: string; error?: string }>).detail;
+  if (!detail?.commandId) return;
+  const res = dropPendingSpawnByCommandId(pendingSpawns.value, detail.commandId);
+  if (!res.dropped) return;
+  const wasSelected = selectedKey.value === res.dropped.key;
+  pendingSpawns.value = res.list;
+  if (wasSelected) {
+    selectedKey.value = sessions.value.find((item) => item.key !== res.dropped!.key)?.key ?? null;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('ae-command-ack-failed', handleCommandAckFailed);
 }
 
 watch(
@@ -1426,6 +1597,9 @@ watch(
 );
 
 onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('ae-command-ack-failed', handleCommandAckFailed);
+  }
   if (pendingSpawnSweepTimer) {
     clearInterval(pendingSpawnSweepTimer);
     pendingSpawnSweepTimer = null;
@@ -1438,6 +1612,92 @@ onUnmounted(() => {
 //   /?quickSpawn=claude|agy|codex[&spicy=1]
 //   /?project=<id>&terminal=<terminalId>
 //   /?project=<id>&openVmTerminal=<hostOrInfraId>
+function applyWorkspaceQueryDeepLink() {
+  const qProject = route.query.project;
+  const qAgent = route.query.agent;
+  const qMode = route.query.mode;
+  const qNewSessionHost = route.query.newSessionHost;
+  const qTerminal = route.query.terminal;
+  const qOpenVmTerminal = route.query.openVmTerminal;
+  const qQuickSpawn = route.query.quickSpawn;
+  const qSpicy = route.query.spicy;
+  const list = sessions.value;
+
+  const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
+  const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
+  const newSessionHost =
+    typeof qNewSessionHost === 'string' && qNewSessionHost.trim() ? qNewSessionHost.trim() : null;
+  const termId = typeof qTerminal === 'string' && qTerminal.trim() ? qTerminal.trim() : null;
+  const openVmTerminalHost =
+    typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
+  const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
+  const quickSpawnRt =
+    qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
+      ? qQuickSpawn
+      : null;
+
+  if (
+    !projId &&
+    !agentId &&
+    !mode &&
+    !newSessionHost &&
+    !termId &&
+    !openVmTerminalHost &&
+    !quickSpawnRt
+  ) {
+    return;
+  }
+
+  if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
+    app.setActiveProject(projId);
+    return; // wait for sessions computed to recompute for the new project
+  }
+
+  if (mode) {
+    workMode.value = mode;
+  }
+
+  // Lets the command palette start a session without needing WorkView to already be mounted —
+  // the watcher fires whenever this view appears, so there is no race to lose the request to.
+  if (quickSpawnRt) {
+    void router.replace({ path: route.path, query: {} });
+    void quickSpawn(quickSpawnRt, qSpicy === '1');
+    return;
+  }
+
+  if (newSessionHost) {
+    const targetKey = resolveTargetKeyForHostId(newSessionHost);
+    void router.replace({ path: route.path, query: {} });
+    openSpawnModal(undefined, targetKey);
+    return;
+  }
+
+  if (openVmTerminalHost) {
+    void router.replace({ path: route.path, query: {} });
+    void openWorkspaceTerminalForHostId(openVmTerminalHost);
+    return;
+  }
+
+  if (termId) {
+    selectedTerminalId.value = termId;
+    void refreshWorkspaceTerminals();
+    void router.replace({ path: route.path, query: {} });
+    return;
+  }
+
+  if (agentId) {
+    const target = list.find(
+      (s) => s.entityId === agentId || s.key === agentId || s.clawtreeName === agentId
+    );
+    if (target) {
+      selectSession(target.key);
+      void router.replace({ path: route.path, query: {} });
+    }
+  } else {
+    void router.replace({ path: route.path, query: {} });
+  }
+}
+
 watch(
   () =>
     [
@@ -1451,93 +1711,12 @@ watch(
       route.query.spicy,
       sessions.value,
     ] as const,
-  ([
-    qProject,
-    qAgent,
-    qMode,
-    qNewSessionHost,
-    qTerminal,
-    qOpenVmTerminal,
-    qQuickSpawn,
-    qSpicy,
-    list,
-  ]) => {
-    const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
-    const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
-    const newSessionHost =
-      typeof qNewSessionHost === 'string' && qNewSessionHost.trim() ? qNewSessionHost.trim() : null;
-    const termId = typeof qTerminal === 'string' && qTerminal.trim() ? qTerminal.trim() : null;
-    const openVmTerminalHost =
-      typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
-    const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
-    const quickSpawnRt =
-      qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
-        ? qQuickSpawn
-        : null;
-
-    if (
-      !projId &&
-      !agentId &&
-      !mode &&
-      !newSessionHost &&
-      !termId &&
-      !openVmTerminalHost &&
-      !quickSpawnRt
-    ) {
-      return;
-    }
-
-    if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
-      app.setActiveProject(projId);
-      return; // wait for sessions computed to recompute for the new project
-    }
-
-    if (mode) {
-      workMode.value = mode;
-    }
-
-    // Lets the command palette start a session without needing WorkView to already be mounted —
-    // the watcher fires whenever this view appears, so there is no race to lose the request to.
-    if (quickSpawnRt) {
-      void router.replace({ path: route.path, query: {} });
-      void quickSpawn(quickSpawnRt, qSpicy === '1');
-      return;
-    }
-
-    if (newSessionHost) {
-      const targetKey = resolveTargetKeyForHostId(newSessionHost);
-      void router.replace({ path: route.path, query: {} });
-      openSpawnModal(undefined, targetKey);
-      return;
-    }
-
-    if (openVmTerminalHost) {
-      void router.replace({ path: route.path, query: {} });
-      void openWorkspaceTerminalForHostId(openVmTerminalHost);
-      return;
-    }
-
-    if (termId) {
-      selectedTerminalId.value = termId;
-      void refreshWorkspaceTerminals();
-      void router.replace({ path: route.path, query: {} });
-      return;
-    }
-
-    if (agentId) {
-      const target = list.find(
-        (s) => s.entityId === agentId || s.key === agentId || s.clawtreeName === agentId
-      );
-      if (target) {
-        selectSession(target.key);
-        void router.replace({ path: route.path, query: {} });
-      }
-    } else {
-      void router.replace({ path: route.path, query: {} });
-    }
-  },
-  { immediate: true }
+  () => applyWorkspaceQueryDeepLink()
 );
+
+onMounted(() => {
+  applyWorkspaceQueryDeepLink();
+});
 
 const activeSession = computed(
   () => sessions.value.find((s) => s.key === selectedKey.value) ?? null
@@ -1777,6 +1956,7 @@ function updateLiveInteractivePrompt(
 }
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
+const qaFreeAnswer = ref('');
 const locallySettledIdleFp = reactive<Record<string, string>>({});
 const suppressNextFinalizingByAgent = new Set<string>();
 const lastFinalizingAtByAgent = new Map<string, number>();
@@ -3233,6 +3413,50 @@ watch(
   { immediate: true }
 );
 
+const pendingPrompts = computed(() => {
+  const s = activeSession.value;
+  if (!s) return [];
+  // Show durable outbox items whenever offline/reconnecting/ambiguous_retry (e.g. subway tunnel)
+  // without flashing transient "queued" bubbles on healthy instant online sends.
+  const isDisconnected =
+    settings.simulatedOffline ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
+  const localTexts = new Set(
+    (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
+  );
+  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
+  const recentDeliveredTexts = new Set(
+    displayMessages.value
+      .slice(-6)
+      .filter((m) => m.role === 'user')
+      .map((m) => normalizePromptText(m.text))
+  );
+  return app.outbox
+    .filter((e) => {
+      if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
+      if (e.command.action.type === 'prompt_agent' && s.entityId) {
+        if (e.command.action.agent_id !== s.entityId) return false;
+        const norm = normalizePromptText(e.command.action.request.prompt);
+        return !localTexts.has(norm) && !queuedNorms.has(norm) && !recentDeliveredTexts.has(norm);
+      }
+      if (e.command.action.type === 'clawtree_send' && s.clawtreeName) {
+        return e.command.action.to === s.clawtreeName;
+      }
+      return false;
+    })
+    .map((e) => {
+      const text =
+        e.command.action.type === 'prompt_agent'
+          ? e.command.action.request.prompt
+          : e.command.action.type === 'clawtree_send'
+            ? e.command.action.message
+            : e.summary;
+      return { id: e.command.command_id, text };
+    });
+});
+
 const isSessionTranscriptLoading = computed(() => {
   const s = activeSession.value;
   if (!s?.entityId) return false;
@@ -3466,50 +3690,6 @@ watch(
     }
   }
 );
-
-const pendingPrompts = computed(() => {
-  const s = activeSession.value;
-  if (!s) return [];
-  // Show durable outbox items whenever offline/reconnecting/ambiguous_retry (e.g. subway tunnel)
-  // without flashing transient "queued" bubbles on healthy instant online sends.
-  const isDisconnected =
-    settings.simulatedOffline ||
-    app.syncState === 'offline' ||
-    app.syncState === 'reconnecting' ||
-    app.syncState === 'ambiguous_retry';
-  const localTexts = new Set(
-    (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
-  );
-  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
-  const recentDeliveredTexts = new Set(
-    displayMessages.value
-      .slice(-6)
-      .filter((m) => m.role === 'user')
-      .map((m) => normalizePromptText(m.text))
-  );
-  return app.outbox
-    .filter((e) => {
-      if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
-      if (e.command.action.type === 'prompt_agent' && s.entityId) {
-        if (e.command.action.agent_id !== s.entityId) return false;
-        const norm = normalizePromptText(e.command.action.request.prompt);
-        return !localTexts.has(norm) && !queuedNorms.has(norm) && !recentDeliveredTexts.has(norm);
-      }
-      if (e.command.action.type === 'clawtree_send' && s.clawtreeName) {
-        return e.command.action.to === s.clawtreeName;
-      }
-      return false;
-    })
-    .map((e) => {
-      const text =
-        e.command.action.type === 'prompt_agent'
-          ? e.command.action.request.prompt
-          : e.command.action.type === 'clawtree_send'
-            ? e.command.action.message
-            : e.summary;
-      return { id: e.command.command_id, text };
-    });
-});
 
 interface BrowserSpeechRecognition {
   lang: string;
@@ -4881,7 +5061,6 @@ const formattedLiveInteractivePrompt = computed(() => {
   };
 });
 
-const qaFreeAnswer = ref('');
 const submittingInteractive = ref(false);
 const recentlyAnsweredBanner = ref<{
   agentId: string;
@@ -6650,7 +6829,6 @@ const LOCAL_SESSION_HOST_IDS = new Set([
 
 // Unified Workspace VM Terminals (live SSH / local shells shown directly inside VM folders & focus stage)
 const wsTerminals = ref<VmTerminalSession[]>([]);
-const selectedTerminalId = ref<string | null>(null);
 const spawningWsTerminalHostId = ref<string | null>(null);
 
 const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
@@ -6801,7 +6979,6 @@ function handleWorkspaceTerminalStatus(id: string, status: 'running' | 'exited')
 }
 
 // Built-in Desktop Browser Preview Tabs (core.browser MCP extension + manual preview)
-const selectedBrowserTabId = ref<string | null>(null);
 const showOpenBrowserModal = ref(false);
 const browserUrlDraft = ref('http://localhost:5173');
 const browserTitleDraft = ref('');
@@ -8059,6 +8236,7 @@ function existingProjectSessionNames(): string[] {
     if (s.label) names.push(s.label);
   }
   for (const a of app.agents) {
+    if (deletingAgentIds.value.has(a.entity_id)) continue;
     if (pid && a.project_id !== pid) continue;
     if (a.name) names.push(a.name);
   }
@@ -8348,35 +8526,103 @@ async function spawnWithRuntime(
     hostId: chosenHostId ?? undefined,
     sandboxId: chosenSandboxId ?? undefined,
   });
-  selectSession(placeholder.key);
+  selectSession(placeholder.key, { focusComposer: true });
 
   showSpawnModal.value = false;
   spawnForm.name = '';
   spawnForm.initial_prompt = '';
   spawnForm.mcp_ids = [];
+  // Release the modal guard right away so users can fire multiple starts back-to-back.
+  spawningRuntime.value = null;
+
+  const scheduleFallbackRefreshes = () => {
+    for (const delay of PENDING_SPAWN_REFRESH_DELAYS_MS) {
+      setTimeout(() => {
+        if (pendingSpawns.value.some((p) => p.key === placeholder.key)) {
+          void app.refreshAll(true);
+        }
+      }, delay);
+    }
+  };
+
+  const enqueueOfflineFallback = async () => {
+    const outboxEntry = await app.spawnAgent(spawnPayload as Parameters<typeof app.spawnAgent>[0]);
+    const current = pendingSpawns.value.find((p) => p.key === placeholder.key);
+    if (current?.markedForDelete) {
+      const cancelled = await app.cancelQueuedOutboxCommand(outboxEntry.command.command_id);
+      if (cancelled) {
+        dropPendingSpawn(placeholder.key);
+        return;
+      }
+    }
+    pendingSpawns.value = attachPendingSpawnCommandId(
+      pendingSpawns.value,
+      placeholder.key,
+      outboxEntry.command.command_id
+    );
+    scheduleFallbackRefreshes();
+  };
+
+  const canSpawnDirectly =
+    !settings.simulatedOffline && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl));
+
+  if (!canSpawnDirectly) {
+    try {
+      await enqueueOfflineFallback();
+    } catch (err) {
+      dropPendingSpawn(placeholder.key);
+      app.addToast(
+        'danger',
+        'Could not start session',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    return;
+  }
 
   try {
-    await app.spawnAgent(spawnPayload as Parameters<typeof app.spawnAgent>[0]);
+    const created = await app.spawnAgentDirect(
+      spawnPayload as Parameters<typeof app.spawnAgentDirect>[0]
+    );
+    const outcome = consumeDirectPendingSpawn(pendingSpawns.value, placeholder.key, created);
+    pendingSpawns.value = outcome.list;
+    if (outcome.action === 'auto_delete') {
+      void autoShutdownCancelledAgent(created.entity_id);
+    } else if (outcome.action === 'resolved') {
+      applyResolvedPendingSpawn(outcome.pending, created, outcome.deferredRename);
+    }
   } catch (err) {
+    const stillEntry = pendingSpawns.value.find((p) => p.key === placeholder.key);
+    if (stillEntry?.markedForDelete) {
+      // User already cancelled/deleted this placeholder while the spawn was failing — clean up silently.
+      dropPendingSpawn(placeholder.key);
+      return;
+    }
+    if (isOfflineNetworkError(err)) {
+      try {
+        await enqueueOfflineFallback();
+        app.addToast(
+          'info',
+          'Session queued offline',
+          `"${placeholder.label}" will start automatically when reconnected.`
+        );
+        return;
+      } catch (queueErr) {
+        dropPendingSpawn(placeholder.key);
+        app.addToast(
+          'danger',
+          'Could not start session',
+          queueErr instanceof Error ? queueErr.message : String(queueErr)
+        );
+        return;
+      }
+    }
     dropPendingSpawn(placeholder.key);
     app.addToast(
       'danger',
       'Could not start session',
       err instanceof Error ? err.message : String(err)
     );
-    return;
-  } finally {
-    spawningRuntime.value = null;
-  }
-
-  // Nudge the daemon a few times so the real session replaces the placeholder quickly even when
-  // SSE is slow or the agent is being provisioned on a remote machine.
-  for (const delay of PENDING_SPAWN_REFRESH_DELAYS_MS) {
-    setTimeout(() => {
-      if (pendingSpawns.value.some((p) => p.key === placeholder.key)) {
-        void app.refreshAll(true);
-      }
-    }, delay);
   }
 }
 
@@ -8933,7 +9179,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     'session-row--orchestrator': rowView(s.key).isOrchestrator,
                   }"
                   :title="rowView(s.key).tooltip"
-                  @click="selectSession(s.key)"
+                  @click="selectSession(s.key, { focusComposer: true })"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                 >
                   <div class="session-row__top">
@@ -10084,6 +10330,21 @@ async function quickApproveSessionReview(approvalId: string) {
               <div v-if="activeSession.pending" class="welcome-starting">
                 <span class="stream-loading__spinner" aria-hidden="true" />
                 <span>Starting on {{ activeSessionHostLabel }}…</span>
+                <button
+                  type="button"
+                  class="welcome-starting__cancel"
+                  @click="deleteOrCancelSession(activeSession)"
+                >
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                    <path
+                      d="M3.5 3.5l7 7M10.5 3.5l-7 7"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                    />
+                  </svg>
+                  <span>Delete</span>
+                </button>
               </div>
             </div>
 
@@ -11203,7 +11464,7 @@ async function quickApproveSessionReview(approvalId: string) {
             <span>Inspect in Agents</span>
           </button>
 
-          <template v-if="sessionCtxMenu.session.entityId">
+          <template v-if="sessionCtxMenu.session.entityId || sessionCtxMenu.session.pending">
             <div class="ctx-sep" />
             <button
               type="button"
@@ -11211,7 +11472,15 @@ async function quickApproveSessionReview(approvalId: string) {
               :disabled="ctxBusyShutdown"
               @click="ctxShutdownSession"
             >
-              <span>{{ ctxBusyShutdown ? 'Shutting down…' : 'Shut Down Session' }}</span>
+              <span>
+                {{
+                  sessionCtxMenu.session.pending
+                    ? 'Cancel & Delete Session'
+                    : ctxBusyShutdown
+                      ? 'Shutting down…'
+                      : 'Shut Down Session'
+                }}
+              </span>
             </button>
           </template>
         </div>
@@ -14474,6 +14743,27 @@ async function quickApproveSessionReview(approvalId: string) {
   margin-top: 10px;
   font-size: 12px;
   color: var(--ae-text-muted);
+}
+
+.welcome-starting__cancel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ae-danger, #ef4444) 36%, transparent);
+  background: color-mix(in srgb, var(--ae-danger, #ef4444) 10%, transparent);
+  color: var(--ae-danger, #ef4444);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.welcome-starting__cancel:hover {
+  background: color-mix(in srgb, var(--ae-danger, #ef4444) 18%, transparent);
+  border-color: color-mix(in srgb, var(--ae-danger, #ef4444) 55%, transparent);
 }
 
 .stream-loading {

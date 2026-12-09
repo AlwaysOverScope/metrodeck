@@ -914,6 +914,35 @@ export const useAppStore = defineStore('app', () => {
       // Immediately patch live agent/clawtree statuses with 0ms lag
       for (const ev of events) {
         if (
+          ev.event_type === 'agent.spawned' &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'entity_id' in ev.payload &&
+          'runtime' in ev.payload
+        ) {
+          const spawned = ev.payload as unknown as AgentSessionSpec;
+          if (spawned.entity_id) {
+            const idx = agents.value.findIndex((a) => a.entity_id === spawned.entity_id);
+            if (idx >= 0) {
+              const next = agents.value.slice();
+              next[idx] = spawned;
+              agents.value = next;
+            } else {
+              agents.value = [spawned, ...agents.value];
+            }
+          }
+          needsFullRefresh = true;
+          continue;
+        }
+        if (ev.event_type === 'agent.shutdown' && ev.entity_id) {
+          const deadId = ev.entity_id;
+          agents.value = agents.value.filter((a) => a.entity_id !== deadId);
+          clawtreeSessions.value = clawtreeSessions.value.filter((c) => c.entity_id !== deadId);
+          entities.value = entities.value.filter((e) => e.id !== deadId);
+          needsFullRefresh = true;
+          continue;
+        }
+        if (
           ev.event_type === 'agent.status_changed' &&
           ev.entity_id &&
           ev.payload &&
@@ -1188,6 +1217,16 @@ export const useAppStore = defineStore('app', () => {
     onAcks: (acks) => {
       for (const ack of acks) {
         if (!ack.ok) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('ae-command-ack-failed', {
+                detail: {
+                  commandId: ack.command_id,
+                  error: ack.error ?? 'Command rejected by server',
+                },
+              })
+            );
+          }
           addToast(
             'danger',
             `Command ${ack.command_id.slice(0, 8)} failed`,
@@ -1196,6 +1235,12 @@ export const useAppStore = defineStore('app', () => {
           continue;
         }
         if (ack.result && typeof ack.result === 'object') {
+          if ('entity_id' in ack.result && 'runtime' in ack.result) {
+            const spawned = ack.result as unknown as AgentSessionSpec;
+            if (spawned.entity_id && !agents.value.some((a) => a.entity_id === spawned.entity_id)) {
+              agents.value = [spawned, ...agents.value];
+            }
+          }
           const res = ack.result as {
             agent_id?: string;
             queued?: boolean;
@@ -2470,12 +2515,18 @@ export const useAppStore = defineStore('app', () => {
     );
   }
 
-  async function shutdownAgent(agentId: string) {
+  async function cancelQueuedOutboxCommand(commandId: string): Promise<boolean> {
+    return syncEngine.cancelQueuedCommand(commandId);
+  }
+
+  async function shutdownAgent(agentId: string, opts?: { silent?: boolean }) {
     await api.shutdownAgent(agentId);
     agents.value = agents.value.filter((a) => a.entity_id !== agentId);
     clawtreeSessions.value = clawtreeSessions.value.filter((c) => c.entity_id !== agentId);
     entities.value = entities.value.filter((e) => e.id !== agentId);
-    addToast('success', 'Agent shut down', agentId);
+    if (!opts?.silent) {
+      addToast('success', 'Agent shut down', agentId);
+    }
     void refreshAll(true);
   }
 
@@ -6024,6 +6075,7 @@ export const useAppStore = defineStore('app', () => {
     createTask,
     updateTask,
     spawnAgent,
+    cancelQueuedOutboxCommand,
     promptAgent,
     shutdownAgent,
     forkAgent,

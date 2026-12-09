@@ -1442,7 +1442,21 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
     force_refresh: bool,
 ) -> Option<String> {
     if infra.auth_mode == InfraAuthMode::Oidc {
-        // Proactively refresh stale (>50m) OIDC tokens, or force-refresh immediately on 401 retry.
+        // Fast path: when not forcing a refresh, return an already-valid vaulted OIDC id_token or
+        // live verified client JWT immediately without blocking on a Google OAuth network round-trip.
+        if !force_refresh {
+            if let Some(oidc) = crate::account_sync::load_oidc_id_token(state) {
+                if !crate::auth::jwt_is_expired(&oidc) {
+                    return Some(oidc);
+                }
+            }
+            if let Some(live) = crate::auth::latest_verified_oidc_jwt(
+                infra.oidc.as_ref().map(|o| o.issuer_url.as_str()),
+            ) {
+                return Some(live);
+            }
+        }
+        // Proactively refresh expired/missing OIDC tokens, or force-refresh immediately on 401 retry.
         let _ = crate::account_sync::load_fresh_google_drive_token(state, force_refresh).await;
         let vaulted = crate::account_sync::load_oidc_id_token(state);
         if let Some(ref oidc) = vaulted {
@@ -1678,10 +1692,13 @@ pub async fn remote_infra_provision_session(
         if let Some(ref t) = token {
             env_req = env_req.bearer_auth(t);
         }
-        let mut env_resp = env_req
-            .send()
-            .await
-            .map_err(|e| format!("remote infra '{}' unreachable: {e}", infra.name))?;
+        let mut env_resp = match env_req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                mark_infra_health_if_changed(state, infra, HealthState::Offline).await;
+                return Err(format!("infra_unreachable: remote infra '{}' unreachable: {e}", infra.name));
+            }
+        };
         if env_resp.status() == reqwest::StatusCode::UNAUTHORIZED
             && infra.auth_mode == InfraAuthMode::Oidc
         {
@@ -1690,14 +1707,23 @@ pub async fn remote_infra_provision_session(
             if let Some(ref t) = token {
                 retry = retry.bearer_auth(t);
             }
-            env_resp = retry
-                .send()
-                .await
-                .map_err(|e| format!("remote infra '{}' unreachable: {e}", infra.name))?;
+            env_resp = match retry.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    mark_infra_health_if_changed(state, infra, HealthState::Offline).await;
+                    return Err(format!("infra_unreachable: remote infra '{}' unreachable: {e}", infra.name));
+                }
+            };
         }
         if !env_resp.status().is_success() {
             let code = env_resp.status();
             let text = env_resp.text().await.unwrap_or_default();
+            if code == reqwest::StatusCode::UNAUTHORIZED && infra.auth_mode == InfraAuthMode::Oidc {
+                return Err(format!(
+                    "remote infra '{}' rejected environment spawn (HTTP {code}): {text} — sign in again in Settings -> Account to refresh your OIDC session",
+                    infra.name
+                ));
+            }
             return Err(format!(
                 "remote infra '{}' rejected environment spawn (HTTP {code}): {text}",
                 infra.name
@@ -1715,14 +1741,22 @@ pub async fn remote_infra_provision_session(
         (created_id.clone(), json!(created_id))
     };
 
-    // Register the session handle on the remote `ae-infra`
+    // Register the session handle on the remote `ae-infra` (use a tight timeout when creating a
+    // brand-new environment so session registration bookkeeping never stalls spawn responsiveness).
+    let sess_timeout = if trimmed_existing.is_some() {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::from_secs(3)
+    };
+    let sess_client =
+        crate::net_security::build_lan_http_client(sess_timeout, false).unwrap_or(client);
     let sess_url = format!("{base}/infra/v1/sessions");
     let sess_body = json!({
         "name": session_name,
         "environment_id": session_env_payload,
         "command": runtime_label,
     });
-    let mut sess_req = client.post(&sess_url).json(&sess_body);
+    let mut sess_req = sess_client.post(&sess_url).json(&sess_body);
     if let Some(ref t) = token {
         sess_req = sess_req.bearer_auth(t);
     }
@@ -1732,7 +1766,7 @@ pub async fn remote_infra_provision_session(
             && infra.auth_mode == InfraAuthMode::Oidc
         {
             token = resolve_infra_auth_token_fresh(state, infra, true).await;
-            let mut retry = client.post(&sess_url).json(&sess_body);
+            let mut retry = sess_client.post(&sess_url).json(&sess_body);
             if let Some(ref t) = token {
                 retry = retry.bearer_auth(t);
             }
@@ -1782,6 +1816,37 @@ pub async fn remote_infra_destroy_environment(state: &AppState, infra_id: &str, 
     let _ = req.send().await;
 }
 
+async fn mark_infra_health_if_changed(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    next_health: HealthState,
+) {
+    if infra.health == next_health {
+        return;
+    }
+    let mut updated = infra.clone();
+    updated.health = next_health;
+    if next_health == HealthState::Healthy {
+        updated.last_seen_at = Some(Utc::now());
+    }
+    // Only update if the Infra still exists — NEVER resurrect an Infra deleted during the probe!
+    if let Ok(Some((saved, _))) = state.store.update_managed_infra_if_exists(updated) {
+        let _ = state.store.append_event(
+            "infra.health_changed",
+            Some(saved.id.clone()),
+            None,
+            json!({
+                "infra_id": saved.id,
+                "name": saved.name,
+                "health": saved.health,
+            }),
+        );
+        if next_health == HealthState::Healthy {
+            let _ = crate::engine::drain_prompts_waiting_for_infra(state, &saved.id).await;
+        }
+    }
+}
+
 /// Fast pre-flight reachability verification used before spawning a session on a remote Infra.
 pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec) -> bool {
     if infra.mode == ManagedInfraMode::LocalHosted || infra.id == "local-pc" {
@@ -1796,29 +1861,7 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
     } else {
         HealthState::Offline
     };
-    if infra.health != next_health {
-        let mut updated = infra.clone();
-        updated.health = next_health;
-        if ok {
-            updated.last_seen_at = Some(Utc::now());
-        }
-        // Only update if the Infra still exists — NEVER resurrect an Infra deleted during the probe!
-        if let Ok(Some((saved, _))) = state.store.update_managed_infra_if_exists(updated) {
-            let _ = state.store.append_event(
-                "infra.health_changed",
-                Some(saved.id.clone()),
-                None,
-                json!({
-                    "infra_id": saved.id,
-                    "name": saved.name,
-                    "health": saved.health,
-                }),
-            );
-            if ok {
-                let _ = crate::engine::drain_prompts_waiting_for_infra(state, &saved.id).await;
-            }
-        }
-    }
+    mark_infra_health_if_changed(state, infra, next_health).await;
     ok
 }
 
