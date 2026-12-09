@@ -64,6 +64,21 @@ function matchesKindFilter(item: ApprovalItem, filter: KindFilter): boolean {
   return true;
 }
 
+/**
+ * Pending count for the tab, using the same scope the list uses.
+ *
+ * It previously read the global `pendingApprovals` while the list beneath it was filtered to the
+ * active project — so the tab could read "3" above an empty list.
+ */
+const scopedPendingCount = computed(() => {
+  const pid = app.activeProject?.id;
+  return app.approvals.filter((a) => {
+    if (a.status !== 'pending') return false;
+    if (scopeAll.value || !pid) return true;
+    return !a.project_id || a.project_id === pid;
+  }).length;
+});
+
 const scopedTabItems = computed(() => {
   const pid = app.activeProject?.id;
   return app.approvals.filter((a) => {
@@ -148,8 +163,8 @@ async function triggerDemoInvoice() {
             @click="tab = 'pending'"
           >
             Pending
-            <span v-if="app.pendingApprovals.length > 0" class="tab-count mono">
-              {{ app.pendingApprovals.length }}
+            <span v-if="scopedPendingCount > 0" class="tab-count mono">
+              {{ scopedPendingCount }}
             </span>
           </button>
           <button

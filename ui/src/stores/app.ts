@@ -653,6 +653,34 @@ export const useAppStore = defineStore('app', () => {
     approvals.value.filter((a) => a.status === 'pending')
   );
 
+  /**
+   * Pending approvals belonging to the project you are looking at.
+   *
+   * `pendingApprovals` is every project's, which is right for a global notification surface and
+   * wrong for anything sitting inside a project. A badge counting other projects' work sends you
+   * to an Inbox that does not list it.
+   *
+   * The rule deliberately matches `ApprovalsView`'s own filter, including keeping approvals with
+   * no `project_id` (access requests and other global asks). Badge and list have to agree —
+   * whatever the badge counts must be what you find when you click it.
+   */
+  const activeProjectPendingApprovals = computed(() => {
+    const pid = activeProject.value?.id;
+    if (!pid) return pendingApprovals.value;
+    return pendingApprovals.value.filter((a) => !a.project_id || a.project_id === pid);
+  });
+
+  /** Sessions awaiting input in the active project; counterpart to the approvals filter. */
+  const activeProjectAgentsNeedingInput = computed(() => {
+    const pid = activeProject.value?.id;
+    if (!pid) return agentsNeedingInput.value;
+    return (
+      agents.value.filter((a) => a.status === 'needs_input' && a.project_id === pid).length +
+      clawtreeSessions.value.filter((c) => c.status === 'needs_input' && c.project_id === pid)
+        .length
+    );
+  });
+
   const pendingOutboxCount = computed(
     () => outbox.value.filter((e) => e.status !== 'failed').length
   );
@@ -5939,6 +5967,8 @@ export const useAppStore = defineStore('app', () => {
     prefetchedTranscripts,
     // Computed
     pendingApprovals,
+    activeProjectPendingApprovals,
+    activeProjectAgentsNeedingInput,
     pendingOutboxCount,
     ambiguousOutboxCount,
     failedOutboxCount,

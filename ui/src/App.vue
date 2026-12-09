@@ -1262,8 +1262,8 @@ const workNavItems = computed(() => [
     path: '/approvals',
     label: 'Inbox',
     key: 'approvals',
-    badge: app.pendingApprovals.length,
-    alert: app.pendingApprovals.length > 0,
+    badge: app.activeProjectPendingApprovals.length,
+    alert: app.activeProjectPendingApprovals.length > 0,
   },
 ]);
 
@@ -1376,8 +1376,11 @@ const dashboardHasAlert = computed(
     app.criticalUpsNodes.length > 0
 );
 
+// The Work area lives under the project tab bar, so its alert must follow the active project.
 const workHasAlert = computed(
-  () => app.pendingApprovals.length > 0 || app.agentsNeedingInput > 0
+  () =>
+    app.activeProjectPendingApprovals.length > 0 ||
+    app.activeProjectAgentsNeedingInput > 0
 );
 
 const configHasAlert = computed(
