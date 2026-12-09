@@ -15,7 +15,11 @@ import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
 import type { AgentRuntime, DecideApprovalRequest } from '@/types/protocol';
 import type { SpecFlowRoutingPolicy, SpecFlowStatus } from '@/types/specflow';
+import { isAndroidNativeApp } from '@/services/androidBridge';
+import { isLocalhostUrl } from '@/services/endpointRace';
 import { useChatDraft } from '@/composables/useChatDraft';
+import AeChatFeed from '@/components/AeChatFeed.vue';
+import { correlateTranscript, trailingInterruptDivider } from '@/utils/chatMessage';
 
 const router = useRouter();
 const app = useAppStore();
@@ -37,6 +41,13 @@ const selectedAgentId = ref<string | null>(null);
 const agentCockpitTab = ref<'transcript' | 'terminal'>('transcript');
 const agentSending = ref(false);
 const agentComposerEl = ref<HTMLTextAreaElement | null>(null);
+
+/** Base the feed resolves image attachments against; empty on Android against a local daemon. */
+const attachmentBaseUrl = computed(() =>
+  isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)
+    ? ''
+    : settings.serverUrl.replace(/\/+$/, '')
+);
 
 // Drafts follow the agent, the way they do in Work: switch away mid-sentence and it is still
 // there when you come back, and still there after a reload.
@@ -178,6 +189,74 @@ const selectedAgent = computed(() => {
 
 const selectedAgentTranscript = computed(() =>
   selectedAgent.value ? sf.transcriptsByAgent[selectedAgent.value.entity_id] ?? null : null
+);
+
+/**
+ * The same turns Work builds, from the same correlator.
+ *
+ * SpecFlow was rendering each transcript message on its own, which dropped tool calls and
+ * reasoning entirely and split one multi-step reply into several blocks. No queue tray here, so
+ * no `queuedNorms` — a trailing interrupt has nothing to attach to and becomes a divider.
+ */
+const selectedAgentFeedItems = computed(() => {
+  const msgs = selectedAgentTranscript.value?.messages ?? [];
+  if (msgs.length === 0) return [];
+  const { items, trailingInterrupt } = correlateTranscript(msgs);
+  return trailingInterrupt ? [...items, trailingInterruptDivider(trailingInterrupt)] : items;
+});
+
+/**
+ * Follow the newest message.
+ *
+ * SpecFlow had no scroll handling at all — no scrollTop, no scrollIntoView anywhere in the file
+ * — so the transcript simply never moved as an agent replied. Driven off the observed size
+ * rather than a timer, because `content-visibility: auto` on a turn reports a placeholder height
+ * until the browser renders it, so a one-shot scroll lands short and the real bottom keeps moving
+ * (the same trap fixed for Work in #42).
+ */
+const agentStreamEl = ref<HTMLElement | null>(null);
+const agentStreamPinned = ref(true);
+let agentStreamObserver: ResizeObserver | null = null;
+
+function pinAgentStream() {
+  const el = agentStreamEl.value;
+  if (!el || !agentStreamPinned.value) return;
+  const max = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (max - el.scrollTop > 1) el.scrollTop = max;
+}
+
+function onAgentStreamScroll() {
+  const el = agentStreamEl.value;
+  if (!el) return;
+  // Scrolling up to read must stop the follow; returning to the bottom resumes it.
+  agentStreamPinned.value = el.scrollHeight - el.clientHeight - el.scrollTop <= 24;
+}
+
+watch(agentStreamEl, (el) => {
+  agentStreamObserver?.disconnect();
+  agentStreamObserver = null;
+  if (!el || typeof ResizeObserver === 'undefined') return;
+  agentStreamObserver = new ResizeObserver(() => pinAgentStream());
+  agentStreamObserver.observe(el);
+});
+
+// A new agent starts at its newest message rather than inheriting the last one's offset.
+watch(selectedAgentKey, () => {
+  agentStreamPinned.value = true;
+  void nextTick(pinAgentStream);
+});
+
+watch(selectedAgentFeedItems, () => {
+  void nextTick(pinAgentStream);
+});
+
+onUnmounted(() => {
+  agentStreamObserver?.disconnect();
+  agentStreamObserver = null;
+});
+
+const selectedAgentRuntimeLabel = computed(() =>
+  selectedAgent.value ? sf.agentDisplayName(selectedAgent.value) : 'agent'
 );
 
 const selectedAgentApprovals = computed(() => {
@@ -1381,19 +1460,12 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                   No messages yet for {{ sf.agentDisplayName(selectedAgent) }}. Send a direct message below.
                 </div>
 
-                <article
-                  v-for="m in selectedAgentTranscript?.messages ?? []"
-                  :key="m.id"
-                  class="sf-tr-msg"
-                  :class="`sf-tr-msg--${m.role}`"
-                >
-                  <div class="sf-tr-msg__who">
-                    {{ m.role === 'user' ? 'You' : sf.agentDisplayName(selectedAgent) }}
-                  </div>
-                  <div class="sf-tr-msg__body">
-                    <AeMarkdown :text="m.text" />
-                  </div>
-                </article>
+                <AeChatFeed
+                  :items="selectedAgentFeedItems"
+                  :agent-label="selectedAgentRuntimeLabel"
+                  :working="selectedAgentBusy"
+                  :attachment-base-url="attachmentBaseUrl"
+                />
               </div>
             </div>
 
@@ -2454,14 +2526,6 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 }
 
 .sf-fs-msg,
-.sf-tr-msg {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.06));
-}
-
 .sf-fs-msg__who,
 .sf-tr-msg__who {
   font-size: 12px;
