@@ -2416,6 +2416,19 @@ export const useAppStore = defineStore('app', () => {
     });
   }
 
+  async function getSpecFlowContext(specPath: string, projectId?: string | null) {
+    return api.getSpecFlowContext(specPath, projectId ?? activeProject.value?.id ?? null);
+  }
+
+  async function putSpecFlowContext(
+    req: import('@/types/specflow').SpecFlowContextWriteRequest
+  ) {
+    return api.putSpecFlowContext({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
   async function promptAgent(agentId: string, request: PromptAgentRequest) {
     return queueCommand(
       { type: 'prompt_agent', agent_id: agentId, request },
@@ -6097,5 +6110,7 @@ export const useAppStore = defineStore('app', () => {
     putSpecFlowState,
     mutateSpecFlowComment,
     saveSpecFlowMemory,
+    getSpecFlowContext,
+    putSpecFlowContext,
   };
 });

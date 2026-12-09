@@ -14,6 +14,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'open-agent', agentId: string): void;
   (e: 'open-comment-fullscreen', commentId: string): void;
+  (e: 'open-context'): void;
 }>();
 
 const app = useAppStore();
@@ -131,9 +132,10 @@ async function handleInteractiveChoice(
 }
 
 async function sendChecklistItem(text: string) {
+  const ctxPath = sf.contextPathForSpec(props.specPath);
   await sf.dispatchPromptForSpec(
     props.specPath,
-    `Work on this checklist item from "${props.specPath}":\n- [ ] ${text}\n\nImplement or verify with a deterministic test, then update the checkbox in "${props.specPath}" via \`notes_write\`.`,
+    `Work on this checklist item from "${props.specPath}":\n- [ ] ${text}\n\nImplement or verify with a deterministic test, toggle the checkbox in "${props.specPath}" via \`notes_check\` (keep the spec clean), and write implementation/exploration details and test results to "${ctxPath}" via \`specflow_context_write\`.`,
     { intent: 'build', label: text }
   );
 }
@@ -491,14 +493,34 @@ async function refreshLinkedTranscripts() {
             >
               <span
                 class="sf-update-kind"
-                :class="u.kind === 'memory' ? 'sf-update-kind--mem' : 'sf-update-kind--doc'"
+                :class="
+                  u.kind === 'memory'
+                    ? 'sf-update-kind--mem'
+                    : u.kind === 'context'
+                      ? 'sf-update-kind--ctx'
+                      : 'sf-update-kind--doc'
+                "
               >
-                {{ u.kind === 'memory' ? 'ACP Memory' : 'Doc Edit' }}
+                {{
+                  u.kind === 'memory'
+                    ? 'ACP Memory'
+                    : u.kind === 'context'
+                      ? '.context'
+                      : 'Doc Edit'
+                }}
               </span>
               <div class="sf-update-body">
                 <div class="sf-update-summary">{{ u.summary }}</div>
                 <div class="sf-muted-sm">{{ u.detail }} · {{ u.at }}</div>
               </div>
+              <button
+                v-if="u.kind === 'context'"
+                type="button"
+                class="sf-undo-btn"
+                @click="emit('open-context')"
+              >
+                View
+              </button>
               <button
                 type="button"
                 class="sf-undo-btn"
@@ -1074,6 +1096,11 @@ async function refreshLinkedTranscripts() {
 .sf-update-kind--mem {
   background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 18%, transparent);
   color: var(--ae-accent-primary, #a59bff);
+}
+
+.sf-update-kind--ctx {
+  background: color-mix(in srgb, var(--ae-accent-cyan, #38bdf8) 16%, transparent);
+  color: var(--ae-accent-cyan, #7dd3fc);
 }
 
 .sf-test-body,
