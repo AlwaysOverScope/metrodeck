@@ -1261,37 +1261,44 @@ pub async fn shutdown_agent(
         crate::peer_federation::forget_remote_session_route(&id);
         return Ok(Json(res));
     }
-    // If this session provisioned a remote `ae-infra` environment, destroy it cleanly too!
     let existing_spec = state.store.get_agent_session(&id).ok();
-    if let Some(ref existing) = existing_spec {
-        if let (Some(infra_id), Some(env_id)) = (&existing.infra_id, &existing.environment_id) {
-            crate::infra_registry::remote_infra_destroy_environment(&state, infra_id, env_id)
-                .await;
-        }
-    }
 
-    // Close any live ACP session and kill any live persistent tmux session for this agent
+    // Immediately stop active watchers/queues and delete the session record so the UI sees
+    // instant deletion, then finish heavy runtime/remote/worktree teardown in the background.
     engine::clear_acp_inflight_checkpoint(&state, &id);
-    state.acp.close_session(&id).await;
-    let sess_name = crate::tmux::tmux_session_name(&id, None);
-    let _ = crate::tmux::tmux_command()
-        .args(["kill-session", "-t", &format!("={sess_name}")])
-        .output()
-        .await;
     crate::recovery::forget_session(&state, &id);
     engine::cancel_watcher(&id);
     engine::clear_prompt_queue(&id);
-
-    // Cleanly prune an isolated per-session git worktree if clean & not shared by any other session.
-    if let Some(ref existing) = existing_spec {
-        let all_sessions = state.store.list_agent_sessions().unwrap_or_default();
-        crate::code_review::cleanup_session_worktree(existing, &all_sessions).await;
-    }
 
     let seq = state
         .store
         .delete_agent_session(&id)
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+
+    let sess_name = crate::tmux::tmux_session_name(&id, None);
+    let bg_state = state.clone();
+    let bg_id = id.clone();
+    let bg_sess_name = sess_name.clone();
+    tokio::spawn(async move {
+        bg_state.acp.close_session(&bg_id).await;
+        let _ = crate::tmux::tmux_command()
+            .args(["kill-session", "-t", &format!("={bg_sess_name}")])
+            .output()
+            .await;
+        if let Some(ref existing) = existing_spec {
+            if let (Some(infra_id), Some(env_id)) = (&existing.infra_id, &existing.environment_id) {
+                crate::infra_registry::remote_infra_destroy_environment(
+                    &bg_state,
+                    infra_id,
+                    env_id,
+                )
+                .await;
+            }
+            let all_sessions = bg_state.store.list_agent_sessions().unwrap_or_default();
+            crate::code_review::cleanup_session_worktree(existing, &all_sessions).await;
+        }
+    });
+
     Ok(Json(json!({
         "ok": true,
         "shutdown_id": id,
