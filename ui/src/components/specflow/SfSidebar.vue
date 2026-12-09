@@ -176,7 +176,7 @@ const pendingInteractiveList = computed(() =>
 );
 
 const pendingInboxCount = computed(
-  () => app.pendingApprovals.length + pendingInteractiveList.value.length
+  () => app.activeProjectPendingApprovals.length + pendingInteractiveList.value.length
 );
 
 function findLinkedSpecForAgent(agentId: string): string | null {
@@ -482,7 +482,7 @@ function onDragEnd() {
 
             <!-- Control-Plane Pending Approvals -->
             <div
-              v-for="ap in app.pendingApprovals"
+              v-for="ap in app.activeProjectPendingApprovals"
               :key="`dd-ap-${ap.id}`"
               class="sf-perm-dd__item"
             >
