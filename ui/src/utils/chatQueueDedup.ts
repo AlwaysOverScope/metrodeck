@@ -74,6 +74,26 @@ export function isLocalPendingRepresentedInQueue(
 }
 
 /**
+ * Resolve a rendered chat bubble back to the queue entry it represents.
+ *
+ * `AeChatFeed` only offers Edit/Revoke on a queued bubble when this finds a match, so a view
+ * with no queue simply omits the prop and the buttons never appear. Matching is on the
+ * normalised text rather than an id because the bubble comes from the transcript while the
+ * queue entry comes from the queue API — they share no identifier.
+ *
+ * Shared by Work and SpecFlow: the two panes drifted apart once already by each keeping their
+ * own copy of this kind of helper.
+ */
+export function findQueueItemForText<T extends QueueLikeItem>(
+  text: string,
+  queue: readonly T[]
+): T | null {
+  const norm = normalizeQueuedPromptText(text);
+  if (!norm) return null;
+  return queue.find((q) => normalizeQueuedPromptText(q.prompt) === norm) ?? null;
+}
+
+/**
  * Determines whether a new prompt sent in Chat mode should optimistically go into
  * the docked `Queued (N)` tray instead of pushing a local user bubble into the chat feed.
  */
