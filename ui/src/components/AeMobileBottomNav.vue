@@ -30,8 +30,8 @@ const primaryTabs = computed(() => [
     path: '/approvals',
     key: 'approvals',
     label: 'Inbox',
-    badge: app.pendingApprovals.length,
-    alert: app.pendingApprovals.length > 0,
+    badge: app.activeProjectPendingApprovals.length,
+    alert: app.activeProjectPendingApprovals.length > 0,
   },
   {
     path: '/code',
