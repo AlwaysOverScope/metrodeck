@@ -2820,8 +2820,10 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 /* Docked queued-prompt tray (mirrors Work's `.t3-queue-tray`) */
 .sf-queue-tray {
   flex-shrink: 0;
+  /* Matches `.sf-fs-composer__inner`'s effective width (its form adds 24px of side padding), so
+     the tray stays aligned with the composer at every pane width. */
   max-width: 720px;
-  width: 100%;
+  width: calc(100% - 48px);
   margin: 0 auto 10px;
   border-radius: 10px;
   overflow: hidden;
