@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -14,6 +14,7 @@ import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
 import type { AgentRuntime, DecideApprovalRequest } from '@/types/protocol';
 import type { SpecFlowRoutingPolicy, SpecFlowStatus } from '@/types/specflow';
+import { useChatDraft } from '@/composables/useChatDraft';
 
 const router = useRouter();
 const app = useAppStore();
@@ -33,8 +34,48 @@ const overflowOpen = ref(false);
 // Agents mode state
 const selectedAgentId = ref<string | null>(null);
 const agentCockpitTab = ref<'transcript' | 'terminal'>('transcript');
-const agentComposer = ref('');
 const agentSending = ref(false);
+const agentComposerEl = ref<HTMLTextAreaElement | null>(null);
+
+// Drafts follow the agent, the way they do in Work: switch away mid-sentence and it is still
+// there when you come back, and still there after a reload.
+const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
+const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
+  selectedAgentKey,
+  { storagePrefix: 'ae_specflow_agent_draft' }
+);
+
+/** Work queues a follow-up rather than interrupting; match that so the button never lies. */
+const selectedAgentBusy = computed(() => {
+  const st = selectedAgent.value
+    ? app.agents.find((a) => a.entity_id === selectedAgent.value!.entity_id)?.status
+    : null;
+  return st === 'working' || st === 'provisioning';
+});
+
+function autoResizeAgentComposer() {
+  const el = agentComposerEl.value;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+}
+
+watch(agentComposer, () => {
+  void nextTick(autoResizeAgentComposer);
+});
+
+function onAgentComposerKeydown(e: KeyboardEvent) {
+  // Ctrl/Cmd+Enter sends past a running turn; plain Enter sends; Shift+Enter is a newline.
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    void sendDirectAgentMessage(true);
+    return;
+  }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    void sendDirectAgentMessage(false);
+  }
+}
 
 // Slide-over drawer
 const activeDrawer = ref<'inbox' | 'contracts' | 'memory' | 'routing' | null>(null);
@@ -403,7 +444,7 @@ async function confirmNewAgent() {
   handleSelectAgent(spawned.entity_id);
 }
 
-async function sendDirectAgentMessage() {
+async function sendDirectAgentMessage(immediate = false) {
   const ag = selectedAgent.value;
   const txt = agentComposer.value.trim();
   if (!ag || !txt || agentSending.value) return;
@@ -412,8 +453,12 @@ async function sendDirectAgentMessage() {
     await app.promptAgent(ag.entity_id, {
       prompt: txt,
       source: 'specflow_agent_cockpit',
+      // Work's Ctrl+Enter cuts ahead of a running turn; without this the two composers would
+      // take the same keystroke and do different things.
+      metadata: immediate ? { immediate: 'true' } : undefined,
     });
-    agentComposer.value = '';
+    clearAgentDraft();
+    void nextTick(autoResizeAgentComposer);
     void sf.refreshAgentTranscript(ag.entity_id);
   } finally {
     agentSending.value = false;
@@ -1214,21 +1259,43 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               </div>
             </div>
 
-            <form class="sf-fs-composer" @submit.prevent="sendDirectAgentMessage">
+            <form class="sf-fs-composer" @submit.prevent="sendDirectAgentMessage(false)">
               <div class="sf-fs-composer__inner">
-                <input
+                <textarea
+                  ref="agentComposerEl"
                   v-model="agentComposer"
-                  type="text"
-                  class="sf-input"
-                  :placeholder="`Message ${sf.agentDisplayName(selectedAgent)} directly…`"
+                  rows="1"
+                  class="sf-input sf-composer-area"
+                  :placeholder="
+                    selectedAgentBusy
+                      ? `Queue a follow-up for ${sf.agentDisplayName(selectedAgent)}…`
+                      : `Message ${sf.agentDisplayName(selectedAgent)} directly…`
+                  "
                   :disabled="agentSending"
+                  @keydown="onAgentComposerKeydown"
+                  @input="autoResizeAgentComposer"
                 />
+                <button
+                  v-if="selectedAgentBusy && agentComposer.trim()"
+                  type="button"
+                  class="sf-btn-ghost sf-composer-now"
+                  title="Send now, interrupting the current turn (Ctrl/Cmd + Enter)"
+                  :disabled="agentSending"
+                  @click="sendDirectAgentMessage(true)"
+                >
+                  Now
+                </button>
                 <button
                   type="submit"
                   class="sf-btn-primary"
                   :disabled="!agentComposer.trim() || agentSending"
+                  :title="
+                    selectedAgentBusy
+                      ? 'Queue follow-up (Enter)'
+                      : 'Send message (Enter)'
+                  "
                 >
-                  Send
+                  {{ selectedAgentBusy ? 'Queue' : 'Send' }}
                 </button>
               </div>
             </form>
@@ -2576,6 +2643,28 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 .sf-input:focus,
 .sf-select:focus {
   border-color: var(--ae-accent-primary, #8b7dff);
+}
+
+/* `.sf-input` pins a 35px height, which a growing textarea cannot live with. */
+.sf-composer-area {
+  height: auto;
+  min-height: 35px;
+  max-height: 160px;
+  padding: 8px 11px;
+  /* A textarea does not inherit the UI font on its own. */
+  font-family: inherit;
+  line-height: 1.5;
+  resize: none;
+  overflow-y: auto;
+}
+
+/* Keep the buttons on the baseline as the textarea grows upward. */
+.sf-fs-composer__inner {
+  align-items: flex-end;
+}
+
+.sf-composer-now {
+  flex: 0 0 auto;
 }
 
 .sf-muted-pill {
